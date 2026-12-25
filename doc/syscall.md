@@ -413,6 +413,11 @@ MAP_SHARED、SHM_RDONLY の shmat は、あとから mprotect で書けるよう
 
 - mincore: PTE にページのあるものと、ファイルの写しでページキャッシュにあるもの (Inode::resident) が 1。書けないほかの人の
   ファイルの写しはみな 1 (can_do_mincore)。test/mincore.c は Linux と 7 行同じ
+- cachestat (sysfile.rs、vm.rs の cache_step): ファイルの範囲のページのうち、メモリにあるもの、まだ書いていないもの、書いている
+  ものの数。1024 ページのまど (vfs.rs の CacheBits) ごとに、ファイルシステム (Inode::cache_bits。ext4 はブロックのキャッシュを
+  extent ごとに、tmpfs と FUSE は自分のページの表) と写しの表が印をつけて数え、穴は飛ばす。見てよいのは、書けるように開いた口か、
+  持ち主か、書いてよい人 (ほかの人が何を読んだかがわかるので)。捨てたもの (nr_evicted) は覚えていないので 0。test/cachestat.c
+  (手本の Linux は CONFIG_CACHESTAT_SYSCALL がない: x86_64 の Linux 6.18 で通る)
 - mseal (Linux 6.10): Vma::sealed。封じた領域は munmap、mprotect、mremap、MAP_FIXED の mmap、brk で縮めるのが EPERM、読む
   だけの私有の無名の領域は捨てる madvise も EPERM。smaps の VmFlags に sl。test/mseal.c は Linux と 8 行同じ
 - process_madvise と process_mrelease (Linux 5.10 と 5.15): ほかのプロセスには、こわさない知らせ (WILLNEED、COLD、PAGEOUT、

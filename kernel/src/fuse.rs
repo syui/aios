@@ -3227,6 +3227,15 @@ impl Inode for Node {
     fn holds_data(&self) -> bool {
         true
     }
+    fn cache_bits(&self, w: &mut crate::vfs::CacheBits) -> u64 {
+        use crate::vfs::CacheBits;
+        let st = self.st.borrow();
+        st.pages.range(w.from..w.end()).for_each(|(&p, _)| w.set(CacheBits::HAVE, p));
+        st.notup.range(w.from..w.end()).for_each(|&p| w.set(CacheBits::HAVE, p));
+        st.dirty.range(w.from..w.end()).for_each(|&p| w.set(CacheBits::DIRTY, p));
+        let next = st.pages.range(w.end()..).next().map_or(u64::MAX, |(&p, _)| p);
+        st.notup.range(w.end()..).next().map_or(next, |&p| p.min(next))
+    }
     fn id(&self) -> (usize, u64) {
         (self.conn.fs, self.nodeid)
     }
@@ -3795,6 +3804,9 @@ impl Drop for Handle {
 impl Inode for Handle {
     fn holds_data(&self) -> bool {
         true
+    }
+    fn cache_bits(&self, w: &mut crate::vfs::CacheBits) -> u64 {
+        self.node.cache_bits(w)
     }
     fn id(&self) -> (usize, u64) {
         self.node.id()

@@ -964,6 +964,24 @@ impl Inode for TmpInode {
         }
     }
 
+    // Linux の tmpfs と同じく、書いたページも DIRTY にはしない (noop_dirty_folio: 書き出すところがない)
+    fn cache_bits(&self, w: &mut crate::vfs::CacheBits) -> u64 {
+        let have = crate::vfs::CacheBits::HAVE;
+        match &*self.node.borrow() {
+            Node::File(Data::Static(b)) => {
+                let n = b.len().div_ceil(PGSIZE) as u64;
+                (w.from..w.end().min(n)).for_each(|p| w.set(have, p));
+                if n > w.end() { w.end() } else { u64::MAX }
+            }
+            Node::File(Data::Owned(d)) => {
+                let end = w.end() as usize;
+                d.pages.range(w.from as usize..end).filter(|(_, f)| !f.blank()).for_each(|(&p, _)| w.set(have, p as u64));
+                d.pages.range(end..).next().map_or(u64::MAX, |(&p, _)| p as u64)
+            }
+            _ => u64::MAX,
+        }
+    }
+
     /// ファイルの foff のページそのもの (参照をひとつ足して)。Linux の tmpfs (shmem_fault) と同じく、読むだけでも
     /// ページをとる (穴は 0 のページに。上限なら ENOSPC: SIGBUS)。まわりのページ (fault-around: noio で呼ぶ) の穴は
     /// None で、ページを作らない (Linux の filemap_map_pages はページキャッシュにあるものだけを写す)

@@ -556,6 +556,7 @@ fn call(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> R {
         MPROTECT => sys_mprotect(a[0] as usize, a[1] as usize, a[2]),
         MADVISE => sys_madvise(a[0] as usize, a[1] as usize, a[2]),
         MINCORE => sys_mincore(a[0] as usize, a[1] as usize, a[2] as usize),
+        CACHESTAT => sysfile::cachestat(a[0] as u32 as u64, a[1] as usize, a[2] as usize, a[3] as u32),
         MSYNC => sys_msync(a[0] as usize, a[1] as usize, a[2]),
         MREMAP => sys_mremap(a[0] as usize, a[1] as usize, a[2] as usize, a[3], a[4] as usize),
         GETRANDOM => sys_getrandom(a[0] as usize, a[1] as usize, a[2] as u32),
@@ -2622,13 +2623,9 @@ fn sys_mincore(addr: usize, len: usize, vec: usize) -> R {
         return Err(-EFAULT);
     }
     let p = proc::current();
-    let c = &p.cred;
     // Linux と同じく 4096 ページずつ (大きさは呼ぶ人の言うままなので、まとめて持たない)
     for i in (0..n).step_by(4096) {
-        let (v, gap) = p.mm().pt.mincore(addr + i * 4096, (n - i).min(4096), |ino| {
-            let m = ino.meta();
-            m.uid == c.fsuid || c.may(&m, crate::cred::W, false)
-        });
+        let (v, gap) = p.mm().pt.mincore(addr + i * 4096, (n - i).min(4096), sysfile::may_see_cache);
         if !v.is_empty() {
             out(vec + i, &v)?;
         }

@@ -7852,6 +7852,37 @@ impl Inode for ExtInode {
         Some(b != 0 && self.fs.cached(b))
     }
 
+    fn cache_bits(&self, w: &mut crate::vfs::CacheBits) -> u64 {
+        use crate::vfs::CacheBits;
+        let _e = fs_lock();
+        let Ok(mut r) = self.raw() else { return u64::MAX };
+        if r.mode() & S_IFMT != S_IFREG || r.flags() & INLINE_DATA_FL != 0 {
+            return u64::MAX;
+        }
+        let per = (PGSIZE / self.fs.bsize).max(1) as u64;
+        let (mut lb, end, eof) = (w.from * per, w.end() * per, r.size().div_ceil(self.fs.bsize as u64));
+        let ext = r.flags() & EXTENTS_FL != 0;
+        while lb < end {
+            // 次のデータ (穴と未初期化の extent は飛ばす)。ブロックの表のものは 1 つずつ
+            let data = if ext { self.fs.ext_next_data(&r.0[40..100], lb).ok().flatten() } else { (lb < eof).then_some((lb, 1)) };
+            let Some((b, _)) = data else { return u64::MAX };
+            if b >= end {
+                return b / per;
+            }
+            let run = if ext { self.fs.ext_lookup(&r, b).map(|(p, n, _)| (p, n.min(end - b))) } else { self.fs.map(self.ino, &mut r, b, false).map(|p| (p, 1)) };
+            let Ok((p, n)) = run else { return u64::MAX };
+            if p != 0 {
+                let c = self.fs.cache.borrow();
+                let page = |k: u64| (k - p + b) / per;
+                c.map.range(p..p + n).for_each(|(&k, _)| w.set(CacheBits::HAVE, page(k)));
+                c.data.range(p..p + n).for_each(|&k| w.set(CacheBits::DIRTY, page(k)));
+                c.writeback.within(p, p + n).flat_map(|(s, e)| s..e).for_each(|k| w.set(CacheBits::WRITEBACK, page(k)));
+            }
+            lb = b + n.max(1);
+        }
+        end / per
+    }
+
     /// ファイルの foff のページそのもの: ブロックのキャッシュのページ (ブロックが 1 ページのとき。参照をひとつ足して)。
     /// 穴 (と未初期化のブロック) は None。alloc なら、ブロックをとって (写しの穴のページを引きとって: adopt_hole)
     /// 書き出す印をつけ、更新時刻をいまに (写しに書くとき: Linux の page_mkwrite)。終わりの先 (同じページの中) は 0 に

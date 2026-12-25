@@ -189,6 +189,43 @@ pub struct FaultRa {
     pub end: u64,
 }
 
+/// cachestat が 1 度に見るページのまど: from から SPAN ページの、あるもの、汚れたもの、書いているものの印
+pub struct CacheBits {
+    pub from: u64,
+    /// 数えるところ (この中だけ)
+    first: u64,
+    last: u64,
+    bits: [[u64; CacheBits::SPAN as usize / 64]; 3],
+}
+
+impl CacheBits {
+    pub const SPAN: u64 = 1024;
+    pub const HAVE: usize = 0;
+    pub const DIRTY: usize = 1;
+    pub const WRITEBACK: usize = 2;
+
+    /// first から last (含む) のうち、at のあるまど
+    pub fn new(at: u64, first: u64, last: u64) -> CacheBits {
+        CacheBits { from: at & !(Self::SPAN - 1), first, last, bits: [[0; Self::SPAN as usize / 64]; 3] }
+    }
+
+    /// まどの終わりの次
+    pub fn end(&self) -> u64 {
+        self.from + Self::SPAN
+    }
+
+    pub fn set(&mut self, kind: usize, page: u64) {
+        if page >= self.from.max(self.first) && page < self.end() && page <= self.last {
+            let i = page - self.from;
+            self.bits[kind][i as usize / 64] |= 1 << (i % 64);
+        }
+    }
+
+    pub fn count(&self, kind: usize) -> u64 {
+        self.bits[kind].iter().map(|b| b.count_ones() as u64).sum()
+    }
+}
+
 pub trait Inode {
     /// (ファイルシステムの番号, inode 番号)
     fn id(&self) -> (usize, u64);
@@ -312,6 +349,11 @@ pub trait Inode {
     /// (vm.rs の写しの表だけを見る)
     fn resident(&self, _foff: usize) -> Option<bool> {
         None
+    }
+    /// w のまど (CacheBits) の中で、メモリにあるページと、まだ書いていないもの、いま書いているものに印 (cachestat)。
+    /// 答えは、まどの先で次にページのありそうなところ (なければ u64::MAX)。vm.rs の写しの表の分は呼ぶほうが足す
+    fn cache_bits(&self, _w: &mut CacheBits) -> u64 {
+        u64::MAX
     }
     /// ファイルハンドル (name_to_handle_at。Linux の export_operations の encode_fh): (種類, 中身)。parent は
     /// AT_HANDLE_CONNECTABLE のディレクトリでないもの (親も入れる)。作れないファイルシステムは None

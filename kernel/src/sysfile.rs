@@ -1090,6 +1090,61 @@ pub fn sync_file_range(fd: u64, off: i64, n: i64, flags: u64) -> R {
     Ok(0)
 }
 
+/// ino のどのページがメモリにあるかを見てよいか (mincore と cachestat: Linux の can_do_mincore。ほかの人が何を読んだかが
+/// わかるので): 持ち主 (か CAP_FOWNER) か、書くために開ける人
+pub fn may_see_cache(ino: &InodeRef) -> bool {
+    let (m, c) = (ino.meta(), cred::current());
+    let plain = matches!(m.mode & S_IFMT, vfs::S_IFREG | vfs::S_IFDIR | vfs::S_IFLNK);
+    c.owns(&m) || !(plain && vfs::sb_readonly(ino.id().0)) && !ino.immutable() && vfs::may(ino, &m, c, cred::W).is_ok()
+}
+
+/// cachestat(fd, {off, len}, 答え, flags) (Linux の mm/filemap.c): ファイルの off から len バイト (0 なら終わりまで) の
+/// ページのうち、メモリにあるもの、まだ書いていないもの、いま書いているものの数。捨てたもの (nr_evicted と
+/// nr_recently_evicted) は、aios は覚えていないので 0
+pub fn cachestat(fd: u64, range: usize, to: usize, flags: u32) -> R {
+    let f = file_of(fd)?;
+    if f.borrow().flags & file::O_PATH != 0 {
+        return Err(-EBADF);
+    }
+    let mut b = [0u8; 16];
+    proc::current().pt().copy_in(&mut b, range).ok_or(-EFAULT)?;
+    let (off, len) = (u64::from_le_bytes(b[..8].try_into().unwrap()), u64::from_le_bytes(b[8..].try_into().unwrap()));
+    let (writable, ino) = {
+        let b = f.borrow();
+        (b.writable(), b.node().map(|(i, _)| i.clone()))
+    };
+    let may = writable
+        || match &ino {
+            Some(i) => may_see_cache(i),
+            // inode のないもの (パイプの読むほう、/dev/null など)
+            None => {
+                let (st, c) = (f.borrow().stat(), cred::current());
+                let m = vfs::Meta { mode: st.mode, uid: st.uid, gid: st.gid, ..vfs::Meta::default() };
+                c.owns(&m) || c.check(&m, cred::W).is_ok()
+            }
+        };
+    if !may {
+        return Err(-cred::EPERM);
+    }
+    if flags != 0 {
+        return Err(crate::why::inval());
+    }
+    let first = off >> 12;
+    let last = if len == 0 { u64::MAX } else { off.wrapping_add(len).wrapping_sub(1) >> 12 };
+    let mut sum = [0u64; 3];
+    let mut at = (first <= last).then_some(first);
+    while let (Some(i), Some(ino)) = (at, &ino) {
+        at = crate::vm::cache_step(ino, first, last, i, &mut sum);
+        proc::give_way();
+        if proc::current().killed {
+            return Err(-4); // EINTR
+        }
+    }
+    let v: Vec<u8> = [sum[0], sum[1], sum[2], 0, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
+    out(to, &v)?;
+    Ok(0)
+}
+
 /// iovec を写す (Linux の iovec_from_user): 多すぎるか、長さが負なら EINVAL
 pub fn iovec_from_user(iov: usize, cnt: usize) -> Result<Vec<(usize, usize)>, i64> {
     if cnt > 1024 {

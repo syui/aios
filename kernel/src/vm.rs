@@ -572,6 +572,38 @@ static PRIV: SpinLock<PageCache> = SpinLock::new(PageCache {
     groups: crate::memcg::Lists::new(),
 });
 
+/// ino のページ at から last (含む) のうち、メモリにあるもの、汚れたもの、書いているものの数を、まど (CacheBits) 1 つぶん
+/// sum に足す (cachestat)。答えは次に見るところ (なければ None)
+pub fn cache_step(ino: &InodeRef, first: u64, last: u64, at: u64, sum: &mut [u64; 3]) -> Option<u64> {
+    use crate::vfs::CacheBits;
+    let mut w = CacheBits::new(at, first, last);
+    let mut next = ino.cache_bits(&mut w);
+    let (fs, i) = ino.id();
+    let key = |p: u64| (fs, i, p.min(usize::MAX as u64) as usize);
+    let (here, ahead) = (key(w.from)..key(w.end()), key(w.end())..=key(u64::MAX));
+    let mut seen = |k: &FileKey| next = next.min(k.2 as u64);
+    for (k, c) in shared_file().range(here.clone()) {
+        w.set(CacheBits::HAVE, k.2 as u64);
+        if c.dirty {
+            w.set(CacheBits::DIRTY, k.2 as u64);
+        }
+    }
+    shared_file().range(ahead.clone()).next().map(|(k, _)| seen(k));
+    let c = PRIV.lock();
+    for (k, p) in c.pages.range(here.clone()) {
+        w.set(CacheBits::HAVE, k.2 as u64);
+        if p.written {
+            w.set(CacheBits::DIRTY, k.2 as u64);
+        }
+    }
+    c.holes.range(here).for_each(|k| w.set(CacheBits::HAVE, k.2 as u64));
+    c.pages.range(ahead.clone()).next().map(|(k, _)| seen(k));
+    c.holes.range(ahead).next().map(seen);
+    drop(c);
+    (0..3).for_each(|k| sum[k] += w.count(k));
+    (next <= last && next != u64::MAX).then_some(next)
+}
+
 /// ページキャッシュのページの数 (/proc/meminfo の Cached)
 pub fn cached_pages() -> usize {
     PRIV.lock().pages.len()
