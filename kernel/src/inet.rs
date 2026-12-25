@@ -1237,6 +1237,11 @@ fn out_busy(tcp: bool, port: u16) -> bool {
     false
 }
 
+/// 外のポート port で話している、分けた NET の中のソケット
+fn out_sock(tcp: bool, port: u16) -> Option<InetRef> {
+    OUT_PORTS.get().get(&(tcp, port))?.upgrade().filter(|u| u.try_borrow_mut().is_ok_and(|s| s.ext.is_some()))
+}
+
 /// u のために外のポートを 1 つ (なければ EADDRNOTAVAIL)。閉じたあと送り終わりを待っているもの (net::orphan) のポートも避ける
 fn out_port(u: &InetRef, tcp: bool) -> Result<u16, i64> {
     let n = net::get().ok_or(-ENETUNREACH)?;
@@ -5999,7 +6004,8 @@ pub fn icmp4_parse(ip: &[u8]) -> Option<(u8, u8, u32, &[u8])> {
 
 /// 自分あての ICMP のエラー (IP の頭から。eth0 と lo で受けたもの) を、中のもとのパケットを送ったソケットに
 /// (icmp_socket_deliver): UDP (__udp4_lib_err: さがすのは中のあて先と送り元と、受けた口) と、つなぐ途中の TCP (tcp_v4_err:
-/// 中の番号が、まだ ACK のないものでなければ見ない)。TCP の frag needed は見ない (MSS は smoltcp が変えられない)
+/// 中の番号が、まだ ACK のないものでなければ見ない)。TCP の frag needed は見ない (MSS は smoltcp が変えられない)。分けた NET の中の
+/// ものが外と話しているポートなら、その中のソケットに
 pub fn icmp4_sock(ip: &[u8], ifindex: u32) {
     let Some((typ, code, info, inner)) = icmp4_parse(ip) else { return };
     let ihl = (inner[0] & 15) as usize * 4;
@@ -6015,7 +6021,8 @@ pub fn icmp4_sock(ip: &[u8], ifindex: u32) {
             _ => 113, // EHOSTUNREACH
         };
         let hit = |s: &Inet| s.net == 0 && s.tcp && !s.v6 && s.sport == sp && s.saddr == sa && s.daddr == da && s.dport == dp;
-        if let Some(u) = all().iter().filter_map(|w| w.upgrade()).find(|u| u.try_borrow().is_ok_and(|s| hit(&s)))
+        let boxed = out_sock(true, sp).filter(|u| u.borrow().ext.and_then(|h| tcp_sock(h).remote_endpoint()) == Some(IpEndpoint::new(IpAddress::Ipv4(ipv4(da)), dp)));
+        if let Some(u) = boxed.or_else(|| all().iter().filter_map(|w| w.upgrade()).find(|u| u.try_borrow().is_ok_and(|s| hit(&s))))
             && tcp_err_seq(&u, be32(&inner[ihl + 4..]))
         {
             tcp_icmp(&u, errno);
@@ -6025,8 +6032,16 @@ pub fn icmp4_sock(ip: &[u8], ifindex: u32) {
     if inner[9] != 17 {
         return;
     }
-    let found = udp_lookup(0, da, dp, sa, sp, Some(ifindex as i32));
+    let mut found = udp_lookup(0, da, dp, sa, sp, Some(ifindex as i32)).or_else(|| out_sock(false, sp));
+    // 分けた NET にわたした口からの答えなら、中でそのポートに bind しているものに
+    let gate = found.as_ref().and_then(|u| u.try_borrow().ok()?.gate);
+    if let Some((net, inner)) = gate {
+        let mine = [sa, crate::gate::me(net).unwrap_or(LOOPBACK), LOOPBACK];
+        found = mine.iter().find_map(|&a| udp_lookup(net, da, dp, a, inner, Some(crate::netlink::LO_INDEX)));
+    }
     let Some(u) = found.filter(|u| u.try_borrow_mut().is_ok()) else { return };
+    // (中のものが bind している番地は、外の送り元とはちがう)
+    let sa = { let s = u.borrow(); if s.net != 0 { s.rcv_saddr } else { sa } };
     let e = IcmpErr {
         v6: false,
         ping: false,
@@ -8282,6 +8297,11 @@ pub fn proc_net6(want_tcp: bool) -> String {
     proc_net_of(want_tcp, true)
 }
 
+/// 一覧 (/proc/net/tcp と sock_diag) に見せる状態: 分けた NET にわたした口 (gate.rs) は、外からのつながりを受けるので LISTEN
+fn shown_state(s: &Inet) -> St {
+    if s.tcp && s.gate.is_some() { St::Listen } else { s.state }
+}
+
 fn proc_net_of(want_tcp: bool, v6: bool) -> String {
     let hex4 = |a: u32| alloc::format!("{:08X}", a.swap_bytes());
     let hex6 = |a: u128| (0..4).map(|i| alloc::format!("{:08X}", ((a >> (96 - 32 * i)) as u32).swap_bytes())).collect::<String>();
@@ -8297,6 +8317,11 @@ fn proc_net_of(want_tcp: bool, v6: bool) -> String {
         let Some(u) = w.upgrade() else { continue };
         let s = u.borrow();
         if s.tcp != want_tcp || s.net != netns || (!s.hashed && s.num == 0) || (s.family == AF_INET6) != v6 {
+            continue;
+        }
+        // bind しただけのものと、つながりの終わったものは、Linux では TCP の表 (tcp_hashinfo) にいない
+        let state = shown_state(&s);
+        if want_tcp && state == St::Close {
             continue;
         }
         let (hex_l, hex_r) = if v6 {
@@ -8322,12 +8347,12 @@ fn proc_net_of(want_tcp: bool, v6: bool) -> String {
                 left
             )
         } else if want_tcp {
-            let (rx, tx) = if s.state == St::Listen { (s.acceptq.len() as u32, 0) } else { tcp_queues(&s) };
+            let (rx, tx) = if state == St::Listen { (s.acceptq.len() as u32, 0) } else { tcp_queues(&s) };
             // get_tcp4_sock のおわりの欄: 数、番地 (0)、rto と ato (USER_HZ の tick)、quick と pingpong、cwnd、ssthresh。
             // listen とつなぎかけ (SYN) の rto ははじめの 1 秒 (TCP_TIMEOUT_INIT)、つながれば TCP_RTO_MIN の 200 ms
             // (aios がもう 1 度送るまでの時間も同じ)。ssthresh は listen なら Fast Open の待ち行列の長さ (0)、
             // ほかははじめの slow start のまま (-1: aios は輻輳の窓を持たない)
-            let (rto, ssthresh) = match s.state {
+            let (rto, ssthresh) = match state {
                 St::Listen => (100, 0),
                 St::SynSent | St::SynRecv => (100, -1),
                 _ => (20, -1),
@@ -8339,7 +8364,7 @@ fn proc_net_of(want_tcp: bool, v6: bool) -> String {
                 s.sport,
                 hex_r,
                 s.dport,
-                s.state as u8,
+                state as u8,
                 tx,
                 rx,
                 uid,
@@ -8465,7 +8490,7 @@ pub fn diag(u: &InetRef) -> Diag {
         (0, 0)
     } else if !s.tcp {
         (s.rmem as u32, 0)
-    } else if s.state == St::Listen {
+    } else if shown_state(&s) == St::Listen {
         (s.acceptq.len() as u32, s.max_backlog)
     } else {
         tcp_queues(&s)
@@ -8476,7 +8501,7 @@ pub fn diag(u: &InetRef) -> Diag {
     let sockopt = [b(s.recverr, 0) | b(s.tcp, 1) | b(s.freebind, 2) | b(s.mc_loop, 4) | b(s.mc_all, 6), b(s.bind_no_port, 0)];
     Diag {
         family: s.family as u8,
-        state: s.state as u8,
+        state: shown_state(&s) as u8,
         tw,
         src,
         dst,

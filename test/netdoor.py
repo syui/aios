@@ -74,6 +74,12 @@ WANT = {
     "connect, fragmentation needed": "still trying",
     "connect, port unreachable with the wrong number": "still trying",
     "connect, port unreachable with a bad checksum": "still trying",
+    "out of a box, port unreachable": "ECONNREFUSED",
+    "out of a box, host unreachable": "EHOSTUNREACH",
+    "out of a box, port unreachable with the wrong number": "still trying",
+    "udp out of a box, port unreachable": "ECONNREFUSED",
+    "udp out of a box, port unreachable for another port": "still trying",
+    "udp out of a box from its port, port unreachable": "ECONNREFUSED",
     "connect again with the same addresses and ports": "connected, EADDRNOTAVAIL",
     "keepalive, no answer": "2 probes, RST|ACK, end ETIMEDOUT",
     "keepalive, answered": "5 probes, still open",
@@ -284,17 +290,18 @@ def run(w, text, slow):
         res[what] += ", answered" if any(f[12:14] == b"\x08\x00" and f[23] == 17 and f[26:38] == back and f[42:44] == b"xy" for _, f in w.got) else ", no answer"
 
     # つなぐ途中に来る ICMP のエラー
-    def connect(what, typ, code, off=0, info=0, bad=0):
-        p = fresh()
-        w.udp(fresh(), b"C%d" % p)
+    def connect(what, typ, code, off=0, info=0, bad=0, p=0, to=7000, udp=0):
+        p = p or fresh()
+        w.udp(fresh(), (b"U%d" if udp else b"C%d") % p, dport=to)
         end, syn = time.time() + 2, None
         while time.time() < end and not syn:
-            syn = next((f[14:] for _, f in w.got if f[12:14] == b"\x08\x00" and f[23] == 6 and f[36:38] == struct.pack("!H", p)), None)
+            syn = next((f[14:] for _, f in w.got if f[12:14] == b"\x08\x00" and f[23] == (17 if udp else 6) and f[36:38] == struct.pack("!H", p)), None)
             time.sleep(0.01)
         if not syn:
             res[what] = "no SYN"
             return
-        inner = syn[:24] + struct.pack("!I", (struct.unpack("!I", syn[24:28])[0] + off) & 0xffffffff)
+        # (UDP の off は、送り元のポートをずらす)
+        inner = syn[:20] + struct.pack("!H", (struct.unpack("!H", syn[20:22])[0] + off) & 0xffff) + syn[22:28] if udp else syn[:24] + struct.pack("!I", (struct.unpack("!I", syn[24:28])[0] + off) & 0xffffffff)
         m = struct.pack("!BBHI", typ, code, 0, info) + inner
         w.ip(1, m[:2] + struct.pack("!H", csum(m) ^ bad) + m[4:])
         time.sleep(0.4)
@@ -309,6 +316,21 @@ def run(w, text, slow):
     connect("connect, port unreachable with the wrong number", 3, 3, off=1000)
 
     connect("connect, port unreachable with a bad checksum", 3, 3, bad=1)
+    # 分けた NET の中から
+    b = dict(to=7053)
+    connect("out of a box, port unreachable", 3, 3, p=7110, **b)
+    connect("out of a box, host unreachable", 3, 1, p=7111, **b)
+    connect("out of a box, port unreachable with the wrong number", 3, 3, p=7112, off=1000, **b)
+    time.sleep(0.8)
+    connect("udp out of a box, port unreachable", 3, 3, p=7113, udp=1, **b)
+    connect("udp out of a box, port unreachable for another port", 3, 3, p=7114, udp=1, off=1, **b)
+    time.sleep(0.8)
+    # わたした口からの答えへ: 中で、その相手につないだものに
+    m = struct.pack("!BBHI", 3, 3, 0, 0) + struct.pack("!BBHHHBBH4s4s", 0x45, 0, 30, 0, 0, 64, 17, 0, GUEST, PEER) + struct.pack("!HHHH", 7053, 7101, 10, 0)
+    w.ip(1, m[:2] + struct.pack("!H", csum(m)) + m[4:])
+    time.sleep(0.4)
+    e = re.search(r"^end 10053 ([^\r\n]*)", text(), re.M)
+    res["udp out of a box from its port, port unreachable"] = e[1] if e else "nothing"
 
     # 閉じたばかりの (相手の FIN がまだの) 組で、もう 1 度つなぐ
     p = fresh()
@@ -545,7 +567,7 @@ def main():
         q.wait()
     want = dict(WANT, **(SLOW if slow else {}))
     if linux:
-        want = {k: v for k, v in want.items() if "into a box" not in k}
+        want = {k: v for k, v in want.items() if "a box" not in k}
     bad = [l for l in text().split("\n") if re.search(r"panicked|Kernel panic|^panic|netdoor: .*: -?[1-9]|netdoor: port|netdoor: udp|box: answer:", l)]
     fails = len(bad)
     for l in bad:

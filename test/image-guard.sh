@@ -116,6 +116,7 @@ if [ -n "$NG" ]; then
   box2=$!
   pw '^rc 0' published r/bin/netgate say 127.0.0.1 7100
   pw '^rc 0' second r/bin/netgate say 127.0.0.1 7102
+  grep -c ':1BBC 00000000:0000 0A' /proc/net/tcp > shown.out
   p inner r/bin/netgate say 127.0.0.1 80
   p taken run -p 7100:81 $I true
   p one run $I netgate kill1
@@ -245,6 +246,7 @@ t term-no-init "$(o term1)" "rc 143"
 t orphan "$(o orphan)" 0
 if [ -n "$NG" ]; then
   t publish "$(o published)" "$(printf 'published\nrc 0')"
+  t publish-shown "$(o shown)" 1
   t publish-only "$(o inner)" "$(printf 'refused\nrc 1')"
   t first-is-safe "$(o one)" "$(printf 'alive 2\nalive 1\nrc 0')"
   t publish-taken "$(tail -1 taken.out)" "rc 125"

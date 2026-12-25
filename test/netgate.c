@@ -72,6 +72,17 @@ static int dial(unsigned ip, int port, int *fd) {
     return e;
 }
 
+// /proc/net/tcp での、そのポートの状態 (なければ 0)
+static unsigned shown(int port) {
+    FILE *f = fopen("/proc/net/tcp", "r");
+    char l[300];
+    unsigned p, st, r = 0;
+    while (f && fgets(l, sizeof l, f))
+        if (sscanf(l, " %*d: %*x:%x %*x:%*x %x", &p, &st) == 2 && (int)p == port) r = st;
+    if (f) fclose(f);
+    return r;
+}
+
 static long gate_port(int s, unsigned inner) { return setsockopt(s, SOL_AIOS, GATE_PORT, &inner, sizeof inner) ? errno : 0; }
 static long gate_out(int s, const struct rule *r, int n) { return setsockopt(s, SOL_AIOS, GATE_OUT, r, n * sizeof *r) ? errno : 0; }
 
@@ -374,7 +385,9 @@ int main(int argc, char **argv) {
 
     // 受ける: 外の口 a → 中の 80
     int pa = 0, a = bound(INADDR_ANY, &pa, 0);
+    check("only bound: not in /proc/net/tcp", shown(pa), 0);
     pid_t ka = server(a, 8080, "inside");
+    check("the port shows as listening outside", shown(pa), 10);
     check("from 127.0.0.1", says(lo, pa, "inside"), 0);
     if (mine) check("from our own address", says(mine, pa, "inside"), 0);
     check("the inner port is not outside", says(lo, 8080, "inside"), ECONNREFUSED);
