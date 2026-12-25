@@ -1789,7 +1789,7 @@ impl crate::file::FileOps for BlockFile {
     }
     fn stat(&self) -> crate::file::Stat {
         let (ma, mi) = dev_of_part(&self.0);
-        crate::file::Stat::dev(crate::vfs::S_IFBLK | 0o660, ((ma as u64) << 8) | mi as u64)
+        crate::file::Stat::dev(crate::vfs::S_IFBLK | 0o660, crate::vfs::encode_dev((ma, mi)))
     }
     fn mount(&self) -> (u64, bool) {
         crate::file::dev_mount(&self.describe())

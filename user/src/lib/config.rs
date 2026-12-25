@@ -2,6 +2,9 @@
 // /etc/aios.json (望む状態) と状態の木をくらべて、そろえるための手順を作る (doc/aios.md の段階 3)。
 // aios diff / aios config (読むだけ) と aiosd の apply / rollback (root で動かす) が使う。
 // 書いていないものは触らない。pkg は「入っていてほしいもの」で、書いていないものを外しはしない
+#[path = "file.rs"]
+pub mod file;
+
 use serde_json::{Map, Value, json};
 use std::fs;
 
@@ -76,6 +79,22 @@ pub fn load(path: &str) -> Result<Value, String> {
         }
     }
     Ok(v)
+}
+
+/// 書きかえるために読む: まだなければ空。書きまちがいで読めないものは Err (空だと思って書くと、ほかの設定がみな消える)
+pub fn load_to_change(path: &str) -> Result<Value, String> {
+    if !fs::exists(path).unwrap_or(true) {
+        return Ok(json!({}));
+    }
+    load(path)
+}
+
+/// 望む状態を書く
+pub fn save(cfg: &Value) -> Result<(), String> {
+    if !cfg.is_object() {
+        return Err(format!("{}: not a JSON object", PATH));
+    }
+    file::put(PATH, serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())? + "\n", None).map_err(|e| format!("{}: {}", PATH, e))
 }
 
 fn run(v: &[&str]) -> Act {
@@ -396,11 +415,18 @@ fn fw_load(content: &str, path_env: &str) -> (bool, String) {
         Ok(o) => return (false, format!("nft -c: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
         Err(e) => return (false, format!("{}: {}", nft, e)),
     }
-    let live = sh(&["list", "ruleset"]).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-    let _ = fs::write(FW_PREV, format!("flush ruleset\n{}", live));
+    // もどすもの。読めなければ入れない (空だと思ってもどすと、ファイアウォールがなくなる)
+    let live = match sh(&["list", "ruleset"]) {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Ok(o) => return (false, format!("nft list ruleset: {}", String::from_utf8_lossy(&o.stderr))),
+        Err(e) => return (false, format!("{}: {}", nft, e)),
+    };
+    if let Err(e) = file::put(FW_PREV, format!("flush ruleset\n{}", live), None) {
+        return (false, format!("{}: {}", FW_PREV, e));
+    }
     match fs::read_to_string(NFT_CONF) {
         Ok(t) => {
-            let _ = fs::write(FW_PREV_CONF, t);
+            let _ = file::put(FW_PREV_CONF, t, None);
         }
         Err(_) => {
             let _ = fs::remove_file(FW_PREV_CONF);
@@ -504,7 +530,7 @@ pub fn exec(s: &Step, path_env: &str) -> (bool, String) {
             if let Some(d) = std::path::Path::new(p).parent() {
                 let _ = fs::create_dir_all(d);
             }
-            match fs::write(p, c) {
+            match file::put(p, c, None) {
                 Ok(()) => (true, String::new()),
                 Err(e) => (false, format!("{}: {}", p, e)),
             }
@@ -515,7 +541,7 @@ pub fn exec(s: &Step, path_env: &str) -> (bool, String) {
         },
         Act::Firewall(c, _) => fw_load(c, path_env),
         Act::Hostname(n) => {
-            let r = fs::write("/etc/hostname", format!("{}\n", n));
+            let r = file::put("/etc/hostname", format!("{}\n", n), None);
             let c = std::ffi::CString::new(n.as_str()).unwrap_or_default();
             let ok = unsafe { libc::sethostname(c.as_ptr(), n.len()) } == 0;
             (r.is_ok() && ok, r.err().map(|e| e.to_string()).unwrap_or_default())
@@ -614,6 +640,6 @@ pub fn write_history(rec: &Value) -> u64 {
     let _ = fs::create_dir_all(HISTORY);
     let mut rec = rec.clone();
     rec["n"] = json!(n);
-    let _ = fs::write(format!("{}/{}.json", HISTORY, n), serde_json::to_string_pretty(&rec).unwrap_or_default());
+    let _ = file::put(&format!("{}/{}.json", HISTORY, n), serde_json::to_string_pretty(&rec).unwrap_or_default(), None);
     n
 }

@@ -2,14 +2,17 @@
 // pidfd_open(getpid()) と waitid(P_PIDFD) が ECHILD、pidfd_send_signal(0)、clone(CLONE_PIDFD) (CLONE_VM|CLONE_VFORK も)、
 // waitid(P_PIDFD) で終わりを待つ。fork と wait4(pid)、pidfd_open(子の pid) も。
 // aibox --image の gitea が「git version」を待てなかった (wait: no child processes)
+// 親をなくした子は、この namespace の pid 1 (自分) の子になり、終わりを待てる (外の subreaper へは行かない)
 // test/ldiff.sh pidnswait で Linux とくらべる
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -18,6 +21,7 @@
 #define P_PIDFD 3
 #endif
 
+static int lockfd; // 外の人が 0 バイトめに鍵をかけている
 static int bad; // CI (vm-ctests) のため: Linux とちがう答えがあれば 1
 
 static const char *e(long r) { return r < 0 ? strerrorname_np(errno) : "0"; }
@@ -106,6 +110,55 @@ static int inside(void) {
   w = wait4(c, &st, 0, NULL);
   printf("fork: wait4(pid) %s status %d\n", w == c ? "same" : e(w), WIFEXITED(st) ? WEXITSTATUS(st) : -1);
   bad |= w != c || !WIFEXITED(st) || WEXITSTATUS(st) != 12;
+  // みなし子: 子 (10) が先に終わり、孫の親は pid 1 に。孫の終わりも受けとれる
+  int pp[2], go[2];
+  if (pipe(pp) || pipe(go)) return 1;
+  c = fork();
+  if (c == 0) {
+    pid_t g = fork();
+    if (g == 0) {
+      char b;
+      int parent = -1;
+      close(go[1]);
+      if (read(go[0], &b, 1) >= 0) parent = getppid();
+      if (write(pp[1], &parent, sizeof parent) != sizeof parent) _exit(1);
+      _exit(13);
+    }
+    if (write(pp[1], &g, sizeof g) != sizeof g) _exit(1);
+    _exit(10);
+  }
+  pid_t g = -1;
+  int parent = -1;
+  bad |= read(pp[0], &g, sizeof g) != sizeof g;
+  bad |= wait4(c, &st, 0, NULL) != c;
+  close(go[1]);
+  bad |= read(pp[0], &parent, sizeof parent) != sizeof parent;
+  w = wait4(g, &st, 0, NULL);
+  printf("orphan: getppid %d wait4 %s status %d\n", parent, w == g ? "same" : e(w), WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+  bad |= parent != 1 || w != g || !WIFEXITED(st) || WEXITSTATUS(st) != 13;
+  // F_GETLK の l_pid は、聞いた人の PID の namespace での番号 (外の人のロックは 0)
+  struct flock l = {.l_type = F_WRLCK, .l_start = 0, .l_len = 1};
+  r = fcntl(lockfd, F_GETLK, &l);
+  printf("outside lock: %s type %d pid %d\n", e(r), l.l_type, l.l_pid);
+  bad |= r || l.l_pid != 0;
+  close(pp[0]), close(pp[1]);
+  if (pipe(pp)) return 1;
+  c = fork();
+  if (c == 0) {
+    l = (struct flock){.l_type = F_WRLCK, .l_start = 5, .l_len = 1};
+    char ok = fcntl(lockfd, F_SETLK, &l) == 0;
+    if (write(pp[1], &ok, 1) != 1) _exit(1);
+    pause();
+    _exit(0);
+  }
+  char ok = 0;
+  bad |= read(pp[0], &ok, 1) != 1 || !ok;
+  l = (struct flock){.l_type = F_WRLCK, .l_start = 5, .l_len = 1};
+  r = fcntl(lockfd, F_GETLK, &l);
+  printf("a child's lock: %s type %d pid same %d\n", e(r), l.l_type, l.l_pid == c);
+  bad |= r || l.l_pid != c;
+  kill(c, SIGKILL);
+  wait4(c, &st, 0, NULL);
   r = wait4(-1, &st, WNOHANG, NULL);
   printf("wait4(-1) %s\n", e(r));
   bad |= !(r < 0 && errno == ECHILD);
@@ -122,10 +175,15 @@ int main(int argc, char **argv) {
   int outside_bad = fd < 0;
   if (fd >= 0) close(fd);
   waitpid(c, NULL, 0);
+  // 外の subreaper: 中のみなし子は、ここへは来ない
+  prctl(PR_SET_CHILD_SUBREAPER, 1);
   if (unshare(CLONE_NEWUSER | CLONE_NEWPID) < 0) {
     printf("unshare %s\n", e(-1));
     return 1;
   }
+  lockfd = open("/tmp", O_TMPFILE | O_RDWR, 0600);
+  struct flock l = {.l_type = F_WRLCK, .l_start = 0, .l_len = 1};
+  if (lockfd < 0 || fcntl(lockfd, F_SETLK, &l)) return 1;
   pid_t p = fork();
   if (p == 0) _exit(inside());
   int st = 0;

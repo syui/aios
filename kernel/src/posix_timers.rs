@@ -38,23 +38,67 @@ fn timespec(ns: u64) -> [u8; 16] {
     b
 }
 
-/// setitimer(ITIMER_REAL): 期限が来たら SIGALRM
+const ITIMER_REAL: u64 = 0;
+const ITIMER_PROF: u64 = 2;
+
+/// setitimer: ITIMER_REAL は期限が来たら SIGALRM、ITIMER_VIRTUAL はプロセスのユーザーの時間で SIGVTALRM、ITIMER_PROF は
+/// ユーザーとシステムの時間で SIGPROF
 fn setitimer(which: u64, new: usize, old: usize) -> R {
-    if which != 0 {
-        return Err(crate::why::inval()); // ITIMER_VIRTUAL/PROF はない
+    // struct itimerval { timeval interval; timeval value; } (usec)。先に新しい値を (Linux の get_itimerval: 秒が負か、usec が
+    // 0〜999999 でなければ EINVAL)
+    let set = if new != 0 {
+        let mut b = [0u8; 32];
+        proc::current().pt().copy_in(&mut b, new).ok_or(-EFAULT)?;
+        let tv = |o: usize| {
+            let (s, us) = (i64::from_le_bytes(b[o..o + 8].try_into().unwrap()), i64::from_le_bytes(b[o + 8..o + 16].try_into().unwrap()));
+            if s < 0 || !(0..1_000_000).contains(&us) {
+                return Err(crate::why::inval());
+            }
+            Ok((s as u64).saturating_mul(1_000_000_000).saturating_add(us as u64 * 1000))
+        };
+        Some((tv(0)?, tv(16)?))
+    } else {
+        None
+    };
+    if which > ITIMER_PROF {
+        return Err(crate::why::inval());
     }
     if old != 0 {
         getitimer(which, old)?;
     }
-    if new != 0 {
-        // struct itimerval { timeval interval; timeval value; } (usec)
-        let mut b = [0u8; 32];
-        proc::current().pt().copy_in(&mut b, new).ok_or(-EFAULT)?;
-        let tv = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) * 1_000_000_000 + u64::from_le_bytes(b[o + 8..o + 16].try_into().unwrap()) * 1000;
-        let (interval, value) = (tv(0), tv(16));
-        set_real(value, interval);
+    match set {
+        Some((interval, value)) if which == ITIMER_REAL => set_real(value, interval),
+        Some((interval, value)) => {
+            // 時計は tick ごとに見るので、1 tick 足す (早く鳴らさない。Linux の set_cpu_itimer と同じ)
+            let l = proc::current_leader();
+            let i = which as usize - 1;
+            let at = if value == 0 { 0 } else { cpu_times(l)[i].saturating_add(value).saturating_add(crate::timer::TICK_NS) };
+            l.cpu_itimers[i] = (at, interval);
+        }
+        None => {}
     }
     Ok(0)
+}
+
+/// ITIMER_VIRTUAL と ITIMER_PROF の時計 (ns): プロセスのユーザーの時間と、システムの時間も足したもの
+fn cpu_times(l: &proc::Proc) -> [u64; 2] {
+    let (u, s) = proc::user_sys_ns(l, false);
+    [u, u + s]
+}
+
+/// tick ごと: ITIMER_VIRTUAL と ITIMER_PROF が来ていれば SIGVTALRM と SIGPROF (Linux の check_cpu_itimer)
+fn cpu_itimers(l: &mut proc::Proc) {
+    if l.cpu_itimers.iter().all(|t| t.0 == 0) {
+        return;
+    }
+    let now = cpu_times(l);
+    for (i, sig) in [crate::signal::SIGVTALRM, crate::signal::SIGPROF].into_iter().enumerate() {
+        let (at, interval) = l.cpu_itimers[i];
+        if at != 0 && now[i] >= at {
+            l.cpu_itimers[i].0 = if interval == 0 { 0 } else { at.saturating_add(interval) };
+            let _ = send_group(l.tgid, sig, SigInfo { code: SI_KERNEL, ..SigInfo::ZERO });
+        }
+    }
 }
 
 /// ITIMER_REAL を value ns さきに (0 は止める)、それから interval ごとに
@@ -72,11 +116,17 @@ pub fn real_left() -> u64 {
 }
 
 fn getitimer(which: u64, cur: usize) -> R {
-    if which != 0 {
-        return Err(crate::why::inval());
-    }
-    let interval = proc::current_leader().itimer.1;
-    let left = real_left();
+    let l = proc::current_leader();
+    let (left, interval) = match which {
+        ITIMER_REAL => (real_left(), l.itimer.1),
+        1..=ITIMER_PROF => {
+            let (at, interval) = l.cpu_itimers[which as usize - 1];
+            // もう鳴るはずのものは 1 tick (Linux の get_cpu_itimer)
+            let now = cpu_times(l)[which as usize - 1];
+            (if at == 0 { 0 } else if at < now { crate::timer::TICK_NS } else { at - now }, interval)
+        }
+        _ => return Err(crate::why::inval()),
+    };
     let tv = |ns: u64| {
         let mut b = [0u8; 16];
         b[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
@@ -93,6 +143,8 @@ fn getitimer(which: u64, cur: usize) -> R {
 fn timer_create(clock: u64, sev: usize, idp: usize) -> R {
     const SIGEV_SIGNAL: i32 = 0;
     const SIGEV_NONE: i32 = 1;
+    // カーネルでは SIGEV_SIGNAL と同じ (glibc は SIGEV_THREAD_ID にして自分のスレッドで受ける)
+    const SIGEV_THREAD: i32 = 2;
     const SIGEV_THREAD_ID: i32 = 4;
     const EOPNOTSUPP: i64 = 95;
     const CAP_WAKE_ALARM: u32 = 35;
@@ -117,8 +169,13 @@ fn timer_create(clock: u64, sev: usize, idp: usize) -> R {
         signo = i32::from_le_bytes(b[8..12].try_into().unwrap());
         notify = i32::from_le_bytes(b[12..16].try_into().unwrap());
         tid = u32::from_le_bytes(b[16..20].try_into().unwrap());
-        if !matches!(notify, SIGEV_SIGNAL | SIGEV_NONE | SIGEV_THREAD_ID) || (notify != SIGEV_NONE && !(1..NSIG as i32).contains(&signo)) {
+        if !matches!(notify, SIGEV_SIGNAL | SIGEV_NONE | SIGEV_THREAD | SIGEV_THREAD_ID) || (notify != SIGEV_NONE && !(1..NSIG as i32).contains(&signo)) {
             return Err(crate::why::inval());
+        }
+        // 自分のプロセスのスレッドだけ (Linux の good_sigevent)。番号は自分の PID の namespace のもの
+        if notify == SIGEV_THREAD_ID {
+            let t = crate::ns::arg_pid(tid as i32 as i64).ok().filter(|&t| t > 0).map(|t| t as u32);
+            tid = t.filter(|&t| proc::find_thread(t).is_some_and(|t| t.tgid == proc::current().tgid)).ok_or_else(crate::why::inval)?;
         }
     }
     let c = crate::timer::clock_of(clk, false)?;
@@ -154,7 +211,8 @@ fn timer_create(clock: u64, sev: usize, idp: usize) -> R {
         queued: false,
         sig_seq: 0,
     });
-    out(idp, &id.to_le_bytes())?;
+    // 番号を書けなければ作らない
+    out(idp, &id.to_le_bytes()).inspect_err(|_| leader.timers.retain(|t| t.id != id))?;
     Ok(0)
 }
 
@@ -164,11 +222,12 @@ fn timer_of(id: i32) -> Result<&'static mut PosixTimer, i64> {
 
 fn timer_settime(id: i32, flags: u64, new: usize, old: usize) -> R {
     const TIMER_ABSTIME: u64 = 1;
+    // 新しい値を先に (Linux の get_itimerspec64 と itimerspec64_valid: おかしければ EINVAL)
+    let interval = crate::syscall::read_valid_timespec(new)?;
+    let value = crate::syscall::read_valid_timespec(new + 16)?;
     if old != 0 {
         timer_gettime(id, old)?;
     }
-    let interval = crate::syscall::read_timespec(new)?;
-    let value = crate::syscall::read_timespec(new + 16)?;
     let t = timer_of(id)?;
     // 来ていてまだ受けとられていないシグナルは、受けとるときに捨てる (Linux の it_signal_seq)
     (t.queued, t.sig_seq) = (false, 0);
@@ -314,6 +373,7 @@ pub fn hr() -> u64 {
     for p in proc::all_leader_procs() {
         let tgid = p.tgid;
         rlimit_cpu(p);
+        cpu_itimers(p);
         let (deadline, interval, _) = p.itimer;
         if deadline != 0 && deadline <= now {
             // くり返しは SIGALRM を受けとったときに (それまで止まる。無視されて捨てられれば止まったまま: Linux と同じ)

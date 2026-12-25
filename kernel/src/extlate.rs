@@ -285,7 +285,7 @@ impl ExtFs {
                 continue;
             }
             let full = split(&root, &self.cache.borrow().fresh).0.len() > u16_at(&root, 4) as usize;
-            if full && self.ext_deepen(ino, &mut r, &mut root).is_ok() {
+            if full && self.ext_deepen(ino, &mut r, &mut root, &mut Vec::new()).is_ok() {
                 r.0[40..100].copy_from_slice(&root);
                 if let Err(e) = self.write_inode(ino, &r) {
                     println!("extfs: could not write inode {} with a deeper tree ({})", ino, e);

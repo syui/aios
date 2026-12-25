@@ -261,7 +261,7 @@ aios のいちばんの特徴はここだと思うよ（`doc/linux.md`）。
 
 ---
 
-## 9. のこりの課題（`doc/todo.json`、8 個、ぜんぶ open）
+## 9. のこりの課題（`doc/todo.json`、7 個、ぜんぶ open）
 
 | id | 分野 | なにか |
 |---|---|---|
@@ -272,7 +272,6 @@ aios のいちばんの特徴はここだと思うよ（`doc/linux.md`）。
 | bkl-file | perf | ファイルの追記で、約 6% がおそい道に落ちる |
 | gpu | hw | Vulkan（venus）、fence の割り込み、実機 |
 | image | pkg | のこりの atproto のサービス、x86_64 |
-| pidfs-xattr | linux | pidfd の拡張属性 |
 
 `doc/better.json` には「Linux よりよくする候補」が 15 個（考え中 6、Linux に合わせて残す 9）。
 

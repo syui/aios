@@ -763,7 +763,6 @@ pub fn msi_off(i: usize) {
 }
 
 /// 装置 i が自分からメモリを読み書きできないようにする (Linux の pci_clear_master)
-#[cfg(aios_nvidia)]
 pub fn clear_master(i: usize) {
     let d = &devs()[i];
     wr16(d.cfg, 4, rd16(d.cfg, 4) & !(1 << 2));

@@ -83,6 +83,13 @@ pub static DIRTY_WRITEBACK: AtomicUsize = AtomicUsize::new(500);
 /// 無名のページを追い出さない)
 pub static SWAPPINESS: AtomicUsize = AtomicUsize::new(60);
 
+/// MAP_32BIT で写すところ (Linux の find_start_end)
+pub const LOW_AREA: (usize, usize) = (0x4000_0000, 0x8000_0000);
+
+/// 番地 0 の近くには、CAP_SYS_RAWIO のない人は写せない (/proc/sys/vm/mmap_min_addr。Linux の cap_mmap_addr): カーネルが
+/// まちがって番地 0 の近くを読んでも、ユーザーの置いたものを読まない
+pub static MMAP_MIN_ADDR: AtomicUsize = AtomicUsize::new(65536);
+
 /// 1 つのアドレス空間の領域の数の上限 (/proc/sys/vm/max_map_count)。aios はとなりあう領域をまとめないので、Linux の既定の
 /// 65530 ではなく、いまのディストリビューション (Arch、Fedora、Ubuntu) が置く 1048576
 pub static MAX_MAP_COUNT: AtomicUsize = AtomicUsize::new(1 << 20);
@@ -1824,6 +1831,33 @@ pub struct Prefork {
     areas: Vec<(usize, usize, u8, bool)>,
 }
 
+/// ディレクトリのパス (先頭 / なし) の印 (PageTable の name_dirs の何ビットめか)
+pub fn dir_bit(dir: &str) -> u8 {
+    fold_bit(dir.bytes().fold(DIR_SEED, fold_byte))
+}
+
+/// path の上のディレクトリの dir_bit をみな (根のものも)
+fn each_dir_bit(path: &str, mut f: impl FnMut(u8)) {
+    f(dir_bit(""));
+    let mut h = DIR_SEED;
+    for b in path.bytes() {
+        if b == b'/' {
+            f(fold_bit(h));
+        }
+        h = fold_byte(h, b);
+    }
+}
+
+const DIR_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn fold_byte(h: u64, b: u8) -> u64 {
+    (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)
+}
+
+fn fold_bit(h: u64) -> u8 {
+    (h ^ h >> 32 ^ h >> 17) as u8
+}
+
 /// ページ表を大きなロックなしで読んでいるしるし (PageTable::reading)
 pub struct Reading<'a>(&'a PageTable);
 
@@ -1846,6 +1880,10 @@ impl Drop for Reading<'_> {
 pub struct PageTable {
     root: *mut u64,
     vmas: BTreeMap<usize, Vma>,
+    /// 名前 (写したファイルのパス) のある領域を足した数と、名前の上のディレクトリのまとめ (名前の数がいくつのときのものか、dir_bit の
+    /// 印): 名前を変えたとき、かかわりのない表の領域をなめない (rename_vmas)
+    named: u64,
+    name_dirs: (u64, [u64; 4]),
     /// 大きなロックなしでこの表を読み書きしている CPU の数 (copy_out_nofault、fast_fault)。
     /// ページを手放す前に 0 になるのを待つ (quiesce)
     fast_users: AtomicUsize,
@@ -2523,7 +2561,7 @@ impl PageTable {
         let root = kalloc::alloc()? as *mut u64;
         init_root(root);
         TABLES.fetch_add(1, Ordering::Relaxed);
-        Some(Self { root, vmas: BTreeMap::new(), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0), commit: 0 })
+        Some(Self { root, vmas: BTreeMap::new(), named: 0, name_dirs: (0, [0; 4]), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0), commit: 0 })
     }
 
     /// exit で (大きなロックを持って、自分だけの表に。このあとすぐ捨てること): ページとテーブルを返すのは、この CPU が
@@ -3217,7 +3255,41 @@ impl PageTable {
         let _m = self.mutating();
         if let Some(v) = self.vmas.get_mut(&start) {
             v.name = Some(alloc::rc::Rc::from(name));
+            self.named += 1;
         }
+    }
+
+    /// 名前を f で書きかえる (proc::rename_paths)。dirs (dir_bit) のどれかの下の名前がなければなめない (空ならいつもなめる)。
+    /// 写しが持っている開いたもの (Vma::file) は open に。変わる (apply なら変えた) ものがあれば true
+    pub fn rename_vmas(&mut self, dirs: &[u8], f: crate::proc::Rename, open: &mut dyn FnMut(&crate::file::FileRef) -> bool, apply: bool) -> bool {
+        let _m = self.mutating();
+        if self.name_dirs.0 != self.named {
+            let mut sum = [0u64; 4];
+            for n in self.vmas.values().filter_map(|v| v.name.as_deref()) {
+                each_dir_bit(n.trim_start_matches('/'), |b| sum[b as usize / 64] |= 1 << (b % 64));
+            }
+            self.name_dirs = (self.named, sum);
+        }
+        if !dirs.is_empty() && !dirs.iter().any(|&b| self.name_dirs.1[b as usize / 64] >> (b % 64) & 1 != 0) {
+            return false;
+        }
+        let mut hit = false;
+        for v in self.vmas.values_mut() {
+            let Backing::File { ino, .. } = &v.back else { continue };
+            if let Some(new) = v.name.as_deref().and_then(|n| f(n, Some(ino.id()), false)) {
+                hit = true;
+                if apply {
+                    v.name = Some(alloc::rc::Rc::from(new));
+                }
+            }
+            if let Some(of) = &v.file {
+                hit |= open(of);
+            }
+        }
+        if hit && apply {
+            self.named += 1;
+        }
+        hit
     }
 
     /// start から始まる、まだふれていないファイルの領域に、再配置 (Vma::fix) をつける
@@ -3360,7 +3432,7 @@ impl PageTable {
         let x = if v.prot & PROT_EXEC != 0 { 'x' } else { '-' };
         let p = if v.shared { 's' } else { 'p' };
         let name = match v.name.as_deref() {
-            Some(f) => alloc::format!("/{}", f.trim_start_matches('/')),
+            Some(f) => crate::vfs::seen(f),
             None if s < n.brk && v.end > n.start_brk => "[heap]".into(),
             None if s <= n.start_stack && v.end >= n.start_stack && n.start_stack != 0 => "[stack]".into(),
             None if s == n.vdso && n.vdso != 0 => "[vdso]".into(),
@@ -3703,11 +3775,92 @@ impl PageTable {
         out
     }
 
+    /// mremap で動かす (Linux の move_vma と move_page_tables): [old, old + old_len) (1 つの領域の中) を dst へ。dst からの
+    /// new_len バイトの領域は古いものの写し (写したファイルと位置、開いたもの、名前、許し、共有か、mlock) で、もうあるページ
+    /// (書いたもの、スワップへ出したもの) は PTE ごと移す。伸びたところとまだ触れていないところは、触れたときに作る。
+    /// dst には何もないこと (呼ぶほうが外しておく)。古い領域は空になって残る: 外すのは呼ぶほう。keep (MREMAP_DONTUNMAP)
+    /// なら残すので、mlock は外す。old_len が 0 なら、old からの共有の写しをもう 1 つ (ページはどちらからも見える)。
+    /// ページ表のメモリか約束 (commit.rs) が足りなければ None (何も変えない)
+    pub fn move_area(&mut self, old: usize, old_len: usize, dst: usize, new_len: usize, keep: bool) -> Option<()> {
+        let _m = self.mutating();
+        let (start, v) = self.find(old)?;
+        let mut new = v.clone();
+        new.end = dst + new_len;
+        match &mut new.back {
+            Backing::File { off, fend, .. } => {
+                *off += old - start;
+                if *fend != usize::MAX {
+                    *fend = fend.saturating_sub(old).saturating_add(dst);
+                }
+            }
+            Backing::Pages { off, .. } => *off += old - start,
+            Backing::Anon => {}
+        }
+        let dup = old_len == 0;
+        let span = if dup { new_len.min(v.end - old) } else { old_len };
+        // 古いところの分は、外すときに返る
+        let pages = new_len / PGSIZE;
+        if new.acct && !self.commit_ok(if keep || dup { pages } else { pages - old_len / PGSIZE }) {
+            return None;
+        }
+        // 途中で足りなくならないように、行き先の表を先に
+        let mut room = true;
+        self.each_entry(old, old + span, |va, _| room = room && self.walk(dst + (va - old), true).is_some());
+        if !room {
+            return None;
+        }
+        let mut vas = [0usize; GATHER];
+        let mut n = 0;
+        self.each_entry(old, old + span, |va, pte| unsafe {
+            let Some(to) = self.walk(dst + (va - old), false) else { return };
+            if dup {
+                let e = *pte;
+                if is_swap(e) {
+                    swap::dup(slot_of(e));
+                } else if e & PTE_DEVICE == 0 {
+                    kalloc::get(page_of(e));
+                }
+                self.set_pte(to, 0, e);
+                return;
+            }
+            // ほかの CPU がアクセスフラグを立てるかもしれないので、1 度に取る。ページの数 (rss) は変わらない
+            let e = AtomicU64::from_ptr(pte).swap(0, Ordering::SeqCst);
+            *to = e;
+            if e & PTE_VALID != 0 {
+                vas[n] = va;
+                n += 1;
+                if n == GATHER {
+                    flush_pages_in(self.root_pa(), &vas);
+                    n = 0;
+                }
+            }
+        });
+        flush_pages_in(self.root_pa(), &vas[..n]);
+        pte_new();
+        self.note(b'm', dst, new.end, new.prot);
+        self.last_end = new.end;
+        self.named += new.name.is_some() as u64;
+        let acct = new.acct;
+        self.vmas.insert(dst, new);
+        if acct {
+            self.charge(pages as isize);
+        }
+        if keep && let Some(v) = self.vmas.get_mut(&start) {
+            (v.locked, v.onfault) = (false, false);
+        }
+        Some(())
+    }
+
+    /// [va, end) にかかるはじめの領域の (かかるはじめ, 終わり) (mremap でいくつもの領域を動かすとき)
+    pub fn next_area(&self, va: usize, end: usize) -> Option<(usize, usize)> {
+        self.vmas_in(va, end).next().map(|(&s, v)| (s.max(va), v.end.min(end)))
+    }
+
     /// start から始まる領域の終わりを new_end まで伸ばす (その先が空いているときだけ。mremap)
     pub fn extend(&mut self, start: usize, new_end: usize) -> Option<()> {
         let _m = self.mutating();
         let old_end = self.vmas.get(&start)?.end;
-        if new_end <= old_end || self.vmas.range(old_end..new_end).next().is_some() {
+        if new_end <= old_end || new_end > MAXVA || self.vmas.range(old_end..new_end).next().is_some() {
             return None;
         }
         let pages = (new_end - old_end) / PGSIZE;
@@ -3724,7 +3877,7 @@ impl PageTable {
 
     /// 次に mmap に渡せる、hint 以上で len のすき間。上の端 (MAXVA) までになければ、aslr::MMAP からさがしなおす
     /// (mmap と munmap をくりかえすプログラムが、外したところを使えないまま上の端に着いて ENOMEM にならないように。
-    /// Linux はいつも空いているところからさがす)。どこにもなければ MAXVA より先 (map が断る)
+    /// Linux はいつも空いているところからさがす)。どこにもなければ MAXVA より先 (map が断る)。MAP_32BIT は low_area
     // [lockless]
     pub fn free_area(&self, hint: usize, len: usize) -> usize {
         let va = self.gap_from(hint, len);
@@ -3732,6 +3885,12 @@ impl PageTable {
             return va;
         }
         self.gap_from(crate::aslr::MMAP, len)
+    }
+
+    /// MAP_32BIT の mmap に渡せる、下から 1 GiB と 2 GiB のあいだの len のすき間 (Linux の find_start_end)。なければ None
+    pub fn low_area(&self, len: usize) -> Option<usize> {
+        let va = self.gap_from(LOW_AREA.0, len);
+        va.checked_add(len).is_some_and(|e| e <= LOW_AREA.1).then_some(va)
     }
 
     /// [start, end) に領域がかかっているか
@@ -4219,12 +4378,6 @@ impl PageTable {
         }
     }
 
-    /// va に中身があるか (スワップに出したものも)
-    pub fn holds(&self, va: usize) -> bool {
-        let e = self.entry(va);
-        has_page(e) || is_swap(e)
-    }
-
     /// va のページ (なければ作る。write なら書けるように) の物理アドレスで f を。門の中で呼ぶので、そのあいだにほかの
     /// スレッドがロックなしの道でページを入れかえたり外したりしても、ページは手放されない (手放す側が quiesce で待つ)
     fn with_page(&mut self, va: usize, write: bool, f: impl FnOnce(usize)) -> Option<()> {
@@ -4354,6 +4507,20 @@ impl PageTable {
         self.each_chunk(dst, src.len(), true, false, |pa, off, n| unsafe {
             core::ptr::copy_nonoverlapping(src[off..].as_ptr(), p2v(pa) as *mut u8, n);
         })
+    }
+
+    /// va から len バイトのうち、頭からつづけて読める (write なら書ける) 長さ (Linux の fault_in_readable と fault_in_writeable)。
+    /// 中身にはさわらない: 読んで書きもどすと、同じところに書いているほかのスレッドの分を消す
+    pub fn reachable(&mut self, va: usize, len: usize, write: bool) -> usize {
+        let mut done = 0;
+        while done < len {
+            let at = va + done;
+            if self.with_page(at, write, |_| ()).is_none() {
+                break;
+            }
+            done += (PGSIZE - (at & (PGSIZE - 1))).min(len - done);
+        }
+        done
     }
 
     /// 書けない領域にも書く (exec が ELF を読み込むとき)
@@ -4852,6 +5019,7 @@ impl PageTable {
                 // 空いているところなので、外すもの (unmap_inner) はない
                 self.note(b'm', va, end, prot);
                 self.last_end = end;
+                self.named += name.is_some() as u64;
                 self.vmas.insert(va, Vma { end, prot, shared: false, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct, noreserve, share: None, ra: 0, fix: None });
                 if acct {
                     self.charge((len / PGSIZE) as isize);
@@ -5010,6 +5178,7 @@ impl PageTable {
             return None;
         }
         self.vmas = vmas;
+        self.named += 1;
         self.charge(pages as isize);
         Some(())
     }
@@ -5340,20 +5509,22 @@ impl PageTable {
         parts
     }
 
-    /// [start, end) のページを写しておく (MADV_POPULATE_READ / WRITE)。写していないところは false
-    pub fn populate(&mut self, start: usize, end: usize, write: bool) -> bool {
-        let mut va = start;
-        while va < end {
-            if self.find(va).is_none() {
-                return false;
-            }
+    /// [start, end) のページを写しておく (MADV_POPULATE_READ / WRITE。Linux の madvise_populate)。写していないところか
+    /// メモリが足りなければ ENOMEM、ファイルの終わりより先など SIGBUS になるところは EFAULT (そこまでは写す)
+    pub fn populate(&mut self, start: usize, end: usize, write: bool) -> Result<(), i64> {
+        const ENOMEM: i64 = 12;
+        const EFAULT: i64 = 14;
+        for va in (start..end).step_by(PGSIZE) {
             if self.user_pa(va, write, false).is_none() {
-                return false;
+                match self.fault(va, write, false) {
+                    Ok(()) => {}
+                    Err(FaultErr::Bus | FaultErr::Access) => return Err(-EFAULT),
+                    Err(_) => return Err(-ENOMEM),
+                }
             }
-            va += PGSIZE;
             crate::proc::copied_page();
         }
-        true
+        Ok(())
     }
 
     /// fork: areas の PTE を new へ写す (private の領域は両方とも COW に)。TLB は呼ぶほうが消す。unlocked (大きなロック

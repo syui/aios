@@ -346,7 +346,7 @@ static MC4_LATER: Bkl<Vec<Vec<u8>>> = Bkl::new(Vec::new());
 /// (Linux の __dev_queue_xmit と start_xmit / loopback_xmit の skb_tx_timestamp)
 static TXTS_LATER: Bkl<Vec<(Vec<u8>, bool)>> = Bkl::new(Vec::new());
 /// 自分あての IPv4 の ICMP のエラー (IP の頭から) と受けた口: poll のあとで raw と ping のソケット (socket.rs の
-/// icmp_err) と UDP (inet.rs の icmp4_udp) に
+/// icmp_err) と UDP とつなぐ途中の TCP (inet.rs の icmp4_sock) に
 static ICMP4_LATER: Bkl<Vec<(Vec<u8>, u32)>> = Bkl::new(Vec::new());
 pub static TXTS_WAIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// 送り受けの数 (eth0 と lo): 受けたバイト, 受けたフレーム, 出したバイト, 出したフレーム
@@ -386,11 +386,14 @@ fn icmp6_err_to_me(f: &[u8]) -> bool {
     f.len() >= 54 + 48 && f[12..14] == [0x86, 0xdd] && f[20] == 58 && f[54] < 128 && to_me(u128::from_be_bytes(f[38..54].try_into().unwrap()))
 }
 
-/// ICMP のエラー (到達不能、source quench、時間切れ、parameter problem) の断片でないフレームか (raw と ping の
-/// ソケットに: poll のあとで socket.rs の icmp_err)
+/// ICMP のエラー (到達不能、source quench、時間切れ、parameter problem) の断片でない、チェックサムの合うフレームか (raw
+/// と ping のソケットに: poll のあとで socket.rs の icmp_err)
 fn icmp4_err(f: &[u8]) -> bool {
     let at = 14 + f.get(14).map_or(0, |b| (b & 15) as usize * 4);
-    ipv4_ok(f) && f[23] == 1 && matches!(f[20..22], [0 | 0x40, 0]) && f.get(at).is_some_and(|t| matches!(t, 3 | 4 | 11 | 12))
+    ipv4_ok(f) && f[23] == 1 && matches!(f[20..22], [0 | 0x40, 0]) && f.get(at).is_some_and(|t| matches!(t, 3 | 4 | 11 | 12)) && {
+        let end = 14 + u16::from_be_bytes([f[16], f[17]]) as usize;
+        f.get(at..end).is_some_and(|b| crate::nfhook::csum_fold(crate::nfhook::csum_add(0, b)) == 0)
+    }
 }
 
 /// 出すフレームが自分あてか (IPv4 の宛先、ARP の問い合わせ先、IPv6 の宛先と NS の問い合わせ先で見る)
@@ -452,7 +455,7 @@ impl Device for NetDev {
                 continue;
             }
             // 自分あての ICMP のエラー
-            if icmp4_err(&frame) && u32::from_be_bytes([frame[30], frame[31], frame[32], frame[33]]) == eth_addr() {
+            if icmp4_err(&frame) && is_eth_addr(u32::from_be_bytes([frame[30], frame[31], frame[32], frame[33]])) {
                 ICMP4_LATER.get().push((frame[14..].to_vec(), crate::netlink::ETH_INDEX as u32));
             }
             // IPv4 のマルチキャスト (決まりを通ったもの。断片でないもの): IGMP は igmp.rs が読み (smoltcp にもわたす)、
@@ -1463,14 +1466,36 @@ pub fn chan() -> usize {
     &NET as *const _ as usize
 }
 
+/// smoltcp のソケット h の送る列がいっぱいのとき: 空くまでを少し待つ (true なら、呼ぶ側がやりなおす。待たない (nb) か、t0
+/// (はじめに送ろうとした時) から timeo (SO_SNDTIMEO の ns。0 はなし) がすぎたら EAGAIN)。列が近所さがしを待っている
+/// なら false: 呼ぶ側はだまって捨てて、送ったことにする (Linux も、近所をさがすあいだにためるのは unres_qlen まで:
+/// __neigh_event_send)。3 秒たっても空かない (口が下がっている) ものも
+pub fn tx_room(h: SocketHandle, nb: bool, t0: u64, timeo: u64) -> Result<bool, i64> {
+    const EAGAIN: i64 = 11;
+    let now = crate::timer::ticks();
+    if get().is_none_or(|n| n.sockets.neighbor_pending(h)) || now >= t0 + 3 * crate::timer::HZ {
+        return Ok(false);
+    }
+    if nb {
+        return Err(-EAGAIN);
+    }
+    let end = if timeo == 0 { u64::MAX } else { t0 + (timeo / (1_000_000_000 / crate::timer::HZ)).max(1) };
+    if now >= end {
+        return Err(-EAGAIN);
+    }
+    crate::proc::sleep_until(chan(), (now + crate::timer::HZ / 20 + 1).min(end))?;
+    poll();
+    Ok(true)
+}
+
 /// poll がさいごに終わったとき (起動からの ns)
 static POLLED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// ソケットのようすを見る前の poll。着いたものは割り込みが運ぶので、いま済んだばかり (0.2 ms) ならしない: poll(2) で見張る
 /// fd の 1 つごとに、ソケットをみなひと回りしないように (前は、つながりが 500 あると、パケットが 1 つ来るたびに 20 ms かかり、
-/// そのあいだ大きなロックを持っていた)
+/// そのあいだ大きなロックを持っていた)。やりのこし (MORE) があれば、つづきを
 pub fn glance() {
-    if crate::timer::uptime_ns() - POLLED.load(Ordering::Relaxed) > 200_000 {
+    if MORE.load(Ordering::Relaxed) || crate::timer::uptime_ns() - POLLED.load(Ordering::Relaxed) > 200_000 {
         poll();
     }
 }
@@ -1512,6 +1537,16 @@ pub fn poll() {
             break;
         }
         later();
+    }
+    // smoltcp は 1 回に、ソケットごとに 1 つだけ送る: 送れるもの (窓と cwnd の分) をみな出すまで (Linux の tcp_write_xmit)。
+    // 次の poll は、だれも読み書きしなければ 5 tick 先。口の入れ物があくのを待つものも、次の tick か、ソケットを見るとき (glance) に
+    while changed && !MORE.load(Ordering::Relaxed) && n.iface.poll_egress(now(), &mut n.dev, &mut n.sockets) == smoltcp::iface::PollResult::SocketStateChanged {
+        if crate::timer::uptime_ns() >= t0 + BUDGET_NS {
+            MORE.store(true, Ordering::Relaxed);
+        }
+    }
+    if !n.dev.txq.is_empty() {
+        MORE.store(true, Ordering::Relaxed);
     }
     // 自分あてに出したものを受け取る (ARP の問い合わせ → 答え → パケット、と続くので何回か)。近所さがしがしくじった
     // あて先は、この回のあいだ、それを待っていたパケット (ソケットの列にあるもの。1 回の poll でソケットごとに 1 つ)
@@ -1582,7 +1617,7 @@ fn later() {
     let later4 = core::mem::take(ICMP4_LATER.get());
     for (ip, dev) in later4 {
         crate::socket::icmp_err(&ip, dev);
-        crate::inet::icmp4_udp(&ip, dev);
+        crate::inet::icmp4_sock(&ip, dev);
     }
     let later6 = core::mem::take(ICMP6_LATER.get());
     for r in later6 {
@@ -1630,6 +1665,19 @@ pub fn orphan_counts() -> (usize, usize) {
     (n.orphans.len() - tw, tw)
 }
 
+/// 閉じたあとの外とのつながりが、まだ自分のポート port と相手 (addr と dport) の組を使っているか: 同じ組でつなぎなおすと、
+/// 相手の答えがのこりのほうに届く (addr と dport は None ならどれでも)
+pub fn closing(port: u16, addr: Option<smoltcp::wire::IpAddress>, dport: Option<u16>) -> bool {
+    use smoltcp::socket::tcp::Socket;
+    get().is_some_and(|n| {
+        n.orphans.iter().any(|&(h, _)| {
+            let t = n.sockets.get::<Socket>(h);
+            t.local_endpoint().is_some_and(|l| l.port == port)
+                && t.remote_endpoint().is_some_and(|r| addr.is_none_or(|a| a == r.addr) && dport.is_none_or(|p| p == r.port))
+        })
+    })
+}
+
 /// TCP を閉じる。FIN が終わるまで持っておく (相手が答えなければ、Linux の tcp_orphan_retries の 8 回ぶんか、TCP_USER_TIMEOUT であきらめる)。
 /// つなぐ途中 (SYN_SENT) なら、なにも送らずにやめる (close のままだと、相手が決まっているので RST を送る)。孤児が多すぎれば
 /// (1 つ 96 KiB から。RAM の 16 分の 1 まで)、待たずに RST を (Linux の tcp_max_orphans と tcp_out_of_resources)
@@ -1640,8 +1688,8 @@ pub fn orphan(h: SocketHandle) {
             n.sockets.remove(h);
             return;
         }
-        let user_timeout = t.give_up().and_then(|g| g.user_timeout);
-        t.set_give_up(Some(smoltcp::socket::tcp::AiosGiveUp { syn_retries: 0, retries: 8, orphan: true, user_timeout }));
+        let (user_timeout, keepalive) = t.give_up().map_or((None, None), |g| (g.user_timeout, g.keepalive));
+        t.set_give_up(Some(smoltcp::socket::tcp::AiosGiveUp { syn_retries: 0, retries: 8, orphan: true, user_timeout, keepalive }));
         if n.orphans.len() >= (crate::kalloc::npages() * crate::memlayout::PGSIZE / 16 / (96 << 10)).max(64) {
             t.abort();
         } else {

@@ -314,6 +314,7 @@ pub fn ai_threads() -> alloc::string::String {
         let st = match p.state {
             State::Running => "run",
             State::Runnable => "ready",
+            State::Sleeping if proc::parked(p) => "zombie",
             State::Sleeping => "sleep",
             State::Zombie => "zombie",
             State::Unused => "unused",

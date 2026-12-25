@@ -621,18 +621,35 @@ impl ExtFs {
             return Ok(());
         }
 
+        // 索引に、分けた葉の入口を足せなければ、葉を分ける前に索引を広げる (Linux の ext4_dx_add_entry も。葉を分けてから
+        // 入口を足せないと、移した名前がなくなる)
+        if last.count() >= last.limit() {
+            self.dx_grow(dir, r, generation, path)?;
+            return self.dx_add_entry(dir, r, name, ino, mode);
+        }
+
         // 葉を分ける: ハッシュの順に並べて、後ろ半分を新しいブロックへ
         let mut ents = self.leaf_entries(leaf_pb)?;
         // ハッシュは 1 つに 1 度だけ (sort_by_key はくらべるたびに計算する)
         ents.sort_by_cached_key(|e| hash_of(&e.name));
         let hashes: Vec<u32> = ents.iter().map(|e| hash_of(&e.name)).collect();
-        let mut split = ents.len() / 2;
-        // 同じハッシュは同じ側に (ずらせなければ「続き」の印をつける)
+        // 長さで半分に (Linux の do_split。数で半分にすると、長い名前のかたよったほうに入らないことがある)
+        let sizes: Vec<usize> = ents.iter().map(|e| rec_len_for(e.name.len())).collect();
+        let (mut half, mut size) = (ents.len(), 0);
+        while half > 0 && size + sizes[half - 1] / 2 <= self.bsize / 2 {
+            half -= 1;
+            size += sizes[half];
+        }
+        if half == 0 {
+            half = ents.len() / 2;
+        }
+        // 同じハッシュは同じ側に。ずらせないか、ずらすと後ろがいっぱいになるなら「続き」の印をつける
+        let mut split = half;
         while split > 0 && hashes[split] == hashes[split - 1] {
             split -= 1;
         }
-        if split == 0 {
-            split = ents.len() / 2;
+        if split == 0 || sizes[split..].iter().sum::<usize>() + rec_len_for(name.len()) > self.bsize - DIR_TAIL {
+            split = half;
         }
         let hash2 = hashes.get(split).copied().unwrap_or(hash);
         let continued = split > 0 && hashes[split - 1] == hash2;
@@ -650,18 +667,17 @@ impl ExtFs {
             return Err(-ENOSPC);
         }
         self.write_inode(dir, r)?;
-        self.dx_insert(dir, r, generation, path, hash2 | continued as u32, new_lb)
+        let (mut node, at) = path.into_iter().next_back().unwrap();
+        node.insert_after(at, hash2 | continued as u32, new_lb);
+        self.dx_write(dir, generation, &mut node)
     }
 
-    /// 索引に (hash, blk) を足す。path は根から、(ブロック, 入口の位置)
+    /// いっぱいの索引のブロック (path は根から、(ブロック, 入口の位置)) を分けて、入口を 1 つ足せるようにする。だめなら
+    /// 何も変えない
     // [lockless]
-    fn dx_insert(&self, dir: u32, r: &mut Raw, generation: u32, mut path: Vec<(Dx, usize)>, hash: u32, blk: u32) -> Result<(), i64> {
+    fn dx_grow(&self, dir: u32, r: &mut Raw, generation: u32, mut path: Vec<(Dx, usize)>) -> Result<(), i64> {
         let depth = path.len();
-        let (mut node, at) = path.pop().unwrap();
-        if node.count() < node.limit() {
-            node.insert_after(at, hash, blk);
-            return self.dx_write(dir, generation, &mut node);
-        }
+        let (mut node, _) = path.pop().unwrap();
         if depth == 1 {
             // 根がいっぱいで段がない: 根の中身をまるごと新しい dx_node へ移し、1 段増やす
             let (nlb, mut child) = self.dx_new_node(dir, r)?;
@@ -671,7 +687,6 @@ impl ExtFs {
                 child.set(i, h, b);
             }
             child.set_count(n);
-            child.insert_after(at, hash, blk);
             node.set_count(1);
             node.set(0, 0, nlb);
             node.data[0x1e] = 1;
@@ -695,11 +710,6 @@ impl ExtFs {
         }
         sib.set_count(n - half);
         node.set_count(half);
-        if at >= half {
-            sib.insert_after(at - half, hash, blk);
-        } else {
-            node.insert_after(at, hash, blk);
-        }
         // sib の 0 番目の hash は書かれない (根の入口の hash がそれ)
         root.insert_after(rat, split_hash, nlb);
         self.write_inode(dir, r)?;

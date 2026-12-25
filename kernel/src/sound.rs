@@ -465,8 +465,10 @@ struct Pcm {
     capture: bool,
     state: i32,
     cfg: Config,
-    /// リングバッファ (mmap でも見せる)
+    /// リングバッファ (mmap でも見せる: 写しも持つので、数が 1 より多ければ写しがある)
     pages: Rc<Vec<*mut u8>>,
+    /// リングバッファと入れ物のあいだで写している人の数 (写すあいだは、入れ物のフォルトで眠ることがある)
+    copying: u32,
     hw_ptr: u64,
     appl_ptr: u64,
     boundary: u64,
@@ -544,6 +546,7 @@ fn idle(capture: bool) -> Pcm {
         state: ST_OPEN,
         cfg: Config { format: 0, msbits: 0, channels: 0, rate: 0, period: 1, buffer: 1, frame_bytes: 0 },
         pages: Rc::new(Vec::new()),
+        copying: 0,
         hw_ptr: 0,
         appl_ptr: 0,
         boundary: 1,
@@ -691,6 +694,21 @@ fn release(s: &mut Sub) {
     for &pg in old.pages.iter() {
         kalloc::put(pg);
     }
+}
+
+/// 形を変えたり、リングバッファを返したりしてよいか (Linux の snd_pcm_hw_params、snd_pcm_hw_free): 鳴っていれば EBADFD、
+/// 写している途中なら EBUSY、mmap したままなら EBADFD (返したページが、写しから見えてしまう)
+fn idle_ring(s: &Sub) -> Result<(), i64> {
+    if !matches!(s.pcm.state, ST_OPEN | ST_SETUP | ST_PREPARED) {
+        return Err(-EBADFD);
+    }
+    if s.pcm.copying != 0 {
+        return Err(-EBUSY);
+    }
+    if Rc::strong_count(&s.pcm.pages) > 1 {
+        return Err(-EBADFD);
+    }
+    Ok(())
 }
 
 // ---- hw_params ----
@@ -949,18 +967,14 @@ impl SndPcmFile {
                     refine(&c, &mut h)?;
                     return out(&h.b);
                 }
-                if !matches!(s.pcm.state, ST_OPEN | ST_SETUP | ST_PREPARED) {
-                    return Err(-EBADFD);
-                }
+                idle_ring(s)?;
                 choose(&c, &mut h)?;
                 hw_params(s, &c, &h)?;
                 out(&h.b)
             }
             // HW_FREE
             0x12 => {
-                if !matches!(s.pcm.state, ST_OPEN | ST_SETUP | ST_PREPARED) {
-                    return Err(-EBADFD);
-                }
+                idle_ring(s)?;
                 release(s);
                 Ok(0)
             }
@@ -1194,7 +1208,7 @@ impl SndPcmFile {
             if done == frames {
                 return Ok(done);
             }
-            let p = &s.pcm;
+            let p = &mut s.pcm;
             let room = p.avail().min(p.cfg.buffer);
             if room < need {
                 if nonblock {
@@ -1209,10 +1223,12 @@ impl SndPcmFile {
             need = 1;
             let n = room.min(frames - done);
             let from = buf + done as usize * p.cfg.frame_bytes;
+            p.copying += 1;
             let copied = p.each(p.appl_ptr, n, |b, k| {
                 let pt = proc::current().pt();
                 if p.capture { pt.copy_out(from + k, b) } else { pt.copy_in(b, from + k) }.ok_or(-EFAULT)
             });
+            s.pcm.copying -= 1;
             if let Err(e) = copied {
                 return partial(done, e);
             }
@@ -1269,15 +1285,16 @@ impl crate::file::FileOps for SndPcmFile {
     fn ioctl(&self, req: u64, arg: usize, nonblock: bool) -> Option<Result<i64, i64>> {
         Some(self.pcm_ioctl(req, arg, nonblock))
     }
-    /// リングバッファのページ (off 0 から)。状態と制御のページ (0x80000000、0x81000000) は無い (alsa-lib は SYNC_PTR の
+    /// リングバッファのページ (off 0 から)。写しは口も持つので、fd を閉じても、写しがあるうちは鳴らしている途中のまま (Linux の
+    /// vm_file)。状態と制御のページ (0x80000000、0x81000000) は無い (alsa-lib は SYNC_PTR の
     /// ioctl を使う)
-    fn mmap(&self, _fr: &crate::file::FileRef, off: usize, len: usize, _prot: u64) -> Option<Result<crate::vm::Backing, i64>> {
+    fn mmap(&self, fr: &crate::file::FileRef, off: usize, len: usize, _prot: u64) -> Option<Result<crate::vm::Backing, i64>> {
         let pages = match self.sub() {
             Ok(s) if s.pcm.pages.is_empty() || off + len > s.pcm.pages.len() * PGSIZE => Err(-ENXIO),
             Ok(s) => Ok(s.pcm.pages.clone()),
             Err(e) => Err(e),
         };
-        Some(pages.map(|pages| crate::vm::Backing::Pages { pages, off, ro: false, dev: 0, hold: None }))
+        Some(pages.map(|pages| crate::vm::Backing::Pages { pages, off, ro: false, dev: 0, hold: Some(fr.clone()) }))
     }
     fn release(&self) {
         let Ok(s) = self.sub() else { return };

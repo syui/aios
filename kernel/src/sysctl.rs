@@ -17,6 +17,7 @@
 //   /proc/sys/kernel/randomize_va_space      番地をずらす ASLR (0 なし、1 brk のほか、2 みな: aslr.rs)
 //   /proc/sys/vm/overcommit_{memory,ratio,kbytes}  メモリの約束をどこまで受けるか (commit.rs)
 //   /proc/sys/vm/max_map_count               1 つのアドレス空間の領域の数の上限 (vm::MAX_MAP_COUNT)
+//   /proc/sys/vm/mmap_min_addr               CAP_SYS_RAWIO のない人が写せる番地の下の端 (vm::MMAP_MIN_ADDR)
 //   /proc/sys/vm/min_free_kbytes             カーネルのために残す空き (水位の min: kalloc.rs)
 //   /proc/sys/vm/dirty_expire_centisecs      書きはじめてからこれをすぎた FUSE の写しのページを書く (vm::DIRTY_EXPIRE)
 //   /proc/sys/vm/dirty_writeback_centisecs   その書き出しの間 (0 なら書かない。fuse の writeback)
@@ -171,6 +172,16 @@ fn num(s: &str, lo: usize, hi: usize) -> Result<usize, i64> {
     s.trim().parse::<usize>().ok().filter(|n| (lo..=hi).contains(n)).ok_or_else(|| crate::why::inval())
 }
 
+/// vm/mmap_min_addr: CAP_SYS_RAWIO がいる (Linux の mmap_min_addr_handler)
+fn mmap_min_addr(s: &str) -> Result<(), i64> {
+    const CAP_SYS_RAWIO: u32 = 17;
+    if !crate::cred::current().capable(CAP_SYS_RAWIO) {
+        return Err(-crate::cred::EPERM);
+    }
+    crate::vm::MMAP_MIN_ADDR.store(num(s, 0, crate::vm::MAXVA)?, Ordering::Relaxed);
+    Ok(())
+}
+
 /// vm/dirty_writeback_centisecs: 0 でないちがう値にしたら、書いたものをみなすぐに書く (Linux の
 /// dirty_writeback_centisecs_handler の wakeup_flusher_threads)
 fn dirty_writeback(s: &str) -> Result<(), i64> {
@@ -303,6 +314,7 @@ pub static TABLE: &[Entry] = &[
     Entry { path: "vm/dirty_writeback_centisecs", get: || format!("{}", crate::vm::DIRTY_WRITEBACK.load(Ordering::Relaxed)), set: Some(dirty_writeback) },
     Entry { path: "vm/drop_caches", get: String::new, set: Some(drop_caches) },
     Entry { path: "vm/max_map_count", get: || format!("{}", crate::vm::MAX_MAP_COUNT.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::vm::MAX_MAP_COUNT.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
+    Entry { path: "vm/mmap_min_addr", get: || format!("{}", crate::vm::MMAP_MIN_ADDR.load(Ordering::Relaxed)), set: Some(mmap_min_addr) },
     Entry { path: "vm/overcommit_memory", get: || format!("{}", crate::commit::MODE.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::commit::MODE.store(num(s, 0, 2)?, Ordering::Relaxed))) },
     // どちらかを書くと、もう片方は 0 に (Linux の overcommit_ratio_handler と overcommit_kbytes_handler)
     Entry {

@@ -116,6 +116,8 @@ pub fn net_lo() -> Option<Lo> {
 pub fn net_admin() -> bool {
     let c = &crate::proc::current().cred;
     match &c.ns.net {
+        // はじめのユーザーの namespace の root は、だれが作った NET でも (unshare -n、ip netns exec)
+        Some(_) if c.ns.user.is_none() && c.has_cap(crate::cred::CAP_NET_ADMIN) => c.capable(crate::cred::CAP_NET_ADMIN),
         Some(_) => ((c.ns.user.is_some() && c.has_cap_own(crate::cred::CAP_NET_ADMIN)) || c.no_new_privs) && crate::security::capable(c, crate::cred::CAP_NET_ADMIN, true),
         None => c.capable(crate::cred::CAP_NET_ADMIN),
     }
@@ -488,6 +490,14 @@ pub fn version() -> &'static str {
 
 fn same(a: &Option<Rc<Pid>>, b: &Rc<Pid>) -> bool {
     a.as_ref().is_some_and(|x| Rc::ptr_eq(x, b))
+}
+
+/// 同じ PID の namespace か
+pub fn same_pid_ns(a: &Option<Rc<Pid>>, b: &Option<Rc<Pid>>) -> bool {
+    match b {
+        Some(b) => same(a, b),
+        None => a.is_none(),
+    }
 }
 
 /// 本当の番号 g のプロセス (スレッド) は、いまのプロセスから見ると何番か (見えなければ None)

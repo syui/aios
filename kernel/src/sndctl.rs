@@ -157,7 +157,7 @@ impl Elem {
             T_BOOLEAN => v.chunks(8).all(|c| matches!(q(c, 0), 0 | 1)),
             T_INTEGER | 6 => {
                 let (lo, hi, step) = (q(&self.range, 0), q(&self.range, 8), q(&self.range, 16));
-                v.chunks(8).map(|c| q(c, 0)).all(|x| x >= lo && x <= hi && (step == 0 || (x - lo) % step == 0))
+                v.chunks(8).map(|c| q(c, 0)).all(|x| x >= lo && x <= hi && (step == 0 || (x as i128 - lo as i128) % step as i128 == 0))
             }
             3 => v.chunks(4).all(|c| u32_at(c, 0) < u32_at(&self.range, 0)),
             _ => true,
@@ -168,6 +168,11 @@ impl Elem {
 impl Elems {
     pub const fn new() -> Elems {
         Elems { list: Vec::new(), last: 0 }
+    }
+
+    /// プログラムが足したものの大きさ (USER_MAX まで)
+    fn user_bytes(&self) -> usize {
+        self.list.iter().map(|e| e.tlv.len() + if matches!(e.src, Src::User(_)) { e.size() } else { 0 }).sum()
     }
 
     /// numid か、名前で (Linux の snd_ctl_find_id)
@@ -293,8 +298,7 @@ impl SndCtlFile {
         if matches!(typ, T_INTEGER | T_LAST) && q(0) > q(8) || typ == 3 && u32_at(&range, 0) == 0 {
             return Err(-EINVAL);
         }
-        let used: usize = c.ctl.list.iter().map(|e| e.tlv.len() + if matches!(e.src, Src::User(_)) { e.size() } else { 0 }).sum();
-        if used + sets as usize * 1024 > USER_MAX {
+        if c.ctl.user_bytes() + sets as usize * 1024 > USER_MAX {
             return Err(-ENOMEM);
         }
         let mut first = [0u8; ID];
@@ -371,6 +375,7 @@ impl SndCtlFile {
             if len < e.tlv.len() {
                 return Err(-ENOMEM);
             }
+            // 写すあいだに眠ると、ほかの人が Elem を消したり足したりする
             let v = e.tlv.clone();
             return pt.copy_out(arg + 8, &v).ok_or(-EFAULT);
         }
@@ -383,9 +388,15 @@ impl SndCtlFile {
         if len > 128 << 10 {
             return Err(-EINVAL);
         }
+        if sound::card(self.card).ok_or(-ENODEV)?.ctl.user_bytes() + len > USER_MAX {
+            return Err(-ENOMEM);
+        }
         let mut v = alloc::vec![0u8; len];
         pt.copy_in(&mut v, arg + 8).ok_or(-EFAULT)?;
         let e = find()?;
+        if e.access & ACC_TLV_WRITE == 0 || self.locked(e) {
+            return Err(-EPERM);
+        }
         if e.tlv != v {
             let mask = if e.tlv.is_empty() { EV_INFO | EV_TLV } else { EV_TLV };
             e.access |= ACC_TLV_READ;

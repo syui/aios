@@ -18,8 +18,7 @@
 // まだ (EOPNOTSUPP): isochronous の転送、終わりのシグナル (signr と DISCSIGNAL)、alternate 0 のほかの SETINTERFACE、
 // ほかの設定への SETCONFIGURATION、RESET、ドライバを外す IOCTL (DISCONNECT) と DISCONNECT_CLAIM、CLAIM_PORT、stream、
 // suspend のもの、mmap (ENODEV)。装置を外すと (usb.rs の hotplug: remove) ノードを消し、開いている fd は ENODEV (読む、ioctl)、
-// poll は POLLHUP と POLLERR (Linux の usbdev_remove)。256 からの minor (3 つ目のバスから) は /dev のノード (tmpfs の
-// major << 8 | minor) に入らない
+// poll は POLLHUP と POLLERR (Linux の usbdev_remove)。3 つ目のバスからは minor が 256 をこえる (vfs::encode_dev)
 use crate::cell::Bkl;
 use crate::file::{FileOps, Kind};
 use crate::usb::{Bus, Urb, UsbDev, buses};
@@ -668,11 +667,12 @@ impl UsbFile {
                 if alt != 0 {
                     return Err(-EOPNOTSUPP);
                 }
+                // 答えを待つあいだに抜かれると cd はなくなるので、先に
+                let eps: Vec<u8> = walk(cd).filter(|(at, b)| at.0 as u32 == ifnum && b[1] == 5 && b.len() >= 7).map(|(_, b)| b[2]).collect();
                 match self.request([0x01, 11, 0, 0, ifnum as u8, 0, 0, 0]) {
                     Err(e) if e != -EPIPE || alts.len() > 1 => return Err(e),
                     _ => {}
                 }
-                let eps: Vec<u8> = walk(cd).filter(|(at, b)| at.0 as u32 == ifnum && b[1] == 5 && b.len() >= 7).map(|(_, b)| b[2]).collect();
                 crate::usb::close_eps(self.b, self.d, &eps);
                 Ok(0)
             }
@@ -685,8 +685,8 @@ impl UsbFile {
                     return Err(-EBUSY);
                 }
                 if cd.len() > 5 && c == cd[5] as i32 {
-                    self.request([0x00, 9, c as u8, 0, 0, 0, 0, 0])?;
                     let eps: Vec<u8> = walk(cd).filter(|(_, b)| b[1] == 5 && b.len() >= 7).map(|(_, b)| b[2]).collect();
+                    self.request([0x00, 9, c as u8, 0, 0, 0, 0, 0])?;
                     crate::usb::close_eps(self.b, self.d, &eps);
                     return Ok(0);
                 }

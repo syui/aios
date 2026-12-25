@@ -1,18 +1,20 @@
 // aish: aios のシェル (POSIX sh のだいたい + 対話の機能)。aish -c CMD、aish FILE ARGS...、対話も
 //   /bin/sh は aish へのリンク (bash と同じやり方)。sh として呼ばれたら POSIX の sh として
 //   設定は $ENV だけ読み、aish として呼ばれたら /etc/aishrc と ~/.config/ai.syui.os/sh/config と ~/.aishrc を読む
-//   パイプ |、つけかえ < > >> <> >| N>&M N<&- <<EOF <<-EOF、並べる ; && || &、! パイプライン
+//   パイプ | |&、つけかえ < > >> <> >| N>&M N<&- &> &>> <<EOF <<-EOF <<<、<(cmd) >(cmd)、並べる ; && || &、! パイプライン
 //   if / while / until / for / case / { } / ( )、関数 NAME() { ... } (local, return)
 //   展開: ~ $NAME ${NAME} ${NAME:-x} ${NAME:=x} ${NAME:+x} ${NAME:?x} ${#NAME} ${NAME#p} ${NAME##p} ${NAME%p} ${NAME%%p}
-//         $(cmd) `cmd` $((式)) "$@"、IFS で分ける、ワイルドカード * ? [...]
+//         $(cmd) `cmd` $((式)) "$@"、IFS で分ける、ワイルドカード * ? [...] (UTF-8 でない名前と出力もそのまま: bytes.rs)
 //   組み込み: cd pwd exit export unset set shift read local eval . source echo test [ true false :
 //             return break continue exec command type、ジョブ: jobs fg bg wait kill %N
-//   set -e (失敗で終わる)、set -x (実行するコマンドを見せる)
+//   set -e (失敗で終わる)、-x (実行するコマンドを見せる)、-u -f -a -C、-E -T (ERR と RETURN の trap を関数の中でも)、-o pipefail
+//   展開のまちがい (${x:?}、set -u、0 での割り算) は、スクリプトならそこで終わり、人が打った行や mcp の run ならそれだけをやめる
 //   bash と zsh から: ブレース展開 {a,b} {1..3}、[[ ... ]] (== のパターン、=~ の正規表現、&& || ! ( ) < >)、
-//   ** (下のディレクトリぜんぶ)、配列 a=(x y) a+=(z) $a ${a[@]} ${a[*]} ${a[N]} ${#a}
-//   (bash と同じ: 番号は 0 から、$a と ${a} は最初の要素、全部は ${a[@]})、path=(...) は $PATH とつながる、
+//   ** (下のディレクトリぜんぶ)、配列 a=(x y) a+=(z) a=([3]=x) $a ${a[@]} ${a[*]} ${a[N]} ${#a} ${!a[@]}
+//   (bash と同じ: 番号は 0 から、とんでいてもよい、$a と ${a} は最初の要素、全部は ${a[@]})、連想配列 declare -A、
+//   path=(...) は $PATH とつながる、
 //   ${x:t} ${x:h} ${x:r} ${x:e} ${x:l} ${x:u} (zsh)、${x:OFF:LEN} (bash)、*.zsh(N) (.) (/) (@) (zsh のワイルドカードの修飾)、
-//   setopt / unsetopt (nullglob が効く)、typeset / declare、{ echo a } (zsh。} の前の ; はいらない)、
+//   setopt / unsetopt / shopt (nullglob と dotglob が効く)、typeset / declare、{ echo a } (zsh。} の前の ; はいらない)、
 //   zmodload zstyle autoload compinit compdef と bindkey -M はなにもしない (.zshrc をそのまま読めるように)、$OSTYPE
 //   対話するときはジョブ制御: パイプラインごとにプロセスグループを作り、Ctrl-Z で止めて fg / bg で戻す
 //   対話するときは行の編集と履歴 (edit.rs)、alias
@@ -21,11 +23,12 @@
 
 // std のものは、書けないと panic する (release では abort)。閉じた端末のうしろに残ったものが、エラーを 1 つ出しただけで
 // 消えないように、書けなくても続ける
-macro_rules! eprint { ($($a:tt)*) => { { use std::io::Write as _; let _ = write!(std::io::stderr(), $($a)*); } } }
-macro_rules! eprintln { ($($a:tt)*) => { { use std::io::Write as _; let _ = writeln!(std::io::stderr(), $($a)*); } } }
-macro_rules! print { ($($a:tt)*) => { { crate::put(&format!($($a)*)); } } }
+macro_rules! eprint { ($($a:tt)*) => { { use std::io::Write as _; let _ = std::io::stderr().write_all(&crate::bytes::enc(&format!($($a)*))); } } }
+macro_rules! eprintln { () => { eprint!("\n") }; ($($a:tt)*) => { eprint!("{}\n", format_args!($($a)*)) } }
+macro_rules! print { ($($a:tt)*) => { { crate::put(crate::bytes::enc(&format!($($a)*))); } } }
 macro_rules! println { () => { print!("\n") }; ($($a:tt)*) => { print!("{}\n", format_args!($($a)*)) } }
 
+mod bytes;
 #[path = "../../lib/base64.rs"]
 mod base64;
 mod edit;
@@ -42,9 +45,10 @@ mod printf;
 mod room;
 mod why;
 
+use bytes::{cwd, dec, enc, env, envs, path, set_env, unset_env};
 use expand::Mode;
 use jobs::{exit_code, interactive, jobs};
-use parse::{AndOr, Cmd, Compound, Error, List, Parser, Pipeline, RKind, Redir};
+use parse::{After, AndOr, Cmd, Compound, Error, List, Parser, Pipeline, RKind, Redir};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -65,6 +69,34 @@ enum Flow {
     Break(u32),
     Continue(u32),
     Return,
+    /// 打った行、run (mcp)、設定のファイルを、そこでやめる (スクリプトなら、シェルごと終わるところ: Shell::fatal)
+    Abort,
+}
+
+/// 配列の中身: 番号と値 (番号はとんでいてもよい)
+type Cells = std::collections::BTreeMap<usize, String>;
+
+/// 配列の番号 (負なら終わりから)。はじめより前なら None
+pub fn cell(a: &Cells, n: i64) -> Option<usize> {
+    usize::try_from(if n < 0 { next_cell(a) as i64 + n } else { n }).ok()
+}
+
+/// いちばん大きな番号の次
+fn next_cell(a: &Cells) -> usize {
+    a.last_key_value().map_or(0, |(k, _)| k.saturating_add(1))
+}
+
+/// 関数の local で隠れた、もとの変数
+struct Hidden {
+    name: String,
+    val: Option<String>,
+    exported: bool,
+    array: Option<Cells>,
+    assoc: Option<Vec<(String, String)>>,
+    int: bool,
+    case: Option<char>,
+    nameref: Option<String>,
+    readonly: bool,
 }
 
 /// 展開したつけかえ
@@ -74,6 +106,8 @@ enum RT {
     Dup(i32),
     Close,
     Here(String),
+    /// つなげない (わけ)
+    Bad(String),
 }
 
 /// 展開を終えた外のコマンド
@@ -110,12 +144,24 @@ pub struct Shell {
     pub noexec: bool,
     /// set -f (noglob): * ? [ をファイルの名前に広げない
     pub noglob: bool,
+    /// set -C (noclobber): > で、もうあるファイルを書きつぶさない
+    pub noclobber: bool,
+    /// set -E (errtrace): ERR の trap を、関数とサブシェルの中でも
+    pub errtrace: bool,
+    /// set -T (functrace): RETURN の trap を、関数の中でも
+    pub functrace: bool,
+    /// 設定のファイル (/etc/profile、~/.aishrc など) を読んでいる: まちがいがあっても、シェルは終わらない
+    in_rc: bool,
+    /// いまの複合コマンドは、つけかえられなくて動いていない (中を見ていないので、set -e で終わる)
+    not_run: bool,
     flow: Flow,
     /// if / while の条件、! の中 (set -e で終わらない)
     cond: u32,
     loops: u32,
-    /// 関数ごとに local で変えたもの (名前, 前の値, export されていたか)
-    locals: Vec<Vec<(String, Option<String>, bool)>>,
+    /// 関数ごとに local で変えたもの
+    locals: Vec<Vec<Hidden>>,
+    /// getopts: いまの引数の何文字目か (-abc を 1 文字ずつ)。$OPTIND を変えたら 1 に
+    optpos: usize,
     /// . で読んでいる深さ (return できる)
     sourcing: u32,
     /// $( ) の終了ステータス (代入だけのコマンドの $? に)
@@ -135,7 +181,7 @@ pub struct Shell {
     /// setopt でつけたもの (zsh の名前を小文字にして _ を除いたもの。nullglob が効く)
     opts: std::collections::BTreeSet<String>,
     /// 配列 (a=(x y z))。path は $PATH とつながっている (zsh と同じ)
-    arrays: HashMap<String, Vec<String>>,
+    arrays: HashMap<String, Cells>,
     /// 連想配列 (declare -A)。キーと値を入れた順に
     pub assoc: HashMap<String, Vec<(String, String)>>,
     /// declare -i の変数 (代入を式として計算する)
@@ -155,10 +201,10 @@ pub struct Shell {
 }
 
 const BUILTINS: &[&str] = &[
-    ":", "true", "false", "[[", "setopt", "unsetopt", "typeset", "declare", "readonly", "zmodload", "zstyle", "autoload", "compinit", "compdef", "cd", "pwd", "exit", "export", "unset", "set", "shift", "read", "local", "eval", ".", "source", "echo", "test", "[", "return",
+    ":", "true", "false", "setopt", "unsetopt", "typeset", "declare", "readonly", "zmodload", "zstyle", "autoload", "compinit", "compdef", "cd", "pwd", "exit", "export", "unset", "set", "shift", "read", "local", "eval", ".", "source", "echo", "test", "[", "return",
     "break", "continue", "exec", "command", "type", "umask", "jobs", "fg", "bg", "wait", "alias", "unalias", "plugin", "bindkey", "trap", "tool", "hash",
     "let", "mapfile", "readarray", "getopts", "pushd", "popd", "dirs", "shopt", "compgen",
-    "builtin", "ulimit", "printf", "why",
+    "builtin", "ulimit", "printf", "why", "times",
 ];
 
 fn is_builtin(args: &[String]) -> bool {
@@ -200,17 +246,20 @@ fn last_err() -> String {
 
 /// 動かせるファイルか (PATH で探すとき。動かせないファイルは飛ばして先を探す。bash と同じ)
 pub fn is_exec(p: &str) -> bool {
-    std::fs::metadata(p).is_ok_and(|m| m.is_file()) && unsafe { libc::access(cstr(p).as_ptr(), libc::X_OK) } == 0
+    std::fs::metadata(path(p)).is_ok_and(|m| m.is_file()) && unsafe { libc::access(cstr(p).as_ptr(), libc::X_OK) } == 0
 }
 
 fn cstr(s: &str) -> CString {
-    CString::new(s.replace('\0', "")).unwrap()
+    CString::new(&*enc(&s.replace('\0', ""))).unwrap_or_default()
 }
 
 impl Shell {
     fn new(params: Vec<String>) -> Shell {
+        // IFS は、環境から受けつがない (POSIX)。はじめから入れておく (OIFS=$IFS ... IFS=$OIFS で戻せるように)
+        unset_env("IFS");
+        unset_env("OPTIND");
         Shell {
-            vars: HashMap::new(),
+            vars: HashMap::from([("IFS".into(), " \t\n".into()), ("OPTIND".into(), "1".into())]),
             funcs: HashMap::new(),
             params,
             status: 0,
@@ -225,10 +274,16 @@ impl Shell {
             xtrace: false,
             noexec: false,
             noglob: false,
+            noclobber: false,
+            errtrace: false,
+            functrace: false,
+            in_rc: false,
+            not_run: false,
             flow: Flow::None,
             cond: 0,
             loops: 0,
             locals: vec![],
+            optpos: 1,
             sourcing: 0,
             subst_status: None,
             procsubs: Vec::new(),
@@ -259,7 +314,6 @@ impl Shell {
         self
     }
 
-    /// 配列 (なければ None)。path は $PATH を : で分けたもの
     /// nameref をたどった先の名前 (nameref でなければそのまま)
     pub fn deref<'a>(&'a self, k: &'a str) -> &'a str {
         let mut k = k;
@@ -272,58 +326,102 @@ impl Shell {
         k
     }
 
-    pub fn array(&self, k: &str) -> Option<Vec<String>> {
+    /// path が $PATH とつながった配列か (zsh と同じ。sh の名前のとき、path という変数を自分で決めたときは、ただの変数)
+    fn is_path(&self, k: &str) -> bool {
+        k == "path" && shell_name() == "aish" && self.get_var(k).is_none() && !self.arrays.contains_key(k)
+    }
+
+    /// 配列 (なければ None)。path は $PATH を : で分けたもの
+    pub fn cells(&self, k: &str) -> Option<Cells> {
         let k = self.deref(k);
-        if k == "path" {
-            return Some(self.get_var("PATH").unwrap_or_default().split(':').filter(|x| !x.is_empty()).map(String::from).collect());
+        if self.is_path(k) {
+            return Some(self.get_var("PATH").unwrap_or_default().split(':').filter(|x| !x.is_empty()).map(String::from).enumerate().collect());
         }
         self.arrays.get(k).cloned()
     }
 
+    pub fn is_array(&self, k: &str) -> bool {
+        let k = self.deref(k);
+        self.is_path(k) || self.arrays.contains_key(k)
+    }
+
+    /// 配列の要素をみな、番号の順に
+    pub fn array(&self, k: &str) -> Option<Vec<String>> {
+        Some(self.cells(k)?.into_values().collect())
+    }
+
+    /// 配列の 1 つ (配列でない変数は、0 番だけの配列と同じ)
+    pub fn element(&self, k: &str, n: i64) -> Option<String> {
+        let k = self.deref(k);
+        match self.arrays.get(k) {
+            Some(a) => a.get(&cell(a, n)?).cloned(),
+            None => match self.cells(k) {
+                Some(a) => a.get(&cell(&a, n)?).cloned(),
+                None => self.special(k).filter(|_| n == 0 || n == -1),
+            },
+        }
+    }
+
     pub fn set_array(&mut self, k: &str, v: Vec<String>) {
+        self.set_cells(k, v.into_iter().enumerate().collect());
+    }
+
+    fn set_cells(&mut self, k: &str, v: Cells) {
         let k = &self.deref(k).to_string();
-        if k == "path" {
-            let p = v.join(":");
+        if self.is_path(k) {
+            let p = v.into_values().collect::<Vec<_>>().join(":");
             return self.set_var("PATH", &p);
         }
         self.vars.remove(k);
+        unset_env(k);
         self.assoc.remove(k);
         self.arrays.insert(k.to_string(), v);
     }
 
     /// (( 式 )) と for (( )) の式: $x などを広げてから計算する
     pub fn arith_expr(&mut self, e: &str) -> Result<i64, String> {
-        let t = self.expand_one(&format!("\"{}\"", e.replace('"', "\\\"")))?;
+        let t = self.expand_math(&format!("\"{}\"", e.replace('"', "\\\"")))?;
         self.arith(&t)
     }
 
     /// a=(x y) と a+=(x): 要素が [k]=v の形なら、連想配列のキーか、配列の番号 (bash の a=([0]=x [3]=y))
     pub fn set_items(&mut self, name: &str, items: Vec<String>, add: bool) -> Result<(), String> {
         let name = &self.deref(name).to_string();
-        let keyed = !items.is_empty() && items.iter().all(|x| x.starts_with('[') && x.contains("]="));
-        if self.assoc.contains_key(name) || (keyed && self.assoc.contains_key(name)) {
-            if !add {
-                self.assoc.insert(name.to_string(), vec![]);
-            }
-            for x in items {
-                let Some((k, v)) = x[1..].split_once("]=") else { return Err(format!("{}: {}: must use subscript when assigning associative array", name, x)) };
-                self.assign(&format!("{}[{}]", name, k), v)?;
-            }
+        if self.readonly.contains(name) {
+            return Err(format!("{}: readonly variable", name));
+        }
+        let assoc = self.assoc.contains_key(name);
+        let keyed = items.iter().any(|x| x.starts_with(parse::ARRAY));
+        if !keyed && !assoc {
+            let mut v = match self.cells(name) {
+                Some(a) if add => a,
+                None if add => self.get_var(name).into_iter().enumerate().collect(),
+                _ => Cells::new(),
+            };
+            let n = next_cell(&v);
+            v.extend(items.into_iter().enumerate().map(|(k, x)| (n + k, x)));
+            self.set_cells(name, v);
             return Ok(());
         }
-        if keyed {
-            if !add {
-                self.set_array(name, vec![]);
-            }
-            for x in items {
-                let (k, v) = x[1..].split_once("]=").unwrap();
-                self.assign(&format!("{}[{}]", name, k), v)?;
-            }
-            return Ok(());
+        match (add, assoc) {
+            (false, true) => drop(self.assoc.insert(name.to_string(), vec![])),
+            (false, false) => self.set_array(name, vec![]),
+            _ => {}
         }
-        let mut v = if add { self.array(name).unwrap_or_default() } else { vec![] };
-        v.extend(items);
-        self.set_array(name, v);
+        // キーのないものは、配列なら前のものの次へ、連想配列なら (キー 値 キー 値) と読む
+        let mut next = self.cells(name).map_or(0, |a| next_cell(&a));
+        let mut it = items.into_iter();
+        while let Some(x) = it.next() {
+            let mut f = x.strip_prefix(parse::ARRAY).unwrap_or("").splitn(3, parse::ARRAY);
+            let (k, plus, v) = match (f.next(), f.next(), f.next()) {
+                (Some(k), Some(plus), Some(v)) if assoc => (k.to_string(), plus, v.to_string()),
+                (Some(k), Some(plus), Some(v)) => (self.arith(k)?.to_string(), plus, v.to_string()),
+                _ if assoc => (x.clone(), "", it.next().unwrap_or_default()),
+                _ => (next.to_string(), "", x.clone()),
+            };
+            self.assign(&format!("{}[{}]{}", name, k, plus), &v)?;
+            next = k.parse::<usize>().map_or(next, |k| k + 1);
+        }
         Ok(())
     }
 
@@ -356,14 +454,22 @@ impl Shell {
             None => v,
         };
         let Some((name, sub)) = key.split_once('[').map(|(n, r)| (n, &r[..r.len() - 1])) else {
-            if add {
-                if let Some(mut a) = self.array(key) {
-                    a.push(v.to_string());
-                    self.set_array(key, a);
+            if !add && let Some(a) = self.arrays.get_mut(key) {
+                // 配列なら、はじめの要素だけを変える (bash と同じ)
+                a.insert(0, v.to_string());
+            } else if add {
+                if let Some(mut a) = self.cells(key) {
+                    // sh (bash) は、はじめの要素の字につなぐ。aish は、要素を足す (zsh と同じ)
+                    if shell_name() == "sh" {
+                        a.entry(0).or_default().push_str(v);
+                    } else {
+                        a.insert(next_cell(&a), v.to_string());
+                    }
+                    self.set_cells(key, a);
                 } else {
                     let old = self.get_var(key).unwrap_or_default();
                     // declare -i なら足し算
-                    let new = if self.int_vars.contains(key) { (self.arith(&old).unwrap_or(0) + self.arith(v)?).to_string() } else { old + v };
+                    let new = if self.int_vars.contains(key) { self.arith(&old).unwrap_or(0).wrapping_add(self.arith(v)?).to_string() } else { old + v };
                     self.set_var(key, &new);
                 }
             } else if self.int_vars.contains(key) {
@@ -382,41 +488,71 @@ impl Shell {
             }
             return Ok(());
         }
-        let mut a = self.array(name).unwrap_or_else(|| self.get_var(name).map(|x| vec![x]).unwrap_or_default());
         let n = self.arith(sub)?;
-        let k = if n < 0 { a.len() as i64 + n } else { n };
-        let Ok(k) = usize::try_from(k) else { return Err(format!("{}[{}]: bad array subscript", name, sub)) };
-        if a.len() <= k {
-            a.resize(k + 1, String::new());
+        // 配列なら、その場で (大きな配列を 1 つずつうめても、おそくならないように)
+        let mut a = match self.arrays.remove(name) {
+            Some(a) => a,
+            None => self.cells(name).unwrap_or_else(|| self.get_var(name).into_iter().enumerate().collect()),
+        };
+        let k = cell(&a, n);
+        match k {
+            Some(k) if add => a.entry(k).or_default().push_str(v),
+            Some(k) => drop(a.insert(k, v.to_string())),
+            None => {}
         }
-        if add {
-            a[k].push_str(v);
-        } else {
-            a[k] = v.to_string();
+        self.set_cells(name, a);
+        if k.is_none() {
+            return Err(format!("{}[{}]: bad array subscript", name, sub));
         }
-        self.set_array(name, a);
         Ok(())
     }
 
-    /// 当たらないワイルドカードを消すか (setopt nullglob)
-    pub fn nullglob(&self) -> bool {
-        self.opts.contains("nullglob")
+    /// $PIPESTATUS や $FUNCNAME (コマンドや関数のたびに変わるので、同じ名前の環境変数は見ない)
+    fn own_array(&mut self, k: &str, v: impl Iterator<Item = String>) {
+        let v = v.enumerate().collect();
+        match self.arrays.get_mut(k) {
+            Some(a) => *a = v,
+            None => drop(self.arrays.insert(k.into(), v)),
+        }
+    }
+
+    fn pipestatus(&mut self, st: &[i32]) {
+        self.own_array("PIPESTATUS", st.iter().map(|s| s.to_string()));
+    }
+
+    /// $FUNCNAME: いまの関数、それを呼んだ関数…
+    fn funcname(&mut self) {
+        match self.funcstack.is_empty() {
+            true => drop(self.arrays.remove("FUNCNAME")),
+            false => {
+                let v: Vec<String> = self.funcstack.iter().rev().cloned().collect();
+                self.own_array("FUNCNAME", v.into_iter());
+            }
+        }
+    }
+
+    /// setopt / shopt -s でつけたか (nullglob: 当たらないワイルドカードを消す、dotglob: . で始まる名前にも当てる)
+    pub fn opt(&self, name: &str) -> bool {
+        self.opts.contains(name)
     }
 
     // ---- 変数 ----
 
     pub fn get_var(&self, k: &str) -> Option<String> {
         let k = self.deref(k);
-        self.vars.get(k).cloned().or_else(|| std::env::var(k).ok())
+        self.vars.get(k).cloned().or_else(|| env(k))
     }
 
     pub fn set_var(&mut self, k: &str, v: &str) {
         let k = &self.deref(k).to_string();
         self.arrays.remove(k);
         self.assoc.remove(k);
-        if std::env::var_os(k).is_some() || self.allexport {
+        if k == "OPTIND" {
+            self.optpos = 1;
+        }
+        if env(k).is_some() || self.allexport {
             self.vars.remove(k);
-            unsafe { std::env::set_var(k, v) };
+            set_env(k, v);
         } else {
             self.vars.insert(k.to_string(), v.to_string());
         }
@@ -426,30 +562,25 @@ impl Shell {
         let v = v.or_else(|| self.vars.get(k).cloned());
         self.vars.remove(k);
         if let Some(v) = v {
-            unsafe { std::env::set_var(k, v) };
+            set_env(k, &v);
         }
     }
 
     /// test の -v NAME (変数があるか): シェルを見ないとわからないので、先に -n 1 か -n "" にしておく
-    fn test_v(&mut self, a: &mut [String], dbl: bool) {
+    fn test_v(&mut self, a: &mut [String]) {
         for i in 0..a.len().saturating_sub(1) {
             if a[i] != "-v" || (i > 0 && BINARY.contains(&a[i - 1].as_str())) {
                 continue;
             }
-            let n = if dbl { glob::unmark(&a[i + 1]) } else { a[i + 1].clone() };
+            let n = a[i + 1].clone();
             let set = match n.split_once('[').and_then(|(b, r)| Some((b, r.strip_suffix(']')?))) {
                 Some((b, k)) => match self.assoc.get(b) {
                     Some(m) => m.iter().any(|(x, _)| x == k),
-                    None => match self.array(b) {
-                        Some(v) => {
-                            let i = self.arith(k).unwrap_or(-1);
-                            let i = if i < 0 { v.len() as i64 + i } else { i };
-                            (0..v.len() as i64).contains(&i)
-                        }
-                        None => false,
-                    },
+                    None if matches!(k, "@" | "*") => self.cells(b).is_some_and(|a| !a.is_empty()),
+                    None => self.arith(k).is_ok_and(|i| self.element(b, i).is_some()),
                 },
-                None => self.get_var(&n).is_some() || self.arrays.contains_key(&n) || self.assoc.contains_key(&n),
+                // 配列は 0 番があるか (bash と同じ)
+                None => self.get_var(&n).is_some() || self.is_array(&n) && self.element(&n, 0).is_some() || self.assoc.get(&n).is_some_and(|m| m.iter().any(|(k, _)| k == "0")),
             };
             a[i] = "-n".into();
             a[i + 1] = if set { "1".into() } else { String::new() };
@@ -457,22 +588,19 @@ impl Shell {
     }
 
     fn unset(&mut self, k: &str) {
-        // unset 'a[1]' (配列の 1 つ。bash は穴をあけるが、aish はつめる) と unset 'm[k]' (連想配列のキー)
+        // unset 'a[1]' (配列の 1 つ。ほかの番号はそのまま) と unset 'm[k]' (連想配列のキー)
         if let Some((n, r)) = k.split_once('[')
             && let Some(sub) = r.strip_suffix(']')
         {
             if let Some(m) = self.assoc.get_mut(n) {
                 m.retain(|(x, _)| x != sub);
-            } else if let Some(mut a) = self.arrays.get(n).cloned() {
-                if let Ok(i) = self.arith(sub) {
-                    let i = if i < 0 { a.len() as i64 + i } else { i };
-                    if let Ok(i) = usize::try_from(i)
-                        && i < a.len()
-                    {
-                        a.remove(i);
-                        self.arrays.insert(n.to_string(), a);
-                    }
-                }
+            } else if matches!(sub, "@" | "*") {
+                self.arrays.remove(n);
+            } else if let Ok(i) = self.arith(sub)
+                && let Some(a) = self.arrays.get_mut(n)
+                && let Some(i) = cell(a, i)
+            {
+                a.remove(&i);
             }
             return;
         }
@@ -480,7 +608,32 @@ impl Shell {
         self.arrays.remove(k);
         self.assoc.remove(k);
         self.int_vars.remove(k);
-        unsafe { std::env::remove_var(k) };
+        unset_env(k);
+    }
+
+    // ---- まちがい ----
+
+    /// 展開のまちがい (決めていない変数、${X:?}、0 での割り算など): スクリプトは、関数の中でもそこで終わる (POSIX)。
+    /// 人が打った行、run (mcp)、設定のファイルなら、それだけをやめる
+    fn fatal(&mut self, st: i32) -> i32 {
+        if !interactive() && !self.in_rc && !mcp::main_process() {
+            exit_shell(st);
+        }
+        self.flow = Flow::Abort;
+        self.status = st;
+        st
+    }
+
+    /// 展開できなかったときに、わけを出して fatal
+    fn bad_word(&mut self, e: &str) -> i32 {
+        eprintln!("{}: {}", shell_name(), e);
+        self.fatal(1)
+    }
+
+    /// (( )) と let の式のまちがい: ふつうは 1 になるだけ
+    fn bad_expr(&mut self, e: &str) -> i32 {
+        eprintln!("{}: {}", shell_name(), e);
+        if e.ends_with("unbound variable") { self.fatal(1) } else { 1 }
     }
 
     // ---- 動かす ----
@@ -587,21 +740,24 @@ impl Shell {
             jobs::take_maxrss();
             (std::time::Instant::now(), cpu_times())
         });
+        // ERR は、コマンドの前から効いていたときに (関数の中で置いた trap は、その関数の終わりの番号では動かない。bash と同じ)
+        let err = trap::on_err();
         let mut st = if p.cmds.len() == 1 {
             let st = self.run_cmd(&p.cmds[0]);
-            self.arrays.insert("PIPESTATUS".into(), vec![st.to_string()]);
+            self.pipestatus(&[st]);
             st
         } else {
             let text = self.text.clone();
             let st = self.spawn(p.cmds.iter().cloned().map(Part::Ast).collect(), false, &text);
             let ps = jobs::pipestatus();
             let ps = if ps.len() == p.cmds.len() { ps } else { vec![st] };
-            self.arrays.insert("PIPESTATUS".into(), ps.iter().map(|s| s.to_string()).collect());
+            self.pipestatus(&ps);
             st
         };
         if !last || p.neg {
             self.cond -= 1;
         }
+        let not_run = std::mem::take(&mut self.not_run);
         if let Some((t0, (u0, s0))) = start {
             let (u1, s1) = cpu_times();
             // bash と同じ: time -p は POSIX の形、TIMEFORMAT があればその形 (空なら出さない)、なければ既定の形
@@ -622,10 +778,12 @@ impl Shell {
         // もう見ている (POSIX: -e を見ないところ (&& の前など) のしくじりが複合コマンドの番号になっても、-e は効かない。
         // dash と bash も同じ。前は for の中の `[ -e "$f" ] && ...` が空のディレクトリで 1 になり、for のあとで終わっていた:
         // aios-postgres の entrypoint が /docker-entrypoint-initdb.d が空のときに止まった)
-        // (( 式 )) はコマンドと同じ (bash: 0 なら -e で終わる)
-        let compound = p.cmds.len() == 1 && matches!(&p.cmds[0], Cmd::Compound(c, _) if !matches!(**c, Compound::Subshell(_) | Compound::Arith(_)));
+        // (( 式 )) と [[ ]] はコマンドと同じ (bash: 0 や、ちがうときは -e で終わる)。つけかえられなくて動いていないものも
+        let compound = !not_run && p.cmds.len() == 1 && matches!(&p.cmds[0], Cmd::Compound(c, _) if !matches!(**c, Compound::Subshell(_) | Compound::Arith(_) | Compound::Cond(_)));
         if st != 0 && last && !p.neg && !compound && self.cond == 0 && self.flow == Flow::None {
-            trap::take_err();
+            if err {
+                trap::take_err();
+            }
         }
         if self.errexit && st != 0 && last && !p.neg && !compound && self.cond == 0 && self.flow == Flow::None {
             exit_shell(st);
@@ -644,25 +802,25 @@ impl Shell {
                 self.spawn(vec![Part::Ast(cmd.clone())], false, &text)
             }
             Cmd::Compound(c, redirs) => match self.expand_redirs(redirs) {
-                Ok(r) => self.with_redirs(&r, |sh| sh.run_compound(c)),
-                Err(e) => {
-                    eprintln!("{}: {}", shell_name(), e);
-                    1
+                Ok(r) => {
+                    let mut ran = false;
+                    let st = self.with_redirs(&r, |sh| {
+                        ran = true;
+                        sh.run_compound(c)
+                    });
+                    self.not_run = !ran;
+                    st
                 }
+                Err(e) => self.bad_word(&e),
             },
-            Cmd::Simple { assigns, words, redirs } => self.run_simple(assigns, words, redirs),
+            Cmd::Simple { assigns, words, redirs } => self.run_simple(assigns, words, redirs, false),
         }
     }
 
-    /// 単純なコマンドの語、代入、つけかえを展開する
-    /// 代入を入れる (readonly への代入は、スクリプトならそこで止まる)
+    /// 代入を入れる
     fn apply_assigns(&mut self, avals: &[(String, String)], arrays: &[(String, bool, Vec<String>)]) -> Result<(), String> {
         for (k, v) in avals {
             if let Err(e) = self.assign(k, v) {
-                if e.ends_with("readonly variable") && !interactive() {
-                    eprintln!("{}: {}", shell_name(), e);
-                    exit_shell(1);
-                }
                 return Err(e);
             }
         }
@@ -672,34 +830,77 @@ impl Shell {
         Ok(())
     }
 
+    /// a=(...) の要素 (parse::ARRAY のあと) を展開する
+    fn expand_items(&mut self, items: &str) -> Result<Vec<String>, String> {
+        let mut vals = vec![];
+        for x in items.split(parse::SEP).filter(|x| !x.is_empty()) {
+            // [k]=v の形 (書いてあるものだけ。広げてそうなったものは、ただの字): 印つきにして set_items へ
+            let whole = format!("_{}", x);
+            match parse::split_assign(&whole).filter(|(k, _)| k.len() > 1) {
+                Some((k, v)) => {
+                    let (k, add) = k.strip_suffix('+').map_or((k, ""), |k| (k, "+"));
+                    let key = self.expand_one(&k[2..k.len() - 1])?;
+                    let v = self.expand(v, Mode::Assign)?.pop().unwrap_or_default();
+                    vals.push(format!("{}{}{}{}{}{}", parse::ARRAY, key, parse::ARRAY, add, parse::ARRAY, v));
+                }
+                None => vals.extend(self.expand(x, Mode::Fields)?),
+            }
+        }
+        Ok(vals)
+    }
+
+    /// 単純なコマンドの語、代入、つけかえを展開する
     fn prepare(&mut self, assigns: &[(String, String)], words: &[String], redirs: &[Redir]) -> Result<Ready, String> {
         self.subst_status = None;
         let words = self.expand_alias(words);
         let mut args = vec![];
-        // [[ ... ]] の中は分けず、ワイルドカードも広げない (== の右のパターンの印は残す)
-        let cond = words.first().is_some_and(|w| w == "[[");
-        for (k, w) in words.iter().enumerate() {
-            if cond && (k == 0 || k + 1 == words.len()) {
-                args.push(w.clone());
-            } else if cond {
-                args.push(self.expand(w, Mode::Pattern)?.pop().unwrap_or_default());
-            } else {
-                args.extend(self.expand(w, Mode::Fields)?);
+        // export X=$v のような引数は、代入と同じく、分けず、ワイルドカードも広げない (bash と POSIX)
+        let k = usize::from(words.first().is_some_and(|w| matches!(w.as_str(), "command" | "builtin")));
+        let decl = words.get(k).is_some_and(|w| matches!(w.as_str(), "export" | "readonly" | "local" | "declare" | "typeset"));
+        for w in &words {
+            match parse::split_assign(w) {
+                Some((k, v)) if decl => match v.strip_prefix(parse::ARRAY) {
+                    // 要素ごとに広げて、1 つずつ SEP で終わらせる (空の要素も残る)
+                    Some(items) => {
+                        let mut x = format!("{}={}", k, parse::ARRAY);
+                        for i in self.expand_items(items)? {
+                            x.push_str(&i);
+                            x.push(parse::SEP);
+                        }
+                        args.push(x);
+                    }
+                    None => {
+                        let v = self.expand(v, Mode::Assign)?.pop().unwrap_or_default();
+                        args.push(format!("{}={}", k, v));
+                    }
+                },
+                // make PREFIX=~/x: 代入の形の引数の ~ も (bash と同じ)
+                Some((k, v)) if v.starts_with('~') => {
+                    let n = v.find('/').unwrap_or(v.len());
+                    let home = quote(&self.expand_one(&v[..n])?);
+                    args.extend(self.expand(&format!("{}={}{}", k, home, &v[n..]), Mode::Fields)?);
+                }
+                _ => args.extend(self.expand(w, Mode::Fields)?),
             }
         }
         let mut avals = vec![];
         let mut arrays = vec![];
         // 代入だけのとき (IFS=, a=($x)) は、前から 1 つずつ展開して入れる (前の代入が後ろの展開に効く。bash と同じ)
         let direct = words.is_empty() && assigns.len() > 1;
+        // a=1 b=$a cmd でも、前のものが見える。展開が終わったら、もとに戻す
+        let mut hidden = vec![];
+        let mut bad = None;
         for (k, w) in assigns {
             if direct && (!avals.is_empty() || !arrays.is_empty()) {
                 self.apply_assigns(&std::mem::take(&mut avals), &std::mem::take(&mut arrays))?;
+            } else if let Some((k, v)) = self.for_env(avals.last().map_or(&[], std::slice::from_ref)).pop()
+                && !self.readonly.contains(&k)
+            {
+                hidden.push(self.hide(&k));
+                self.set_var(&k, &v);
             }
             if let Some(items) = w.strip_prefix(parse::ARRAY) {
-                let mut vals = vec![];
-                for x in items.split(parse::SEP).filter(|x| !x.is_empty()) {
-                    vals.extend(self.expand(x, Mode::Fields)?);
-                }
+                let vals = self.expand_items(items)?;
                 let (name, add) = match k.strip_suffix('+') {
                     Some(n) => (n.to_string(), true),
                     None => (k.clone(), false),
@@ -718,7 +919,19 @@ impl Shell {
                 }
                 None => k.clone(),
             };
-            avals.push((k, self.expand_one(w)?));
+            match self.expand(w, Mode::Assign) {
+                Ok(mut v) => avals.push((k, v.pop().unwrap_or_default())),
+                Err(e) => {
+                    bad = Some(e);
+                    break;
+                }
+            }
+        }
+        for h in hidden.into_iter().rev() {
+            self.unhide(h);
+        }
+        if let Some(e) = bad {
+            return Err(e);
         }
         let redirs = self.expand_redirs(redirs)?;
         if self.xtrace {
@@ -735,9 +948,8 @@ impl Shell {
         cmds.extend(self.aliases.keys().cloned());
         cmds.extend(self.funcs.keys().cloned());
         let mut vars: Vec<String> = self.vars.keys().cloned().collect();
-        vars.extend(std::env::vars().map(|(k, _)| k));
-        let pwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
-        edit::Ctx { cmds, vars, path: self.get_var("PATH").unwrap_or_default(), home, pwd }
+        vars.extend(envs().into_iter().map(|(k, _)| k));
+        edit::Ctx { cmds, vars, path: self.get_var("PATH").unwrap_or_default(), home, pwd: cwd() }
     }
 
     /// 最初の語が alias なら置きかえる (引用していない語だけ)。
@@ -772,30 +984,37 @@ impl Shell {
         vec!["eval".into(), quote(&src)]
     }
 
-    fn run_simple(&mut self, assigns: &[(String, String)], words: &[String], redirs: &[Redir]) -> i32 {
-        let r = match self.prepare(assigns, words, redirs) {
+    /// child: fork した子の中 (外のコマンドは、もう fork せずに exec する)
+    fn run_simple(&mut self, assigns: &[(String, String)], words: &[String], redirs: &[Redir], child: bool) -> i32 {
+        let mut r = match self.prepare(assigns, words, redirs) {
             Ok(r) => r,
-            Err(e) => {
-                eprintln!("{}: {}", shell_name(), e);
-                if !interactive() && self.sourcing == 0 && self.locals.is_empty() {
-                    exit_shell(1);
-                }
-                return 1;
-            }
+            Err(e) => return self.bad_word(&e),
         };
-        if r.args.is_empty() {
+        if !r.args.is_empty() {
+            // readonly のものは変えずに、コマンドは動かす (bash と同じ)
+            r.assigns.retain(|(k, _)| {
+                let ro = self.readonly.contains(k.strip_suffix('+').unwrap_or(k));
+                if ro {
+                    eprintln!("{}: {}: readonly variable", shell_name(), k);
+                }
+                !ro
+            });
+        } else {
             for (k, v) in &r.assigns {
                 if let Err(e) = self.assign(k, v) {
-                    eprintln!("{}: {}", shell_name(), e);
                     // readonly への代入: スクリプトはそこで止まる (bash と POSIX)
-                    if e.ends_with("readonly variable") && !interactive() {
-                        exit_shell(1);
+                    if e.ends_with("readonly variable") {
+                        return self.bad_word(&e);
                     }
+                    eprintln!("{}: {}", shell_name(), e);
                     return 1;
                 }
             }
             for (k, add, vals) in &r.arrays {
                 if let Err(e) = self.set_items(k, vals.clone(), *add) {
+                    if e.ends_with("readonly variable") {
+                        return self.bad_word(&e);
+                    }
                     eprintln!("{}: {}", shell_name(), e);
                     return 1;
                 }
@@ -821,18 +1040,21 @@ impl Shell {
             let args = r.args.clone();
             return self.with_temp_vars(&r.assigns, |sh| sh.with_redirs(&r.redirs, |sh| sh.builtin(&args)));
         }
+        if child {
+            return self.exec_ready(r);
+        }
         // コマンドが見つからない: not_found のプラグインにまかせる (答えに status があれば、それが結果)
         if self.plugins.wants("not_found") && self.find(&r.args[0]).is_none() {
             // env: いまの環境 (export したものと、このコマンドの前の VAR=x)。プラグインは起こされたときの環境しか
             // 知らないので、あとで変えた PATH などもここで渡す
-            let mut env: serde_json::Map<String, serde_json::Value> = std::env::vars().map(|(k, v)| (k, serde_json::Value::String(v))).collect();
+            let mut env: serde_json::Map<String, serde_json::Value> = envs().into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect();
             for (k, v) in &r.assigns {
                 env.insert(k.clone(), serde_json::Value::String(v.clone()));
             }
             let ev = serde_json::json!({
                 "args": r.args,
                 "line": self.text,
-                "pwd": std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default(),
+                "pwd": cwd(),
                 "status": self.status,
                 "env": env,
             });
@@ -878,6 +1100,10 @@ impl Shell {
                         if self.loop_flow() {
                             continue;
                         }
+                        // 条件の中の return と exit の番号
+                        if self.flow != Flow::None {
+                            last = st;
+                        }
                         break;
                     }
                     last = self.run_list(body);
@@ -892,11 +1118,13 @@ impl Shell {
             Compound::Arith(e) => {
                 let st = match self.arith_expr(e) {
                     Ok(v) => (v == 0) as i32,
-                    Err(err) => {
-                        eprintln!("{}: {}", shell_name(), err);
-                        2
-                    }
+                    Err(err) => self.bad_expr(&err),
                 };
+                self.status = st;
+                st
+            }
+            Compound::Cond(w) => {
+                let st = self.cond_cmd(w);
                 self.status = st;
                 st
             }
@@ -904,8 +1132,7 @@ impl Shell {
                 if !init.is_empty()
                     && let Err(e) = self.arith_expr(init)
                 {
-                    eprintln!("{}: {}", shell_name(), e);
-                    return 1;
+                    return self.bad_expr(&e);
                 }
                 let mut last = 0;
                 self.loops += 1;
@@ -917,8 +1144,7 @@ impl Shell {
                         Ok(0) => break,
                         Ok(_) => {}
                         Err(e) => {
-                            eprintln!("{}: {}", shell_name(), e);
-                            last = 1;
+                            last = self.bad_expr(&e);
                             break;
                         }
                     }
@@ -929,8 +1155,7 @@ impl Shell {
                     if !step.is_empty()
                         && let Err(e) = self.arith_expr(step)
                     {
-                        eprintln!("{}: {}", shell_name(), e);
-                        last = 1;
+                        last = self.bad_expr(&e);
                         break;
                     }
                 }
@@ -946,10 +1171,7 @@ impl Shell {
                         for w in ws {
                             match self.expand(w, Mode::Fields) {
                                 Ok(x) => v.extend(x),
-                                Err(e) => {
-                                    eprintln!("{}: {}", shell_name(), e);
-                                    return 1;
-                                }
+                                Err(e) => return self.bad_word(&e),
                             }
                         }
                         v
@@ -976,10 +1198,7 @@ impl Shell {
                         for w in ws {
                             match self.expand(w, Mode::Fields) {
                                 Ok(x) => v.extend(x),
-                                Err(e) => {
-                                    eprintln!("{}: {}", shell_name(), e);
-                                    return 1;
-                                }
+                                Err(e) => return self.bad_word(&e),
                             }
                         }
                         v
@@ -1016,7 +1235,7 @@ impl Shell {
                         last = 1;
                         break;
                     }
-                    let reply = String::from_utf8_lossy(&line).trim().to_string();
+                    let reply = dec(&line).trim().to_string();
                     // 空なら、メニューをもう一度
                     show = reply.is_empty();
                     if show {
@@ -1037,26 +1256,31 @@ impl Shell {
             Compound::Case(w, arms) => {
                 let s: Vec<char> = match self.expand_one(w) {
                     Ok(s) => s.chars().collect(),
-                    Err(e) => {
-                        eprintln!("{}: {}", shell_name(), e);
-                        return 1;
-                    }
+                    Err(e) => return self.bad_word(&e),
                 };
-                for (pats, body) in arms {
+                let (mut st, mut fall) = (0, false);
+                for (pats, body, after) in arms {
+                    let mut hit = fall;
                     for p in pats {
+                        if hit {
+                            break;
+                        }
                         let pat: Vec<char> = match self.expand(p, Mode::Pattern) {
                             Ok(mut v) => v.pop().unwrap_or_default().chars().collect(),
-                            Err(e) => {
-                                eprintln!("{}: {}", shell_name(), e);
-                                return 1;
-                            }
+                            Err(e) => return self.bad_word(&e),
                         };
-                        if glob::glob_match(&pat, &s) {
-                            return self.run_list(body);
+                        hit = glob::glob_match(&pat, &s);
+                    }
+                    if hit {
+                        // 中が空なら 0 ($? はそのまま見える)
+                        st = if body.is_empty() { 0 } else { self.run_list(body) };
+                        if *after == After::Stop || self.flow != Flow::None {
+                            return st;
                         }
+                        fall = *after == After::Fall;
                     }
                 }
-                0
+                st
             }
         }
     }
@@ -1087,33 +1311,25 @@ impl Shell {
         let saved_loops = std::mem::replace(&mut self.loops, 0);
         self.locals.push(vec![]);
         self.funcstack.push(args[0].clone());
-        self.set_array("FUNCNAME", self.funcstack.iter().rev().cloned().collect());
-        let mut st = self.run_compound(body);
+        self.funcname();
+        let mut st = match **body {
+            // f() ( ... ): 呼ぶたびにサブシェルで
+            Compound::Subshell(_) => {
+                let text = self.text.clone();
+                self.spawn(vec![Part::Ast(Cmd::Compound(body.clone(), vec![]))], false, &text)
+            }
+            _ => self.run_compound(body),
+        };
         if self.flow == Flow::Return {
             self.flow = Flow::None;
             st = self.status;
         }
         trap::run_return();
         self.funcstack.pop();
-        match self.funcstack.is_empty() {
-            true => {
-                self.arrays.remove("FUNCNAME");
-            }
-            false => self.set_array("FUNCNAME", self.funcstack.iter().rev().cloned().collect()),
-        }
-        for (k, old, exported) in self.locals.pop().unwrap().into_iter().rev() {
-            self.namerefs.remove(&k);
-            self.vars.remove(&k);
-            self.arrays.remove(&k);
-            self.assoc.remove(&k);
-            match (old, exported) {
-                (Some(v), true) => unsafe { std::env::set_var(&k, v) },
-                (Some(v), false) => {
-                    unsafe { std::env::remove_var(&k) };
-                    self.vars.insert(k, v);
-                }
-                (None, _) => unsafe { std::env::remove_var(&k) },
-            }
+        trap::returned(self.funcstack.len());
+        self.funcname();
+        for h in self.locals.pop().unwrap_or_default().into_iter().rev() {
+            self.unhide(h);
         }
         self.loops = saved_loops;
         self.params = saved;
@@ -1121,24 +1337,83 @@ impl Shell {
         st
     }
 
+    /// local で隠す前の変数の、ぜんぶの様子
+    fn hide(&self, k: &str) -> Hidden {
+        Hidden {
+            name: k.to_string(),
+            val: self.vars.get(k).cloned().or_else(|| env(k)),
+            exported: env(k).is_some(),
+            array: self.arrays.get(k).cloned(),
+            assoc: self.assoc.get(k).cloned(),
+            int: self.int_vars.contains(k),
+            case: self.case_vars.get(k).copied(),
+            nameref: self.namerefs.get(k).cloned(),
+            readonly: self.readonly.contains(k),
+        }
+    }
+
+    /// この名前を、なにもない変数に
+    fn clear(&mut self, k: &str) {
+        if k == "OPTIND" {
+            self.optpos = 1;
+        }
+        self.namerefs.remove(k);
+        self.case_vars.remove(k);
+        self.readonly.remove(k);
+        self.unset(k);
+    }
+
+    fn unhide(&mut self, h: Hidden) {
+        let k = h.name;
+        self.clear(&k);
+        match h.val {
+            Some(v) if h.exported => set_env(&k, &v),
+            Some(v) => drop(self.vars.insert(k.clone(), v)),
+            None => {}
+        }
+        if let Some(a) = h.array {
+            self.arrays.insert(k.clone(), a);
+        }
+        if let Some(a) = h.assoc {
+            self.assoc.insert(k.clone(), a);
+        }
+        if h.int {
+            self.int_vars.insert(k.clone());
+        }
+        if let Some(c) = h.case {
+            self.case_vars.insert(k.clone(), c);
+        }
+        if let Some(n) = h.nameref {
+            self.namerefs.insert(k.clone(), n);
+        }
+        if h.readonly {
+            self.readonly.insert(k);
+        }
+    }
+
+    /// VAR=x cmd の代入を、環境に入れる形に: VAR+=y は足したあとの値、VAR[i]=y は環境に入れられないので、なし
+    fn for_env(&self, assigns: &[(String, String)]) -> Vec<(String, String)> {
+        assigns
+            .iter()
+            .filter_map(|(k, v)| match k.strip_suffix('+') {
+                Some(n) => Some((n.to_string(), self.get_var(n).unwrap_or_default() + v)),
+                None => Some((k.clone(), v.clone())),
+            })
+            .filter(|(k, _)| parse::valid_name(k))
+            .collect()
+    }
+
     /// VAR=x cmd (関数か組み込み): cmd の間だけ変数を変える。その中で動かすもの (exec も) の環境にも
     fn with_temp_vars(&mut self, assigns: &[(String, String)], f: impl FnOnce(&mut Shell) -> i32) -> i32 {
-        let saved: Vec<(String, Option<String>, Option<String>)> =
-            assigns.iter().map(|(k, _)| (k.clone(), self.vars.get(k).cloned(), std::env::var(k).ok())).collect();
-        for (k, v) in assigns {
+        let assigns = self.for_env(assigns);
+        let saved: Vec<Hidden> = assigns.iter().map(|(k, _)| self.hide(k)).collect();
+        for (k, v) in &assigns {
             self.set_var(k, v);
-            unsafe { std::env::set_var(k, v) };
+            self.export(k, None);
         }
         let st = f(self);
-        for (k, var, env) in saved {
-            self.vars.remove(&k);
-            unsafe { std::env::remove_var(&k) };
-            if let Some(v) = var {
-                self.vars.insert(k.clone(), v);
-            }
-            if let Some(v) = env {
-                unsafe { std::env::set_var(&k, v) };
-            }
+        for h in saved.into_iter().rev() {
+            self.unhide(h);
         }
         st
     }
@@ -1147,15 +1422,31 @@ impl Shell {
 
     fn expand_redirs(&mut self, redirs: &[Redir]) -> Result<Vec<(i32, RT)>, String> {
         let mut out = vec![];
+        // > の開きかた: set -C なら、ないファイルだけを作る (apply_redir が、ふつうのファイルでないものは開きなおす)
+        let new = libc::O_WRONLY | libc::O_CREAT | if self.noclobber { libc::O_EXCL } else { libc::O_TRUNC };
         for r in redirs {
             let t = match &r.kind {
                 RKind::File(w, flags) => RT::File(self.expand_one(w)?, *flags),
+                RKind::Out(w) => RT::File(self.expand_one(w)?, new),
                 RKind::Dup(w) => {
                     let n = self.expand_one(w)?;
-                    if n == "-" {
-                        RT::Close
-                    } else {
-                        RT::Dup(n.parse().map_err(|_| format!("{}: bad file descriptor", n))?)
+                    match n.parse() {
+                        Ok(n) => RT::Dup(n),
+                        Err(_) if n == "-" => RT::Close,
+                        // >&3-: 3 を写して、3 は閉じる
+                        Err(_) if n.strip_suffix('-').is_some_and(|x| x.parse::<i32>().is_ok()) => {
+                            let from = n[..n.len() - 1].parse().unwrap_or(-1);
+                            out.push((r.fd, RT::Dup(from)));
+                            out.push((from, RT::Close));
+                            continue;
+                        }
+                        // >&FILE: 標準出力も標準エラーも (&>FILE と同じ)
+                        Err(_) if r.fd == 1 && !n.is_empty() => {
+                            out.push((1, RT::File(n, new)));
+                            out.push((2, RT::Dup(1)));
+                            continue;
+                        }
+                        Err(_) => RT::Bad(if n.is_empty() { w.clone() } else { n }),
                     }
                 }
                 RKind::Here(body, expand) => {
@@ -1220,6 +1511,7 @@ impl Shell {
             let pid = unsafe { libc::fork() };
             if pid == 0 {
                 unsafe {
+                    trap::in_child(self.errtrace);
                     if job_ctl {
                         // パイプラインごとに 1 つのプロセスグループ。前で動くならそれを端末の前に
                         libc::setpgid(0, pgid);
@@ -1230,10 +1522,14 @@ impl Shell {
                         // ジョブ制御のないうしろのジョブは端末を読まない
                         apply_redir(0, &RT::File("/dev/null".into(), libc::O_RDONLY));
                     }
+                    // (前のもののための Ctrl-C と Ctrl-\\ でも、終わらない。POSIX)
+                    let alone = bg && !job_ctl;
                     // Rust は SIGPIPE を、シェルは SIGINT/SIGQUIT (と止めるシグナル) を無視するが、
                     // 子には既定の動作で渡す
                     for sig in [libc::SIGPIPE, libc::SIGINT, libc::SIGQUIT, libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {
-                        if !trap::ignored(sig) {
+                        if alone && matches!(sig, libc::SIGINT | libc::SIGQUIT) {
+                            libc::signal(sig, libc::SIG_IGN);
+                        } else if !trap::ignored(sig) {
                             libc::signal(sig, libc::SIG_DFL);
                         }
                     }
@@ -1289,39 +1585,9 @@ impl Shell {
                     }
                     self.run_compound(&c)
                 }
-                Err(e) => {
-                    eprintln!("{}: {}", shell_name(), e);
-                    1
-                }
+                Err(e) => self.bad_word(&e),
             },
-            Part::Ast(Cmd::Simple { assigns, words, redirs }) => match self.prepare(&assigns, &words, &redirs) {
-                Ok(r) if r.args.is_empty() || self.funcs.contains_key(&r.args[0]) || is_builtin(&r.args) => {
-                    for (fd, t) in &r.redirs {
-                        if !apply_redir(*fd, t) {
-                            return 1;
-                        }
-                    }
-                    let Ready { args, assigns, .. } = r;
-                    for (k, v) in &assigns {
-                        let _ = self.assign(k, v);
-                    }
-                    if args.is_empty() {
-                        return 0;
-                    }
-                    for (k, v) in &assigns {
-                        unsafe { std::env::set_var(k, v) };
-                    }
-                    match self.funcs.get(&args[0]).cloned() {
-                        Some(body) => self.call(&body, &args),
-                        None => self.builtin(&args),
-                    }
-                }
-                Ok(r) => self.exec_ready(r),
-                Err(e) => {
-                    eprintln!("{}: {}", shell_name(), e);
-                    1
-                }
-            },
+            Part::Ast(Cmd::Simple { assigns, words, redirs }) => self.run_simple(&assigns, &words, &redirs, true),
             Part::Ast(cmd) => self.run_cmd(&cmd),
         }
     }
@@ -1342,32 +1608,74 @@ impl Shell {
                 return 1;
             }
         }
-        for (k, v) in &r.assigns {
-            unsafe { std::env::set_var(k, v) };
+        for (k, v) in self.for_env(&r.assigns) {
+            set_env(&k, &v);
         }
-        let Some(prog) = self.find(&r.args[0]) else {
-            eprintln!("{}: {}: command not found", shell_name(), r.args[0]);
-            return 127;
-        };
-        self.execve(&prog, &r.args);
-        eprintln!("{}: {}: {}", shell_name(), r.args[0], last_err());
-        126
+        self.exec_args(&r.args)
     }
 
-    /// 環境は export したもの
-    fn execve(&self, prog: &str, args: &[String]) {
+    /// コマンドに入れかわる。できなければ番号を返す: ないなら 127、動かせないなら 126 (POSIX)
+    fn exec_args(&mut self, args: &[String]) -> i32 {
+        let Some(prog) = self.find(&args[0]) else {
+            eprintln!("{}: {}: command not found", shell_name(), args[0]);
+            return 127;
+        };
+        let e = self.execve(&prog, args);
+        match e.raw_os_error() {
+            // #! のないスクリプト
+            Some(libc::ENOEXEC) => return self.script(&prog, args),
+            Some(libc::EACCES) if path(&prog).is_dir() => eprintln!("{}: {}: Is a directory", shell_name(), args[0]),
+            _ => eprintln!("{}: {}: {}", shell_name(), args[0], err_text(&e)),
+        }
+        if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) { 127 } else { 126 }
+    }
+
+    /// 環境は export したもの。戻るのは、しくじったときだけ
+    fn execve(&self, prog: &str, args: &[String]) -> io::Error {
         let prog = cstr(prog);
-        let cargs: Vec<CString> = args.iter().map(|a| cstr(a)).collect();
-        let mut argv: Vec<*const libc::c_char> = cargs.iter().map(|a| a.as_ptr()).collect();
-        argv.push(std::ptr::null());
-        let env: Vec<CString> = std::env::vars().map(|(k, v)| cstr(&format!("{k}={v}"))).collect();
-        let mut envp: Vec<*const libc::c_char> = env.iter().map(|e| e.as_ptr()).collect();
-        envp.push(std::ptr::null());
+        let ptrs = |v: &[CString]| -> Vec<*const libc::c_char> { v.iter().map(|a| a.as_ptr()).chain([std::ptr::null()]).collect() };
+        let args: Vec<CString> = args.iter().map(|a| cstr(a)).collect();
+        let env: Vec<CString> = envs().into_iter().map(|(k, v)| cstr(&format!("{k}={v}"))).collect();
+        let (argv, envp) = (ptrs(&args), ptrs(&env));
         flush();
         unsafe {
-            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            if interactive() {
+                // exec CMD: 対話するシェルが無視しているものを、もとに (子では spawn がしている)
+                for sig in [libc::SIGQUIT, libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {
+                    if !trap::ignored(sig) {
+                        libc::signal(sig, libc::SIG_DFL);
+                    }
+                }
+            }
+            if !trap::ignored(libc::SIGPIPE) {
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            }
             libc::execve(prog.as_ptr(), argv.as_ptr(), envp.as_ptr());
         }
+        io::Error::last_os_error()
+    }
+
+    /// #! のないスクリプト (execve が ENOEXEC): 新しいシェルとして読む (POSIX)。変数は export したものだけ
+    fn script(&mut self, prog: &str, args: &[String]) -> i32 {
+        let b = match std::fs::read(path(prog)) {
+            Ok(b) if !b.iter().take_while(|&&c| c != b'\n').any(|&c| c == 0) => b,
+            r => {
+                let why = r.map_or_else(|e| err_text(&e), |_| "cannot execute binary file".into());
+                eprintln!("{}: {}: {}", shell_name(), args[0], why);
+                return 126;
+            }
+        };
+        let mut ps = args.to_vec();
+        ps[0] = prog.to_string();
+        trap::forget();
+        unsafe {
+            jobs::INTERACTIVE = false;
+            jobs::PIPEFAIL = false;
+        }
+        let mut sh = Shell::new(ps);
+        trap::set_shell(&mut sh);
+        let st = sh.run_source(&dec(&b), prog);
+        exit_shell(st)
     }
 
     /// <(...) (write なら >(...)): 子で動かし、その出力 (入力) とつないだパイプの口の名前 /dev/fd/N
@@ -1391,6 +1699,7 @@ impl Shell {
         flush();
         let pid = unsafe { libc::fork() };
         if pid == 0 {
+            trap::in_child(self.errtrace);
             unsafe {
                 libc::close(mine);
                 libc::dup2(theirs, to);
@@ -1444,6 +1753,7 @@ impl Shell {
         flush();
         let pid = unsafe { libc::fork() };
         if pid == 0 {
+            trap::in_child(self.errtrace);
             unsafe {
                 libc::close(fds[0]);
                 libc::dup2(fds[1], 1);
@@ -1476,7 +1786,7 @@ impl Shell {
             while jobs::wait_child(pid, &mut st, 0) < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {}
             self.subst_status = Some(exit_code(st));
         }
-        let mut s = String::from_utf8_lossy(&out).into_owned();
+        let mut s = dec(&out);
         while s.ends_with('\n') {
             s.pop();
         }
@@ -1497,8 +1807,9 @@ impl Shell {
             "exit" => {
                 let st = a.first().and_then(|s| s.parse().ok()).unwrap_or(self.status);
                 // aish --mcp では、サーバーは終わらずにその run だけを終える
-                if mcp::PID.load(std::sync::atomic::Ordering::Relaxed) == unsafe { libc::getpid() } {
-                    self.flow = Flow::Return;
+                if mcp::main_process() {
+                    self.flow = Flow::Abort;
+                    self.status = st & 0xff;
                     return st & 0xff;
                 }
                 exit_shell(st & 0xff)
@@ -1519,10 +1830,10 @@ impl Shell {
                     }
                     Some(d) => d.to_string(),
                 };
-                let old = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
-                match std::env::set_current_dir(&dir) {
+                let old = cwd();
+                match std::env::set_current_dir(path(&dir)) {
                     Ok(()) => {
-                        let new = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
+                        let new = cwd();
                         self.export("OLDPWD", Some(old.clone()));
                         self.export("PWD", Some(new.clone()));
                         if new != old {
@@ -1645,15 +1956,40 @@ impl Shell {
                         unsafe { libc::umask(m) };
                         println!("{:04o}", m);
                     }
-                    Some(m) => match u32::from_str_radix(m, 8) {
-                        Ok(m) if m <= 0o777 => unsafe {
-                            libc::umask(m as libc::mode_t);
-                        },
-                        _ => {
-                            eprintln!("umask: {}: invalid octal number", m);
+                    Some(x) if x == "-p" => println!("umask {:04o}", unsafe {
+                        let m = libc::umask(0);
+                        libc::umask(m);
+                        m
+                    }),
+                    Some(x) if x == "-S" && a.len() == 1 => {
+                        let m = unsafe { libc::umask(0) };
+                        unsafe { libc::umask(m) };
+                        let of = |sh: u32| -> String { [('r', 4), ('w', 2), ('x', 1)].iter().filter(|(_, b)| m >> sh & b == 0).map(|(c, _)| *c).collect() };
+                        println!("u={},g={},o={}", of(6), of(3), of(0));
+                    }
+                    Some(x) => {
+                        let x = if x == "-S" || x == "--" { &a[1] } else { x };
+                        let now = unsafe { libc::umask(0) };
+                        let new = match u32::from_str_radix(x, 8) {
+                            Ok(m) if m <= 0o777 => Some(m),
+                            Ok(_) => None,
+                            Err(_) => symbolic_umask(x, now),
+                        };
+                        unsafe { libc::umask(new.unwrap_or(now) as libc::mode_t) };
+                        if new.is_none() {
+                            eprintln!("umask: {}: invalid mode", x);
                             return 1;
                         }
-                    },
+                    }
+                }
+                0
+            }
+            // times: このシェルと、終わった子の CPU 時間 (ユーザー、カーネル)
+            "times" => {
+                for who in [libc::RUSAGE_SELF, libc::RUSAGE_CHILDREN] {
+                    let (u, s) = cpu_time(who);
+                    let f = |t: f64| format!("{}m{:.3}s", (t / 60.0) as u64, t % 60.0);
+                    println!("{} {}", f(u), f(s));
                 }
                 0
             }
@@ -1662,7 +1998,7 @@ impl Shell {
                 // 同じ: -P はしくじり、-L (既定) は覚えている $PWD
                 match std::env::current_dir() {
                     Ok(p) => {
-                        println!("{}", p.display());
+                        println!("{}", bytes::dec_os(p.as_os_str()));
                         0
                     }
                     Err(e) => match self.get_var("PWD").filter(|d| d.starts_with('/') && !a.iter().any(|x| x == "-P")) {
@@ -1679,21 +2015,45 @@ impl Shell {
                 }
             }
             "export" => {
-                if a.is_empty() || a[0] == "-p" {
-                    let mut vs: Vec<(String, String)> = std::env::vars().collect();
+                // -n: export をやめる。-f (関数) は、aish の関数は環境に入れないので、なにもしない
+                let k = a.iter().take_while(|x| x.starts_with('-') && x.len() > 1).count();
+                let (flags, a) = (a[..k].concat(), &a[k..]);
+                if a.is_empty() {
+                    let mut vs = envs();
                     vs.sort();
                     for (k, v) in vs {
                         println!("export {}={}", k, quote(&v));
                     }
                     return 0;
                 }
+                if flags.contains('f') {
+                    return 0;
+                }
+                let mut st = 0;
                 for x in a {
-                    match x.split_once('=') {
-                        Some((k, v)) => self.export(k, Some(v.to_string())),
-                        None => self.export(x, None),
+                    let (k, v) = x.split_once('=').map_or((x.as_str(), None), |(k, v)| (k, Some(v)));
+                    let (name, add) = k.strip_suffix('+').map_or((k, false), |n| (n, true));
+                    if !parse::valid_name(name) {
+                        eprintln!("export: `{}': not a valid identifier", x);
+                        st = 1;
+                        continue;
+                    }
+                    if v.is_some() && self.readonly.contains(name) {
+                        eprintln!("export: {}: readonly variable", name);
+                        st = 1;
+                        continue;
+                    }
+                    let v = v.map(|v| if add { self.get_var(name).unwrap_or_default() + v } else { v.to_string() });
+                    if flags.contains('n') {
+                        if let Some(v) = v.or_else(|| env(name)) {
+                            unset_env(name);
+                            self.set_var(name, &v);
+                        }
+                    } else {
+                        self.export(name, v);
                     }
                 }
-                0
+                st
             }
             "unset" => {
                 let mut funcs = false;
@@ -1709,6 +2069,10 @@ impl Shell {
                             eprintln!("unset: {}: cannot unset: readonly variable", x);
                             st = 1;
                         }
+                        // 変数がなければ、関数 (bash と同じ)
+                        _ if self.funcs.contains_key(x) && self.get_var(x).is_none() && self.array(x).is_none() && !self.assoc.contains_key(x) => {
+                            self.funcs.remove(x);
+                        }
                         _ => self.unset(x),
                     }
                 }
@@ -1718,7 +2082,6 @@ impl Shell {
             "shift" => {
                 let n: usize = a.first().and_then(|s| s.parse().ok()).unwrap_or(1);
                 if n + 1 > self.params.len() {
-                    eprintln!("shift: shift count out of range");
                     return 1;
                 }
                 self.params.drain(1..1 + n);
@@ -1786,7 +2149,8 @@ impl Shell {
                 if names.is_empty() && flags.contains('p') {
                     return 0;
                 }
-                let global = (flags.contains('g') || self.locals.is_empty()) && name != "local";
+                // readonly は、関数の中でも外の変数 (bash と同じ)
+                let global = (flags.contains('g') || self.locals.is_empty() || name == "readonly") && name != "local";
                 for x in &names {
                     let (k, v) = match x.split_once('=') {
                         Some((k, v)) => (k.to_string(), Some(v.to_string())),
@@ -1806,10 +2170,18 @@ impl Shell {
                     }
                     if !global {
                         let frame = self.locals.len() - 1;
-                        if !self.locals[frame].iter().any(|(n, ..)| *n == k) {
-                            let exported = std::env::var_os(&k).is_some();
-                            let old = self.get_var(&k);
-                            self.locals[frame].push((k.clone(), old, exported));
+                        if !self.locals[frame].iter().any(|h| h.name == k) {
+                            let h = self.hide(&k);
+                            let (exported, old) = (h.exported, h.val.clone());
+                            self.locals[frame].push(h);
+                            // 新しい変数から (もとの配列や -i は、ついてこない。export は、ついてくる: bash と同じ)
+                            self.clear(&k);
+                            if exported {
+                                set_env(&k, "");
+                            }
+                            if add && let Some(o) = old {
+                                self.set_var(&k, &o);
+                            }
                         }
                     }
                     if flags.contains('n') {
@@ -1839,7 +2211,8 @@ impl Shell {
                     }
                     let items = v.as_deref().and_then(|v| v.strip_prefix(parse::ARRAY));
                     if let Some(items) = items {
-                        let items: Vec<String> = items.split(parse::SEP).filter(|x| !x.is_empty()).map(String::from).collect();
+                        // prepare が、要素を 1 つずつ SEP で終わらせている
+                        let items: Vec<String> = items.split_terminator(parse::SEP).map(String::from).collect();
                         if let Err(e) = self.set_items(&k, items, add) {
                             eprintln!("{}: {}", name, e);
                             return 1;
@@ -1854,8 +2227,6 @@ impl Shell {
                         }
                     } else if flags.contains('a') && !self.arrays.contains_key(&k) {
                         self.set_array(&k, vec![]);
-                    } else if !global && !flags.contains('A') && !flags.contains('a') {
-                        self.set_var(&k, "");
                     }
                     if name == "readonly" || flags.contains('r') {
                         self.readonly.insert(k);
@@ -1909,8 +2280,7 @@ impl Shell {
                         serde_json::Value::Object(m)
                     }
                 };
-                let pwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
-                let ev = serde_json::json!({ "args": args, "pwd": pwd, "home": self.get_var("HOME").unwrap_or_default(), "histfile": self.histfile.clone().unwrap_or_default() });
+                let ev = serde_json::json!({ "args": args, "pwd": cwd(), "home": self.get_var("HOME").unwrap_or_default(), "histfile": self.histfile.clone().unwrap_or_default() });
                 let Some(r) = self.plugins.tool(name, ev) else {
                     eprintln!("tool: {}: no such tool (or the plugin stopped)", name);
                     return 1;
@@ -2000,9 +2370,9 @@ impl Shell {
                     eprintln!("{}: filename argument required", name);
                     return 2;
                 };
-                let path = if file.contains('/') { Some(file.clone()) } else { self.find(file).or(Some(file.clone())) };
-                let text = match std::fs::read_to_string(path.as_deref().unwrap()) {
-                    Ok(t) => t,
+                let found = if file.contains('/') { file.clone() } else { self.find(file).unwrap_or(file.clone()) };
+                let text = match std::fs::read(path(&found)) {
+                    Ok(b) => dec(&b),
                     Err(e) => {
                         eprintln!("{}: {}: {}", name, file, err_text(&e));
                         return 1;
@@ -2029,7 +2399,14 @@ impl Shell {
                     eprintln!("return: can only `return' from a function or sourced script");
                     return 1;
                 }
-                let st = a.first().and_then(|s| s.parse().ok()).unwrap_or(self.status);
+                let st = match a.first().map(|s| s.parse::<i64>()) {
+                    None => self.status,
+                    Some(Ok(n)) => n as i32 & 0xff,
+                    Some(Err(_)) => {
+                        eprintln!("return: {}: numeric argument required", a[0]);
+                        2
+                    }
+                };
                 self.status = st;
                 self.flow = Flow::Return;
                 st
@@ -2044,24 +2421,6 @@ impl Shell {
                 0
             }
             "echo" => echo(a),
-            "[[" => {
-                let mut a = a.to_vec();
-                if a.last().map(|s| s.as_str()) != Some("]]") {
-                    eprintln!("[[: missing `]]'");
-                    return 2;
-                }
-                a.pop();
-                self.test_v(&mut a, true);
-                REMATCH.with(|m| m.borrow_mut().take());
-                let st = test_with(&a, true);
-                // =~ で合ったもの: BASH_REMATCH (bash) と MATCH / match (zsh)
-                if let Some(caps) = REMATCH.with(|m| m.borrow_mut().take()) {
-                    self.set_var("MATCH", caps.first().map_or("", |s| s.as_str()));
-                    self.set_array("match", caps.get(1..).unwrap_or(&[]).to_vec());
-                    self.set_array("BASH_REMATCH", caps);
-                }
-                st
-            }
             "test" | "[" => {
                 let mut a = a.to_vec();
                 if name == "[" {
@@ -2071,17 +2430,17 @@ impl Shell {
                     }
                     a.pop();
                 }
-                self.test_v(&mut a, false);
+                self.test_v(&mut a);
                 test(&a)
             }
             "exec" => {
-                let Some(prog) = self.find(&a[0]) else {
-                    eprintln!("{}: {}: command not found", shell_name(), a[0]);
-                    exit_shell(127);
-                };
-                self.execve(&prog, a);
-                eprintln!("{}: {}: {}", shell_name(), a[0], last_err());
-                exit_shell(126)
+                // exec できなければ、スクリプトは終わる (人と話しているシェルと run は、つづける)
+                let st = self.exec_args(a);
+                if interactive() || mcp::main_process() {
+                    shell_signals();
+                    return st;
+                }
+                exit_shell(st)
             }
             // let 式...: 最後の式が 0 なら 1 (bash)
             "let" => {
@@ -2089,10 +2448,7 @@ impl Shell {
                 for x in a {
                     match self.arith(x) {
                         Ok(v) => last = v,
-                        Err(e) => {
-                            eprintln!("let: {}", e);
-                            return 1;
-                        }
+                        Err(e) => return self.bad_expr(&format!("let: {}", e)),
                     }
                 }
                 (last == 0) as i32
@@ -2129,7 +2485,7 @@ impl Shell {
                 }
                 match var {
                     Some(v) => {
-                        if let Err(e) = self.assign(&v, &String::from_utf8_lossy(&out)) {
+                        if let Err(e) = self.assign(&v, &dec(&out)) {
                             eprintln!("printf: {}", e);
                             return 1;
                         }
@@ -2174,7 +2530,7 @@ impl Shell {
                     if trim && c.last() == Some(&delim) {
                         c.pop();
                     }
-                    items.push(String::from_utf8_lossy(&c).into_owned());
+                    items.push(dec(&c));
                 }
                 let items: Vec<String> = items.into_iter().skip(skip).take(if max == 0 { usize::MAX } else { max }).collect();
                 self.set_array(&arr, items);
@@ -2190,12 +2546,13 @@ impl Shell {
                 let silent = spec.starts_with(':');
                 let spec = spec.trim_start_matches(':');
                 let mut ind: usize = self.get_var("OPTIND").and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
-                // 1 つの引数の中の何文字目か (-abc を 1 文字ずつ)
-                let mut pos: usize = self.get_var("_AISH_OPTPOS").and_then(|v| v.parse().ok()).unwrap_or(1);
                 let Some(arg) = args.get(ind - 1).cloned() else {
                     self.set_var(var, "?");
                     return 1;
                 };
+                let cs: Vec<char> = arg.chars().collect();
+                // 引数が前とちがえば (set -- や、ほかの関数で)、はじめの字から
+                let mut pos = if self.optpos < cs.len() { self.optpos } else { 1 };
                 if pos == 1 && (!arg.starts_with('-') || arg == "-") {
                     self.set_var(var, "?");
                     return 1;
@@ -2205,7 +2562,6 @@ impl Shell {
                     self.set_var(var, "?");
                     return 1;
                 }
-                let cs: Vec<char> = arg.chars().collect();
                 let c = cs[pos];
                 pos += 1;
                 let at_end = pos >= cs.len();
@@ -2226,7 +2582,6 @@ impl Shell {
                                 }
                                 None => {
                                     next(self, &mut ind, &mut pos);
-                                    self.set_var("_AISH_OPTPOS", "1");
                                     if silent {
                                         self.set_var(var, ":");
                                         self.set_var("OPTARG", &c.to_string());
@@ -2257,18 +2612,18 @@ impl Shell {
                         if at_end {
                             next(self, &mut ind, &mut pos);
                         }
-                        self.set_var("_AISH_OPTPOS", &pos.to_string());
+                        self.optpos = pos;
                         return 0;
                     }
                 }
                 self.set_var(var, &c.to_string());
                 self.set_var("OPTIND", &ind.to_string());
-                self.set_var("_AISH_OPTPOS", &pos.to_string());
+                self.optpos = pos;
                 0
             }
             // pushd DIR / popd / dirs: ディレクトリの積み重ね (bash と zsh)
             "pushd" | "popd" | "dirs" => {
-                let cwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
+                let was = cwd();
                 match name {
                     "pushd" => {
                         let target = match a.iter().find(|x| !x.starts_with('-') || x.len() == 1) {
@@ -2285,7 +2640,7 @@ impl Shell {
                         if st != 0 {
                             return st;
                         }
-                        self.dirstack.push(cwd);
+                        self.dirstack.push(was);
                     }
                     "popd" => {
                         let Some(d) = self.dirstack.pop() else {
@@ -2303,7 +2658,7 @@ impl Shell {
                     self.dirstack.clear();
                     return 0;
                 }
-                let now = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
+                let now = cwd();
                 let home = self.get_var("HOME").unwrap_or_default();
                 let show = |d: &str| if !home.is_empty() && d.starts_with(&home) { format!("~{}", &d[home.len()..]) } else { d.to_string() };
                 let all: Vec<String> = std::iter::once(now).chain(self.dirstack.iter().rev().cloned()).map(|d| show(&d)).collect();
@@ -2354,8 +2709,8 @@ impl Shell {
                         out.extend(self.aliases.keys().cloned());
                         if mode == "-c" {
                             for d in self.get_var("PATH").unwrap_or_default().split(':') {
-                                if let Ok(rd) = std::fs::read_dir(d) {
-                                    out.extend(rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()));
+                                if let Ok(rd) = std::fs::read_dir(path(d)) {
+                                    out.extend(rd.flatten().map(|e| bytes::dec_os(&e.file_name())));
                                 }
                             }
                         }
@@ -2365,9 +2720,9 @@ impl Shell {
                             Some((d, b)) => (if d.is_empty() { "/".to_string() } else { d.to_string() }, b.to_string()),
                             None => (".".to_string(), pre.clone()),
                         };
-                        if let Ok(rd) = std::fs::read_dir(&dir) {
+                        if let Ok(rd) = std::fs::read_dir(path(&dir)) {
                             for e in rd.flatten() {
-                                let n = e.file_name().to_string_lossy().into_owned();
+                                let n = bytes::dec_os(&e.file_name());
                                 if n.starts_with(&base) && (mode == "-f" || e.path().is_dir()) {
                                     out.push(if dir == "." { n } else { format!("{}/{}", dir.trim_end_matches('/'), n) });
                                 }
@@ -2389,7 +2744,7 @@ impl Shell {
             "hash" => {
                 let mut st = 0;
                 for x in a.iter().filter(|x| !x.starts_with('-')) {
-                    if !BUILTINS.contains(&x.as_str()) && self.find(x).is_none_or(|p| std::fs::metadata(p).is_err()) {
+                    if !BUILTINS.contains(&x.as_str()) && self.find(x).is_none_or(|p| !path(&p).exists()) {
                         eprintln!("{}: hash: {}: not found", shell_name(), x);
                         st = 1;
                     }
@@ -2408,7 +2763,7 @@ impl Shell {
                         "function"
                     } else if BUILTINS.contains(&x.as_str()) {
                         "builtin"
-                    } else if self.find(x).is_some_and(|p| std::fs::metadata(p).is_ok()) {
+                    } else if self.find(x).is_some_and(|p| path(&p).exists()) {
                         "file"
                     } else {
                         st = 1;
@@ -2422,6 +2777,8 @@ impl Shell {
                 let verbose = name == "type";
                 let list: Vec<&String> = a.iter().filter(|x| !x.starts_with('-')).collect();
                 if name == "command" && a.first().map(|s| s.as_str()) != Some("-v") && a.first().map(|s| s.as_str()) != Some("-V") {
+                    // -p (決まった PATH で) は、いまの PATH のまま
+                    let a = &a[a.iter().take_while(|x| matches!(x.as_str(), "-p" | "--")).count()..];
                     // command CMD ...: 関数を飛ばして動かす
                     if a.is_empty() {
                         return 0;
@@ -2433,14 +2790,27 @@ impl Shell {
                     return self.spawn(vec![Part::Ready(Ready { args: a.to_vec(), assigns: vec![], arrays: vec![], redirs: vec![] })], false, &text);
                 }
                 let mut st = 0;
+                // type -p / -P: ファイルのパスだけ (-p は、組み込みや関数なら何も出さない)
+                let only = a.first().filter(|x| verbose && matches!(x.as_str(), "-p" | "-P"));
                 for x in list {
-                    if parse::is_reserved(x) {
+                    if let Some(o) = only {
+                        let shadowed = o == "-p" && (parse::is_reserved(x) || self.funcs.contains_key(x) || BUILTINS.contains(&x.as_str()));
+                        match self.find(x).filter(|p| path(p).exists()) {
+                            _ if shadowed => {}
+                            Some(p) => println!("{}", p),
+                            None => st = 1,
+                        }
+                    } else if parse::is_reserved(x) {
                         if verbose { println!("{} is a shell keyword", x) } else { println!("{}", x) }
                     } else if self.funcs.contains_key(x) {
-                        if verbose { println!("{} is a function", x) } else { println!("{}", x) }
+                        if verbose {
+                            println!("{} is a function\n{}", x, func_text(x, &self.funcs[x]));
+                        } else {
+                            println!("{}", x);
+                        }
                     } else if BUILTINS.contains(&x.as_str()) {
                         if verbose { println!("{} is a shell builtin", x) } else { println!("{}", x) }
-                    } else if let Some(p) = self.find(x).filter(|p| std::fs::metadata(p).is_ok()) {
+                    } else if let Some(p) = self.find(x).filter(|p| path(p).exists()) {
                         if verbose { println!("{} is {}", x, p) } else { println!("{}", p) }
                     } else {
                         if verbose {
@@ -2460,7 +2830,7 @@ impl Shell {
 
     fn set(&mut self, a: &[String]) -> i32 {
         if a.is_empty() {
-            let mut vs: Vec<(String, String)> = self.vars.iter().map(|(k, v)| (k.clone(), v.clone())).chain(std::env::vars()).collect();
+            let mut vs: Vec<(String, String)> = self.vars.iter().map(|(k, v)| (k.clone(), v.clone())).chain(envs()).collect();
             vs.sort();
             for (k, v) in vs {
                 println!("{}={}", k, quote(&v));
@@ -2488,6 +2858,9 @@ impl Shell {
                             Some("allexport") => self.allexport = on,
                             Some("xtrace") => self.xtrace = on,
                             Some("noglob") => self.noglob = on,
+                            Some("noclobber") => self.noclobber = on,
+                            Some("errtrace") => self.errtrace = on,
+                            Some("functrace") => self.functrace = on,
                             Some("noexec") => self.noexec = on && !unsafe { jobs::INTERACTIVE },
                             Some("nounset") => self.nounset = on,
                             Some("pipefail") => unsafe { jobs::PIPEFAIL = on },
@@ -2495,7 +2868,7 @@ impl Shell {
                             None => {
                                 // set -o だけ: 今の様子
                                 let p = unsafe { jobs::PIPEFAIL };
-                                for (n, v) in [("allexport", self.allexport), ("errexit", self.errexit), ("noexec", self.noexec), ("noglob", self.noglob), ("nounset", self.nounset), ("pipefail", p), ("xtrace", self.xtrace)] {
+                                for (n, v) in [("allexport", self.allexport), ("errexit", self.errexit), ("errtrace", self.errtrace), ("functrace", self.functrace), ("noclobber", self.noclobber), ("noexec", self.noexec), ("noglob", self.noglob), ("nounset", self.nounset), ("pipefail", p), ("xtrace", self.xtrace)] {
                                     println!("{:<15}{}", n, if v { "on" } else { "off" });
                                 }
                             }
@@ -2507,7 +2880,10 @@ impl Shell {
                     'u' => self.nounset = on,
                     'n' => self.noexec = on && !unsafe { jobs::INTERACTIVE },
                     'f' => self.noglob = on,
-                    'h' | 'm' | 'b' | 'C' | 'v' | 'B' | 'H' | 'T' | 'E' | 'P' | 'k' | 't' => {}
+                    'C' => self.noclobber = on,
+                    'E' => self.errtrace = on,
+                    'T' => self.functrace = on,
+                    'h' | 'm' | 'b' | 'v' | 'B' | 'H' | 'P' | 'k' | 't' => {}
                     _ => {
                         eprintln!("set: -{}: invalid option", c);
                         return 2;
@@ -2524,10 +2900,11 @@ impl Shell {
         0
     }
 
-    /// read [-r] [-p PROMPT] [NAME...]
+    /// read [-r] [-p PROMPT] [NAME...]。区切りまで読めれば 0 (終わりまでになければ、読めたものを入れて 1)
     fn read(&mut self, a: &[String]) -> i32 {
         // -r (\ をそのまま) -a NAME (配列に) -d C (区切り。'' は NUL) -n N / -N N (N 文字まで) -p 文字 (前に出す)
-        // -t 秒 (待つ時間) -u FD (読むところ) -s -e (端末の設定。aish は気にしない)。-ra のようにまとめてよい
+        // -t 秒 (待つ時間) -u FD (読むところ) -s (打った字を見せない) -e -i (気にしない)。-ra のようにまとめてよい
+        let (mut hide, mut exact, mut prompt) = (false, false, None);
         let (mut raw, mut arr, mut delim, mut count, mut timeout, mut fd) = (false, None::<String>, b'\n', None::<usize>, None::<f64>, 0);
         let mut names = vec![];
         let mut i = 0;
@@ -2556,13 +2933,17 @@ impl Shell {
                 };
                 match c {
                     'r' => raw = true,
-                    's' | 'e' => {}
+                    's' => hide = true,
+                    'e' => {}
                     'a' => arr = val(),
                     'd' => delim = val().and_then(|v| v.bytes().next()).unwrap_or(0),
-                    'n' | 'N' => count = val().and_then(|v| v.parse().ok()),
-                    't' => timeout = val().and_then(|v| v.parse().ok()),
+                    'n' | 'N' => {
+                        exact = c == 'N';
+                        count = val().and_then(|v| v.parse().ok());
+                    }
+                    't' => timeout = Some(val().and_then(|v| v.parse().ok()).unwrap_or(-1.0)),
                     'u' => fd = val().and_then(|v| v.parse().ok()).unwrap_or(0),
-                    'p' => eprint!("{}", val().unwrap_or_default()),
+                    'p' => prompt = val(),
                     'i' => {
                         val();
                     }
@@ -2577,103 +2958,233 @@ impl Shell {
         if names.is_empty() {
             names.push("REPLY".into());
         }
-        let mut line = String::new();
-        let mut got = false;
-        let mut bytes = vec![];
-        let deadline = timeout.map(|t| std::time::Instant::now() + std::time::Duration::from_secs_f64(t));
+        if let Some(n) = names.iter().chain(&arr).find(|n| !parse::is_assign_key(n) || n.ends_with('+')) {
+            eprintln!("read: `{}': not a valid identifier", n);
+            return 1;
+        }
+        let tty = unsafe { libc::isatty(fd) } == 1;
+        if tty && let Some(p) = prompt {
+            eprint!("{}", p);
+        }
+        let deadline = match timeout.map(std::time::Duration::try_from_secs_f64) {
+            None => None,
+            // -t 0: 読まずに、読めるものがあるかだけ
+            Some(Ok(d)) if d.is_zero() => return !readable(fd, 0) as i32,
+            Some(Ok(d)) => std::time::Instant::now().checked_add(d),
+            Some(Err(_)) => {
+                eprintln!("read: invalid timeout specification");
+                return 1;
+            }
+        };
+        // -s は打った字を見せない、-n は改行を待たない (端末のとき)。読んでいるあいだだけ
+        let mode = (tty && (hide || count.is_some())).then(|| ReadMode::new(fd, hide, count.is_some())).flatten();
+        // 字ごとに: \ で守られているか
+        let mut line: Vec<(char, bool)> = vec![];
+        let mut part: Vec<u8> = vec![];
+        let mut kept = false;
+        let mut st = 1;
         loop {
-            if count.is_some_and(|n| String::from_utf8_lossy(&bytes).chars().count() >= n) {
+            if count.is_some_and(|n| line.len() >= n) {
+                st = 0;
                 break;
             }
             if let Some(d) = deadline {
-                let left = d.saturating_duration_since(std::time::Instant::now()).as_millis() as i32;
-                let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                if unsafe { libc::poll(&mut p, 1, left) } <= 0 {
-                    return 142;
+                let left = d.saturating_duration_since(std::time::Instant::now()).as_millis().min(i32::MAX as u128) as i32;
+                if !readable(fd, left) {
+                    st = 142;
+                    break;
                 }
             }
             let mut c = 0u8;
             let n = unsafe { libc::read(fd, &mut c as *mut u8 as *mut libc::c_void, 1) };
             if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                return 130;
+                if mode.as_ref().is_some_and(|m| m.killed()) || interactive() {
+                    st = 130;
+                    break;
+                }
+                continue;
             }
             if n <= 0 {
                 break;
             }
-            got = true;
-            if c == delim {
-                bytes.push(b'\n');
+            // 何バイトかの字は、そろってから 1 字に
+            if part.is_empty() && !kept && !exact && c == delim {
+                st = 0;
                 break;
             }
-            bytes.push(c);
-        }
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        let ended = text.ends_with('\n');
-        // -a: IFS で分けて配列に
-        if let Some(name) = arr {
-            let ifs = self.get_var("IFS").unwrap_or_else(|| " \t\n".into());
-            let body = text.trim_end_matches('\n');
-            let body = if raw { body.to_string() } else { body.replace("\\\n", "").replace('\\', "") };
-            self.set_array(&name, expand::split_ifs(&body, &ifs));
-            return if got && (ended || !body.is_empty()) { 0 } else { 1 };
-        }
-        let mut cs = text.trim_end_matches('\n').chars().peekable();
-        // \ をはずす (-r でなければ)。\ で守った文字は分けない印 (\u{0}) をつける
-        let mut protected = vec![];
-        while let Some(c) = cs.next() {
-            if c == '\\' && !raw {
-                if let Some(n) = cs.next() {
-                    line.push(n);
-                    protected.push(true);
-                }
-                continue;
+            part.push(c);
+            match std::str::from_utf8(&part) {
+                Err(e) if e.error_len().is_none() => continue,
+                _ => {}
             }
-            line.push(c);
-            protected.push(false);
+            for c in dec(&std::mem::take(&mut part)).chars() {
+                if !raw && !kept && c == '\\' {
+                    kept = true;
+                } else {
+                    // \ と改行は、つぎの行へつづく
+                    if !(kept && c == '\n') {
+                        line.push((c, kept));
+                    }
+                    kept = false;
+                }
+            }
+        }
+        line.extend(dec(&part).chars().map(|c| (c, false)));
+        if let Some(m) = mode {
+            m.end();
         }
         let ifs = self.get_var("IFS").unwrap_or_else(|| " \t\n".into());
-        let chars: Vec<char> = line.chars().collect();
-        let is_sep = |k: usize| !protected[k] && ifs.contains(chars[k]);
-        let mut k = 0;
-        // 前の空白を飛ばす
-        while k < chars.len() && is_sep(k) && chars[k].is_whitespace() {
+        // -a: IFS で分けて配列に
+        if let Some(name) = arr {
+            self.set_array(&name, expand::split_ifs(&line, &ifs));
+            return st;
+        }
+        let vals = if exact { vec![line.iter().map(|x| x.0).collect()] } else { read_words(&line, &ifs, names.len()) };
+        for (k, name) in names.iter().enumerate() {
+            if let Err(e) = self.assign(name, vals.get(k).map_or("", |v| v)) {
+                eprintln!("read: {}", e);
+                return 1;
+            }
+        }
+        st
+    }
+}
+
+/// fd から読めるようになるのを ms ミリ秒まで待つ
+fn readable(fd: i32, ms: i32) -> bool {
+    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    unsafe { libc::poll(&mut p, 1, ms) > 0 }
+}
+
+/// read の 1 行を、IFS で n 個に分ける。さいごの名前には残りをぜんぶ (残りが 1 語なら、うしろの区切り 1 つは除く。
+/// ほかは、うしろの IFS の空白だけを除く。bash と同じ)
+fn read_words(line: &[(char, bool)], ifs: &str, n: usize) -> Vec<String> {
+    let sep = |k: usize| line.get(k).is_some_and(|&(c, kept)| !kept && ifs.contains(c));
+    let space = |k: usize| sep(k) && matches!(line[k].0, ' ' | '\t' | '\n');
+    let text = |a: usize, b: usize| line[a..b].iter().map(|x| x.0).collect::<String>();
+    // k からの 1 語の終わりと、つぎの語のはじめ
+    let word = |mut k: usize| {
+        while k < line.len() && !sep(k) {
             k += 1;
         }
-        for (ni, name) in names.iter().enumerate() {
-            let mut v = String::new();
-            if ni + 1 == names.len() {
-                // 最後の名前に残りぜんぶ (後ろの IFS の空白は除く)
-                let mut end = chars.len();
-                while end > k && is_sep(end - 1) && chars[end - 1].is_whitespace() {
-                    end -= 1;
-                }
-                v = chars[k.min(end)..end].iter().collect();
-                k = chars.len();
-            } else {
-                while k < chars.len() && !is_sep(k) {
-                    v.push(chars[k]);
-                    k += 1;
-                }
-                // 区切りを 1 つ (と空白) 飛ばす
-                let mut seen_hard = false;
-                while k < chars.len() && is_sep(k) {
-                    if !chars[k].is_whitespace() {
-                        if seen_hard {
-                            break;
-                        }
-                        seen_hard = true;
-                    }
-                    k += 1;
-                }
-            }
-            if !parse::valid_name(name) {
-                eprintln!("read: {}: not a valid identifier", name);
-                return 2;
-            }
-            self.set_var(name, &v);
+        let end = k;
+        while space(k) {
+            k += 1;
         }
-        if got && (ended || !line.is_empty()) { 0 } else { 1 }
+        if sep(k) {
+            k += 1;
+            while space(k) {
+                k += 1;
+            }
+        }
+        (end, k)
+    };
+    let mut k = 0;
+    while space(k) {
+        k += 1;
     }
+    let mut v = vec![];
+    while v.len() < n && k < line.len() {
+        let (end, next) = word(k);
+        if v.len() + 1 < n || next == line.len() {
+            v.push(text(k, end));
+            k = next;
+        } else {
+            let mut end = line.len();
+            while end > k && space(end - 1) {
+                end -= 1;
+            }
+            v.push(text(k, end));
+            break;
+        }
+    }
+    v
+}
+
+/// read -s / -n のあいだの端末の設定。Ctrl-C で終わるときも、もとに戻してから
+struct ReadMode {
+    fd: i32,
+    was: libc::termios,
+    int: libc::sigaction,
+}
+
+impl ReadMode {
+    fn new(fd: i32, hide: bool, now: bool) -> Option<ReadMode> {
+        unsafe {
+            let mut m = ReadMode { fd, was: std::mem::zeroed(), int: std::mem::zeroed() };
+            if libc::tcgetattr(fd, &mut m.was) != 0 {
+                return None;
+            }
+            trap::INT.store(false, std::sync::atomic::Ordering::Relaxed);
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut m.int);
+            if m.int.sa_sigaction == libc::SIG_DFL {
+                catch_sigint();
+            }
+            let mut t = m.was;
+            if hide {
+                t.c_lflag &= !libc::ECHO;
+            }
+            if now {
+                t.c_lflag &= !libc::ICANON;
+                t.c_cc[libc::VMIN] = 1;
+                t.c_cc[libc::VTIME] = 0;
+            }
+            libc::tcsetattr(fd, libc::TCSADRAIN, &t);
+            Some(m)
+        }
+    }
+
+    /// Ctrl-C が来た (受けていなければ、それで終わるはずだった)
+    fn killed(&self) -> bool {
+        self.int.sa_sigaction == libc::SIG_DFL && trap::INT.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn end(self) {
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSADRAIN, &self.was);
+            if self.int.sa_sigaction == libc::SIG_DFL {
+                libc::sigaction(libc::SIGINT, &self.int, std::ptr::null_mut());
+                if self.killed() {
+                    libc::raise(libc::SIGINT);
+                }
+            }
+        }
+    }
+}
+
+/// umask u=rwx,g-w,o= のような形: 新しい umask (読めなければ None)
+fn symbolic_umask(s: &str, now: u32) -> Option<u32> {
+    let mut allow = !now & 0o777;
+    for part in s.split(',') {
+        let k = part.find(['+', '-', '='])?;
+        let who = part[..k].chars().try_fold(0, |m, c| Some(m | match c {
+            'u' => 0o700,
+            'g' => 0o070,
+            'o' => 0o007,
+            'a' => 0o777,
+            _ => return None,
+        }))?;
+        let who = if who == 0 { 0o777 } else { who };
+        let mut bits = 0;
+        for c in part[k + 1..].chars() {
+            bits |= match c {
+                'r' => 0o444,
+                'w' => 0o222,
+                'x' => 0o111,
+                'X' | 's' | 't' => 0,
+                'u' => (allow >> 6 & 7) * 0o111,
+                'g' => (allow >> 3 & 7) * 0o111,
+                'o' => (allow & 7) * 0o111,
+                _ => return None,
+            };
+        }
+        match part.as_bytes()[k] {
+            b'+' => allow |= bits & who,
+            b'-' => allow &= !(bits & who),
+            _ => allow = allow & !who | bits & who,
+        }
+    }
+    Some(!allow & 0o777)
 }
 
 /// export や set で見せるクォート
@@ -2691,9 +3202,14 @@ fn apply_redir(fd: i32, t: &RT) -> bool {
         match t {
             RT::File(path, flags) => {
                 let p = cstr(path);
-                let f = libc::open(p.as_ptr(), *flags, 0o666);
+                let mut f = libc::open(p.as_ptr(), *flags, 0o666);
+                // set -C: もうあるもののうち、ふつうのファイルでないもの (/dev/null など) には書いてよい
+                let kept = f < 0 && flags & libc::O_EXCL != 0 && io::Error::last_os_error().kind() == io::ErrorKind::AlreadyExists;
+                if kept && !std::fs::metadata(bytes::path(path)).is_ok_and(|m| m.is_file()) {
+                    f = libc::open(p.as_ptr(), libc::O_WRONLY);
+                }
                 if f < 0 {
-                    eprintln!("{}: {}: {}", shell_name(), path, last_err());
+                    eprintln!("{}: {}: {}", shell_name(), path, if kept { "cannot overwrite existing file".into() } else { last_err() });
                     crate::why::after_self(path);
                     return false;
                 }
@@ -2711,9 +3227,13 @@ fn apply_redir(fd: i32, t: &RT) -> bool {
             RT::Close => {
                 libc::close(fd);
             }
+            RT::Bad(why) => {
+                eprintln!("{}: {}: ambiguous redirect", shell_name(), why);
+                return false;
+            }
             RT::Here(text) => {
                 // 小さければパイプに、大きければ名前のないファイル (memfd) に
-                let b = text.as_bytes();
+                let b = &*enc(text);
                 let f = if b.len() <= 4096 {
                     let mut p = [-1, -1];
                     if libc::pipe(p.as_mut_ptr()) < 0 {
@@ -2771,12 +3291,14 @@ fn echo(a: &[String]) -> i32 {
         }
         i += 1;
     }
-    let mut out = a[i..].join(" ").into_bytes();
-    if escapes {
-        let stop;
-        (out, stop) = printf::unescape(&String::from_utf8_lossy(&out), false);
+    let text = a[i..].join(" ");
+    let mut out = if escapes {
+        let (out, stop) = printf::unescape(&text, false);
         newline &= !stop;
-    }
+        out
+    } else {
+        enc(&text).into_owned()
+    };
     if newline {
         out.push(b'\n');
     }
@@ -2786,12 +3308,7 @@ fn echo(a: &[String]) -> i32 {
 // ---- test / [ ----
 
 fn test(a: &[String]) -> i32 {
-    test_with(a, false)
-}
-
-/// dbl: [[ ]] のもの (&& || で、== != の右はパターン、=~ は正規表現。語にはワイルドカードの印が残っている)
-fn test_with(a: &[String], dbl: bool) -> i32 {
-    let mut t = Test { a, i: 0, dbl };
+    let mut t = Test { a, i: 0 };
     if a.is_empty() {
         return 1;
     }
@@ -2808,15 +3325,9 @@ fn test_with(a: &[String], dbl: bool) -> i32 {
     }
 }
 
-thread_local! {
-    /// [[ x =~ re ]] で合ったもの (ぜんぶと、( ) ごと)
-    static REMATCH: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
-}
-
 struct Test<'a> {
     a: &'a [String],
     i: usize,
-    dbl: bool,
 }
 
 const UNARY: &[&str] = &["-e", "-f", "-d", "-r", "-w", "-x", "-s", "-L", "-h", "-z", "-n", "-b", "-c", "-p", "-S", "-t", "-g", "-u", "-k", "-O", "-G"];
@@ -2829,7 +3340,7 @@ impl Test<'_> {
 
     fn or(&mut self) -> Result<bool, String> {
         let mut v = self.and()?;
-        while self.get(0) == Some(if self.dbl { "||" } else { "-o" }) {
+        while self.get(0) == Some("-o") {
             self.i += 1;
             let r = self.and()?;
             v = v || r;
@@ -2839,7 +3350,7 @@ impl Test<'_> {
 
     fn and(&mut self) -> Result<bool, String> {
         let mut v = self.not()?;
-        while self.get(0) == Some(if self.dbl { "&&" } else { "-a" }) {
+        while self.get(0) == Some("-a") {
             self.i += 1;
             let r = self.not()?;
             v = v && r;
@@ -2863,28 +3374,10 @@ impl Test<'_> {
         // 二項 (3 つ以上残っていて真ん中が演算子) を先に
         if rem >= 3
             && let (Some(op), Some(r)) = (self.get(1), self.get(2))
-            && (BINARY.contains(&op) || (self.dbl && op == "=~"))
+            && BINARY.contains(&op)
         {
             let (l, op, r) = (x.to_string(), op.to_string(), r.to_string());
             self.i += 3;
-            if self.dbl {
-                let l = glob::unmark(&l);
-                return match op.as_str() {
-                    "=" | "==" | "!=" => {
-                        let m = glob::glob_match(&r.chars().collect::<Vec<_>>(), &l.chars().collect::<Vec<_>>());
-                        Ok(m == (op != "!="))
-                    }
-                    "=~" => regex::Regex::new(&glob::unmark(&r)).map_err(|e| format!("=~: {}", e)).map(|re| match re.captures(&l) {
-                        Some(c) => {
-                            let caps: Vec<String> = c.iter().map(|m| m.map_or(String::new(), |m| m.as_str().to_string())).collect();
-                            REMATCH.with(|m| *m.borrow_mut() = Some(caps));
-                            true
-                        }
-                        None => false,
-                    }),
-                    _ => binary_test(&l, &op, &glob::unmark(&r)),
-                };
-            }
             return binary_test(&l, &op, &r);
         }
         if x == "(" && rem >= 2 {
@@ -2899,7 +3392,7 @@ impl Test<'_> {
         if UNARY.contains(&x)
             && let Some(arg) = self.get(1)
         {
-            let (op, arg) = (x.to_string(), if self.dbl { glob::unmark(arg) } else { arg.to_string() });
+            let (op, arg) = (x.to_string(), arg.to_string());
             self.i += 2;
             return Ok(unary_test(&op, &arg));
         }
@@ -2908,8 +3401,197 @@ impl Test<'_> {
     }
 }
 
+/// [[ ]] の途中でやめるわけ。fatal: 展開のまちがい (スクリプトは終わる)
+struct CondErr {
+    why: String,
+    fatal: bool,
+}
+
+/// [[ ]] の中: 前から読み、&& || で決まったあとの語は展開しない (${x:-} を見てから $x を使う書き方のため)
+struct Cond<'a> {
+    w: &'a [String],
+    i: usize,
+}
+
+impl Cond<'_> {
+    fn at(&self, k: usize) -> Option<&str> {
+        self.w.get(self.i + k).map(|s| s.as_str())
+    }
+
+    /// run でなければ、読みとばすだけ (false)
+    fn or(&mut self, sh: &mut Shell, run: bool) -> Result<bool, CondErr> {
+        let mut v = self.and(sh, run)?;
+        while self.at(0) == Some("||") {
+            self.i += 1;
+            v |= self.and(sh, run && !v)?;
+        }
+        Ok(v)
+    }
+
+    fn and(&mut self, sh: &mut Shell, run: bool) -> Result<bool, CondErr> {
+        let mut v = self.term(sh, run)?;
+        while self.at(0) == Some("&&") {
+            self.i += 1;
+            v &= self.term(sh, run && v)?;
+        }
+        Ok(v)
+    }
+
+    fn term(&mut self, sh: &mut Shell, run: bool) -> Result<bool, CondErr> {
+        let bad = |why: &str| CondErr { why: why.into(), fatal: false };
+        let word = |sh: &mut Shell, w: &str, mode: Mode| sh.expand(w, mode).map(|mut v| v.pop().unwrap_or_default()).map_err(|why| CondErr { why, fatal: true });
+        let Some(x) = self.at(0).map(String::from) else { return Err(bad("[[: argument expected")) };
+        match (self.at(1).map(String::from), self.at(2).map(String::from)) {
+            // 二項
+            (Some(op), Some(r)) if BINARY.contains(&op.as_str()) || op == "=~" => {
+                self.i += 3;
+                if !run {
+                    return Ok(false);
+                }
+                let l = word(sh, &x, Mode::Single)?;
+                let r = word(sh, &r, match op.as_str() {
+                    "=" | "==" | "!=" => Mode::Pattern,
+                    "=~" => Mode::Regex,
+                    _ => Mode::Single,
+                })?;
+                if sh.xtrace {
+                    eprintln!("+ [[ {} {} {} ]]", l, op, glob::unmark(&r));
+                }
+                match op.as_str() {
+                    "=" | "==" | "!=" => Ok(glob::glob_match(&r.chars().collect::<Vec<_>>(), &l.chars().collect::<Vec<_>>()) == (op != "!=")),
+                    "=~" => match regex::Regex::new(&ere(&r)) {
+                        Ok(re) => {
+                            let caps: Vec<String> = re.captures(&l).map(|c| c.iter().map(|m| m.map_or(String::new(), |m| m.as_str().to_string())).collect()).unwrap_or_default();
+                            // 合ったもの: BASH_REMATCH (bash) と MATCH / match (zsh)
+                            let hit = !caps.is_empty();
+                            if hit {
+                                sh.set_var("MATCH", &caps[0]);
+                                sh.set_array("match", caps[1..].to_vec());
+                            }
+                            sh.set_array("BASH_REMATCH", caps);
+                            Ok(hit)
+                        }
+                        Err(e) => Err(bad(&format!("[[: =~: {}", e))),
+                    },
+                    // 数のくらべは、両がわとも式 ([[ x -eq 5 ]])
+                    "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
+                        let mut num = |s: &str| sh.arith(s).map_err(|e| CondErr { fatal: e.ends_with("unbound variable"), why: format!("[[: {}", e) });
+                        let (l, r) = (num(&l)?, num(&r)?);
+                        binary_test(&l.to_string(), &op, &r.to_string()).map_err(|e| bad(&e))
+                    }
+                    _ => binary_test(&l, &op, &r).map_err(|e| bad(&e)),
+                }
+            }
+            (Some(_), _) if x == "!" => {
+                self.i += 1;
+                Ok(!self.term(sh, run)? && run)
+            }
+            (Some(_), _) if x == "(" => {
+                self.i += 1;
+                let v = self.or(sh, run)?;
+                if self.at(0) != Some(")") {
+                    return Err(bad("[[: missing `)'"));
+                }
+                self.i += 1;
+                Ok(v)
+            }
+            (Some(arg), _) if (UNARY.contains(&x.as_str()) || x == "-v") && !matches!(arg.as_str(), "&&" | "||" | ")") => {
+                self.i += 2;
+                if !run {
+                    return Ok(false);
+                }
+                let arg = word(sh, &arg, Mode::Single)?;
+                if sh.xtrace {
+                    eprintln!("+ [[ {} {} ]]", x, arg);
+                }
+                if x == "-v" {
+                    let mut a = [x, arg];
+                    sh.test_v(&mut a);
+                    return Ok(!a[1].is_empty());
+                }
+                Ok(unary_test(&x, &arg))
+            }
+            _ => {
+                self.i += 1;
+                if !run {
+                    return Ok(false);
+                }
+                let v = word(sh, &x, Mode::Single)?;
+                if sh.xtrace {
+                    eprintln!("+ [[ -n {} ]]", v);
+                }
+                Ok(!v.is_empty())
+            }
+        }
+    }
+}
+
+impl Shell {
+    /// [[ ... ]]: w は展開する前の語
+    fn cond_cmd(&mut self, w: &[String]) -> i32 {
+        let mut c = Cond { w, i: 0 };
+        let r = c.or(self, true);
+        match r {
+            Ok(v) if c.i == w.len() => !v as i32,
+            Ok(_) => {
+                eprintln!("{}: [[: {}: unexpected argument", shell_name(), w[c.i]);
+                2
+            }
+            Err(e) if e.fatal => self.bad_word(&e.why),
+            Err(e) => {
+                eprintln!("{}: {}", shell_name(), e.why);
+                2
+            }
+        }
+    }
+}
+
+/// POSIX の正規表現を、regex の crate の書き方に: [ ] の中の [ はただの字、はじめの ] もただの字 (&& と ~~ と -- は、
+/// crate では集合の計算になるので、守る)
+fn ere(s: &str) -> String {
+    let cs: Vec<char> = s.chars().collect();
+    let mut o = String::with_capacity(s.len());
+    let mut i = 0;
+    // [ ] の中のはじまり
+    let mut set = None;
+    while i < cs.len() {
+        let c = cs[i];
+        i += 1;
+        match (set, c) {
+            (_, '\\') => {
+                o.push(c);
+                o.extend(cs.get(i));
+                i += 1;
+            }
+            (None, '[') => {
+                o.push(c);
+                if cs.get(i) == Some(&'^') {
+                    o.push('^');
+                    i += 1;
+                }
+                set = Some(i);
+            }
+            (Some(st), ']') if i - 1 > st => {
+                o.push(c);
+                set = None;
+            }
+            (Some(_), '[') if cs.get(i) == Some(&':') => {
+                let end = cs[i + 1..].iter().position(|&c| c == ']').map_or(cs.len(), |n| i + n + 2);
+                o.push(c);
+                o.extend(&cs[i..end]);
+                i = end;
+            }
+            (Some(_), '[' | ']' | '&' | '~') => o.extend(['\\', c]),
+            (Some(st), '-') if i - 1 > st && cs[i - 2] == '-' => o.extend(['\\', c]),
+            _ => o.push(c),
+        }
+    }
+    o
+}
+
 fn unary_test(op: &str, arg: &str) -> bool {
-    let md = || std::fs::metadata(arg);
+    let arg_path = path(arg);
+    let md = || std::fs::metadata(&arg_path);
     let access = |m: i32| {
         let p = cstr(arg);
         unsafe { libc::access(p.as_ptr(), m) == 0 }
@@ -2920,7 +3602,7 @@ fn unary_test(op: &str, arg: &str) -> bool {
         "-f" => md().is_ok_and(|m| m.is_file()),
         "-d" => md().is_ok_and(|m| m.is_dir()),
         "-s" => md().is_ok_and(|m| m.len() > 0),
-        "-L" | "-h" => std::fs::symlink_metadata(arg).is_ok_and(|m| m.file_type().is_symlink()),
+        "-L" | "-h" => std::fs::symlink_metadata(&arg_path).is_ok_and(|m| m.file_type().is_symlink()),
         "-b" => md().is_ok_and(|m| m.file_type().is_block_device()),
         "-c" => md().is_ok_and(|m| m.file_type().is_char_device()),
         "-p" => md().is_ok_and(|m| m.file_type().is_fifo()),
@@ -2943,7 +3625,7 @@ fn unary_test(op: &str, arg: &str) -> bool {
 fn binary_test(l: &str, op: &str, r: &str) -> Result<bool, String> {
     let num = |s: &str| s.trim().parse::<i64>().map_err(|_| format!("{}: integer expression expected", s));
     use std::os::unix::fs::MetadataExt;
-    let mtime = |p: &str| std::fs::metadata(p).ok().map(|m| (m.mtime(), m.mtime_nsec()));
+    let mtime = |p: &str| std::fs::metadata(path(p)).ok().map(|m| (m.mtime(), m.mtime_nsec()));
     Ok(match op {
         "=" | "==" => l == r,
         "!=" => l != r,
@@ -2957,7 +3639,7 @@ fn binary_test(l: &str, op: &str, r: &str) -> Result<bool, String> {
         "-ge" => num(l)? >= num(r)?,
         "-nt" => matches!((mtime(l), mtime(r)), (Some(a), Some(b)) if a > b) || (mtime(l).is_some() && mtime(r).is_none()),
         "-ot" => matches!((mtime(l), mtime(r)), (Some(a), Some(b)) if a < b) || (mtime(l).is_none() && mtime(r).is_some()),
-        "-ef" => match (std::fs::metadata(l), std::fs::metadata(r)) {
+        "-ef" => match (std::fs::metadata(path(l)), std::fs::metadata(path(r))) {
             (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
             _ => false,
         },
@@ -2970,26 +3652,32 @@ fn binary_test(l: &str, op: &str, r: &str) -> Result<bool, String> {
 /// 起きたときに POSIX のシェルと同じにそろえるもの
 fn bash_like(sh: &mut Shell) {
     // PWD は今のディレクトリ (受けついだものが違えばなおす。POSIX のシェルと同じ)
-    if let Ok(cwd) = std::env::current_dir() {
-        let cwd = cwd.display().to_string();
-        if sh.get_var("PWD").as_deref() != Some(cwd.as_str()) {
-            sh.export("PWD", Some(cwd));
-        }
+    let cwd = cwd();
+    if !cwd.is_empty() && sh.get_var("PWD").as_deref() != Some(cwd.as_str()) {
+        sh.export("PWD", Some(cwd));
     }
+}
+
+/// 設定のファイルを読む。中にまちがいがあっても、シェルは終わらない (ログインできなくならないように)
+pub fn read_rc(sh: &mut Shell, f: String) {
+    sh.in_rc = true;
+    sh.builtin(&[".".into(), f]);
+    sh.in_rc = false;
+    sh.flow = Flow::None;
 }
 
 /// ログインシェルは /etc/profile と ~/.profile を読む
 fn login_profile(sh: &mut Shell) {
     let home = sh.get_var("HOME").unwrap_or_default();
     for f in ["/etc/profile".to_string(), format!("{}/.profile", home)] {
-        if std::path::Path::new(&f).is_file() {
-            sh.builtin(&[".".into(), f]);
+        if path(&f).is_file() {
+            read_rc(sh, f);
         }
     }
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = std::env::args_os().map(|a| bytes::dec_os(&a)).collect();
     // 呼ばれた名前: sh (と -sh) なら POSIX の sh として
     let base = args.first().map_or("aish", |a| a.rsplit('/').next().unwrap_or(a).trim_start_matches('-'));
     let _ = NAME.set(if base == "sh" { "sh" } else { "aish" });
@@ -3070,11 +3758,15 @@ fn main() {
         sh.params.extend_from_slice(args.get(i..).unwrap_or(&[]));
     } else if let Some(file) = args.get(i) {
         sh.params = args[i..].to_vec();
-        let text = match std::fs::read_to_string(file) {
-            Ok(t) => t,
+        let text = match std::fs::read(path(file)) {
+            Ok(b) if b.iter().take_while(|&&c| c != b'\n').any(|&c| c == 0) => {
+                eprintln!("{}: {}: cannot execute binary file", shell_name(), file);
+                std::process::exit(126);
+            }
+            Ok(b) => dec(&b),
             Err(e) => {
-                eprintln!("{}: {}: {}", shell_name(), file, e);
-                std::process::exit(127);
+                eprintln!("{}: {}: {}", shell_name(), file, err_text(&e));
+                std::process::exit(if e.kind() == io::ErrorKind::NotFound { 127 } else { 126 });
             }
         };
         let st = sh.run_source(&text, file);
@@ -3093,8 +3785,8 @@ fn main() {
         } else {
             self::rcs(&home)
         };
-        for rc in rcs.into_iter().filter(|rc| std::path::Path::new(rc).is_file()) {
-            sh.builtin(&[".".into(), rc]);
+        for rc in rcs.into_iter().filter(|rc| path(rc).is_file()) {
+            read_rc(&mut sh, rc);
         }
     }
     sh.interactive();
@@ -3105,14 +3797,40 @@ fn main() {
 fn rcs(home: &str) -> Vec<String> {
     let mut v = vec!["/etc/aishrc".to_string(), place::config("sh").join("config").to_string_lossy().into_owned()];
     let dot = format!("{}/.aishrc", home);
-    let real = |p: &str| std::fs::canonicalize(p).ok();
+    let real = |p: &str| std::fs::canonicalize(path(p)).ok();
     if real(&dot).is_some_and(|r| real(&v[1]) != Some(r)) {
         v.push(dot);
     }
     v
 }
 
-extern "C" fn on_sigint(_: libc::c_int) {}
+extern "C" fn on_sigint(_: libc::c_int) {
+    trap::INT.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Ctrl-C で終わらず、印だけつける (SA_RESTART なし: 待っているものは EINTR でもどる)
+fn catch_sigint() {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_sigint as *const () as usize;
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+/// 対話するシェルなら、trap のない Ctrl-C は受けるだけ、ジョブ制御のシグナルは無視する
+fn shell_signals() {
+    if !interactive() {
+        return;
+    }
+    if !trap::has(libc::SIGINT) {
+        catch_sigint();
+    }
+    for sig in [libc::SIGQUIT, libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {
+        if !trap::has(sig) {
+            unsafe { libc::signal(sig, libc::SIG_IGN) };
+        }
+    }
+}
 
 impl Shell {
     fn interactive(&mut self) {
@@ -3120,16 +3838,12 @@ impl Shell {
         // 自分のグループを端末の前に出す
         let tty = unsafe { libc::isatty(0) == 1 };
         self.noexec &= !tty;
+        catch_sigint();
         unsafe {
-            let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = on_sigint as *const () as usize;
-            libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
             if tty {
-                for sig in [libc::SIGQUIT, libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {
-                    libc::signal(sig, libc::SIG_IGN);
-                }
                 // 端末があればジョブ制御をする
                 jobs::INTERACTIVE = true;
+                shell_signals();
                 libc::setpgid(0, 0);
                 libc::tcsetpgrp(0, libc::getpgrp());
                 let mut t: libc::termios = std::mem::zeroed();
@@ -3201,8 +3915,7 @@ impl Shell {
                 Ok(list) => {
                     if tty {
                         ed.add(&buf);
-                        let pwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
-                        self.plugins.tell("preexec", serde_json::json!({ "line": buf.trim_end_matches('\n'), "pwd": pwd }));
+                        self.plugins.tell("preexec", serde_json::json!({ "line": buf.trim_end_matches('\n'), "pwd": cwd() }));
                         edit::mark("C");
                     }
                     buf.clear();
@@ -3234,7 +3947,7 @@ impl Shell {
     /// プロンプト: PS1 (\u \h \w \W \$ \n \\ \e \[ \] が使える)。なければ「ディレクトリ %」(失敗のあとは !)。
     /// そのあと bash と同じく $NAME や $(cmd) を展開する (zsh の PROMPT_SUBST)
     fn prompt(&mut self) -> String {
-        let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
+        let cwd = cwd();
         let root = unsafe { libc::geteuid() } == 0;
         // prompt のプラグインがあれば、それが作る
         if self.plugins.wants("prompt") {
@@ -3310,11 +4023,11 @@ fn read_line() -> io::Result<Option<String>> {
             return Err(io::Error::last_os_error());
         }
         if n == 0 {
-            return Ok(if buf.is_empty() { None } else { Some(String::from_utf8_lossy(&buf).into_owned()) });
+            return Ok(if buf.is_empty() { None } else { Some(dec(&buf)) });
         }
         buf.push(c);
         if c == b'\n' {
-            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+            return Ok(Some(dec(&buf)));
         }
     }
 }
@@ -3380,16 +4093,15 @@ fn time_text(fmt: &str, real: f64, user: f64, sys: f64, maxrss: u64) -> Result<S
 
 /// time 用: このシェルと終わった子の CPU 時間 (user, sys) の秒
 fn cpu_times() -> (f64, f64) {
+    let (a, b) = (cpu_time(libc::RUSAGE_SELF), cpu_time(libc::RUSAGE_CHILDREN));
+    (a.0 + b.0, a.1 + b.1)
+}
+
+fn cpu_time(who: libc::c_int) -> (f64, f64) {
     let sec = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
-    let mut u = (0.0, 0.0);
-    for who in [libc::RUSAGE_SELF, libc::RUSAGE_CHILDREN] {
-        let mut r: libc::rusage = unsafe { std::mem::zeroed() };
-        if unsafe { libc::getrusage(who, &mut r) } == 0 {
-            u.0 += sec(r.ru_utime);
-            u.1 += sec(r.ru_stime);
-        }
-    }
-    u
+    let mut r: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(who, &mut r) };
+    (sec(r.ru_utime), sec(r.ru_stime))
 }
 
 /// $RANDOM: getrandom があればそれ、なければ時刻から

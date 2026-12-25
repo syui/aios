@@ -201,18 +201,10 @@ impl<'a> Socket<'a> {
     /// A socket without an explicitly set hop limit value uses the default [IANA recommended]
     /// value (64).
     ///
-    /// # Panics
-    ///
-    /// This function panics if a hop limit value of 0 is given. See [RFC 1122 § 3.2.1.7].
+    /// aios: a hop limit of 0 is allowed, as in the UDP socket (IPV6_UNICAST_HOPS takes 0 on Linux).
     ///
     /// [IANA recommended]: https://www.iana.org/assignments/ip-parameters/ip-parameters.xhtml
-    /// [RFC 1122 § 3.2.1.7]: https://tools.ietf.org/html/rfc1122#section-3.2.1.7
     pub fn set_hop_limit(&mut self, hop_limit: Option<u8>) {
-        // A host MUST NOT send a datagram with a hop limit value of 0
-        if let Some(0) = hop_limit {
-            panic!("the time-to-live value of a packet must not be zero")
-        }
-
         self.hop_limit = hop_limit
     }
 
@@ -402,6 +394,12 @@ impl<'a> Socket<'a> {
             packet_buf.len()
         );
         Ok((packet_buf, endpoint))
+    }
+
+    /// aios: Peek at a packet received from a remote endpoint (like the raw socket's `peek`): MSG_PEEK.
+    pub fn peek(&mut self) -> Result<(&[u8], IpAddress), RecvError> {
+        let (endpoint, packet_buf) = self.rx_buffer.peek().map_err(|_| RecvError::Exhausted)?;
+        Ok((packet_buf, *endpoint))
     }
 
     /// Dequeue a packet received from a remote endpoint, copy the payload into the given slice,

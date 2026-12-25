@@ -39,6 +39,8 @@ struct Svc {
     restart_at: Option<Instant>,
     /// stop を頼まれた (再起動しない)
     stopping: bool,
+    /// これまでに終わらなければ SIGKILL を送る
+    kill_at: Option<Instant>,
     restarts: u32,
 }
 
@@ -48,6 +50,48 @@ struct Init {
     pending: std::collections::BTreeSet<String>,
     /// 頼まれた電源の操作 (true は再起動): 返事を返してからする
     power: Option<bool>,
+}
+
+/// systemctl の頼みへの返事
+enum Reply {
+    /// 本文と終了コード
+    Now(String, i32),
+    /// このユニットが止まってから (true なら、また起動してから)
+    Stopped(String, bool),
+}
+
+/// oneshot が終わるのを待つ長さ (TimeoutStartSec= がなければ、過ぎても止めずに、ほかのものの起動に進む)
+const ONESHOT_WAIT: f64 = 90.0;
+
+/// ユニットに書いてある秒 (infinity も)
+fn secs(s: f64) -> Duration {
+    Duration::try_from_secs_f64(s).unwrap_or(Duration::from_secs(1 << 32))
+}
+
+/// 子の pid が終わるのを、長くても limit だけ待つ。終わりの status (時間切れなら None)
+fn wait_child(pid: i32, limit: Duration) -> Option<i32> {
+    let end = Instant::now() + limit;
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
+    let r = loop {
+        let mut status = 0;
+        match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
+            0 => {}
+            // いない子 (もう刈り取った) は、終わったもの
+            _ => break Some(status),
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break None;
+        }
+        let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // pidfd がなければ 10 ms ごとに見る
+        let ms = if fd >= 0 { left.as_millis().clamp(1, 1000) } else { 10 };
+        unsafe { libc::poll(&mut p, 1, ms as i32) };
+    };
+    if fd >= 0 {
+        unsafe { libc::close(fd) };
+    }
+    r
 }
 
 fn now_secs() -> u64 {
@@ -197,7 +241,7 @@ impl Init {
     fn load() -> Init {
         let svcs = unit::load_all()
             .into_iter()
-            .map(|(n, u)| (n, Svc { unit: u, pid: None, st: St::Inactive, since: now_secs(), exit: None, restart_at: None, stopping: false, restarts: 0 }))
+            .map(|(n, u)| (n, Svc { unit: u, pid: None, st: St::Inactive, since: now_secs(), exit: None, restart_at: None, stopping: false, kill_at: None, restarts: 0 }))
             .collect();
         Init { svcs, pending: Default::default(), power: None }
     }
@@ -230,6 +274,7 @@ impl Init {
         }
         let s = self.svcs.get_mut(name).unwrap();
         s.stopping = false;
+        s.kill_at = None;
         s.restart_at = None;
         match spawn(&u) {
             Ok(pid) => {
@@ -241,36 +286,58 @@ impl Init {
             }
             Err(e) => {
                 s.st = St::Failed;
+                // プロセスを作れなかった (メモリや数が足りない) だけなら、あとでまた
+                if u.restart != Restart::No {
+                    s.restart_at = Some(Instant::now() + secs(u.restart_sec.max(1.0)));
+                }
                 Err(format!("{}: {}", name, e))
             }
         }
     }
 
-    /// name が実行中の oneshot なら終わるまで待つ
+    /// name が実行中の oneshot なら終わるまで待つ。ずっと終わらないものがあっても、ほかのもの (getty など) は起動できるように
     fn wait_oneshot(&mut self, name: &str) {
-        let Some(pid) = self.svcs.get(name).filter(|s| s.st == St::Activating).and_then(|s| s.pid) else { return };
-        let mut status = 0;
-        if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
-            self.exited(pid, status);
+        let Some((pid, limit)) = self.svcs.get(name).filter(|s| s.st == St::Activating).and_then(|s| Some((s.pid?, s.unit.start_sec))) else { return };
+        let mut status = wait_child(pid, secs(limit.unwrap_or(ONESHOT_WAIT)));
+        if status.is_none() && limit.is_some() {
+            println!("init: {}: start operation timed out. Terminating.", name);
+            for (sig, wait) in [(libc::SIGTERM, 5), (libc::SIGKILL, 5)] {
+                unsafe { libc::kill(pid, sig) };
+                status = wait_child(pid, Duration::from_secs(wait));
+                if status.is_some() {
+                    break;
+                }
+            }
+        }
+        match status {
+            Some(status) => self.exited(pid, status),
+            None => println!("init: {}: still starting: going on without it", name),
         }
     }
 
-    fn stop(&mut self, name: &str) -> Result<(), String> {
+    /// 止めはじめる: SIGTERM を送るだけで、待たない (init が待つと、電源ボタンもほかの頼みも止まる)。終わらなければ
+    /// tick が SIGKILL を送る。まだ動いていれば true
+    fn stop(&mut self, name: &str) -> Result<bool, String> {
         let s = self.svcs.get_mut(name).ok_or(format!("Unit {} not found.", name))?;
         s.stopping = true;
         s.restart_at = None;
         if let Some(pid) = s.pid {
             unsafe { libc::kill(pid, libc::SIGTERM) };
-            let mut status = 0;
-            if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
-                self.exited(pid, status);
+            // ログインのシェルは SIGTERM では終わらない
+            if s.unit.tty {
+                unsafe { libc::kill(pid, libc::SIGHUP) };
             }
+            s.kill_at.get_or_insert(Instant::now() + secs(s.unit.stop_sec));
+            return Ok(true);
         }
-        let s = self.svcs.get_mut(name).unwrap();
         if s.st != St::Failed {
             s.st = St::Inactive;
         }
-        Ok(())
+        Ok(false)
+    }
+
+    fn running(&self, name: &str) -> bool {
+        self.svcs.get(name).is_some_and(|s| s.pid.is_some())
     }
 
     /// 子が終わった
@@ -278,6 +345,7 @@ impl Init {
         let Some(s) = self.svcs.values_mut().find(|s| s.pid == Some(pid)) else { return };
         let code = if libc::WIFSIGNALED(status) { 128 + libc::WTERMSIG(status) } else { libc::WEXITSTATUS(status) };
         s.pid = None;
+        s.kill_at = None;
         s.exit = Some(code);
         s.since = now_secs();
         let ok = code == 0 || s.unit.ignore_failure;
@@ -296,11 +364,20 @@ impl Init {
             };
         if again {
             s.restarts += 1;
-            s.restart_at = Some(Instant::now() + Duration::from_secs_f64(s.unit.restart_sec));
+            s.restart_at = Some(Instant::now() + secs(s.unit.restart_sec));
         }
     }
 
     fn tick(&mut self) {
+        for (n, s) in self.svcs.iter_mut() {
+            if let (Some(pid), Some(t)) = (s.pid, s.kill_at)
+                && t <= Instant::now()
+            {
+                println!("init: {}: did not stop in {} s: killing it", n, s.unit.stop_sec);
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                s.kill_at = Some(Instant::now() + Duration::from_secs(5));
+            }
+        }
         let due: Vec<String> = self.svcs.iter().filter(|(_, s)| s.restart_at.is_some_and(|t| t <= Instant::now())).map(|(n, _)| n.clone()).collect();
         for n in due {
             let _ = self.start(&n, 0);
@@ -308,6 +385,9 @@ impl Init {
     }
 
     fn state_str(s: &Svc) -> String {
+        if s.stopping && s.pid.is_some() {
+            return "deactivating (stop-sigterm)".into();
+        }
         let sub = match (s.st, s.pid) {
             (St::Active, Some(_)) => "running",
             (St::Active, None) => "exited",
@@ -360,8 +440,31 @@ impl Init {
         o
     }
 
-    /// systemctl からの 1 行 "cmd unit" を、uid の人が: (本文, 終了コード)。電源を切るものは、返事を返してから (power)
-    fn command(&mut self, line: &str, uid: u32) -> (String, i32) {
+    /// systemctl からの 1 行 "cmd unit" を、uid の人が。電源を切るものは、返事を返してから (power)
+    fn command(&mut self, line: &str, uid: u32) -> Reply {
+        let mut w = line.split_whitespace();
+        let (cmd, arg) = (w.next().unwrap_or(""), w.next().map(unit::full_name).unwrap_or_default());
+        if uid == 0 && matches!(cmd, "stop" | "restart") {
+            let again = cmd == "restart";
+            return match self.stop(&arg) {
+                Ok(true) => Reply::Stopped(arg, again),
+                Ok(false) if again => self.finish(&arg, true),
+                Ok(false) => Reply::Now(String::new(), 0),
+                Err(e) => Reply::Now(format!("{}\n", e), 1),
+            };
+        }
+        let (out, code) = self.answer(line, uid);
+        Reply::Now(out, code)
+    }
+
+    /// 止まったあと (again なら、また起動する)
+    fn finish(&mut self, name: &str, again: bool) -> Reply {
+        let (out, code) = if again { res(self.start(name, 0)) } else { (String::new(), 0) };
+        Reply::Now(out, code)
+    }
+
+    /// stop と restart のほかの頼み: (本文, 終了コード)
+    fn answer(&mut self, line: &str, uid: u32) -> (String, i32) {
         let mut w = line.split_whitespace();
         let (cmd, arg) = (w.next().unwrap_or(""), w.next().map(unit::full_name).unwrap_or_default());
         // 変える操作は root だけ
@@ -371,8 +474,6 @@ impl Init {
         }
         match cmd {
             "start" => res(self.start(&arg, 0)),
-            "stop" => res(self.stop(&arg)),
-            "restart" => res(self.stop(&arg).and_then(|_| self.start(&arg, 0))),
             "status" => {
                 let known = self.svcs.contains_key(&arg);
                 let active = self.svcs.get(&arg).is_some_and(|s| s.st == St::Active);
@@ -390,7 +491,7 @@ impl Init {
                     match self.svcs.get_mut(&n) {
                         Some(s) => s.unit = u,
                         None => {
-                            self.svcs.insert(n, Svc { unit: u, pid: None, st: St::Inactive, since: now_secs(), exit: None, restart_at: None, stopping: false, restarts: 0 });
+                            self.svcs.insert(n, Svc { unit: u, pid: None, st: St::Inactive, since: now_secs(), exit: None, restart_at: None, stopping: false, kill_at: None, restarts: 0 });
                         }
                     }
                 }
@@ -464,6 +565,8 @@ struct Client {
     uid: u32,
     buf: Vec<u8>,
     since: Instant,
+    /// 頼まれたユニットが止まるのを待っている (名前と、また起動するか)
+    job: Option<(String, bool)>,
 }
 
 /// systemctl の口。init は 1 本の流れなので、だれのことも待たない (頼みを書かない人は TIMEOUT でやめる)
@@ -493,7 +596,12 @@ impl Door {
     }
 
     fn fds(&self) -> impl Iterator<Item = i32> {
-        self.l.iter().map(|l| l.as_raw_fd()).chain(self.clients.iter().map(|c| c.c.as_raw_fd()))
+        self.l.iter().map(|l| l.as_raw_fd()).chain(self.clients.iter().filter(|c| c.job.is_none()).map(|c| c.c.as_raw_fd()))
+    }
+
+    /// 止まるのを待っている人がいる
+    fn waiting(&self) -> bool {
+        self.clients.iter().any(|c| c.job.is_some())
     }
 
     /// 新しい人を入れて、行のそろった人の頼みをきく
@@ -502,10 +610,19 @@ impl Door {
             let Some(uid) = peer_uid(&c) else { continue };
             let full = uid != 0 && self.clients.iter().filter(|c| c.uid != 0).count() >= Self::OTHERS;
             if !full && c.set_nonblocking(true).is_ok() {
-                self.clients.push(Client { c, uid, buf: Vec::new(), since: Instant::now() });
+                self.clients.push(Client { c, uid, buf: Vec::new(), since: Instant::now(), job: None });
             }
         }
         self.clients.retain_mut(|c| {
+            if let Some((name, again)) = &c.job {
+                if init.running(name) {
+                    return true;
+                }
+                if let Reply::Now(out, code) = init.finish(name, *again) {
+                    let _ = c.c.write_all(format!("{}\n{}", code, out).as_bytes());
+                }
+                return false;
+            }
             let mut b = [0u8; Self::LINE];
             match c.c.read(&mut b) {
                 Ok(n) if n > 0 => c.buf.extend_from_slice(&b[..n]),
@@ -516,7 +633,13 @@ impl Door {
                 return c.buf.len() < Self::LINE && c.since.elapsed() < Self::TIMEOUT;
             };
             let line = String::from_utf8_lossy(&c.buf[..i]).into_owned();
-            let (out, code) = init.command(&line, c.uid);
+            let (out, code) = match init.command(&line, c.uid) {
+                Reply::Now(out, code) => (out, code),
+                Reply::Stopped(name, again) => {
+                    c.job = Some((name, again));
+                    return true;
+                }
+            };
             // 1 行目に終了コード、そのあとに本文。ソケットの箱に入るだけ書く (読まない人を待たない)
             let _ = c.c.write_all(format!("{}\n{}", code, out).as_bytes());
             false
@@ -607,7 +730,7 @@ fn main() {
     loop {
         let pfd = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         let mut pfds: Vec<libc::pollfd> = keys.iter().copied().chain(door.fds()).map(pfd).collect();
-        unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, 100) };
+        unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, if door.waiting() { 10 } else { 100 }) };
         door.serve(&mut init);
         if let Some(reboot) = init.power {
             init.shutdown(reboot);

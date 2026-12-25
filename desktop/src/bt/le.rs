@@ -169,7 +169,7 @@ impl Le<'_> {
         let until = after(10);
         loop {
             while let Some(b) = self.curve.pop_front() {
-                if b[0] == what {
+                if b[0] == what && b.len() >= 2 {
                     return if b[1] == 0 { Ok(b[2..].to_vec()) } else { bad("the public key of the device is wrong") };
                 }
             }
@@ -251,6 +251,9 @@ impl Le<'_> {
         self.curve.clear();
         self.l.cmd(0x2025, &[])?;
         let mine = self.computed(ev::LE_PUBLIC_KEY)?;
+        if mine.len() < 64 {
+            return bad("bad key from the adapter");
+        }
         self.put(0x0c, &mine)?;
         let theirs = self.wait(0x0c, 64)?;
         if theirs == mine {
@@ -384,7 +387,7 @@ impl Le<'_> {
             let Ok(r) = self.request(&[&[4], &at.to_le_bytes()[..], &to.to_le_bytes()].concat())? else { break };
             let n = if r.first() == Some(&1) { 4 } else { 18 };
             let had = all.len();
-            all.extend(r[1..].chunks_exact(n).map(|c| (u16at(c, 0), if n == 4 { u16at(c, 2) } else { 0 })));
+            all.extend(r.get(1..).unwrap_or(&[]).chunks_exact(n).map(|c| (u16at(c, 0), if n == 4 { u16at(c, 2) } else { 0 })));
             match all.last() {
                 Some(l) if all.len() > had && l.0 >= at => at = l.0.wrapping_add(1),
                 _ => break,
@@ -404,18 +407,18 @@ impl Le<'_> {
             let chars = self.each(0x08, from, to, CHARACTERISTIC)?;
             for (i, c) in chars.iter().enumerate().filter(|(_, c)| c.len() == 7) {
                 let (value, uuid) = (u16at(c, 3), u16at(c, 5));
-                let end = chars.get(i + 1).map_or(to, |n| u16at(n, 0) - 1);
+                let end = chars.get(i + 1).map_or(to, |n| u16at(n, 0).saturating_sub(1));
                 match uuid {
                     NAME => name = self.read(value)?,
                     PNP => id = self.read(value)?.filter(|v| v.len() >= 7),
                     REPORT_MAP if rd.is_empty() => rd = self.read(value)?.unwrap_or_default(),
                     LEVEL if power.0 == 0 => {
-                        let ccc = self.details(value + 1, end)?.iter().find(|d| d.1 == CCC).map_or(0, |d| d.0);
+                        let ccc = self.details(value.saturating_add(1), end)?.iter().find(|d| d.1 == CCC).map_or(0, |d| d.0);
                         power = (value, ccc);
                     }
                     REPORT => {
                         let mut r = Report { id: 0, typ: 1, value, ccc: 0 };
-                        for (h, u) in self.details(value + 1, end)? {
+                        for (h, u) in self.details(value.saturating_add(1), end)? {
                             match u {
                                 CCC => r.ccc = h,
                                 REPORT_REF => {

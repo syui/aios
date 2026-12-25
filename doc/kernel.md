@@ -188,7 +188,7 @@ extra が要るときは、core に入り口 (フック、登録の表、FileOps
 | seccomp と audit | security.rs の別の入り口 (seccomp_permit_syscall、audit_syscall_entry、audit_getname など)。LSM ではない (Linux も) | register_seccomp、register_audit |
 | LSM の持ちもの | Cred の label・label_ctx・sandbox、OpenFile の label・lsm_deny (中立の名前の欄) | 中はその LSM だけが知る |
 | namespace | ns.rs (Linux と同じく core。pid、uid、ホスト名の読みかえと mount) | LSM は作るときだけ見る (security::namespace_init) |
-| /proc/sys の値 | 持ち主が持つ (fs.suid_dumpable は exec.rs、kernel.sched_* は proc.rs、vm.min_free_kbytes は kalloc.rs、vm.max_map_count と vm.dirty_expire_centisecs と vm.dirty_writeback_centisecs は vm.rs、vm.overcommit_* は commit.rs、fs.protected_* は vfs.rs) | fs.inotify.* は inotify.rs。sysctl.rs は名前と置き場を結ぶ表だけ |
+| /proc/sys の値 | 持ち主が持つ (fs.suid_dumpable は exec.rs、kernel.sched_* は proc.rs、vm.min_free_kbytes は kalloc.rs、vm.max_map_count と vm.mmap_min_addr と vm.dirty_expire_centisecs と vm.dirty_writeback_centisecs は vm.rs、vm.overcommit_* は commit.rs、fs.protected_* は vfs.rs) | fs.inotify.* は inotify.rs。sysctl.rs は名前と置き場を結ぶ表だけ |
 | UEFI | dtb の set_cmdline と kalloc の reserve (どちらも UEFI を知らない) | EFI スタブ (efi.rs) が覚えたコマンドラインとランタイムサービスの RAM を main.rs が渡す |
 | vDSO、cpuvuln | Linux の arm64 と同じく core (vDSO は exec が写し、signal が戻る入口に使う。off はある) | |
 | 調べもの | debug.rs の入り口 (trace_switch、span、should_failslab など: Linux の trace_*() と should_fail*())。止まっていれば TRACE_ON・PROF_ON・FAIL_ON を 1 回見るだけ。/proc/ai の JSON の文字列 (esc) も | register_trace・register_prof・register_fail。印は /proc/ai/ctl で立てる |
@@ -217,6 +217,9 @@ membarrier(2) (membarrier.rs) も大きなロックなしで答える: 頼んだ
 大きなロックを待って回っているところと、membarrier を待っているところの 3 か所で答える。眠っている CPU は飛ばす (起きるときに
 バリアを通る)。test/membarrier.c は Linux の答えとくらべ、走っているスレッドに割り込みが届くことを時間で見る (何もせずに 0 を返す
 membarrier でも、順番のテストはまず落ちないので)。
+
+同じ頼みで、ほかの CPU をその 3 か所に止めておくこともできる (membarrier::stopped。Linux の stop_machine): 大きなロックなしの道が
+門を通らずに読むもの (分けていない fd の表の cwd と、開いたファイルのパス) を書きかえるとき (vfs::renamed)。
 
 ### だれが守るか (kernel/src/cell.rs)
 

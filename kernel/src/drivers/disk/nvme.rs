@@ -8,6 +8,10 @@
 //              (2 ページをこえれば PRP の表: 1 ページの表で 512 ページまで。MDTS をこえるものと、ページの途中で切れる
 //              ものは分けて出す。4 バイトにそろわないメモリは 1 ページの写しを通す)。完了は完了キューの phase の印で
 //              見る。待つのは virtio_blk.rs と同じ 2 通り (回るか、眠って割り込みかタイマに起こしてもらう)
+//   しくじり   DNR (やりなおすな) の印のないしくじりは 5 回まで出しなおす (Linux の nvme_max_retries)。30 秒答えが来ないか、
+//              controller がこわれた印 (CSTS.CFS) を立てたら、止めて起こしなおし、出ていたコマンドを出しなおす (watch:
+//              Linux の nvme_timeout と nvme_reset_work)。それでもだめなら bus master を切り、みな EIO に
+//   終わり     電源を切る前と起こしなおす前に CC.SHN で知らせて、終わるのを待つ (Linux の nvme_disable_ctrl)
 //   割り込み   MSI-X があれば 0 番の口を admin のキュー、1 番を I/O のキューに (Linux の nvme0q0 と nvme0q1。admin の
 //              ものは I/O の handler へまわす)。なければ INTx (ほかの装置と線を分けあう。起こすあいだは INTMS で止める)
 //   セクタ     block.rs は 512 バイトのセクタで話す。namespace の LBA が 4096 バイトなら、そのそろったものだけ
@@ -48,6 +52,11 @@ const ACQ: usize = 0x30;
 const DOORBELL: usize = 0x1000;
 
 const CC_EN: u32 = 1;
+/// 電源を切ると知らせる (Normal shutdown notification) と、その様子 (CSTS.SHST: 終わった)
+const CC_SHN: u32 = 3 << 14;
+const CC_SHN_NORMAL: u32 = 1 << 14;
+const CSTS_SHST: u32 = 3 << 2;
+const CSTS_SHST_DONE: u32 = 2 << 2;
 /// 出すキューの 1 つは 64 バイト (2^6)、完了キューの 1 つは 16 バイト (2^4)
 const CC_IOSQES: u32 = 6 << 16;
 const CC_IOCQES: u32 = 4 << 20;
@@ -117,6 +126,15 @@ const IO_DEPTH: u16 = 64;
 const TAG: u16 = IO_DEPTH - 1;
 /// PRP の表 (1 ページ) に入るページの数
 const PRP_PER_PAGE: usize = PAGE / 8;
+/// 答えを待つ長さ (Linux の nvme_core.io_timeout と admin_timeout: 30 秒と 60 秒。起こしなおすときの admin は短く)
+const IO_TIMEOUT: u64 = 30_000_000_000;
+const ADMIN_MS: u64 = 5000;
+/// 出しなおす回数 (Linux の nvme_max_retries)
+const RETRIES: u8 = 5;
+/// 状態の「やりなおすな」の印 (phase の印をのぞいた 15 ビットの上)
+const ST_DNR: u16 = 1 << 14;
+/// 起こしなおせなかったときの答え (Linux の NVME_SC_HOST_ABORTED_CMD と DNR)
+const ST_DEAD: u16 = 0x371 | ST_DNR;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -179,6 +197,16 @@ impl Queue {
             cq_db: regs + DOORBELL + (2 * qid + 1) * stride,
             cid: 0,
         })
+    }
+
+    /// はじめの形に (controller を止めたあとで)
+    fn rewind(&mut self) {
+        (self.tail, self.head, self.phase) = (0, 0, true);
+        // SAFETY: どちらも 1 ページで、止まった controller はもう触らない
+        unsafe {
+            core::ptr::write_bytes(self.sq as *mut u8, 0, PAGE);
+            core::ptr::write_bytes(self.cq as *mut u8, 0, PAGE);
+        }
     }
 
     fn sq_pa(&self) -> u64 {
@@ -264,9 +292,39 @@ pub struct Ident {
 pub static IO_ERRORS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static ADMIN_ERRORS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// 札ごとの、いまの番号、1 ページ (PRP の表か、Dataset Management の範囲)、出したコマンドと時刻、出しなおした回数
+struct Slot {
+    cid: u16,
+    page: *mut u64,
+    cmd: Cmd,
+    at: u64,
+    tries: u8,
+}
+
+/// controller の様子 (watch がすすめる。u64 は、そこまで待つ時刻)
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Live,
+    /// CC.EN を 0 にして、止まるのを待っている
+    Stopping(u64),
+    /// CC.EN を 1 にして、用意ができるのを待っている
+    Starting(u64),
+    /// I/O のキューを作る admin のコマンドの、k 番目 (番号 cid) の答えを待っている
+    Queues(u8, u16, u64),
+    /// 起こしなおせなかった: もう使わない
+    Dead,
+}
+
 struct Nvme {
     ident: Ident,
+    regs: usize,
+    aq: Queue,
     io: Queue,
+    /// I/O の完了キューの割り込みの口 (cdw11)
+    cq11: u32,
+    state: State,
+    /// 次に様子を見る時刻
+    look: u64,
     nsid: u32,
     /// namespace の 512 バイトのセクタの数
     sectors: u64,
@@ -274,10 +332,9 @@ struct Nvme {
     lba_shift: u32,
     /// 1 つのコマンドのページの数の上限 (MDTS と PRP の表 1 ページ)
     max_pages: usize,
-    /// 出ているコマンドと、札ごとの (いまの番号, 1 ページ: PRP の表か、Dataset Management の範囲)
-    /// 答えは、完了の状態 (0 ならうまくいった)
+    /// 出ているコマンド (答えは、完了の状態: 0 ならうまくいった) と、札ごとのもの
     bq: BlkQ<u16>,
-    slots: Vec<(u16, *mut u64)>,
+    slots: Vec<Slot>,
     /// 捨てる 1 つのコマンドの上限 (セクタ。0 は捨てられない: Linux の max_hw_discard_sectors)、捨てるかたまり (バイト:
     /// discard_granularity)、範囲の数の上限 (max_discard_segments)
     discard_max: u32,
@@ -382,10 +439,36 @@ pub fn init() -> bool {
                 }
             }
             crate::timer::every(1, poll);
+            crate::syscall::at_reboot(shutdown);
             true
         }
         None => false,
     }
+}
+
+/// CAP.TO (止まる・用意ができるまでの長さ: 500 ms ごと)
+fn ready_ms(regs: usize) -> u64 {
+    ((r64(regs + CAP) >> 24) & 0xff).max(1) * 500
+}
+
+/// admin のキューを置いて、CC.EN を 1 に
+fn go(regs: usize, aq: &Queue) {
+    let n = aq.depth as u32 - 1;
+    w32(regs + AQA, n << 16 | n);
+    w64(regs + ASQ, aq.sq_pa());
+    w64(regs + ACQ, aq.cq_pa());
+    w32(regs + CC, CC_EN | CC_IOSQES | CC_IOCQES);
+}
+
+/// I/O のキューを 1 つ作る admin のコマンド (Linux の nvme_set_queue_count と adapter_alloc_cq / sq)。順に
+fn queue_cmd(k: u8, io: &Queue, cq11: u32) -> Option<Cmd> {
+    let size = (io.depth as u32 - 1) << 16 | 1;
+    Some(match k {
+        0 => Cmd { cdw0: ADM_SET_FEATURES as u32, cdw10: FEAT_NUM_QUEUES, cdw11: 0, ..Default::default() },
+        1 => Cmd { cdw0: ADM_CREATE_CQ as u32, prp1: io.cq_pa(), cdw10: size, cdw11: cq11, ..Default::default() },
+        2 => Cmd { cdw0: ADM_CREATE_SQ as u32, prp1: io.sq_pa(), cdw10: size, cdw11: 1 << 16 | 1, ..Default::default() },
+        _ => return None,
+    })
 }
 
 /// 装置を起こし (Linux の nvme_pci_configure_admin_queue と nvme_init_ctrl_finish、nvme_create_io_queues)、namespace を見る
@@ -394,7 +477,7 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, quirks: u8) -> Opti
     let bogus_nid = quirks & Q_BOGUS_NID != 0;
     let cap = r64(regs + CAP);
     let mqes = (cap & 0xffff) as u16;
-    let to_ms = ((cap >> 24) & 0xff).max(1) * 500;
+    let to_ms = ready_ms(regs);
     let dstrd = ((cap >> 32) & 0xf) as u32;
     let mpsmin = (cap >> 48) & 0xf;
     if mpsmin != 0 || (cap >> 37) & 1 == 0 {
@@ -411,10 +494,7 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, quirks: u8) -> Opti
     }
     let ad = ADMIN_DEPTH.min(mqes + 1);
     let mut aq = Queue::new(regs, 0, ad, dstrd)?;
-    w32(regs + AQA, ((ad as u32 - 1) << 16) | (ad as u32 - 1));
-    w64(regs + ASQ, aq.sq_pa());
-    w64(regs + ACQ, aq.cq_pa());
-    w32(regs + CC, CC_EN | CC_IOSQES | CC_IOCQES);
+    go(regs, &aq);
     if !wait_until(to_ms, || r32(regs + CSTS) & (CSTS_RDY | CSTS_CFS) != 0) || r32(regs + CSTS) & CSTS_CFS != 0 {
         println!("nvme: did not become ready (CSTS {:#x})", r32(regs + CSTS));
         return None;
@@ -525,27 +605,26 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, quirks: u8) -> Opti
         println!("nvme: namespace {} has {}-byte blocks with {} bytes of metadata", nsid, 1u64 << lba_shift, lbaf & 0xffff);
         return None;
     }
-    // I/O のキューを 1 つ (Linux の nvme_set_queue_count と adapter_alloc_cq / sq)
-    let _ = admin(&mut aq, Cmd { cdw0: ADM_SET_FEATURES as u32, cdw10: FEAT_NUM_QUEUES, cdw11: 0, ..Default::default() });
+    // I/O のキューを 1 つ
     let depth = IO_DEPTH.min(mqes + 1);
     ident.sqsize = depth - 1;
     let io = Queue::new(regs, 1, depth, dstrd)?;
-    let ien = if irq.is_some() { 2 } else { 0 };
-    let qsize = (depth as u32 - 1) << 16 | 1;
-    if let Err(st) = admin(&mut aq, Cmd { cdw0: ADM_CREATE_CQ as u32, prp1: io.cq_pa(), cdw10: qsize, cdw11: iv << 16 | ien | 1, ..Default::default() }) {
-        println!("nvme: creating the completion queue failed ({:#x})", st);
-        return None;
-    }
-    if let Err(st) = admin(&mut aq, Cmd { cdw0: ADM_CREATE_SQ as u32, prp1: io.sq_pa(), cdw10: qsize, cdw11: 1 << 16 | 1, ..Default::default() }) {
-        println!("nvme: creating the submission queue failed ({:#x})", st);
-        return None;
+    let cq11 = iv << 16 | if irq.is_some() { 2 } else { 0 } | 1;
+    for k in 0.. {
+        let Some(c) = queue_cmd(k, &io, cq11) else { break };
+        if let Err(st) = admin(&mut aq, c)
+            && k > 0
+        {
+            println!("nvme: creating the {} queue failed ({:#x})", if k == 1 { "completion" } else { "submission" }, st);
+            return None;
+        }
     }
     // 札ごとのページ。輪がいっぱいと空を見分けるのに、出すのは深さ - 1 まで。ページが足りなければ、とれたぶんだけ並べる
     let mut slots = Vec::new();
     while slots.len() < io.depth as usize - 1
         && let Some(p) = crate::kalloc::alloc()
     {
-        slots.push((slots.len() as u16, p as *mut u64));
+        slots.push(Slot { cid: slots.len() as u16, page: p as *mut u64, cmd: Cmd::default(), at: 0, tries: 0 });
     }
     if slots.is_empty() {
         return None;
@@ -605,7 +684,12 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, quirks: u8) -> Opti
     };
     Some(Nvme {
         ident,
+        regs,
+        aq,
         io,
+        cq11,
+        state: State::Live,
+        look: 0,
         nsid,
         sectors: nsze << (lba_shift - 9),
         lba_shift,
@@ -664,28 +748,163 @@ fn disk() -> &'static mut Nvme {
 /// あれば true
 fn complete(d: &mut Nvme) -> bool {
     let mut got = false;
-    while let Some((cid, st)) = d.io.reap() {
+    while d.state == State::Live
+        && let Some((cid, st)) = d.io.reap()
+    {
         // 前にその札で出したものの答え (番号の上がちがう) は捨てる
         let tag = (cid & TAG) as usize;
-        if d.slots.get(tag).is_some_and(|s| s.0 == cid) {
-            d.bq.finish(tag, st);
-            got = true;
+        let Some(s) = d.slots.get_mut(tag).filter(|s| s.cid == cid) else { continue };
+        if st != 0 && st & ST_DNR == 0 && s.tries < RETRIES {
+            s.tries += 1;
+            issue(d, tag);
+            continue;
         }
+        d.bq.finish(tag, st);
+        got = true;
     }
     got
+}
+
+/// 札 tag のコマンドを出す (新しい番号で)。起こしなおしている途中なら、終わったときに出す
+fn issue(d: &mut Nvme, tag: usize) {
+    let s = &mut d.slots[tag];
+    s.cid = s.cid.wrapping_add(TAG + 1);
+    s.at = crate::timer::uptime_ns();
+    if d.state == State::Live {
+        d.io.submit_as(s.cid, s.cmd);
+    }
+}
+
+/// 1 秒ごとに: 答えの来ないコマンドがあるか、controller がこわれた印を立てていれば、起こしなおす。起こしなおしている途中なら
+/// 1 つすすめる (大きなロックを持ったまま待たないように)。すすんで、もう待たなくてよい人がいれば true
+fn watch(d: &mut Nvme) -> bool {
+    let now = crate::timer::uptime_ns();
+    let regs = d.regs;
+    match d.state {
+        State::Live => {
+            if now < d.look {
+                return false;
+            }
+            d.look = now + 1_000_000_000;
+            if d.bq.tags().next().is_none() {
+                return false;
+            }
+            let csts = r32(regs + CSTS);
+            let late = d.bq.tags().find(|&t| now.saturating_sub(d.slots[t].at) > IO_TIMEOUT);
+            if csts & CSTS_CFS == 0 && late.is_none() {
+                return false;
+            }
+            // 抜けた装置は、みな 1 と読める
+            if csts == !0 {
+                return dead(d, "gone");
+            }
+            println!("nvme: {}, CSTS {:#x}: resetting the controller", if late.is_some() { "I/O timeout" } else { "the controller failed" }, csts);
+            // 起こしなおして出しなおしたものが、また時間切れになるなら、数えてあきらめる
+            if let Some(t) = late {
+                d.slots[t].tries += 1;
+                if d.slots[t].tries > RETRIES {
+                    return dead(d, "no answer after resets");
+                }
+            }
+            w32(regs + CC, r32(regs + CC) & !(CC_EN | CC_SHN));
+            d.state = State::Stopping(now + ready_ms(regs) * 1_000_000);
+        }
+        State::Stopping(end) => {
+            if r32(regs + CSTS) & CSTS_RDY == 0 {
+                d.aq.rewind();
+                d.io.rewind();
+                go(regs, &d.aq);
+                d.state = State::Starting(now + ready_ms(regs) * 1_000_000);
+            } else if now > end {
+                return dead(d, "did not stop");
+            }
+        }
+        State::Starting(end) => {
+            let csts = r32(regs + CSTS);
+            if csts & CSTS_CFS != 0 || now > end {
+                return dead(d, "did not become ready");
+            }
+            if csts & CSTS_RDY != 0 {
+                return queues(d, 0, now);
+            }
+        }
+        State::Queues(k, cid, end) => {
+            while let Some((c, st)) = d.aq.reap() {
+                if c != cid {
+                    continue;
+                }
+                if st != 0 {
+                    ADMIN_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    if k > 0 {
+                        return dead(d, "could not make its queues");
+                    }
+                }
+                return queues(d, k + 1, now);
+            }
+            if now > end {
+                return dead(d, "no answer to an admin command");
+            }
+        }
+        State::Dead => {}
+    }
+    false
+}
+
+/// 起こしなおしの、I/O のキューを作る k 番目のコマンドを出す。みな終わったら、出ていたコマンドを出しなおす
+fn queues(d: &mut Nvme, k: u8, now: u64) -> bool {
+    if let Some(c) = queue_cmd(k, &d.io, d.cq11) {
+        d.state = State::Queues(k, d.aq.submit(c), now + ADMIN_MS * 1_000_000);
+        return false;
+    }
+    d.state = State::Live;
+    let tags: Vec<usize> = d.bq.tags().collect();
+    println!("nvme: the controller is back: {} commands again", tags.len());
+    for t in tags {
+        issue(d, t);
+    }
+    false
+}
+
+/// もう使わない: DMA を止めてから (止まらなかった controller が、返したページに書かないように)、出ているコマンドをみなしくじりに
+fn dead(d: &mut Nvme, why: &str) -> bool {
+    println!("nvme: {}: the disk is not used any more", why);
+    crate::pci::clear_master(d.ident.pci);
+    d.state = State::Dead;
+    let tags: Vec<usize> = d.bq.tags().collect();
+    for t in tags {
+        d.bq.finish(t, ST_DEAD);
+    }
+    true
+}
+
+/// 電源を切る前と起こしなおす前に (syscall.rs の at_reboot): 知らせて、キャッシュを書き出して止まるのを待つ (Linux の
+/// nvme_shutdown。知らせずに切ると、起きるときに時間がかかり、SMART の unsafe shutdowns が増える)。ここから先は読み書きしない
+fn shutdown(_off: bool) {
+    let Some(d) = NVME.get().as_mut().filter(|d| d.state == State::Live) else { return };
+    let regs = d.regs;
+    w32(regs + CC, r32(regs + CC) & !CC_SHN | CC_SHN_NORMAL);
+    if !wait_until(ADMIN_MS, || r32(regs + CSTS) & CSTS_SHST == CSTS_SHST_DONE) {
+        println!("nvme: did not shut down (CSTS {:#x})", r32(regs + CSTS));
+    }
+    d.state = State::Dead;
 }
 
 /// 割り込み (MSI-X か INTx: INTx の線はほかの装置と分けあう)
 fn intr(irq: u32) {
     if let Some(d) = NVME.get().as_mut().filter(|d| d.irq == Some(irq)) {
         complete(d);
+        // 起こしなおしている途中は、admin の答え (INTx なら、受けとるまで線が立ったまま)
+        if d.state != State::Live {
+            watch(d);
+        }
     }
 }
 
-/// タイマから: 割り込みが来なかったときのため
+/// タイマから: 割り込みが来なかったときのためと、時間切れ
 fn poll() {
     if let Some(d) = NVME.get().as_mut() {
         complete(d);
+        watch(d);
     }
 }
 
@@ -880,15 +1099,18 @@ fn command(d: &Nvme, sector: u64, pages: &[u64], bytes: usize, write: bool, slee
 /// I/O のコマンドを 1 つ出して終わるまで待つ。span は触るセクタ、make は、札のページを使ってコマンドを作る。しくじれば状態
 fn exec(span: Span, sleep: bool, make: impl FnOnce(*mut u64) -> Cmd) -> Result<(), u16> {
     let t0 = crate::timer::uptime_ns();
-    let reap = || complete(disk());
+    let reap = || complete(disk()) || watch(disk());
     let mut done: Option<u16> = None;
     let done = &raw mut done;
     let tag = blkq::enter(|| &mut disk().bq, span, done, sleep, reap);
     let d = disk();
-    let c = Cmd { nsid: d.nsid, ..make(d.slots[tag].1) };
-    let cid = d.slots[tag].0.wrapping_add(TAG + 1);
-    d.slots[tag].0 = cid;
-    d.io.submit_as(cid, c);
+    let s = &mut d.slots[tag];
+    (s.cmd, s.tries) = (Cmd { nsid: d.nsid, ..make(s.page) }, 0);
+    if d.state == State::Dead {
+        d.bq.finish(tag, ST_DEAD);
+    } else {
+        issue(d, tag);
+    }
     let st = blkq::wait(done, sleep, reap);
     crate::smp::dev_wait(0, t0);
     if sleep {

@@ -572,7 +572,7 @@ pub struct OpenFile {
     dirents: Option<Rc<Dirents>>,
     /// ふつうのファイルを読んでいる途中 (read_inode_file。ディスクを眠って待つことがある)。同じ開いたファイルを
     /// 読むほかの人は、終わるまで待つ (オフセットを同時に進めない)
-    reading: bool,
+    reading: bool, // 位置を使っている途中 (pos_hold)
     /// 閉じたら棚 (Shelf) にしまってよい: ext4 のふつうのファイルを、読むだけの口で、ほかの印なしに開いたもの
     /// (sysfile::open_found がつける)
     pub reuse: bool,
@@ -769,6 +769,23 @@ fn place_locked(fds: &mut [Option<proc::Fd>], shelf: &Shelf, slot: Slot, file: F
     shelf.1[slot.k].store(0, core::sync::atomic::Ordering::Relaxed);
     core::mem::forget(slot);
     fd
+}
+
+/// 開いたときのパスを map で書きかえる (proc::rename_paths)。変わる (apply なら変えた) なら true。使っている途中 (借りている) のものは
+/// そのまま
+pub fn rename_path(f: &FileRef, map: proc::Rename, apply: bool) -> bool {
+    let Ok(of) = f.try_borrow() else { return false };
+    let Some(new) = of.node().and_then(|(i, p)| map(p, Some(i.id()), false)) else { return false };
+    drop(of);
+    if !apply {
+        return true;
+    }
+    let Ok(mut of) = f.try_borrow_mut() else { return false };
+    let of = &mut *of;
+    if let (Kind::Inode(_, p), _) | (_, Some((_, p))) = (&mut of.kind, &mut of.fifo) {
+        *p = new;
+    }
+    true
 }
 
 /// 門に入る (ほかのスレッドと表を分けているとき)。表を変えている人 (大きなロックの中の close、dup2 など。すぐ終わる) が
@@ -1511,24 +1528,12 @@ fn text_ahead(f: &FileRef) -> Result<(), i64> {
 /// 開いたファイル f の位置で io をして、できた分だけ進める。借りずにするので、io は眠ってよい。同じ開いたファイルの位置を使う
 /// ほかの人とは順番に (Linux の f_pos_lock)
 fn at_offset(f: &FileRef, io: impl FnOnce(usize) -> Result<usize, i64>) -> Result<usize, i64> {
-    let chan = Rc::as_ptr(f) as *const u8 as usize;
-    while f.borrow().reading {
-        proc::sleep(chan)?;
-    }
-    let off = {
-        let mut b = f.borrow_mut();
-        b.reading = true;
-        b.offset
-    };
+    let _pos = pos_hold(f)?;
+    let off = f.borrow().offset;
     let r = io(off);
-    {
-        let mut b = f.borrow_mut();
-        b.reading = false;
-        if let Ok(n) = r {
-            b.offset = off + n;
-        }
+    if let Ok(n) = r {
+        f.borrow_mut().offset = off + n;
     }
-    proc::wakeup(chan);
     r
 }
 
@@ -1555,6 +1560,31 @@ fn read_inode_file(f: &FileRef, ino: &InodeRef, path: &str, dst: &mut [u8]) -> R
         vfs::file_accessed(ino, path, flags);
     }
     r
+}
+
+/// 開いたファイルの位置を使っているあいだ (Linux の f_pos_lock): 眠って読み書きするあいだに、ほかの人が同じ位置から読み書き
+/// したり、位置を動かしたりしないように。落とすと次の人を起こす
+struct PosHeld<'a>(&'a FileRef);
+
+impl Drop for PosHeld<'_> {
+    fn drop(&mut self) {
+        self.0.borrow_mut().reading = false;
+        proc::wakeup(Rc::as_ptr(self.0) as *const u8 as usize);
+    }
+}
+
+fn pos_hold(f: &FileRef) -> Result<PosHeld<'_>, i64> {
+    pos_wait(f)?;
+    f.borrow_mut().reading = true;
+    Ok(PosHeld(f))
+}
+
+/// ほかの人が f の位置を使っていれば、終わるまで待つ
+pub fn pos_wait(f: &FileRef) -> Result<(), i64> {
+    while f.borrow().reading {
+        proc::sleep(Rc::as_ptr(f) as *const u8 as usize)?;
+    }
+    Ok(())
 }
 
 /// ページキャッシュを通して読む。キャッシュにないところはディスクを眠って待つ (proc::io_sleepable)。
@@ -1615,11 +1645,13 @@ pub fn write_opt2(f: &FileRef, src: &[u8], dontwait: bool, append: Option<bool>)
                 _ => None,
             };
             if let Some((ino, path)) = sleepy {
+                let _pos = pos_hold(f)?;
                 return write_sleepy(f, &ino, &path, src, append);
             }
             if let Some(o) = placed(f) {
                 return at_offset(f, |off| o.write_at(off, src));
             }
+            let _pos = if matches!(f.borrow().kind, Kind::Inode(..)) { Some(pos_hold(f)?) } else { None };
             // 書くのに要るブロックを、開いたファイルを借りる前に
             let ahead = match &*f.borrow() {
                 o => match &o.kind {
@@ -1644,10 +1676,11 @@ fn write_sleepy(f: &FileRef, ino: &InodeRef, path: &str, src: &[u8], append: Opt
         let b = f.borrow();
         (b.flags, b.offset, b.nonotify)
     };
-    let off = if append.unwrap_or(flags & O_APPEND != 0) { ino.meta().size as usize } else { off };
+    let append = append.unwrap_or(flags & O_APPEND != 0);
+    let off = if append { ino.meta().size as usize } else { off };
     let src = &src[..vfs::fsize_write(ino, off, src.len())?];
     // setuid / setgid は呼ぶ側 (sysfile::write) が入れ物を写す前に落としている (2 回たずねない)
-    let n = ino.write_at(off, src)?;
+    let (n, off) = if append { ino.write_append(src)? } else { (ino.write_at(off, src)?, off) };
     f.borrow_mut().offset = off + n;
     if !nonotify {
         crate::vfs::notify::file_event(path, ino, crate::vfs::notify::IN_MODIFY);
@@ -2322,7 +2355,12 @@ impl OpenFile {
             }),
             _ => return Err(crate::why::inval()),
         };
-        let new = base.checked_add(off).filter(|&n| n >= 0).ok_or_else(|| crate::why::inval())?;
+        // ファイルの大きさの上限 (s_maxbytes) まで (Linux の vfs_setpos。いまの位置を聞くだけならよい)
+        let max = match &self.kind {
+            Kind::Inode(ino, _) => ino.max_bytes() as i64,
+            _ => i64::MAX,
+        };
+        let new = base.checked_add(off).filter(|&n| n >= 0 && (n <= max || n == self.offset as i64)).ok_or_else(|| crate::why::inval())?;
         self.offset = new as usize;
         Ok(self.offset)
     }
@@ -2736,6 +2774,9 @@ pub struct Pipe {
     pub epolled: bool,
     /// O_ASYNC の口がある (fasync.rs の表にいる): 読み書きのたびに知らせるので、fast_rw は使わない
     pub fasync: bool,
+    /// 中身を取り除く前に写して、眠りながら書いている人がいる (splice.rs の Taking): ほかの読む人は、終わるまで待つ
+    /// (Linux は pipe->mutex を持ったまま書く。書く人は終わりに足すだけなので待たない)
+    pub taking: bool,
 }
 
 /// 大きなロックなしの read (syscall::fast): ext4 のふつうのファイルで、読むところがページキャッシュに全部あるとき。
@@ -3319,7 +3360,7 @@ impl core::ops::DerefMut for PipeGuard<'_> {
 impl Pipe {
     pub fn new() -> (Kind, Kind) {
         let q = PageQueue::new();
-        let p = Rc::new(PipeCell::new(Pipe { data: q, cap: PIPE_SIZE, readers: 1, writers: 1, r_opened: 1, w_opened: 1, generation: 0, wrote: 0, taken: 0, sleepers: 0, watchers: 0, epolled: false, fasync: false }));
+        let p = Rc::new(PipeCell::new(Pipe { data: q, cap: PIPE_SIZE, readers: 1, writers: 1, r_opened: 1, w_opened: 1, generation: 0, wrote: 0, taken: 0, sleepers: 0, watchers: 0, epolled: false, fasync: false, taking: false }));
         (Kind::PipeRead(p.clone()), Kind::PipeWrite(p))
     }
 
@@ -3382,15 +3423,24 @@ impl Pipe {
             _ => Kind::PipeWrite(p.clone()),
         };
         if !(read && write) && !nonblock {
-            // 相手がいるか、待っている間に一度でも来たら進む。
-            // 割り込まれたら kind が落ちて数は戻る
+            // 相手がいるか、待っている間に一度でも来たら進む
             loop {
                 let pp = p.borrow_mut();
                 let (now, opened) = if read { (pp.writers, pp.w_opened) } else { (pp.readers, pp.r_opened) };
                 if now > 0 || opened != seen {
                     break;
                 }
-                Pipe::sleep(p, pp)?;
+                if let Err(e) = Pipe::sleep(p, pp) {
+                    // シグナルで開けなかった: 数えた口をもどす (Linux の fifo_open の err_rd と err_wr。もどさないと、いない
+                    // 相手がいることになり、書く人が EPIPE にも ENXIO にもならない)
+                    let mut pp = p.borrow_mut();
+                    pp.readers -= read as usize;
+                    pp.writers -= write as usize;
+                    pp.generation += 1;
+                    drop(pp);
+                    Pipe::wake(p);
+                    return Err(e);
+                }
             }
         }
         Ok(kind)
@@ -3399,7 +3449,7 @@ impl Pipe {
     /// 誰も開いていない FIFO 用
     pub fn empty() -> Rc<PipeCell> {
         let q = PageQueue::new();
-        Rc::new(PipeCell::new(Pipe { data: q, cap: PIPE_SIZE, readers: 0, writers: 0, r_opened: 0, w_opened: 0, generation: 0, wrote: 0, taken: 0, sleepers: 0, watchers: 0, epolled: false, fasync: false }))
+        Rc::new(PipeCell::new(Pipe { data: q, cap: PIPE_SIZE, readers: 0, writers: 0, r_opened: 0, w_opened: 0, generation: 0, wrote: 0, taken: 0, sleepers: 0, watchers: 0, epolled: false, fasync: false, taking: false }))
     }
 
     /// 大きなロックなしの read / write (syscall::fast)。パイプで、眠らずにすむときだけ。ほかは None で
@@ -3464,6 +3514,9 @@ impl Pipe {
             Ok(len as i64)
         } else {
             let mut pp = p.borrow_mut();
+            if pp.taking {
+                return Err(10);
+            }
             if pp.data.len == 0 {
                 // 空でも、書き手がいなければ終わり (0)、O_NONBLOCK なら EAGAIN: どちらも眠らず、何も変えない (Linux の
                 // pipe_read と同じ)。イベントループは起こしの印のパイプを EAGAIN まで読むので、それがみな大きなロックを
@@ -3522,6 +3575,10 @@ impl Pipe {
         let _p = crate::debug::span("file:pipe_read");
         loop {
             let mut pp = p.borrow_mut();
+            if pp.taking {
+                Pipe::sleep(p, pp)?;
+                continue;
+            }
             if pp.data.len > 0 {
                 let n = pp.data.pop(dst, !peek);
                 if !peek {

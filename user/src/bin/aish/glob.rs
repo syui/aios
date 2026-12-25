@@ -1,11 +1,12 @@
 // ワイルドカード: クォートの外の * ? [ は展開のときに印 (私用領域の文字) にしておき、ここで広げる
+use crate::bytes::{dec_os, path};
 
-/// クォートの外にあった * ? [ の印 (Unicode の私用領域の文字)
-pub const GLOB_STAR: char = '\u{f0000}';
-pub const GLOB_ONE: char = '\u{f0001}';
-pub const GLOB_SET: char = '\u{f0002}';
+/// クォートの外にあった * ? [ の印 (Unicode の私用領域の文字。読んだものの中のこの字は、bytes.rs が別の形にする)
+pub const GLOB_STAR: char = '\u{10fd00}';
+pub const GLOB_ONE: char = '\u{10fd01}';
+pub const GLOB_SET: char = '\u{10fd02}';
 
-fn is_mark(c: char) -> bool {
+pub fn is_mark(c: char) -> bool {
     matches!(c, GLOB_STAR | GLOB_ONE | GLOB_SET)
 }
 
@@ -21,10 +22,15 @@ pub fn unmark(w: &str) -> String {
         .collect()
 }
 
-/// 語をファイル名に広げる。印がないか、何にも当たらなければ、もとの語 1 つ
-pub fn glob(w: &str) -> Vec<String> {
-    if !w.chars().any(is_mark) {
-        return vec![w.to_string()];
+/// 印があって、広げるものか ([ だけで ] のないもの (コマンドの [ など) は、ただの字)
+fn live(w: &str) -> bool {
+    w.contains([GLOB_STAR, GLOB_ONE]) || w.split_once(GLOB_SET).is_some_and(|(_, r)| r.contains(']'))
+}
+
+/// 語をファイル名に広げる。印がないか、何にも当たらなければ、もとの語 1 つ。dots: . で始まる名前にも当てる (dotglob)
+pub fn glob(w: &str, dots: bool) -> Vec<String> {
+    if !live(w) {
+        return vec![unmark(w)];
     }
     let (mut found, parts): (Vec<String>, Vec<&str>) = if let Some(rest) = w.strip_prefix('/') {
         (vec!["/".into()], rest.split('/').collect())
@@ -44,16 +50,16 @@ pub fn glob(w: &str) -> Vec<String> {
             }
             let join = |name: &str| if base.is_empty() || base.ends_with('/') { format!("{}{}", base, name) } else { format!("{}/{}", base, name) };
             // ** (それだけの要素): 0 個以上のディレクトリ (zsh と bash の globstar)。. で始まるものとリンクの先は見ない
-            if !last && *part == "\u{f0000}\u{f0000}" {
+            if !last && *part == "\u{10fd00}\u{10fd00}" {
                 let mut stack = vec![base.clone()];
                 while let Some(d) = stack.pop() {
                     next.push(d.clone());
-                    let Ok(rd) = std::fs::read_dir(if d.is_empty() { "." } else { d.as_str() }) else { continue };
+                    let Ok(rd) = std::fs::read_dir(path(if d.is_empty() { "." } else { &d })) else { continue };
                     let mut subs: Vec<String> = rd
                         .flatten()
                         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                        .map(|e| e.file_name().to_string_lossy().into_owned())
-                        .filter(|n| !n.starts_with('.'))
+                        .map(|e| dec_os(&e.file_name()))
+                        .filter(|n| dots || !n.starts_with('.'))
                         .map(|n| if d.is_empty() || d.ends_with('/') { format!("{}{}", d, n) } else { format!("{}/{}", d, n) })
                         .collect();
                     subs.sort();
@@ -64,25 +70,25 @@ pub fn glob(w: &str) -> Vec<String> {
             }
             if !part.chars().any(is_mark) {
                 let p = join(part);
-                if last || std::fs::metadata(&p).is_ok_and(|m| m.is_dir()) {
+                if last || std::fs::metadata(path(&p)).is_ok_and(|m| m.is_dir()) {
                     next.push(p);
                 }
                 continue;
             }
             let dir = if base.is_empty() { "." } else { base.as_str() };
-            let Ok(rd) = std::fs::read_dir(dir) else { continue };
+            let Ok(rd) = std::fs::read_dir(path(dir)) else { continue };
             let pat: Vec<char> = part.chars().collect();
             let mut names: Vec<String> = rd
                 .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .map(|e| dec_os(&e.file_name()))
                 // . で始まる名前は、パターンも . で始まるときだけ
-                .filter(|n| !n.starts_with('.') || pat[0] == '.')
+                .filter(|n| dots || !n.starts_with('.') || pat[0] == '.')
                 .filter(|n| glob_match(&pat, &n.chars().collect::<Vec<_>>()))
                 .collect();
             names.sort();
             for n in names {
                 let p = join(&n);
-                if last || std::fs::metadata(&p).is_ok_and(|m| m.is_dir()) {
+                if last || std::fs::metadata(path(&p)).is_ok_and(|m| m.is_dir()) {
                     next.push(p);
                 }
             }
@@ -90,9 +96,9 @@ pub fn glob(w: &str) -> Vec<String> {
         found = next;
     }
     // 存在しない普通の部分だけの候補は、最後の要素にしか印がないときに出うるので、確かめる
-    found.retain(|p| std::fs::symlink_metadata(p).is_ok());
+    found.retain(|p| std::fs::symlink_metadata(path(p)).is_ok());
     // ** を使ったら、zsh と同じく全部を名前の順に
-    if w.contains("\u{f0000}\u{f0000}") {
+    if w.contains("\u{10fd00}\u{10fd00}") {
         found.sort();
         found.dedup();
     }
@@ -100,9 +106,9 @@ pub fn glob(w: &str) -> Vec<String> {
 }
 
 /// glob と同じ。ただし何にも当たらなければ 0 個 (setopt nullglob と *(N))
-pub fn glob_or_none(w: &str) -> Vec<String> {
-    let v = glob(w);
-    if w.chars().any(is_mark) && v.len() == 1 && v[0] == unmark(w) && std::fs::symlink_metadata(&v[0]).is_err() {
+pub fn glob_or_none(w: &str, dots: bool) -> Vec<String> {
+    let v = glob(w, dots);
+    if live(w) && v.len() == 1 && v[0] == unmark(w) && std::fs::symlink_metadata(path(&v[0])).is_err() {
         return vec![];
     }
     v
@@ -221,6 +227,87 @@ pub fn glob_match(p: &[char], s: &[char]) -> bool {
         }
     }
     p[pi..].iter().all(|&c| c == GLOB_STAR)
+}
+
+/// パターンの 1 つずつ (extglob でないもの)
+enum El<'a> {
+    Star,
+    One,
+    Set(&'a [char]),
+    Lit(char),
+}
+
+fn elems(p: &[char]) -> Option<Vec<El<'_>>> {
+    let mut v = vec![];
+    let mut i = 0;
+    while i < p.len() {
+        if ext_at(p, i) {
+            return None;
+        }
+        let set = &p[i + 1..];
+        i += 1;
+        v.push(match p[i - 1] {
+            GLOB_STAR => El::Star,
+            GLOB_ONE => El::One,
+            GLOB_SET => match match_set(set, ' ') {
+                Some((_, len)) => {
+                    i += len;
+                    El::Set(set)
+                }
+                None => El::Lit('['),
+            },
+            c => El::Lit(c),
+        });
+    }
+    Some(v)
+}
+
+/// パターンが s の前 (back なら後ろ) の何文字かに当たるなら、その長さ。longest ならいちばん長いもの、ほかは短いもの。
+/// 前から 1 度だけ読む (どこまで当たっているかを、みないっしょに進める) ので、長い文字列でも速い
+pub fn affix(p: &[char], s: &[char], back: bool, longest: bool) -> Option<usize> {
+    let n = s.len();
+    let Some(mut els) = elems(p) else {
+        let hit = |&k: &usize| glob_match(p, if back { &s[n - k..] } else { &s[..k] });
+        return if longest { (0..=n).rev().find(hit) } else { (0..=n).find(hit) };
+    };
+    if back {
+        els.reverse();
+    }
+    let m = els.len();
+    // at[k]: els の k 番の前まで当たっている。* は飛ばしてもよい
+    let mut at = vec![false; m + 1];
+    let skip = |at: &mut [bool]| {
+        for k in 0..m {
+            at[k + 1] |= at[k] && matches!(els[k], El::Star);
+        }
+    };
+    at[0] = true;
+    skip(&mut at);
+    let mut best = at[m].then_some(0);
+    for k in 0..n {
+        if best.is_some() && !longest || !at.contains(&true) {
+            break;
+        }
+        if at[m] && matches!(els.last(), Some(El::Star)) {
+            return Some(n);
+        }
+        let c = if back { s[n - 1 - k] } else { s[k] };
+        let mut next = vec![false; m + 1];
+        for j in (0..m).filter(|&j| at[j]) {
+            match &els[j] {
+                El::Star => next[j] = true,
+                El::One => next[j + 1] = true,
+                El::Set(set) => next[j + 1] |= match_set(set, c).is_some_and(|(ok, _)| ok),
+                El::Lit(l) => next[j + 1] |= *l == c,
+            }
+        }
+        skip(&mut next);
+        at = next;
+        if at[m] {
+            best = Some(k + 1);
+        }
+    }
+    best
 }
 
 /// [ の後ろ (set) を c に当てる。(当たったか, ] までの長さ)。] がなければ None

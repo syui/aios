@@ -2,6 +2,7 @@
 // 新しいカーネルを 1 回だけ試す (systemd-boot と同じ boot counting。doc/tools.md の「改造」): 新しいものは /boot/Image.new に
 // 置き、試す entry (aios-new+1.conf) を作る。それで起動できれば aiosd が /boot/Image にし、できなければ前のものに戻る。
 // 置くのは aiosd (aios install kernel) と aipkg (aikernel のパッケージを上げたとき)、起動のあとを決めるのは aiosd
+mod file;
 use std::fs;
 
 /// 起動の一覧 (systemd-boot と同じ entry)
@@ -119,8 +120,10 @@ pub fn stage() -> Result<String, String> {
     let name = format!("aios-new+{}.conf", TRIES);
     // sort-key があるので、残りがあるあいだは一覧の先頭 (default の aios* に当たる)。options は今の aios.conf と同じに
     let text = new_entry(&options("aios.conf"));
+    // 途中で電源が切れても、読めないカーネルを試さないように、中身が先
+    let _ = fs::File::open(NEW).and_then(|f| f.sync_all());
     fs::create_dir_all(ENTRIES).map_err(|e| format!("{}: {}", ENTRIES, e))?;
-    fs::write(format!("{}/{}", ENTRIES, name), text).map_err(|e| format!("{}/{}: {}", ENTRIES, name, e))?;
+    file::put(&format!("{}/{}", ENTRIES, name), text, None).map_err(|e| format!("{}/{}: {}", ENTRIES, name, e))?;
     show_menu();
     Ok(name)
 }
@@ -143,10 +146,14 @@ pub fn cancel() {
 }
 
 /// 試していた新しいカーネルで起動できた: /boot/Image にして (前のものは /boot/Image.prev と一覧の
-/// 「previous kernel」)、試す entry を消す
+/// 「previous kernel」)、試す entry を消す。/boot/Image がないときを作らない (そこで電源が切れると起動できない) ように、前のものは
+/// 写してから。写す場所のない小さな ESP では、名前を変える
 pub fn promote() -> Result<(), String> {
-    if fs::metadata(IMAGE).is_ok() {
-        fs::rename(IMAGE, PREV).map_err(|e| format!("{} -> {}: {}", IMAGE, PREV, e))?;
+    if let Ok(old) = fs::read(IMAGE) {
+        let _ = fs::remove_file(PREV);
+        if file::put(PREV, old, None).is_err() {
+            fs::rename(IMAGE, PREV).map_err(|e| format!("{} -> {}: {}", IMAGE, PREV, e))?;
+        }
     }
     fs::rename(NEW, IMAGE).map_err(|e| format!("{} -> {}: {}", NEW, IMAGE, e))?;
     prev_entry()?;
@@ -180,7 +187,7 @@ fn options(entry: &str) -> String {
 pub fn prev_entry() -> Result<(), String> {
     fs::create_dir_all(ENTRIES).map_err(|e| format!("{}: {}", ENTRIES, e))?;
     let text = format!("title   aios (previous kernel)\nlinux   /Image.prev\n{}", options("aios.conf"));
-    fs::write(PREV_ENTRY, text).map_err(|e| format!("{}: {}", PREV_ENTRY, e))?;
+    file::put(PREV_ENTRY, text, None).map_err(|e| format!("{}: {}", PREV_ENTRY, e))?;
     show_menu();
     Ok(())
 }
@@ -190,7 +197,7 @@ fn show_menu() {
     let conf = "/boot/loader/loader.conf";
     if let Ok(t) = fs::read_to_string(conf) {
         let fixed: Vec<String> = t.lines().map(|l| if l.split_whitespace().collect::<Vec<_>>() == ["timeout", "0"] { "timeout 3".to_string() } else { l.to_string() }).collect();
-        let _ = fs::write(conf, fixed.join("\n") + "\n");
+        let _ = file::put(conf, fixed.join("\n") + "\n", None);
     }
 }
 

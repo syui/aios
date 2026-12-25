@@ -642,6 +642,22 @@ fn register(mut d: Input) -> Option<usize> {
     Some(n)
 }
 
+/// 押されているキーをみな放す (Linux の input_dev_release_keys: 抜いた装置と、止めた装置。画面のコンソールの Ctrl などがのこらない
+/// ように)
+fn release_keys(n: usize) {
+    let down: Vec<u16> = devs()[n].keys.iter().enumerate().flat_map(|(i, &b)| (0..8).filter(move |k| b >> k & 1 != 0).map(move |k| (i * 8 + k) as u16)).collect();
+    if down.is_empty() {
+        return;
+    }
+    for c in down {
+        event(n, 1, c, 0);
+    }
+    // Linux はこの SYN_REPORT の値を 1 にする
+    if event(n, 0, 0, 1) {
+        wake(n);
+    }
+}
+
 /// 装置 n を外す (Linux の evdev_disconnect と input_unregister_device: ノードを消し、読んで待っている人を起こす。
 /// 開いている fd はこのあと ENODEV)
 pub fn remove(n: usize) {
@@ -649,6 +665,8 @@ pub fn remove(n: usize) {
     if !d.clients.is_empty() {
         ask_open(d, false);
     }
+    release_keys(n);
+    let d = &mut devs()[n];
     d.gone = true;
     let ev = d.ev;
     crate::fs::remove_dev(&alloc::format!("input/event{}", ev), false, 13, 64 + ev as u32);
@@ -747,9 +765,9 @@ pub fn add(name: String, caps: Caps) -> Option<usize> {
     register(new(Src::Usb(caps), name))
 }
 
-/// 装置 n のいまのキーと軸 (usbhid.rs が変わったものを見るのに)
+/// 装置 n のいまのキーと軸 (usbhid.rs が変わったものを見るのに)。止めてある (inhibited) あいだは None: 届いたものは覚えもしない
 pub fn state(n: usize) -> Option<(&'static mut Vec<u8>, &'static mut [i32; 64])> {
-    live(n).ok().map(|d| (&mut d.keys, &mut d.absv))
+    live(n).ok().filter(|d| !d.inhibited).map(|d| (&mut d.keys, &mut d.absv))
 }
 
 /// 1 つの report のイベント (種類、番号、値) を溜めて SYN_REPORT で閉じ、読む人を起こす (Linux の input_event と
@@ -880,11 +898,13 @@ pub fn virtio_index(n: usize) -> Option<usize> {
     }
 }
 
-/// /sys の inhibited に書く (Linux の inhibited_store。イベントを捨てるだけで、押されているキーは放さない)
+/// /sys の inhibited に書く (Linux の inhibited_store。止めるときは、押されているキーを放してから)
 pub fn inhibit(n: usize, on: bool) {
-    if let Some(d) = devs().get_mut(n) {
-        d.inhibited = on;
+    let Ok(d) = live(n) else { return };
+    if on && !d.inhibited {
+        release_keys(n);
     }
+    devs()[n].inhibited = on;
 }
 
 pub fn init() {
@@ -1030,6 +1050,10 @@ pub fn write(n: usize, id: usize, src: &[u8]) -> Result<usize, i64> {
         return Err(crate::why::inval());
     }
     client(n, id)?;
+    // 止めた装置 (inhibited) には入れない。ほかの fd がつかんでいても (EVIOCGRAB)、入れたものはつかんでいる fd へ
+    if live(n)?.inhibited {
+        return Ok(src.len() / 24 * 24);
+    }
     let mut woke = false;
     for e in src.chunks_exact(24) {
         let (t, c) = (u16::from_le_bytes([e[16], e[17]]), u16::from_le_bytes([e[18], e[19]]));

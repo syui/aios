@@ -204,7 +204,7 @@ impl Inode for PtsInode {
         let (kind, rdev, nlink) = match &self.node {
             Node::Root => (S_IFDIR, 0, 2),
             Node::Ptmx => (S_IFCHR, (5 << 8) | 2, 1),
-            Node::Slave(s) => (S_IFCHR, (136 << 8) | s.index as u64, !s.gone.get() as u32),
+            Node::Slave(s) => (S_IFCHR, crate::vfs::encode_dev((136, s.index as u32)), !s.gone.get() as u32),
         };
         Meta { ino: self.ino(), mode: kind | a.mode, nlink, uid: a.uid, gid: a.gid, size: 0, rdev, blocks: 0, mtime: a.mtime, ctime: a.ctime, atime: a.mtime, btime: None }
     }

@@ -355,33 +355,49 @@ fn inet_checksum(b: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-/// 眠って待つ (recvmmsg の締め切りがあればそこまで)。nonblock か時間切れなら EAGAIN
-fn wait(nonblock: bool) -> Result<(), i64> {
-    if nonblock {
-        return Err(-EAGAIN);
+/// raw と ping のソケットから受けとる (Socket::recv)。なければ、借りを返してから眠って待つ (SO_RCVTIMEO か、recvmmsg の締め切りが
+/// あればそこまで): 借りたまま眠ると、ほかのスレッドの送る、poll、fstat が 2 重に借りて、カーネルごと止まる
+fn smol_recv(s: &Rc<RefCell<Socket>>, buf: &mut [u8], dontwait: bool, peek: bool) -> Result<(usize, Option<IpEndpoint>, usize), i64> {
+    let mut end = None;
+    loop {
+        net::poll();
+        let r = s.borrow_mut().recv(buf, peek);
+        if !matches!(r, Err(e) if e == -EAGAIN) {
+            return r;
+        }
+        let (nb, timeo) = {
+            let s = s.borrow();
+            (s.nonblock || dontwait, s.mc.as_ref().map_or(0, |u| crate::inet::timeos(u).0))
+        };
+        if nb {
+            return Err(-EAGAIN);
+        }
+        let deadline = proc::wait_end(timeo, &mut end);
+        if deadline == 0 {
+            proc::sleep(net::chan())?;
+        } else if !proc::sleep_until(net::chan(), deadline)? {
+            return Err(-EAGAIN);
+        }
     }
-    let deadline = proc::recv_deadline(0);
-    if deadline == 0 {
-        proc::sleep(net::chan())?;
-    } else if !proc::sleep_until(net::chan(), deadline)? {
-        return Err(-EAGAIN);
-    }
-    net::poll();
-    Ok(())
 }
 
-/// (写した長さ、送り元、データグラムの長さ: MSG_TRUNC)
-type Got = (usize, Option<IpEndpoint>, usize);
-
-/// 1 つ来るまで待って受ける。待つあいだは借りない (ほかのスレッドが同じソケットを使える)
-fn recv(s: &SockRef, buf: &mut [u8], dontwait: bool, peek: bool) -> Result<Got, i64> {
-    let nb = s.borrow().nonblock || dontwait;
-    net::poll();
+/// raw と ping のソケットから送る (Socket::send)。送る列がいっぱいなら、空くまで待つ (SO_SNDTIMEO があればそこまで: EAGAIN)。
+/// 近所さがしのあいだにためきれないものは捨てて、送ったことにする (net::tx_room)
+fn smol_send(s: &Rc<RefCell<Socket>>, buf: &[u8], to: Option<IpEndpoint>, flags: u64) -> Result<usize, i64> {
+    let t0 = crate::timer::ticks();
     loop {
-        if let Some(r) = s.borrow_mut().try_recv(buf, peek)? {
-            return Ok(r);
+        let r = s.borrow_mut().send(buf, to, flags);
+        if !matches!(r, Err(e) if e == -EAGAIN) {
+            return r;
         }
-        wait(nb)?;
+        let (h, nb, timeo) = {
+            let s = s.borrow();
+            (s.handle, s.nonblock || flags & MSG_DONTWAIT != 0, s.mc.as_ref().map_or(0, |u| crate::inet::timeos(u).1))
+        };
+        let Some(h) = h else { return Err(-EAGAIN) };
+        if !net::tx_room(h, nb, t0, timeo)? {
+            return Ok(buf.len());
+        }
     }
 }
 
@@ -523,45 +539,46 @@ impl Socket {
         Err(-EMSGSIZE)
     }
 
-    pub fn write(&mut self, buf: &[u8]) -> Result<usize, i64> {
-        self.send(buf, None, 0)
-    }
-
-    /// いま来ているものを 1 つ (待たない。なければ None)。peek なら取りださない (MSG_PEEK)
-    fn try_recv(&mut self, buf: &mut [u8], peek: bool) -> Result<Option<Got>, i64> {
+    /// peek なら読んだものを取りださない (MSG_PEEK)。答えは (写した長さ、送り元、データグラムの長さ: MSG_TRUNC)
+    /// なければ待たずに EAGAIN (待つのは smol_recv)
+    fn recv(&mut self, buf: &mut [u8], peek: bool) -> Result<(usize, Option<IpEndpoint>, usize), i64> {
         match self.proto {
             // IP ヘッダーからぜんぶ。送り元は IP ヘッダーの中
             Proto::Raw => {
                 let h = self.bind_raw()?;
                 self.sock_error()?;
                 let s = raw_sock(h);
-                if s.can_recv() {
-                    let pkt = if peek { s.peek() } else { s.recv() }.map_err(|_| crate::why::inval())?;
-                    let n = pkt.len().min(buf.len());
-                    buf[..n].copy_from_slice(&pkt[..n]);
-                    let from = (pkt.len() >= 20).then(|| IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::new(pkt[12], pkt[13], pkt[14], pkt[15])), 0));
-                    return Ok(Some((n, from, pkt.len())));
+                if !s.can_recv() {
+                    return Err(-EAGAIN);
                 }
+                let pkt = if peek { s.peek() } else { s.recv() }.map_err(|_| crate::why::inval())?;
+                let n = pkt.len().min(buf.len());
+                buf[..n].copy_from_slice(&pkt[..n]);
+                let from = (pkt.len() >= 20).then(|| IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::new(pkt[12], pkt[13], pkt[14], pkt[15])), 0));
+                Ok((n, from, pkt.len()))
             }
             // ICMPv6 の頭から。送り元は IPv6 の頭の中 (link-local なら scope は eth0)。ICMP6_FILTER は受けるときに
             // (raw_filter)
             Proto::Raw6 => {
                 let h = self.bind_raw()?;
-                self.sock_error()?;
-                let s = raw_sock(h);
-                while s.can_recv() {
-                    let mut pkt = vec![0u8; PKT_TX];
-                    let k = if peek { s.peek_slice(&mut pkt) } else { s.recv_slice(&mut pkt) }.map_err(|_| crate::why::inval())?;
-                    if k < 41 {
-                        if peek {
-                            let _ = s.recv_slice(&mut pkt);
+                loop {
+                    self.sock_error()?;
+                    let s = raw_sock(h);
+                    if s.can_recv() {
+                        let mut pkt = vec![0u8; PKT_TX];
+                        let k = if peek { s.peek_slice(&mut pkt) } else { s.recv_slice(&mut pkt) }.map_err(|_| crate::why::inval())?;
+                        if k < 41 {
+                            if peek {
+                                let _ = s.recv_slice(&mut pkt);
+                            }
+                            continue;
                         }
-                        continue;
+                        let n = (k - 40).min(buf.len());
+                        buf[..n].copy_from_slice(&pkt[40..40 + n]);
+                        let from = smoltcp::wire::Ipv6Address::from_bits(u128::from_be_bytes(pkt[8..24].try_into().unwrap()));
+                        return Ok((n, Some(IpEndpoint::new(IpAddress::Ipv6(from), 0)), k - 40));
                     }
-                    let n = (k - 40).min(buf.len());
-                    buf[..n].copy_from_slice(&pkt[40..40 + n]);
-                    let from = smoltcp::wire::Ipv6Address::from_bits(u128::from_be_bytes(pkt[8..24].try_into().unwrap()));
-                    return Ok(Some((n, Some(IpEndpoint::new(IpAddress::Ipv6(from), 0)), k - 40)));
+                    return Err(-EAGAIN);
                 }
             }
             // ICMP と ICMPv6 の echo reply (IP ヘッダーなし、ICMP ヘッダーから)
@@ -569,15 +586,15 @@ impl Socket {
                 let h = self.bind_icmp()?;
                 self.sock_error()?;
                 let s = icmp_sock(h);
-                if s.can_recv() {
-                    let (pkt, from) = s.recv().map_err(|_| crate::why::inval())?;
-                    let n = pkt.len().min(buf.len());
-                    buf[..n].copy_from_slice(&pkt[..n]);
-                    return Ok(Some((n, Some(IpEndpoint::new(from, 0)), pkt.len())));
+                if !s.can_recv() {
+                    return Err(-EAGAIN);
                 }
+                let (pkt, from) = if peek { s.peek() } else { s.recv() }.map_err(|_| crate::why::inval())?;
+                let n = pkt.len().min(buf.len());
+                buf[..n].copy_from_slice(&pkt[..n]);
+                Ok((n, Some(IpEndpoint::new(from, 0)), pkt.len()))
             }
         }
-        Ok(None)
     }
 
     /// AF_UNSPEC の connect (__udp_disconnect): 相手を忘れ、bind で決めていなければ番地と ping の id も手放す
@@ -616,6 +633,9 @@ impl Socket {
                     return Err(-EMSGSIZE);
                 }
                 self.mtu_check4(buf.len(), dst.to_bits())?;
+                if !raw_sock(h).can_send() {
+                    return Err(-EAGAIN);
+                }
                 let total = 20 + buf.len();
                 let mc = dst.is_multicast();
                 let mut pkt = alloc::vec![0u8; total];
@@ -666,6 +686,9 @@ impl Socket {
                     return Err(-90);
                 }
                 let h = self.bind_raw()?;
+                if !raw_sock(h).can_send() {
+                    return Err(-EAGAIN);
+                }
                 // 自分の番地あて (::1 も) は lo から
                 let lo = dst == 1 || crate::addrconf::is_mine(dst);
                 let src = if lo {
@@ -1005,6 +1028,11 @@ fn smol_name(s: &Socket) -> Vec<u8> {
     endpoint_bytes(s.local.map(|l| IpEndpoint::new(l.addr.unwrap_or(IpAddress::Ipv4(net::addr())), l.port)))
 }
 
+/// SO_RCVTIMEO と SO_SNDTIMEO (_OLD と _NEW)
+fn timeo_opt(opt: u64) -> bool {
+    matches!(opt, 20 | 21 | 66 | 67)
+}
+
 /// raw と ping のソケットの送り先 (ping6 は sockaddr_in6 の 28 バイトから: ping_v6_sendmsg)
 fn smol_dst(s: &SockRef, va: usize, len: usize) -> Result<IpEndpoint, i64> {
     let (icmp6, v6) = {
@@ -1014,13 +1042,30 @@ fn smol_dst(s: &SockRef, va: usize, len: usize) -> Result<IpEndpoint, i64> {
     if icmp6 && len < 28 {
         return Err(crate::why::inval());
     }
-    read_addr(va, len, v6)
+    read_addr(va, len, v6).map(loopback)
+}
+
+/// 0.0.0.0 と :: あては自分へ (Linux の ip_route_output_key_hash_rcu と rawv6_sendmsg: BSD のならい)
+fn loopback(mut ep: IpEndpoint) -> IpEndpoint {
+    ep.addr = match ep.addr {
+        IpAddress::Ipv4(a) if a.is_unspecified() => IpAddress::Ipv4(Ipv4Address::LOCALHOST),
+        IpAddress::Ipv6(a) if a.is_unspecified() => IpAddress::Ipv6(smoltcp::wire::Ipv6Address::LOCALHOST),
+        a => a,
+    };
+    ep
 }
 
 /// recv の答えの長さ: raw は MSG_TRUNC ならデータグラムの長さ (raw_recvmsg と rawv6_recvmsg)、ping は写した長さ
 fn trunc_ret(s: &Socket, k: usize, full: usize, flags: u64) -> usize {
     let raw = matches!(s.proto, Proto::Raw | Proto::Raw6);
     if raw && flags & crate::inet::MSG_TRUNC != 0 { full } else { k }
+}
+
+/// ping と raw の IPv4 の bind の番地 (ping_check_bind_addr と raw_bind): 自分のものでなければ EADDRNOTAVAIL (raw は組あてと
+/// ブロードキャストもよい)
+fn bind4_check(a: u32, ping: bool, netns: u64) -> Result<(), i64> {
+    let ok = a == 0 || crate::inet::is_local(a, netns) || (!ping && crate::inet::is_special(a));
+    ok.then_some(()).ok_or(-EADDRNOTAVAIL)
 }
 
 /// ping6 の bind の名前 (ping_check_bind_addr): sockaddr_in6 の 28 バイト、AF_INET6、:: かユニキャスト (組あてと v4 に
@@ -1484,6 +1529,9 @@ pub fn bind(fd: u64, addr: usize, len: usize) -> R {
                 ping6_bind_check(addr, len, s.borrow().netns)?;
             }
             let ep = read_addr(addr, len, v6)?;
+            if let IpAddress::Ipv4(a) = ep.addr {
+                bind4_check(u32::from_be_bytes(a.octets()), ping, s.borrow().netns)?;
+            }
             let mut s = s.borrow_mut();
             // ping_bind: id を決めたものは EINVAL。決めたら id をとる (ping_get_port)
             if ping && s.handle.is_some() {
@@ -1628,7 +1676,7 @@ pub fn connect(fd: u64, addr: usize, len: usize) -> R {
                 return Ok(0);
             }
             let v6 = s.borrow().v6();
-            let ep = read_addr(addr, len, v6)?;
+            let ep = loopback(read_addr(addr, len, v6)?);
             let mut s = s.borrow_mut();
             if s.isolated {
                 return Err(-ENETUNREACH);
@@ -1690,7 +1738,7 @@ pub fn sendto(fd: u64, buf: usize, len: usize, flags: u64, addr: usize, alen: us
             let to = if addr != 0 { Some(smol_dst(&s, addr, alen)?) } else { None };
             let mut data = uninit(len.min(64 * 1024));
             proc::current().pt().copy_in(&mut data, buf).ok_or(-EFAULT)?;
-            let n = s.borrow_mut().send(&data, to, flags)?;
+            let n = smol_send(&s, &data, to, flags)?;
             Ok(n as i64)
         }
     }
@@ -1765,7 +1813,7 @@ pub fn recvfrom(fd: u64, buf: usize, len: usize, flags: u64, addr: usize, lenp: 
         }
         Sock::Smol(s) => {
             let mut data = uninit(len.min(64 * 1024));
-            let (k, from, full) = recv(&s, &mut data, flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0)?;
+            let (k, from, full) = smol_recv(&s, &mut data, flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0)?;
             proc::current().pt().copy_out(buf, &data[..k]).ok_or(-EFAULT)?;
             if addr != 0 {
                 addr_out(addr, lenp, &endpoint_bytes(from))?;
@@ -2421,7 +2469,7 @@ pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
         }
         // IPV6_MULTICAST_ALL と IP_MULTICAST_ALL、エラーの行列のもの (組を持つもの。組に入る option は inet.rs が
         // ENOPROTOOPT)
-        Sock::Smol(s) if holder_opt(s.borrow().v6(), level, opt) => {
+        Sock::Smol(s) if holder_opt(s.borrow().v6(), level, opt) || (level == SOL_SOCKET && timeo_opt(opt)) => {
             let u = s.borrow_mut().mc();
             crate::inet::getsockopt(&u, level as i32, opt as i32, len)?
         }
@@ -2502,7 +2550,7 @@ fn read_msghdr(va: usize) -> Result<MsgHdr, i64> {
     let u = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) as usize;
     let (iov_at, iovlen) = (u(16), u(24));
     if iovlen > 1024 {
-        return Err(crate::why::inval());
+        return Err(-EMSGSIZE);
     }
     let mut iov = Vec::with_capacity(iovlen);
     for i in 0..iovlen {
@@ -2513,8 +2561,11 @@ fn read_msghdr(va: usize) -> Result<MsgHdr, i64> {
     Ok(MsgHdr { name: u(0), namelen_at: va + 8, iov, control: u(32), controllen: u(40), controllen_at: va + 40, flags_at: va + 48 })
 }
 
+/// 付帯データの大きさのかぎり (Linux の net.core.optmem_max)
+const OPTMEM_MAX: usize = 128 << 10;
+
 /// sendmsg の名前と付帯データ (Linux の ___sys_sendmsg: msghdr、名前 (長さ < 0 は EINVAL、128 まで)、iovec、付帯データ
-/// (INT_MAX より長いか、optmem_max に入らなければ ENOBUFS))
+/// (OPTMEM_MAX に入らなければ ENOBUFS))
 fn send_parts(m: &MsgHdr) -> Result<(Option<Vec<u8>>, Vec<u8>), i64> {
     let pt = proc::current().pt();
     let mut l = [0u8; 4];
@@ -2524,12 +2575,9 @@ fn send_parts(m: &MsgHdr) -> Result<(Option<Vec<u8>>, Vec<u8>), i64> {
         return Err(crate::why::inval());
     }
     let to = if m.name != 0 && namelen > 0 { Some(addr_in(m.name, (namelen as usize).min(128))?) } else { None };
-    if m.controllen > i32::MAX as usize {
-        return Err(-ENOBUFS);
-    }
     let n = if m.control != 0 { m.controllen } else { 0 };
-    // optmem_max (131072) に入るだけ (sock_kmalloc)
-    if n >= 131072 {
+    // optmem_max に入るだけ (sock_kmalloc)
+    if n >= OPTMEM_MAX {
         return Err(-ENOBUFS);
     }
     let mut ctl = vec![0u8; n];
@@ -2572,17 +2620,21 @@ pub fn sendmsg(fd: u64, msg: usize, flags: u64) -> R {
                 aa_sk(&Sock::Smol(s.clone()), "sendmsg", crate::apparmor::MAY_SEND, InetOp::Remote(to.as_deref()))?;
             }
             let to = namelen.map(|n| smol_dst(&s, m.name, n)).transpose()?;
-            // raw_sendmsg と ping_common_sendmsg は 65535 バイトまで。言われた長さのまま持つ前に
-            if total > 0xffff {
+            // 65535 バイトまで (ping_common_sendmsg と raw_sendmsg)。入れ物を作る前に見る
+            if total > 65535 {
                 return Err(-EMSGSIZE);
             }
-            let mut data = Vec::new();
-            for (base, len) in &m.iov {
-                let start = data.len();
-                data.resize(start + len, 0);
-                proc::current().pt().copy_in(&mut data[start..], *base).ok_or(-EFAULT)?;
+            // 付帯データは見ない (大きさのかぎりだけ: send_parts と同じ)
+            if m.controllen > OPTMEM_MAX {
+                return Err(-ENOBUFS);
             }
-            let n = s.borrow_mut().send(&data, to, flags)?;
+            let mut data = vec![0u8; total];
+            let mut at = 0;
+            for (base, len) in &m.iov {
+                proc::current().pt().copy_in(&mut data[at..at + len], *base).ok_or(-EFAULT)?;
+                at += len;
+            }
+            let n = smol_send(&s, &data, to, flags)?;
             Ok(n as i64)
         }
     }
@@ -2763,7 +2815,7 @@ pub fn recvmsg(fd: u64, msg: usize, flags: u64) -> R {
         Sock::Smol(s) => {
             let total: usize = m.iov.iter().map(|(_, l)| l).sum();
             let mut data = uninit(total.min(64 * 1024));
-            let (k, from, full) = recv(&s, &mut data, flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0)?;
+            let (k, from, full) = smol_recv(&s, &mut data, flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0)?;
             copy_out_iov(&m.iov, &data[..k])?;
             if m.name != 0 {
                 addr_out(m.name, m.namelen_at, &endpoint_bytes(from))?;
@@ -2861,6 +2913,12 @@ pub fn setsockopt(fd: u64, level: u64, opt: u64, val: usize, len: usize) -> R {
             if level == 1 && opt != 25 {
                 if len < 4 {
                     return Err(crate::why::inval());
+                }
+                if timeo_opt(opt) {
+                    let mut b = vec![0u8; (len as usize).min(16)];
+                    proc::current().pt().copy_in(&mut b, val).ok_or(-EFAULT)?;
+                    let u = s.borrow_mut().mc();
+                    return crate::inet::setsockopt(&u, 1, opt as i32, &b);
                 }
                 proc::current().pt().copy_in(&mut b, val).ok_or(-EFAULT)?;
                 crate::sockfilter::fetch(level, opt, &mut b, len as usize);
@@ -3148,10 +3206,10 @@ impl file::FileOps for SockFile {
         true
     }
     fn read(&self, dst: &mut [u8], _nonblock: bool) -> Result<usize, i64> {
-        recv(&self.0, dst, false, false).map(|(n, ..)| n)
+        smol_recv(&self.0, dst, false, false).map(|(n, ..)| n)
     }
     fn write(&self, src: &[u8], _nonblock: bool) -> Result<usize, i64> {
-        self.0.borrow_mut().write(src)
+        smol_send(&self.0, src, None, 0)
     }
     fn stat(&self) -> file::Stat {
         let s = self.0.borrow();

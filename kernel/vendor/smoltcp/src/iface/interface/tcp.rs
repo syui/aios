@@ -10,6 +10,12 @@ impl InterfaceInner {
         ip_payload: &'frame [u8],
     ) -> Option<Packet<'frame>> {
         let (src_addr, dst_addr) = (ip_repr.src_addr(), ip_repr.dst_addr());
+        // aios: TCP is between two unicast addresses (Linux's tcp_v4_rcv and tcp_v6_rcv take only PACKET_HOST, and a
+        // martian source is dropped before). A SYN from 0.0.0.0 to a listening socket would answer to 0.0.0.0
+        let unicast = |a: &IpAddress| a.is_unicast() && !self.is_broadcast(a);
+        if !unicast(&src_addr) || !unicast(&dst_addr) {
+            return None;
+        }
         let tcp_packet = check!(TcpPacket::new_checked(ip_payload));
         let tcp_repr = check!(TcpRepr::parse(
             &tcp_packet,

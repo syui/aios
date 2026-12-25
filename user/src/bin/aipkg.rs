@@ -90,6 +90,8 @@ type Desc = BTreeMap<String, Vec<String>>;
 static UNITS_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 共有ライブラリを入れたか消したか (終わりに ldconfig)
 static LIBS_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 取ってこられなかったデータベースがある (-Sy、-Syu の終わりの番号)
+static NOT_UPDATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// init がユニットを読むところ (unit.rs の UNIT_DIRS。aiwm.service.d/ のような drop-in も) のファイルか
 fn is_unit(path: &str) -> bool {
@@ -266,7 +268,7 @@ fn parse_pkginfo(s: &str) -> Desc {
     d
 }
 
-// ---- バージョン比較 (pacman の vercmp とだいたい同じ) ----
+// ---- バージョン比較 (pacman の vercmp と同じ) ----
 
 fn split_evr(v: &str) -> (u64, &str, &str) {
     let (epoch, rest) = match v.split_once(':') {
@@ -279,49 +281,50 @@ fn split_evr(v: &str) -> (u64, &str, &str) {
     }
 }
 
+/// pacman の rpmvercmp と同じ: 数字のならびと字のならびを、前から順にくらべる。数字は字より新しく、終わったものは、字の
+/// のこるもの (1.0rc1) より新しく、数字ののこるもの (1.0.1) より古い
 fn rpmvercmp(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering::*;
-    let seg = |s: &str| -> Vec<String> {
-        let mut out = vec![];
-        let mut cur = String::new();
-        let mut digit = None;
-        for c in s.chars() {
-            if !c.is_ascii_alphanumeric() {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-                digit = None;
-                continue;
-            }
-            let d = c.is_ascii_digit();
-            if digit.is_some_and(|x| x != d) {
-                out.push(std::mem::take(&mut cur));
-            }
-            digit = Some(d);
-            cur.push(c);
+    // 頭から f の続くところと、そののこり
+    fn split(s: &[u8], f: impl Fn(&u8) -> bool) -> (&[u8], &[u8]) {
+        s.split_at(s.iter().position(|c| !f(c)).unwrap_or(s.len()))
+    }
+    if a == b {
+        return Equal;
+    }
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    while !a.is_empty() && !b.is_empty() {
+        let (sa, sb);
+        (sa, a) = split(a, |c| !c.is_ascii_alphanumeric());
+        (sb, b) = split(b, |c| !c.is_ascii_alphanumeric());
+        if a.is_empty() || b.is_empty() {
+            break;
         }
-        if !cur.is_empty() {
-            out.push(cur);
+        if sa.len() != sb.len() {
+            return sa.len().cmp(&sb.len());
         }
-        out
-    };
-    let (sa, sb) = (seg(a), seg(b));
-    for (x, y) in sa.iter().zip(sb.iter()) {
-        let (xd, yd) = (x.as_bytes()[0].is_ascii_digit(), y.as_bytes()[0].is_ascii_digit());
-        let o = match (xd, yd) {
-            (true, true) => {
-                let (x, y) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
-                x.len().cmp(&y.len()).then(x.cmp(y))
-            }
-            (true, false) => Greater,
-            (false, true) => Less,
-            (false, false) => x.cmp(y),
-        };
+        let num = a[0].is_ascii_digit();
+        let kind = |c: &u8| if num { c.is_ascii_digit() } else { c.is_ascii_alphabetic() };
+        let (mut x, mut y);
+        (x, a) = split(a, kind);
+        (y, b) = split(b, kind);
+        if y.is_empty() {
+            return if num { Greater } else { Less };
+        }
+        if num {
+            (x, y) = (split(x, |c| *c == b'0').1, split(y, |c| *c == b'0').1);
+        }
+        let o = if num { x.len().cmp(&y.len()).then(x.cmp(y)) } else { x.cmp(y) };
         if o != Equal {
             return o;
         }
     }
-    sa.len().cmp(&sb.len())
+    match (a.first(), b.first()) {
+        (None, None) => Equal,
+        (Some(c), _) if c.is_ascii_alphabetic() => Less,
+        (None, Some(c)) if !c.is_ascii_alphabetic() => Less,
+        _ => Greater,
+    }
 }
 
 fn vercmp(a: &str, b: &str) -> std::cmp::Ordering {
@@ -477,8 +480,16 @@ fn fetch_pkg(r: &Repo, file: &str, want: &str, path: &str, progress: &mut dyn Fn
         if mirror && DEAD.lock().unwrap().contains(s) {
             continue;
         }
-        match fetch_to(&format!("{}/{}", s.trim_end_matches('/'), file), path, &mut *progress) {
-            Ok(()) if want.is_empty() || sha256_file(path).is_ok_and(|h| h == want) => return Ok(()),
+        let url = format!("{}/{}", s.trim_end_matches('/'), file);
+        // 前の、とちゅうまでのもの (ほかのところから取ったかもしれない) の続きが合わなければ、はじめから取りなおす
+        let resumed = !want.is_empty() && fs::metadata(format!("{}.part", path)).is_ok();
+        let good = || want.is_empty() || sha256_file(path).is_ok_and(|h| h == want);
+        let mut r = fetch_to(&url, path, &mut *progress);
+        if resumed && r.is_ok() && !good() {
+            r = fetch_to(&url, path, &mut *progress);
+        }
+        match r {
+            Ok(()) if good() => return Ok(()),
             Ok(()) => {
                 let _ = fs::remove_file(path);
                 last = io::Error::other("checksum mismatch");
@@ -606,7 +617,12 @@ fn local_dir(name: &str, ver: &str) -> String {
     format!("{}/local/{}-{}", DBPATH, name, ver)
 }
 
-/// 入っているもの: 名前 → (desc, ファイル一覧)
+/// local のディレクトリの名前 (NAME-VERSION-RELEASE) の NAME
+fn local_name(dir: &str) -> Option<&str> {
+    Some(dir.rsplit_once('-')?.0.rsplit_once('-')?.0)
+}
+
+/// 入っているもの: 名前 → (desc, ファイル一覧)。上げるとちゅうで止まって 2 つの版があれば、あとから入れたもの
 fn installed() -> BTreeMap<String, (Desc, Vec<String>)> {
     let mut out = BTreeMap::new();
     let Ok(rd) = fs::read_dir(format!("{}/local", DBPATH)) else { return out };
@@ -614,8 +630,13 @@ fn installed() -> BTreeMap<String, (Desc, Vec<String>)> {
         let dir = e.path();
         let Ok(desc) = fs::read_to_string(dir.join("desc")) else { continue };
         let d = parse_desc(&desc);
+        let at = |d: &Desc| get(d, "INSTALLDATE").parse().unwrap_or(0u64);
+        let name = get(&d, "NAME").to_string();
+        if out.get(&name).is_some_and(|(o, _)| at(o) > at(&d)) {
+            continue;
+        }
         let files = fs::read_to_string(dir.join("files")).map(|f| list(&parse_desc(&f), "FILES").to_vec()).unwrap_or_default();
-        out.insert(get(&d, "NAME").to_string(), (d, files));
+        out.insert(name, (d, files));
     }
     out
 }
@@ -722,9 +743,7 @@ fn install(path: &str, explicit: bool, later: &[String], sum: Option<&str>) {
                     None => format!("installing {} ({})", name, ver),
                 };
                 let backup = list(&info, "BACKUP").iter().cloned().collect();
-                let old_hashes = old
-                    .map(|(od, _)| list(od, "BACKUP").iter().filter_map(|b| b.split_once('\t')).map(|(a, b)| (a.to_string(), b.to_string())).collect())
-                    .unwrap_or_default();
+                let old_hashes = old.map(|(od, _)| backups(od).collect()).unwrap_or_default();
                 ready = Some(Ready { info, name, ver, old, owners, backup, old_hashes, meter: meter::Meter::new(&label, size) });
             } else if epath == ".INSTALL" {
                 let mut s = String::new();
@@ -808,6 +827,10 @@ fn install(path: &str, explicit: bool, later: &[String], sum: Option<&str>) {
             new_backup.push(format!("{}\t{}", epath, hash));
             continue;
         }
+        // 古い版では設定ファイルだったもの: 手で変えてあれば、上書きする前に残す
+        if let Some(hash) = r.old_hashes.get(&epath) {
+            save_edited(&epath, hash);
+        }
         // ハードリンク (gzip の gunzip → uncompress、git など): 入れなおしや更新で同じ名前があると、tar の
         // unpack は作れずに止まる (ふつうのファイルは上書きするのに)。先に外す
         if e.header().entry_type().is_hard_link() && fs::symlink_metadata(&dest).is_ok_and(|m| !m.is_dir()) {
@@ -833,7 +856,8 @@ fn install(path: &str, explicit: bool, later: &[String], sum: Option<&str>) {
             }
             continue;
         }
-        if let Err(err) = e.unpack_in(ROOT) {
+        let owner = set_id(&e);
+        if let Err(err) = e.unpack_in(ROOT).and_then(|_| owner.map_or(Ok(()), |(uid, gid, mode)| give(&dest, uid, gid, mode))) {
             let msg = format!("{}: /{}: {}", r.name, epath, err);
             fail(&created, msg);
         }
@@ -862,19 +886,10 @@ fn install(path: &str, explicit: bool, later: &[String], sum: Option<&str>) {
     for other in taken.iter().map(|(o, _)| o).collect::<BTreeSet<_>>() {
         let (od, of) = &db[other];
         let left: Vec<String> = of.iter().filter(|f| !taken.iter().any(|(o, t)| o == other && t == *f)).cloned().collect();
-        fs::write(format!("{}/files", local_dir(other, get(od, "VERSION"))), write_desc(&Desc::from([("FILES".into(), left)]))).unwrap_or_else(|e| die(e));
+        write_file(&format!("{}/files", local_dir(other, get(od, "VERSION"))), write_desc(&Desc::from([("FILES".into(), left)])).as_bytes(), 0o644).unwrap_or_else(|e| die(e));
     }
 
     let old_ver = old.map(|(od, _)| get(od, "VERSION").to_string());
-    // 古い版にだけあったファイルを消す
-    if let Some((od, ofiles)) = old {
-        let keep: BTreeSet<&String> = files.iter().collect();
-        // 新しい版がリンクにしたところの下は、たどると新しい版のファイルなので消さない
-        let under_link = |f: &String| new_links.iter().any(|l| f.starts_with(&format!("{}/", l)));
-        remove_files(ofiles.iter().filter(|f| !keep.contains(f) && !under_link(f)));
-        let _ = fs::remove_dir_all(local_dir(&name, get(od, "VERSION")));
-    }
-
     let mut desc = info.clone();
     desc.remove("KEEP");
     desc.insert("INSTALLDATE".into(), vec![now().to_string()]);
@@ -897,7 +912,32 @@ fn install(path: &str, explicit: bool, later: &[String], sum: Option<&str>) {
     desc.insert("REASON".into(), vec![reason.clone()]);
     let dir = local_dir(&name, &ver);
     fs::create_dir_all(&dir).unwrap_or_else(|e| die(format!("{}: {}", dir, e)));
-    fs::write(format!("{}/desc", dir), write_desc(&desc)).unwrap_or_else(|e| die(e));
+    let put = |f: &str, data: &str| write_file(&format!("{}/{}", dir, f), data.as_bytes(), 0o644).unwrap_or_else(|e| die(format!("{}/{}: {}", dir, f, e)));
+    put("files", &write_desc(&Desc::from([("FILES".into(), files.clone())])));
+    // .INSTALL は pacman と同じく local の install に残す (消すときの pre_remove / post_remove のため)
+    match &script {
+        Some(s) => put("install", s),
+        None => drop(fs::remove_file(format!("{}/install", dir))),
+    }
+    // desc があれば「入っている」(installed) なので、さいごに。古い版の印は、新しいものを書いてから消す (先に消すと、そこで
+    // 止まったとき、入っていないことになって、そのファイルはだれのものでもなくなる)
+    put("desc", &write_desc(&desc));
+    // 古い版にだけあったファイルを消す
+    if let Some((od, ofiles)) = old {
+        let keep: BTreeSet<&String> = files.iter().collect();
+        // 新しい版がリンクにしたところの下は、たどると新しい版のファイルなので消さない
+        let under_link = |f: &String| new_links.iter().any(|l| f.starts_with(&format!("{}/", l)));
+        let gone = |f: &String| !keep.contains(f) && !under_link(f);
+        for (path, hash) in backups(od).filter(|(p, _)| gone(p)) {
+            save_edited(&path, &hash);
+        }
+        remove_files(ofiles.iter().filter(|f| gone(f)));
+    }
+    for e in fs::read_dir(format!("{}/local", DBPATH)).into_iter().flatten().flatten() {
+        if e.path() != std::path::Path::new(&dir) && local_name(&e.file_name().to_string_lossy()) == Some(name.as_str()) {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
     // ユニットが増えた・変わった・(古い版だけにあって) なくなった
     if files.iter().any(|f| is_unit(f)) || old.is_some_and(|(_, of)| of.iter().any(|f| is_unit(f))) {
         UNITS_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -905,9 +945,6 @@ fn install(path: &str, explicit: bool, later: &[String], sum: Option<&str>) {
     if files.iter().any(|f| f.contains(".so")) {
         LIBS_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    let mut fd = Desc::new();
-    fd.insert("FILES".into(), files);
-    fs::write(format!("{}/files", dir), write_desc(&fd)).unwrap_or_else(|e| die(e));
     undo::record(pkglog::Change { pkg: name.clone(), from: old_ver.clone(), to: Some(ver.clone()), file: kept, reason });
     // 新しい版の aios.conf を置いたあとで (options をそこから写す)
     if trying {
@@ -921,10 +958,8 @@ fn install(path: &str, explicit: bool, later: &[String], sum: Option<&str>) {
             println!("    {}", o);
         }
     }
-    // .INSTALL は pacman と同じく local の install に残す (消すときの pre_remove / post_remove のため)
-    if let Some(s) = script {
+    if script.is_some() {
         let at = format!("{}/install", dir);
-        fs::write(&at, s).unwrap_or_else(|e| die(e));
         match &old_ver {
             Some(o) => run_script(&at, "post_upgrade", &[&ver, o]),
             None => run_script(&at, "post_install", &[&ver]),
@@ -960,16 +995,49 @@ fn sha256_hex(b: &[u8]) -> String {
     Sha256::digest(b).iter().map(|x| format!("{:02x}", x)).collect()
 }
 
-/// tar のふつうのファイル 1 つを to に (持ち主は自分のまま、モードと時刻は tar のもの)。1 MB ずつ書く: tar の unpack の
+/// 入っているパッケージの設定ファイル (BACKUP): パスと、入れたときの sha256
+fn backups(d: &Desc) -> impl Iterator<Item = (String, String)> {
+    list(d, "BACKUP").iter().filter_map(|b| b.split_once('\t')).map(|(p, h)| (p.to_string(), h.to_string()))
+}
+
+/// 手で変えた設定ファイル (入れたときの hash とちがうもの) を、消したり上書きしたりする前に .pacsave にする (pacman と同じ)
+fn save_edited(path: &str, hash: &str) {
+    let p = format!("{}{}", ROOT, path);
+    if fs::read(&p).is_ok_and(|cur| sha256_hex(&cur) != hash) && fs::rename(&p, format!("{}.pacsave", p)).is_ok() {
+        println!("warning: /{} saved as /{}.pacsave", path, path);
+    }
+}
+
+/// setuid / setgid のもので、その持ち主が root でなければ、持ち主とモード (setgid tty の write を setgid root にしない)。
+/// ほかのものは root の持ちもの
+fn set_id<R: Read>(e: &tar::Entry<R>) -> Option<(u32, u32, u32)> {
+    let h = e.header();
+    let mode = h.mode().ok()?;
+    let id = |bit: u32, id: io::Result<u64>| id.ok().filter(|_| mode & bit != 0).map_or(0, |v| v as u32);
+    let (uid, gid) = (id(0o4000, h.uid()), id(0o2000, h.gid()));
+    ((uid, gid) != (0, 0) && !h.entry_type().is_symlink()).then_some((uid, gid, mode & 0o7777))
+}
+
+/// 持ち主を変える (変えると setuid が外れるので、モードはそのあと)
+fn give(path: &str, uid: u32, gid: u32, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::os::unix::fs::lchown(path, Some(uid), Some(gid))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+/// tar のふつうのファイル 1 つを to に (持ち主は set_id のほかは自分のまま、モードと時刻は tar のもの)。1 MB ずつ書く: tar の unpack の
 /// 8 KB ずつだと、/boot のある USB のメモリで 20 MB に数分かかる
 fn spread<R: Read>(e: &mut tar::Entry<R>, to: &str) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let (mode, mtime) = (e.header().mode()?, e.header().mtime()?);
+    let (mode, mtime, owner) = (e.header().mode()?, e.header().mtime()?, set_id(e));
     let _ = fs::remove_file(to);
     let mut w = io::BufWriter::with_capacity(1 << 20, fs::File::create_new(to)?);
     io::copy(e, &mut w)?;
     let f = w.into_inner().map_err(|e| e.into_error())?;
-    f.set_permissions(fs::Permissions::from_mode(mode & 0o7777))?;
+    match owner {
+        Some((uid, gid, mode)) => give(to, uid, gid, mode)?,
+        None => f.set_permissions(fs::Permissions::from_mode(mode & 0o7777))?,
+    }
     f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime))
 }
 
@@ -1099,11 +1167,8 @@ fn remove_with(names: &[String], check_deps: bool) {
         // 頼まれて外すもの (check_deps) は、置き場にあればそれを覚えるだけ。ほかのものに置きかわるもの (と ap undo) は写しも
         let kept = if check_deps { undo::have_old(d) } else { undo::keep_old(d, files) };
         // 手で変えた設定ファイルは .pacsave として残す
-        for (path, hash) in list(d, "BACKUP").iter().filter_map(|b| b.split_once('\t')) {
-            let p = format!("{}{}", ROOT, path);
-            if fs::read(&p).is_ok_and(|cur| sha256_hex(&cur) != hash) && fs::rename(&p, format!("{}.pacsave", p)).is_ok() {
-                println!("warning: /{} saved as /{}.pacsave", path, path);
-            }
+        for (path, hash) in backups(d) {
+            save_edited(&path, &hash);
         }
         let ver = get(d, "VERSION");
         let script = format!("{}/install", local_dir(name, ver));
@@ -1152,17 +1217,21 @@ fn refresh(repos: &[Repo]) {
         match r.fetch_db() {
             Ok((_, Some((_, t)))) if have.is_some_and(|have| t < have) => {
                 eprintln!("error: failed to update {} ({} is older than the one here; delete {} to take it)", r.name, r.db, mine);
+                NOT_UPDATED.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             Ok((b, sig)) => {
                 // とちゅうで止まっても、db と合わない署名がのこらないように
                 let _ = fs::remove_file(&mine);
-                fs::write(&at, b).unwrap_or_else(|e| die(e));
+                write_file(&at, &b, 0o644).unwrap_or_else(|e| die(format!("{}: {}", at, e)));
                 if let Some((sig, _)) = sig {
-                    fs::write(&mine, sig).unwrap_or_else(|e| die(e));
+                    write_file(&mine, &sig, 0o644).unwrap_or_else(|e| die(format!("{}: {}", mine, e)));
                 }
                 println!(":: {} is up to date", r.name);
             }
-            Err(e) => eprintln!("error: failed to update {} ({})", r.name, e),
+            Err(e) => {
+                eprintln!("error: failed to update {} ({})", r.name, e);
+                NOT_UPDATED.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 }
@@ -1666,11 +1735,11 @@ fn main() {
         Err(Some(e)) => die(format!("{} (ap --help)", e)),
     };
     let quiet = flags.contains(&'q');
-    // 書きかえるもの (-Sy、-Su、-S で入れる、-U、-R) は root だけ。pacman と同じく、なにかする前に止める
+    // 書きかえるもの (-Sy、-Su、-Sc、-S で入れる、-U、-R) は root だけ。pacman と同じく、なにかする前に止める
     // (前は sudo を忘れると、途中で /var/lib/aipkg/sync/rust.db の Permission denied で落ちた)
     let writes = flags.contains(&'U')
         || flags.contains(&'R')
-        || (flags.contains(&'S') && (flags.contains(&'y') || flags.contains(&'u') || (!flags.contains(&'s') && !flags.contains(&'i') && !targets.is_empty())));
+        || (flags.contains(&'S') && ("yuc".chars().any(|c| flags.contains(&c)) || (!flags.contains(&'s') && !flags.contains(&'i') && !targets.is_empty())));
     if writes && unsafe { libc::geteuid() } != 0 {
         eprintln!("error: you cannot perform this operation unless you are root.");
         exit(1);
@@ -1841,6 +1910,10 @@ fn finish() {
     ldconfig();
     undo::tell();
     tell_trial();
+    // 取ってこられなかったデータベースがあれば、ほかのことはしても、終わりの番号で知らせる
+    if NOT_UPDATED.load(std::sync::atomic::Ordering::Relaxed) {
+        exit(1);
+    }
 }
 
 /// glibc の共有ライブラリの索引 (/etc/ld.so.cache) を新しくする。glibc を入れてあるときだけ (pacman と同じ決まり)
@@ -1923,6 +1996,49 @@ mod tests {
         }
         assert!(!may_replace(&sync, "rust", "cargo"));
         assert!(may_replace(&sync, "aikernel", "cargo") && may_replace(&sync, "aikernel", "unix"));
+    }
+
+    #[test]
+    fn versions() {
+        // pacman の vercmptest.sh の並び
+        for (a, b, want) in [
+            ("1.5.0", "1.5.0", 0),
+            ("1.5.1", "1.5.0", 1),
+            ("1.5.1", "1.5", 1),
+            ("1.5.0-1", "1.5.0-2", -1),
+            ("1.5.0-2", "1.5.1-1", -1),
+            ("1.5-1", "1.5.b-1", -1),
+            ("1.5b-1", "1.5-1", -1),
+            ("1.5b", "1.5.1", -1),
+            ("1.0a", "1.0alpha", -1),
+            ("1.0alpha", "1.0b", -1),
+            ("1.0b", "1.0beta", -1),
+            ("1.0beta", "1.0rc", -1),
+            ("1.0rc", "1.0", -1),
+            ("1.5.a", "1.5", 1),
+            ("1.5.1", "1.5.b", 1),
+            ("2.0", "2_0", 0),
+            ("2.0", "2__0", -1),
+            ("2.0.", "2.0", 1),
+            ("0:1.0", "1.0", 0),
+            ("1:1.0", "2.0", 1),
+            ("1.5-1", "1.5", 0),
+            ("1.01", "1.1", 0),
+            ("7.1.rc3-1", "7.1-1", 1),
+            ("7.1rc3-1", "7.1-1", -1),
+            ("r1666.g14afc0ac-1", "r1670.gb4980d5f-1", -1),
+            ("20261225-1", "20261224-9", 1),
+        ] {
+            assert_eq!(vercmp(a, b) as i32, want, "{} {}", a, b);
+            assert_eq!(vercmp(b, a) as i32, -want, "{} {}", b, a);
+        }
+    }
+
+    #[test]
+    fn local_names() {
+        assert_eq!(local_name("gtk4-1:4.20.0-2"), Some("gtk4"));
+        assert_eq!(local_name("ai-model-1-1"), Some("ai-model"));
+        assert_eq!(local_name("x-1"), None);
     }
 
     #[test]

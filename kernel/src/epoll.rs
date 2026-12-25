@@ -525,7 +525,11 @@ pub fn pwait(epfd: i64, events: usize, max: i64, timeout_ns: Option<u64>) -> Res
 
 /// epoll_pwait2: 待つ時間は timespec (NULL なら無限)
 pub fn pwait2(epfd: i64, events: usize, max: i64, ts: usize) -> Result<i64, i64> {
-    let t = if ts == 0 { None } else { Some(crate::syscall::read_timespec(ts)?) };
+    let t = if ts == 0 {
+        None
+    } else {
+        Some(crate::syscall::read_valid_timespec(ts)?)
+    };
     pwait(epfd, events, max, t)
 }
 

@@ -16,6 +16,7 @@ mod ran;
 
 use aish_plugin::Ty::*;
 use aish_plugin::{Arg, Spec, Tool, Value, arg, error, fit::fit, json, s};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -136,11 +137,13 @@ struct Snap {
     before: Was,
     /// 作ったディレクトリ (深いものが先。undo で空なら消す)
     dirs: Vec<PathBuf>,
-    /// run のもの: 動かした行と、終わったときのファイルの印 (そのあとで変わっていないかを見る)、消してはいけないか
+    /// run のもの: 動かした行
     run: Option<Rc<str>>,
+    /// 終わったときのファイルの印 (そのあとで変わっていないかを見る)
     after: Option<u64>,
+    /// run のもの: 消してはいけないか
     keep: bool,
-    /// run のあとで変わっていたので、undo が残したもの (パスを言われたら戻す)
+    /// あとで変わっていたので、undo が残したもの (パスを言われたら戻す)
     passed: bool,
 }
 
@@ -638,9 +641,11 @@ fn edit(pwd: &str, path: &Path, a: &Value, snaps: &mut Vec<Snap>) -> Value {
     }
     // ファイルごとに (出てきた順)。edits の番号も覚えておく
     let mut files: Vec<(PathBuf, Vec<(usize, &Value)>)> = Vec::new();
+    // 同じファイルを 2 つの名前 (リンクや a/../b) で言われても、1 つに (べつべつに書くと、前の変更が消える)
+    let same = |a: &Path, b: &Path| a == b || std::fs::metadata(a).ok().zip(std::fs::metadata(b).ok()).is_some_and(|(a, b)| (a.dev(), a.ino()) == (b.dev(), b.ino()));
     for (i, e) in list.iter().enumerate() {
         let p = if s(e, "path").is_empty() { path.to_path_buf() } else { resolve(pwd, s(e, "path")) };
-        match files.iter_mut().find(|(q, _)| *q == p) {
+        match files.iter_mut().find(|(q, _)| same(q, &p)) {
             Some((_, v)) => v.push((i, e)),
             None => files.push((p, vec![(i, e)])),
         }
@@ -827,8 +832,40 @@ fn each(a: &Value, hits: &mut [Hit], snaps: &mut Vec<Snap>) -> Value {
     json!({ "changed": changed, "skipped": skipped })
 }
 
+/// 中身を書きかえる。はじめに空にはしない: ディスクがいっぱいなどで途中で止まったら、前の中身を、もうある場所に書きもどす
+fn put(path: &Path, content: &[u8], before: Option<&[u8]>) -> std::io::Result<()> {
+    use std::io::{Seek, Write};
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
+    let mut fill = |b: &[u8]| {
+        f.rewind()?;
+        f.write_all(b)?;
+        if f.metadata()?.len() > b.len() as u64 { f.set_len(b.len() as u64) } else { Ok(()) }
+    };
+    let r = fill(content);
+    if r.is_err() {
+        let _ = match before {
+            Some(b) => fill(b),
+            None => std::fs::remove_file(path),
+        };
+    }
+    r
+}
+
+/// 中身の印
+fn sum(b: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    b.hash(&mut h);
+    h.finish()
+}
+
 fn write(path: &Path, content: &[u8], snaps: &mut Vec<Snap>) -> Value {
-    let before = std::fs::read(path).map_or(Was::None, Was::Bytes);
+    let before = match std::fs::read(path) {
+        Ok(b) => Was::Bytes(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Was::None,
+        // 読めないものは、undo で戻せない
+        Err(e) => return error(format!("{}: {}", path.display(), e)),
+    };
     // なかったディレクトリ (深いものが先)
     let dirs: Vec<PathBuf> = path.ancestors().skip(1).take_while(|d| !d.as_os_str().is_empty() && !d.exists()).map(Path::to_path_buf).collect();
     if let Some(d) = path.parent()
@@ -836,11 +873,11 @@ fn write(path: &Path, content: &[u8], snaps: &mut Vec<Snap>) -> Value {
     {
         return error(format!("{}: {}", d.display(), e));
     }
-    if let Err(e) = std::fs::write(path, content) {
+    if let Err(e) = put(path, content, if let Was::Bytes(b) = &before { Some(b) } else { None }) {
         return error(format!("{}: {}", path.display(), e));
     }
     let created = matches!(before, Was::None);
-    snaps.push(Snap { group: GROUP.load(std::sync::atomic::Ordering::Relaxed), path: path.to_path_buf(), before, dirs, run: None, after: None, keep: false, passed: false });
+    snaps.push(Snap { group: GROUP.load(std::sync::atomic::Ordering::Relaxed), path: path.to_path_buf(), before, dirs, run: None, after: Some(sum(content)), keep: false, passed: false });
     json!({ "path": path.display().to_string(), "bytes": content.len(), "created": created })
 }
 
@@ -859,21 +896,37 @@ fn undo(path: &Path, latest: bool, pwd: &str, snaps: &mut Vec<Snap>) -> Value {
         snaps.sort_by_key(|x| x.group);
         return r;
     }
-    let mut done = Vec::new();
-    for snap in take.iter().rev() {
-        let r = match &snap.before {
-            Was::Bytes(b) | Was::File(b, _) => std::fs::write(&snap.path, b),
-            _ => std::fs::remove_file(&snap.path),
+    let (mut done, mut left) = (Vec::new(), Vec::new());
+    for snap in take.into_iter().rev() {
+        let now = std::fs::read(&snap.path).ok();
+        // そのあとで人や道具が直していれば、戻すと、それが消える
+        let why = if latest && now.as_deref().map(sum) != snap.after {
+            Some("changed again after the edit (undo with path restores it anyway)".to_string())
+        } else {
+            let r = match &snap.before {
+                Was::Bytes(b) | Was::File(b, _) => put(&snap.path, b, now.as_deref()),
+                _ => std::fs::remove_file(&snap.path),
+            };
+            r.err().map(|e| e.to_string())
         };
-        if let Err(e) = r {
-            return error(format!("{}: {}", snap.path.display(), e));
+        let name = snap.path.display().to_string();
+        if let Some(why) = why {
+            left.push(json!({ "path": name, "why": why }));
+            snaps.push(Snap { passed: true, ..snap });
+            continue;
         }
         for d in &snap.dirs {
             let _ = std::fs::remove_dir(d);
         }
-        done.push(json!({ "path": snap.path.display().to_string(), "removed": matches!(snap.before, Was::None) }));
+        done.push(json!({ "path": name, "removed": matches!(snap.before, Was::None) }));
     }
-    if done.len() == 1 { done.remove(0) } else { json!({ "undone": done }) }
+    snaps.sort_by_key(|x| x.group);
+    match (done.len(), left.len()) {
+        (0, 1) => error(format!("{}: {}", s(&left[0], "path"), s(&left[0], "why"))),
+        (1, 0) => done.remove(0),
+        (_, 0) => json!({ "undone": done }),
+        _ => json!({ "undone": done, "left": left }),
+    }
 }
 
 #[cfg(test)]
@@ -904,6 +957,39 @@ mod tests {
         v.push(snap(102, KEEP_BYTES + 1));
         trim(&mut v);
         assert_eq!(groups(&v), [102]);
+    }
+
+    #[test]
+    fn edits_and_undo() {
+        let d = std::env::temp_dir().join(format!("aish-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        let (a, b, pwd) = (d.join("a"), d.join("b"), d.to_str().unwrap());
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+        std::fs::write(&a, "one two three\n").unwrap();
+        std::os::unix::fs::symlink("a", &b).unwrap();
+        let mut v = vec![];
+        // 2 つの名前で同じファイル: どちらの変更ものこる
+        let r = edit(pwd, &a, &json!({ "edits": [{ "path": "a", "old": "one", "new": "1" }, { "path": "b", "old": "two", "new": "2" }, { "path": "sub/../a", "old": "three", "new": "3" }] }), &mut v);
+        assert_eq!((read(&a).as_str(), v.len()), ("1 2 3\n", 1), "{}", r);
+        // 人が直したあとは、パスを言われるまで戻さない
+        std::fs::write(&a, "mine\n").unwrap();
+        assert!(undo(&a, true, pwd, &mut v).get("error").is_some() && read(&a) == "mine\n");
+        assert_eq!(undo(&a, true, pwd, &mut v)["error"], "nothing to undo");
+        assert!(undo(&a, false, pwd, &mut v).get("error").is_none());
+        assert_eq!((read(&a).as_str(), v.len()), ("one two three\n", 0));
+        // 短くするのと、なかったもの。続けて戻せる
+        GROUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        write(&a, b"x", &mut v);
+        GROUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        write(&d.join("n/e/w"), b"y", &mut v);
+        assert_eq!((read(&a).as_str(), undo(&a, true, pwd, &mut v)["removed"].as_bool()), ("x", Some(true)));
+        assert!(!d.join("n").exists());
+        undo(&a, true, pwd, &mut v);
+        assert_eq!(read(&a), "one two three\n");
+        // 読めないもの (ディレクトリ) を「なかった」ことにしない
+        assert!(write(&d.join("sub"), b"z", &mut v).get("error").is_some() && v.is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     // 文字として何もないとき、正規表現として探しなおす形

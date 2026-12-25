@@ -43,7 +43,7 @@ mod trial;
 mod unit;
 
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::Command;
 use std::sync::Mutex;
@@ -52,6 +52,15 @@ const SOCK: &str = cage::SOCK;
 const LOG: &str = "/var/log/aiosd.log";
 /// 子のプログラム (aipkg の post_install など) の PATH (/etc/sudoers の secure_path と同じ)
 const PATH: &str = "/usr/local/bin:/usr/bin:/bin:/opt/c/bin";
+
+/// 1 行の長さ、1 人 (root のほか) がいちどに開けるつながりの数 (入れものを持つ口は、cage.rs が別に数える)、記録のファイルの大きさ
+/// (こえたら aiosd.log.1 に)
+const LINE_MAX: u64 = 1 << 20;
+const CONNS_MAX: u32 = 64;
+const LOG_MAX: u64 = 4 << 20;
+
+/// uid ごとの、いま開いているつながりの数
+static CONNS: Mutex<std::collections::BTreeMap<u32, u32>> = Mutex::new(std::collections::BTreeMap::new());
 
 /// 変える操作は 1 つずつ (aipkg を 2 つ同時に動かさない)
 static BUSY: Mutex<()> = Mutex::new(());
@@ -77,7 +86,33 @@ fn main() {
     }
     config::fw_boot_sync();
     for c in l.incoming().flatten() {
-        std::thread::spawn(move || serve(c));
+        let Some((pid, uid, _)) = peer(&c) else { continue };
+        {
+            let mut n = CONNS.lock().unwrap_or_else(|e| e.into_inner());
+            let n = n.entry(uid).or_default();
+            if uid != 0 && *n >= CONNS_MAX {
+                continue;
+            }
+            *n += 1;
+        }
+        // 動かせなければ、閉じたものごと捨てられて、数ももどる
+        let seat = Seat(uid);
+        let _ = std::thread::Builder::new().spawn(move || serve(c, pid, uid, seat));
+    }
+}
+
+/// CONNS に数えた 1 つ。なくなると、数をもどす
+struct Seat(u32);
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut n = CONNS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(x) = n.get_mut(&self.0) {
+            *x -= 1;
+            if *x == 0 {
+                n.remove(&self.0);
+            }
+        }
     }
 }
 
@@ -90,18 +125,31 @@ fn peer(c: &UnixStream) -> Option<(i32, u32, u32)> {
     (r == 0).then_some((cr.pid, cr.uid, cr.gid))
 }
 
-fn serve(c: UnixStream) {
-    let Some((pid, uid, _)) = peer(&c) else { return };
+fn serve(c: UnixStream, pid: i32, uid: u32, seat: Seat) {
     let Ok(rd) = c.try_clone() else { return };
     let mut w = c;
     let mut held: Option<cage::Cage> = None;
-    for line in BufReader::new(rd).lines() {
-        let Ok(line) = line else { break };
+    let mut seat = Some(seat);
+    let mut rd = BufReader::new(rd);
+    loop {
+        let mut line = String::new();
+        match (&mut rd).take(LINE_MAX).read_line(&mut line) {
+            Ok(n) if n > 0 => {}
+            _ => break,
+        }
+        if line.len() as u64 == LINE_MAX && !line.ends_with('\n') {
+            let _ = writeln!(w, "{}", fail("the request is too long"));
+            break;
+        }
         if line.trim().is_empty() {
             continue;
         }
         let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
         let reply = if req["op"] == "box" { enter_box(&req, uid, pid, &mut held) } else { handle(&req, uid, pid) };
+        // 入れものの口は、中のものが動いているあいだ開いたまま。頼みごとのつながりには数えない
+        if held.is_some() {
+            drop(seat.take());
+        }
         if writeln!(w, "{}", reply).and_then(|_| w.flush()).is_err() {
             break;
         }
@@ -283,13 +331,19 @@ fn handle(req: &Value, uid: u32, pid: i32) -> Value {
 }
 
 fn deny(uid: u32, pid: i32, req: &Value) -> Value {
-    record(uid, pid, req, -13);
+    // 長いものは頭だけ (ふつうの人が記録をうめられないように)
+    let text = req.to_string();
+    let short = (text.len() > 300).then(|| json!(format!("{}...", text.chars().take(300).collect::<String>())));
+    record(uid, pid, short.as_ref().unwrap_or(req), -13);
     fail(format!("permission denied: uid {} is not root or in wheel", uid))
 }
 
 fn record(uid: u32, pid: i32, req: &Value, status: i32) {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let line = json!({ "t": t, "uid": uid, "pid": pid, "req": req, "status": status });
+    if std::fs::metadata(LOG).is_ok_and(|m| m.len() > LOG_MAX) {
+        let _ = std::fs::rename(LOG, format!("{}.1", LOG));
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(LOG) {
         let _ = writeln!(f, "{}", line);
     }
@@ -311,7 +365,7 @@ fn rollback() -> Result<(Value, Option<u64>), String> {
     };
     let (l, p) = (config::read_history(last).ok_or("rollback: cannot read the last record")?, config::read_history(prev).ok_or("rollback: cannot read the record before")?);
     let cfg = p["config"].clone();
-    std::fs::write(config::PATH, serde_json::to_string_pretty(&cfg).unwrap_or_default() + "\n").map_err(|e| format!("{}: {}", config::PATH, e))?;
+    config::save(&cfg)?;
     let keep: Vec<&str> = cfg["pkg"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
     let drop: Vec<String> = l["installed"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).filter(|n| !keep.contains(n)).map(String::from).collect()).unwrap_or_default();
     if !drop.is_empty() {
@@ -371,7 +425,7 @@ fn apply_cfg(cfg: &Value, uid: u32, rollback_of: Option<u64>, confirm: Option<u6
 fn fw_wait(n: u64, secs: u64, prev: Value) {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let p = json!({ "n": n, "deadline": t + secs, "confirm": secs, "prev": prev });
-    let _ = std::fs::write(config::FW_PENDING, p.to_string() + "\n");
+    let _ = config::file::put(config::FW_PENDING, p.to_string() + "\n", None);
     println!("aiosd: firewall of record {} loaded; reverted in {} s unless confirmed (aios confirm)", n, secs);
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(secs));
@@ -387,7 +441,6 @@ fn fw_wait(n: u64, secs: u64, prev: Value) {
 /// 記録 (history) にも残す
 fn fw_revert(why: &str) {
     let Some(p) = std::fs::read_to_string(config::FW_PENDING).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return };
-    let _ = std::fs::remove_file(config::FW_PENDING);
     let nft = config::nft().unwrap_or("nft");
     let o = Command::new(nft).args(["-f", config::FW_PREV]).env("PATH", PATH).stdin(std::process::Stdio::null()).output();
     let (ok, out) = match o {
@@ -396,7 +449,7 @@ fn fw_revert(why: &str) {
     };
     match std::fs::read_to_string(config::FW_PREV_CONF) {
         Ok(t) => {
-            let _ = std::fs::write(config::NFT_CONF, &t);
+            let _ = config::file::put(config::NFT_CONF, &t, None);
             config::fw_record(&t);
         }
         Err(_) => {
@@ -404,7 +457,13 @@ fn fw_revert(why: &str) {
             let _ = std::fs::remove_file(config::FW_STATE);
         }
     }
-    let mut cfg = config::load(config::PATH).unwrap_or_else(|_| json!({}));
+    // aios.json が (人の書きかけなどで) 読めなければ、さわらない。記録には、入れたときのものを
+    let now = config::load_to_change(config::PATH);
+    let readable = now.is_ok();
+    let mut cfg = now.unwrap_or_else(|e| {
+        println!("aiosd: {}: its firewall is left as it is", e);
+        p["n"].as_u64().and_then(config::read_history).map_or_else(|| json!({}), |r| r["config"].clone())
+    });
     if let Some(m) = cfg.as_object_mut() {
         if p["prev"].is_null() {
             m.remove("firewall");
@@ -412,7 +471,11 @@ fn fw_revert(why: &str) {
             m.insert("firewall".into(), p["prev"].clone());
         }
     }
-    let _ = std::fs::write(config::PATH, serde_json::to_string_pretty(&cfg).unwrap_or_default() + "\n");
+    if readable && let Err(e) = config::save(&cfg) {
+        println!("aiosd: {}", e);
+    }
+    // さいごに消す (途中で電源が切れたら、起動してからもう 1 度もどす)
+    let _ = std::fs::remove_file(config::FW_PENDING);
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let step = json!({ "what": "firewall", "from": format!("record {}", p["n"]), "to": "the rules before it", "do": format!("revert: {}", why), "ok": ok, "out": out });
     let n = config::write_history(&json!({ "t": t, "uid": 0, "config": cfg, "steps": [step], "installed": [], "revert_of": p["n"] }));
@@ -445,7 +508,7 @@ fn src_init() -> Result<String, String> {
         && !g.lines().any(|l| l.trim() == format!("directory = {}", SRC))
     {
         let add = format!("{}[safe]\n\tdirectory = {}\n", if g.is_empty() || g.ends_with('\n') { "" } else { "\n" }, SRC);
-        std::fs::write(GITCONFIG, g + &add).map_err(|e| format!("{}: {}", GITCONFIG, e))?;
+        config::file::put(GITCONFIG, g + &add, None).map_err(|e| format!("{}: {}", GITCONFIG, e))?;
     }
     Ok(format!("{} (root:wheel 2775)\n", SRC))
 }
@@ -532,7 +595,7 @@ fn kernel(action: &str, path: &str) -> Result<String, String> {
             image::check(&new).map_err(|e| format!("{}: {}", path, e))?;
             trial::can().map_err(|e| format!("cannot try a kernel here: {}", e))?;
             trial::make_room(new.len() as u64);
-            std::fs::write(trial::NEW, &new).map_err(|e| {
+            config::file::put(trial::NEW, &new, None).map_err(|e| {
                 let _ = std::fs::remove_file(trial::NEW);
                 format!("{}: {}", trial::NEW, e)
             })?;
@@ -553,9 +616,13 @@ fn kernel(action: &str, path: &str) -> Result<String, String> {
                 trial::cancel();
                 return Ok(format!("stopped trying the new kernel ({} removed). {} stays\n", trial::NEW, trial::IMAGE));
             }
-            let (a, b) = (std::fs::read(trial::IMAGE).map_err(|e| format!("{}: {}", trial::IMAGE, e))?, std::fs::read(trial::PREV).map_err(|e| format!("{}: {} (nothing to revert to)", trial::PREV, e))?);
-            std::fs::write(trial::IMAGE, &b).map_err(|e| format!("{}: {}", trial::IMAGE, e))?;
-            std::fs::write(trial::PREV, &a).map_err(|e| format!("{}: {}", trial::PREV, e))?;
+            // 書きかけの /boot/Image で起動することのないように、前のものは名前を変えて置く
+            let a = std::fs::read(trial::IMAGE).map_err(|e| format!("{}: {}", trial::IMAGE, e))?;
+            if !std::path::Path::new(trial::PREV).exists() {
+                return Err(format!("{}: not there (nothing to revert to)", trial::PREV));
+            }
+            std::fs::rename(trial::PREV, trial::IMAGE).map_err(|e| format!("{} -> {}: {}", trial::PREV, trial::IMAGE, e))?;
+            config::file::put(trial::PREV, &a, None).map_err(|e| format!("{}: {}", trial::PREV, e))?;
             Ok(format!("{} and {} swapped. reboot to use it\n", trial::IMAGE, trial::PREV))
         }
         a => Err(format!("kernel: unknown action {:?} (install revert)", a)),

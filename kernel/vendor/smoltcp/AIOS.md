@@ -43,6 +43,14 @@ heapless は 0.8 でなく 0.9.4 から (0.8 には RUSTSEC-2026-0574〜0582)。
   メッセージを aios の関数にわたし、None なら入れず、Some(n) なら n バイトまでに切って入れる。aios の ping のソケットは
   echo の答えだけを受け (Linux の ping_rcv。もとは id のあう echo の要求も受けた)、SO_ATTACH_FILTER を動かす。
   test/sockfilter.c
+- ICMP のソケットの `peek` (MSG_PEEK) と、hop limit の 0 (`src/socket/icmp.rs`: もとは `set_hop_limit(Some(0))` で panic。
+  UDP と同じ)。test/sockbugs.c
+- TCP は 1 対 1 の番地どうしだけ (`src/iface/interface/tcp.rs` の `process_tcp` の頭): 0.0.0.0 や組、ブロードキャストからの、
+  そこあてのセグメントは捨てる。もとは、ブロードキャストあての SYN にも SYN-ACK を返した。test/x86-net.py
+- 知らせた窓の先まで受けたとき (`src/socket/tcp.rs` の `last_scaled_window`): 窓は wscale のぶん切りすてて知らせるので、
+  箱に入る分は先まで来うる。`SeqNumber` の引き算は負になると panic するので、そのときは、のこりの窓を 0 と数える。
+  test/x86-net.py
+- 送る列が近所さがしを待っているか (`SocketSet::neighbor_pending`): aios の `net::tx_room` が見る
 - ::1 を送り元にえらぶ (`src/iface/interface/ipv6.rs` の `is_candidate_source_address`): ループバックの番地はあて先も
   ループバックのときだけ。aios は ::1 を口の番地に入れ (raw の ICMPv6 を lo で折りかえすため)、ほかのあて先の送り元に
   ならないように。test/sockfilter.c
@@ -95,6 +103,14 @@ heapless は 0.8 でなく 0.9.4 から (0.8 には RUSTSEC-2026-0574〜0582)。
   倍にしない (tcp_syn_linear_timeouts: 1、2、3、4、5、7、11 … 秒に送る)。つながったあとは tcp_retries2 の回数ぶんの時間。
   TCP_USER_TIMEOUT があればその時間で、待ちもそこで切る。あきらめたら何も送らずに CLOSED (tcp_write_err)。`ended` は、RST で
   終わったか、あきらめたか。aios の inet.rs の `ext_give_up` と `ext_sync`、net.rs の `orphan`。test/tcpdead.py
+- SO_KEEPALIVE (`src/socket/tcp.rs` の `AiosGiveUp` の `keepalive`、`keep_due`、`keep_heard`): 足したもの。もとの `set_keep_alive` は
+  間が 1 つで、あきらめない。Linux の tcp_keepalive_timer と同じく、送る途中のものがないとき、最後に何か届いてから TCP_KEEPIDLE
+  で前の番号のセグメントを送り、TCP_KEEPINTVL ごとにくり返し、TCP_KEEPCNT 回答えがなければ (TCP_USER_TIMEOUT があればその時間で)
+  RST を送って `AiosEnd::TimedOut`。test/netdoor.py
+- ICMP のエラーの番号 (`src/socket/tcp.rs` の `unacked_seq`): 足したもの。エラーにのった番号が、送ってまだ確かめられていないものか
+  (Linux の tcp_v4_err と tcp_v6_err の between(seq, snd_una, snd_nxt))。aios の inet.rs の `tcp_err_seq`。test/netdoor.py
+- 相手の MSS (`src/socket/tcp.rs` の `MIN_SND_MSS`): 48 より小さくは切らない (Linux の tcp_min_snd_mss)。もとは 1 と言われれば
+  1 バイトずつ送った
 - UDP のソケットの hop limit 0 (`src/socket/udp.rs` の `set_hop_limit`): panic しない。Linux は口が自分に折りかえさない
   組あてを TTL / hop limit 0 のまま外に出す (ip_mc_output と ip6_finish_output2)。aios の inet.rs は組あてにだけ使う。
   test/lomc.c

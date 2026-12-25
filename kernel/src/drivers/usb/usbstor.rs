@@ -271,6 +271,8 @@ pub fn added(b: u8, d: u8) {
 static QUEUE: Bkl<Vec<(u8, u8)>> = Bkl::new(Vec::new());
 static SCANNING: AtomicU32 = AtomicU32::new(0);
 static IDLE: AtomicU32 = AtomicU32::new(0);
+/// HDD が回りだすのを待つ長さ (Linux の sd_spinup_disk は 100 秒)
+const SPINUP_MS: u64 = 30_000;
 /// modprobe が、見おわるのを待つ長さ (答えないディスクは待たない)
 const SCAN_MS: u64 = 10_000;
 
@@ -486,6 +488,8 @@ fn step(k: usize) {
         && !c.sensing
     {
         (c.sensing, c.input, c.len, c.back) = (true, true, 18, None);
+        // 短く答える装置の、答えなかったところは 0 に (前の中身を読まないように)
+        unsafe { core::ptr::write_bytes(s.bufs[1], 0, 18) };
         c.segs = usb::segs(&s.bufs[1..2], 18);
         c.end = now_ns() + limit;
         c.limit = c.end;
@@ -985,6 +989,40 @@ fn attach(b: u8, d: u8) {
     }
 }
 
+/// 用意ができるまで待つ (Linux の sd_spinup_disk): 止まっている HDD は START STOP UNIT で回しはじめ、1 秒ごとに見る。取りかえた
+/// ばかり (UNIT ATTENTION の 28) なら 5 秒まで、用意をしているところなら SPINUP_MS まで。だめでも続ける (READ CAPACITY がことわる)
+fn spin_up(k: usize) {
+    let (begun, mut end, mut started) = (now_ns(), 0, false);
+    loop {
+        // ほかの UNIT ATTENTION (リセットのあとなど) は、すぐ聞きなおす
+        let mut r = Err(-EIO);
+        for _ in 0..4 {
+            r = scsi(k, &[0, 0, 0, 0, 0, 0], false, &mut [], true);
+            if !matches!(r, Ok(Err((6, asc, _))) if asc != 0x28) {
+                break;
+            }
+        }
+        match r {
+            // メディアがない (3a)、人の手がいる、止めてある
+            Ok(Err((2, 0x3a, _) | (2, 4, 3 | 0xb | 0xc))) => return,
+            Ok(Err((2, asc, ascq))) => {
+                if (asc, ascq) != (4, 7) && !core::mem::replace(&mut started, true) {
+                    println!("usb-storage: host{}: spinning up the disk", STORS.get()[k].as_ref().map_or(0, |s| s.host));
+                    let _ = scsi(k, &[0x1b, 1, 0, 0, 1, 0], false, &mut [], true);
+                }
+                end = begun + SPINUP_MS * 1_000_000;
+            }
+            Ok(Err((6, 0x28, _))) if end == 0 => end = begun + 5_000_000_000,
+            Ok(Err((6, 0x28, _))) => {}
+            _ => return,
+        }
+        if now_ns() >= end {
+            return;
+        }
+        usb::delay_ms(1000);
+    }
+}
+
 /// LUN 0 を見て、ディスクなら sd を作る
 fn probe(k: usize) -> Result<(), i64> {
     let mut inq = [0u8; 36];
@@ -998,12 +1036,7 @@ fn probe(k: usize) -> Result<(), i64> {
     if inq[0] & 0x1f != 0 {
         return Err(-ENODEV);
     }
-    // 用意ができるまで (UNIT ATTENTION と NOT READY を 5 回まで)
-    for _ in 0..5 {
-        if let Ok(Ok(_)) = scsi(k, &[0, 0, 0, 0, 0, 0], false, &mut [], true) {
-            break;
-        }
-    }
+    spin_up(k);
     let mut cap = [0u8; 8];
     let (mut blocks, mut bsize) = match scsi_retry(k, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], true, &mut cap, true)? {
         Ok(8) => (u32::from_be_bytes(cap[0..4].try_into().unwrap()) as u64 + 1, u32::from_be_bytes(cap[4..8].try_into().unwrap())),

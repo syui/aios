@@ -762,9 +762,15 @@ fn exec_desc(ptr: u64, stride: u32, i: u32) -> Result<(u32, u32, u64), i64> {
     Ok((le32(&d, 0), le32(&d, 4), le64(&d, 8)))
 }
 
+/// EXECBUFFER にわたせる BO や syncobj の数 (Linux は kvmalloc できるだけ。大きなロックを持ったまま見るので、とてつもない数はことわる)
+pub const EXEC_MAX: u32 = 1 << 16;
+
 /// out の syncobj (virtio_gpu_parse_post_deps): flags は 0、ないハンドルは EINVAL。(箱, 点) の列
 pub fn exec_out(tab: &Bkl<Table>, ptr: u64, stride: u32, n: u32) -> Result<Vec<(Rc<Syncobj>, u64)>, i64> {
     let mut v = Vec::new();
+    if n > EXEC_MAX {
+        return Err(-ENOMEM);
+    }
     for i in 0..n {
         let (h, flags, point) = exec_desc(ptr, stride, i)?;
         if flags != 0 {
@@ -779,6 +785,9 @@ pub fn exec_out(tab: &Bkl<Table>, ptr: u64, stride: u32, n: u32) -> Result<Vec<(
 /// ものは出したあとで空にする (その列を返す)
 pub fn exec_in(tab: &Bkl<Table>, ptr: u64, stride: u32, n: u32) -> Result<Vec<Rc<Syncobj>>, i64> {
     let mut reset = Vec::new();
+    if n > EXEC_MAX {
+        return Err(-ENOMEM);
+    }
     for i in 0..n {
         let (h, flags, point) = exec_desc(ptr, stride, i)?;
         if flags & !EXEC_RESET != 0 {

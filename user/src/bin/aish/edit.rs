@@ -18,6 +18,7 @@
 // 履歴は $HISTFILE (なければ ~/.aish_history) に、打つたびに足す。$HISTSIZE 行まで (既定 10000)。
 // 前と同じ行は足さない。プロンプトの中の ESC [ ... m (色) と \x01 \x02 で囲んだところは幅に数えない
 use super::plugin::Plugins;
+use crate::bytes::{dec, enc, path};
 use serde_json::json;
 use std::io::Write;
 
@@ -444,21 +445,36 @@ enum Menu {
     Select(usize, Vec<Cand>, usize, Vec<char>),
 }
 
+/// 履歴に足すためにひらく。ほかの人には読ませない (打った行には、パスワードがあるかもしれない)
+fn history_file(f: &str) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path(f))
+}
+
 impl Editor {
     pub fn new() -> Editor {
         Editor { history: Vec::new(), file: None, size: 10000 }
     }
 
-    /// 履歴のファイルを読む
+    /// 履歴のファイルを読む。size よりずっと長くなっていたら、ファイルも切りつめる
     pub fn load(&mut self, file: Option<String>, size: usize) {
         self.size = size.max(1);
         if let Some(f) = &file
-            && let Ok(t) = std::fs::read_to_string(f)
+            && let Ok(b) = std::fs::read(path(f))
         {
-            self.history = t.lines().filter(|l| !l.is_empty()).map(String::from).collect();
+            self.history = dec(&b).lines().filter(|l| !l.is_empty()).map(String::from).collect();
             let n = self.history.len();
             if n > self.size {
                 self.history.drain(..n - self.size);
+            }
+            if n > self.size + self.size / 4 {
+                // 別の名前に書いて、いれかえる (途中で止まっても、もとのものが残る)
+                let tmp = format!("{}.{}", f, std::process::id());
+                let text = self.history.join("\n") + "\n";
+                let done = history_file(&tmp).and_then(|mut fh| fh.write_all(&enc(&text))).and_then(|_| std::fs::rename(path(&tmp), std::fs::canonicalize(path(f))?));
+                if done.is_err() {
+                    let _ = std::fs::remove_file(path(&tmp));
+                }
             }
         }
         self.file = file;
@@ -476,9 +492,10 @@ impl Editor {
         }
         if !line.contains('\n')
             && let Some(f) = &self.file
-            && let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(f)
+            && let Ok(mut fh) = history_file(f)
         {
-            let _ = writeln!(fh, "{}", line);
+            // 1 回の write で (ほかのシェルが足す行と、まざらないように)
+            let _ = fh.write_all(&enc(&format!("{}\n", line)));
         }
     }
 

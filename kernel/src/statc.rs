@@ -351,7 +351,8 @@ fn usable(p: &Proc) -> Option<Cwd<'_>> {
     let files = p.files.as_ref()?;
     let f = files.get();
     let gate = if files.private() { None } else { Some(f.gate.read()?) };
-    if !f.root.is_empty() {
+    // 消したディレクトリにいるなら (vfs::removed)、その inode からたどる: ふつうの道で
+    if !f.root.is_empty() || f.cwd.ends_with(crate::vfs::DELETED) {
         return None;
     }
     Some(Cwd { cwd: f.cwd.as_str(), _gate: gate })

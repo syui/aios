@@ -38,6 +38,10 @@ pub struct Unit {
     pub ignore_failure: bool,
     pub restart: Restart,
     pub restart_sec: f64,
+    /// TimeoutStopSec= (か TimeoutSec=): SIGTERM のあと、これだけ待って終わらなければ SIGKILL (既定は systemd と同じ 90 秒)
+    pub stop_sec: f64,
+    /// TimeoutStartSec= (か TimeoutSec=): oneshot がこれだけたっても終わらなければ止める (書いてなければ、止めはしない)
+    pub start_sec: Option<f64>,
     /// RestartPreventExitStatus: この終わりの番号では起きなおさない
     pub restart_prevent: Vec<i32>,
     pub env: Vec<(String, String)>,
@@ -83,12 +87,32 @@ pub fn split_words(s: &str) -> Vec<String> {
     out
 }
 
-fn parse_secs(v: &str) -> f64 {
-    let v = v.trim();
-    if let Some(ms) = v.strip_suffix("ms") {
-        return ms.parse::<f64>().unwrap_or(100.0) / 1000.0;
+/// systemd の時間の書きかた (5、500ms、1min 30s、infinity)。読めなければ None
+fn parse_secs(v: &str) -> Option<f64> {
+    let mut v = v.trim();
+    if v == "infinity" {
+        return Some(f64::INFINITY);
     }
-    v.trim_end_matches('s').parse().unwrap_or(0.1)
+    let mut sum = 0.0;
+    loop {
+        let n = v.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(v.len());
+        let x: f64 = v[..n].parse().ok()?;
+        v = v[n..].trim_start();
+        let n = v.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(v.len());
+        sum += x * match &v[..n] {
+            "us" | "usec" => 1e-6,
+            "ms" | "msec" => 1e-3,
+            "" | "s" | "sec" | "second" | "seconds" => 1.0,
+            "m" | "min" | "minute" | "minutes" => 60.0,
+            "h" | "hr" | "hour" | "hours" => 3600.0,
+            "d" | "day" | "days" => 86400.0,
+            _ => return None,
+        };
+        v = v[n..].trim_start();
+        if v.is_empty() {
+            return Some(sum);
+        }
+    }
 }
 
 pub fn parse(name: &str, path: &str, text: &str) -> Unit {
@@ -122,6 +146,7 @@ pub fn parse(name: &str, path: &str, text: &str) -> Unit {
                 .collect()
         })
         .unwrap_or_default();
+    let secs = |k: &str| kv.get(&format!("Service.{}", k)).and_then(|v| parse_secs(v.last()?));
     let mut wants: Vec<String> = many("Unit.Wants");
     wants.extend(many("Unit.Requires"));
     Unit {
@@ -139,7 +164,9 @@ pub fn parse(name: &str, path: &str, text: &str) -> Unit {
             "on-failure" => Restart::OnFailure,
             _ => Restart::No,
         },
-        restart_sec: kv.get("Service.RestartSec").map_or(0.1, |v| parse_secs(v.last().unwrap())),
+        restart_sec: secs("RestartSec").unwrap_or(0.1),
+        stop_sec: secs("TimeoutStopSec").or(secs("TimeoutSec")).unwrap_or(90.0),
+        start_sec: secs("TimeoutStartSec").or(secs("TimeoutSec")),
         restart_prevent: many("Service.RestartPreventExitStatus").iter().filter_map(|c| c.parse().ok()).collect(),
         env,
         workdir: kv.get("Service.WorkingDirectory").and_then(|v| v.last().cloned()),
@@ -277,6 +304,15 @@ mod tests {
         assert_eq!(at(&["|/x", "|/g*"]), None);
         assert_eq!(at(&["|/x", "|/h*"]).as_deref(), Some("|/x"));
         assert_eq!(at(&["!/g*"]).as_deref(), Some("!/g*"));
+    }
+
+    #[test]
+    fn times() {
+        for (t, want) in [("5", Some(5.0)), ("500ms", Some(0.5)), ("1min 30s", Some(90.0)), ("2h", Some(7200.0)), ("infinity", Some(f64::INFINITY)), ("-1", None), ("nan", None), ("", None), ("3 x", None), ("1.5s", Some(1.5))] {
+            assert_eq!(parse_secs(t), want, "{}", t);
+        }
+        let u = parse("a.service", "", "[Service]\nTimeoutSec=3\nTimeoutStartSec=1min\nRestartSec=oops\n");
+        assert_eq!((u.stop_sec, u.start_sec, u.restart_sec), (3.0, Some(60.0), 0.1));
     }
 
     #[test]

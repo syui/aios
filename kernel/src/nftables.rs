@@ -229,12 +229,15 @@ struct A<'a> {
 }
 
 impl<'a> A<'a> {
-    /// 短ければ 0 (先に check で ERANGE にするので、ふつうは来ない)
+    /// 数 (長さは check が見る。見ていない属性で足りなければ、のこりは 0)
     fn be32(&self) -> u32 {
-        self.d.first_chunk().map_or(0, |b| u32::from_be_bytes(*b))
+        u32::from_be_bytes(self.head())
     }
     fn be64(&self) -> u64 {
-        self.d.first_chunk().map_or(0, |b| u64::from_be_bytes(*b))
+        u64::from_be_bytes(self.head())
+    }
+    fn head<const N: usize>(&self) -> [u8; N] {
+        core::array::from_fn(|i| self.d.get(i).copied().unwrap_or(0))
     }
     /// NLA_STRING: NUL まで (なくてもよい)
     fn s(&self) -> &'a [u8] {
@@ -629,7 +632,7 @@ fn batch(data: &[u8], me: u32, out: &mut Vec<Vec<u8>>, ack: &AckFn) {
     }
     let ba = parse(&begin[(NLMSG_HDRLEN + 4).min(begin.len())..], NLMSG_HDRLEN + 4, NFNL_BATCH_GENID);
     let genid = ba[NFNL_BATCH_GENID as usize].filter(|a| a.d.len() >= 4).map_or(0, |a| a.be32());
-    // 長さが頭より短くても、nfgenmsg はデータから読む (Linux と同じ)
+    // nfgenmsg は、頭の長さ (blen) がそこまでなくても、データから読む (nfnetlink_rcv_skb_batch が見るのは skb の長さ)
     let raw = u16::from_le_bytes([data[NLMSG_HDRLEN + 2], data[NLMSG_HDRLEN + 3]]);
     // 古い nft は res_id を CPU の順で書く
     let res_id = if raw == NFNL_SUBSYS_NFTABLES { raw } else { u16::from_be(raw) };
@@ -1869,6 +1872,10 @@ fn expr_new(tb: &mut Table, family: u8, name: &'static str, data: Option<A>) -> 
             }
             let xop = at(6).map_or(0, |a| a.be32());
             let (typ, off, len, flags) = (at(2).and_then(|a| a.d.first().copied()).unwrap_or(0), at(3).map_or(0, |a| a.be32()), at(4).map_or(0, |a| a.be32()), at(5).map_or(0, |a| a.be32()));
+            // nft_exthdr_init の nft_parse_u32_check: OFFSET と LEN は 255 まで
+            if off > 255 || len > 255 {
+                return Err(ERANGE);
+            }
             op = match (at(1), xop) {
                 (Some(d), 1) => {
                     let dreg = store(Some(d), if flags & 1 != 0 { 1 } else { len.max(1) as usize }, false)?;

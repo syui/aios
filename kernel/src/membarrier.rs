@@ -11,9 +11,11 @@
 // ロックを待っているあいだに serve で答える (カーネルの中は割り込みを止めているので、ロックを待つものが答えないと、
 // ロックを持って待つこちらと止まりあう)。表を載せていない CPU は飛ばす: 載せかえる道 (vm::activate) がバリアを通る。
 // たしかめは test/membarrier.c
+//
+// 同じ頼みで、ほかの CPU を安全なところに止めておくこともできる (stopped: Linux の stop_machine)
 use crate::smp::{id, idle, online, target};
 use crate::vm::may_be_loaded;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 const GLOBAL: i32 = 1 << 0;
 const GLOBAL_EXPEDITED: i32 = 1 << 1;
@@ -48,18 +50,53 @@ struct Ask {
 static ASK: [Ask; crate::smp::MAXCPU] = [const { Ask { need: AtomicU64::new(0), done: AtomicU64::new(0), sync: AtomicBool::new(false) } }; crate::smp::MAXCPU];
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 
+/// ほかの CPU を止めている (stopped) CPU の番号 + 1 (0 なら止めていない)
+static STOP: AtomicUsize = AtomicUsize::new(0);
+
+/// 大きなロックの中で: ほかの CPU がみな、ユーザーから割り込みで入ったところか、大きなロックを待つところで止まっているあいだに
+/// f をする (Linux の stop_machine)。大きなロックなしの道 (statc、fastdir、file の fast_*、vm の fast_*) は割り込みを止めたまま
+/// 終わりまで走るので、f のあいだはどこにも途中のものがいない: その道が門を通らずに読むもの (ほかのプロセスの cwd、OpenFile の
+/// パス) を書きかえてよい。眠っている CPU は飛ばす (起きても、ユーザーへ行く前に大きなロックを待つ)。
+/// f は眠らず、ext4 のロックを取らない (待っている相手が持っていることはないが、f のまえに取って持っていると、それを待つ
+/// 相手が止まりに来ない)。1 回に割り込みの行き来の時間がかかるので、まれなことにだけ
+pub fn stopped<R>(f: impl FnOnce() -> R) -> R {
+    debug_assert!(crate::smp::holding(), "stopped without the big kernel lock");
+    if online() < 2 {
+        return f();
+    }
+    crate::smp::fs_check_released();
+    STOP.store(id() + 1, Ordering::SeqCst);
+    everywhere(0, false);
+    let r = f();
+    STOP.store(0, Ordering::Release);
+    r
+}
+
 /// この CPU への頼みがあれば答える
 #[inline]
 // [lockless]
 pub fn serve() {
-    let a = &ASK[id()];
-    let n = a.need.load(Ordering::Acquire);
-    if n != a.done.load(Ordering::Relaxed) {
-        fence(Ordering::SeqCst);
-        if a.sync.swap(false, Ordering::SeqCst) {
-            crate::arch::sync_core();
+    let me = id();
+    let a = &ASK[me];
+    if a.need.load(Ordering::Acquire) == a.done.load(Ordering::Relaxed) {
+        return;
+    }
+    loop {
+        let n = a.need.load(Ordering::Acquire);
+        if n != a.done.load(Ordering::Relaxed) {
+            fence(Ordering::SeqCst);
+            if a.sync.swap(false, Ordering::SeqCst) {
+                crate::arch::sync_core();
+            }
+            a.done.store(n, Ordering::Release);
         }
-        a.done.store(n, Ordering::Release);
+        // 止めている人 (stopped) がいれば、終わるまでここにいる (頼みは STOP を立てたあとに来るので、答えたあとに見える)。
+        // そのあいだに来た頼み (次に止める人のものも) にも答える
+        let stop = STOP.load(Ordering::Acquire);
+        if stop == 0 || stop == me + 1 {
+            return;
+        }
+        core::hint::spin_loop();
     }
 }
 

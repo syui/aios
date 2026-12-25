@@ -208,8 +208,11 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   はじめの装置の、はじめの使える namespace を /dev/nvme0n1 (259:0。区画は nvme0n1pN で 259:N、Linux の blkext と同じ) に。
   I/O のキューは 1 つで、要求は 63 まで並べて出す (kernel/src/blkq.rs)。中身はカーネルのページのまま PRP で渡す (写さない。MDTS ごとに分ける)。割り込みは
   MSI-X か INTx (線は分けあう)。探すのは virtio-blk のあと、SD の前。/sys は上の virtio のバスのところ。書き込みの
-  キャッシュ (VWC) があれば Flush のコマンドで書き出す (下の「書きこみのキャッシュ」)。まだ: いくつものキュー、FUA、
-  /dev/nvme0
+  キャッシュ (VWC) があれば Flush のコマンドで書き出す (下の「書きこみのキャッシュ」)。30 秒答えのないコマンドがあるか、
+  コントローラがこわれたと言ったら (CSTS.CFS)、コントローラを起こしなおし、出ていたものを出しなおす (Linux の nvme_timeout と
+  nvme_reset_work。起きなければ、のこりは EIO)。しくじったコマンドは、装置が「だめ」(DNR) と言わなければ 5 回まで出しなおす。電源を切る
+  ときと再起動のときは、ディスクに終わりを知らせて待つ (CC.SHN)。test/nvmereset.py (答えを止める NBD のサーバーを、QEMU の NVMe に)。
+  まだ: いくつものキュー、FUA、/dev/nvme0
 - 装置のグループ (kernel/src/fs.rs の add_dev_group): /dev/input/eventN は 0660 root:input (994)、/dev/snd は 0660 root:audio
   (996)、/dev/dri/cardN と /dev/fb0 は 0660 root:video (985)、描くだけの /dev/dri/renderDN は 0666 root:render (989)。Linux では
   udev がそうするが、aios にはないので、カーネルがはじめからそう作る。だれでも開けると、人の打った字と音を、ほかのユーザーの
@@ -220,13 +223,14 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   (input_estimate_events_per_packet) の 8 つぶんで、64 より小さくない 2 の冪。あふれたら読まれていないものを捨てて
   SYN_DROPPED、読めるのは SYN_REPORT で閉じたところまで、開くまえのイベントは読まない。変わらないキー、LED、SW、軸と
   0 の REL は捨てる (input_get_disposition)。fd に書いたイベントも装置のイベントになる (evdev_write)。ioctl は
-  EVIOCGRAB (つかんだ fd だけが読む。閉じると放す)、EVIOCREVOKE (そのあと ENODEV、poll は POLLHUP と POLLERR)、
+  EVIOCGRAB (つかんだ fd だけが読む。ほかの fd の書いたものも。閉じると放す)、EVIOCREVOKE (そのあと ENODEV、poll は POLLHUP と POLLERR)、
   EVIOCSCLOCKID (時刻を CLOCK_REALTIME、MONOTONIC、BOOTTIME で。変えたとき溜まっていれば SYN_DROPPED)、EVIOCGPHYS と
   EVIOCGUNIQ (ないものは ENOENT)、EVIOCGPROP、EVIOCGKEY / LED / SND / SW (いまの様子。その fd に溜まったその種類の
   イベントは捨てる: evdev_handle_get_val)、EVIOCGREP / SREP (EV_REP のイベントとして入れる。EV_REP のない装置は
   ENOSYS)、EVIOCSABS、EVIOCGMASK / SMASK (fd ごとに読まない種類と番号)、EVIOCGEFFECTS (0)、EVIOCGMTSLOTS (EINVAL)
   も。知らない ioctl は EINVAL。EV_REP のある装置は押したキーを REP_DELAY (250 ms) のあと REP_PERIOD (33 ms) ごとに
-  value 2 でくり返す (SYN_REPORT は value 1。Linux のソフトのくり返し: timer の hr_hook)。
+  value 2 でくり返す (SYN_REPORT は value 1。Linux のソフトのくり返し: timer の hr_hook)。装置を外したときと止めたとき
+  (inhibited) は、押されているキーをみな放す (input_dev_release_keys。画面のコンソールの Ctrl などがのこらない)。
   /sys/bus/virtio/drivers/virtio_input の unbind ではなすと (Linux の virtinput_remove)、inputN と /dev/input/eventN を
   消し (開いている fd は ENODEV で、読んで待っている人も起きる。poll は POLLHUP と POLLERR)、装置をリセットして
   status は 0x1。bind でつかみなおすと新しい inputN (通し番号) と、空いているいちばん小さい eventN。test/vinput.c
@@ -241,6 +245,9 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   ホイール (縦と横。REL_WHEEL と REL_WHEEL_HI_RES など)、音量や再生のキー (Consumer page)、LED。割り込みは MSI-X か
   INTx。/sys は上の virtio のバスのところ
   (sysusb.rs)。
+  xHCI のコマンドが終わらなければ、取りやめて (CRCR の CA) 新しいリングで始めなおす (Linux の xhci_abort_cmd_ring。だめなら
+  コントローラを止めて、出したままの転送は ESHUTDOWN)。1 度の線のエラー (USB Transaction Error) は 3 回まで続きから
+  (soft retry)。装置がまだ使っているかもしれないページは放さない。
   /dev/bus/usb/BBB/DDD (usbfs.rs、Linux の drivers/usb/core/devio.c。189:N で 0600): 読むと descriptor のならび。
   ioctl は CONNECTINFO、CONNINFO_EX、GET_CAPABILITIES、GET_SPEED、GETDRIVER と、ドライバのない口をつかむ
   CLAIMINTERFACE と RELEASEINTERFACE (/sys の口のドライバが usbfs に。閉じたら放す)、DROP_PRIVILEGES。転送 (libusb が
@@ -276,7 +283,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   LED や震えは OUTPUT として読める。fd を閉じると消える。/dev/input の中は、足したときと消したときに inotify に知らせる
   (aiwm はこれで、あとからつないだマウスに気づく)。DualSense (PS5 のコントローラー) は kernel/src/drivers/input/playstation.rs (Linux の
   hid-playstation.c) がつき、ボタンとスティック、震え (EV_FF)、ライトバー。まだ: USB のケーブルでつないだ DualSense、動きの
-  センサー、タッチパッド、/sys の LED と電池、hidraw、CREATE (古い形)。test/uhid.c
+  センサー、タッチパッド、/sys の LED と電池、hidraw、CREATE (古い形)、キーボードとマウスのいっしょになった装置を 2 つに分けること
+  (HID_QUIRK_INPUT_PER_APP)。test/uhid.c (手本の Linux でも通る)
 - SATA のディスク (kernel/src/drivers/disk/ahci.rs、Linux の drivers/ata の ahci.c、libahci.c と libata): モジュール ahci
   (`sudo modprobe ahci`)。PCI の class 01:06:01 のコントローラをみな起こす: BIOS の書いた CAP と PI をとっておいてリセットし、
   ポートをみな止めて COMRESET をいっしょに出し、signature がディスクのものだけ IDENTIFY DEVICE で数える。Linux と同じく SCSI の
@@ -302,7 +310,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   出す (Linux の SD_MAX_RETRIES)。しくじった転送、おかしい CSW、ディスクの言うエラーも Linux と同じに出しなおす。それでも
   だめなら EIO で、次の読み書きはまたはじめから。リセットに 3 度つづけて答えない装置は、外して数えなおす (別のディスクに
   なる)。ディスクを見る (大きさ、区画表) のは別の thread で、つないだとたんに答えないものがあっても、ほかの装置をつないだり
-  外したりは待たない。LUN 0 のディスクを /dev/sdX (8:N、ディスクごとに 16。
+  外したりは待たない。止まっている HDD は START STOP UNIT で回し、用意ができるまで 1 秒ごとに見る (長くても 30 秒。Linux の
+  sd_spinup_disk)。LUN 0 のディスクを /dev/sdX (8:N、ディスクごとに 16。
   0600) に、区画 (MBR と GPT) を /dev/sdXN に (block.rs の add_disk)。/proc/partitions と /proc/diskstats、ブロックの
   ioctl (BLKGETSIZE64、BLKSSZGET、BLKPBSZGET、BLKIOMIN、BLKROGET、BLKRAGET、HDIO_GETGEO は Linux の
   scsicam_bios_param と同じ形)。`mount -t vfat /dev/sda1 DIR` で中の FAT を (vfat.rs の mount_dev。/proc/mounts の印は
@@ -451,7 +460,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   EHCI は test/x86-usb.py (x86_64 の QEMU: companion つきの EHCI 2 つに、HS のキーボード、マウス、ストレージ。打った字、動き、
   読み書き、読んでいる途中の抜き差し)。HS のハブの下 (split) は、ふつうの QEMU にないので、test/qemu-hs-hub.patch をあてた QEMU を
   AIOS_QEMU に (QH の速さ、TT の番地とポート、S-mask と C-mask も見張る)。何をきいても答えない装置 (EHCI と xHCI で: ほかの仕事が
-  止まらない、となりの装置が使える、3 回であきらめる) は、test/qemu-dead.patch もあてた QEMU で。test/usb.c、usbxfer.c、usbplug.c、usbstor.c も EHCI の手本の
+  止まらない、となりの装置が使える、3 回であきらめる) は、test/qemu-dead.patch もあてた QEMU で。xHCI のコマンドが終わらないときは test/qemu-stuck.patch で。test/usb.c、usbxfer.c、usbplug.c、usbstor.c も EHCI の手本の
   Linux と同じ (上の「まだ」と、xHCI でもちがうもののほか)。ディスクとコンソールは `AIOS_USB=usb-ehci` の test/x86-disk.py と
   test/x86-boot.py。答えなくなるディスクは test/deadusb.py (返事を止める NBD のサーバーを、ふつうの QEMU の usb-storage に。xHCI、
   EHCI、ハブの下で: 1 度だけ、いつも、エラー、待っているあいだに抜く、リセットしてももどらない、つないだとたんに答えない。
@@ -481,10 +490,12 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
 | `kernel/src/sndctl.rs` | 部品 (音量やミュート。`/dev/snd/controlCn`)。softvol のようにプログラムが足すものも |
 | `kernel/src/sndtimer.rs` | 周期ごとの時計 (`/dev/snd/timer`)。dmix が使う |
 | `kernel/src/drivers/sound/virtio_snd.rs` | QEMU の virtio-sound (モジュール `virtio_snd`) |
-| `kernel/src/drivers/sound/hda.rs` | PC の HD Audio (モジュール `snd_hda_intel`): マザーボードのジャックと、GPU の HDMI / DisplayPort |
+| `kernel/src/drivers/sound/hda.rs` | PC の HD Audio (モジュール `snd_hda_intel`): マザーボードのジャックと、GPU の HDMI / DisplayPort。codec が答えなくなったら 1 秒ごとに輪 (CORB、RIRB) を置きなおす |
 
 - 形の決めかた (`hw_params`) は、端を含まない範囲まで Linux と同じ計算。48 kHz の 1024 フレームは 21333.33… µs なので
   (21333, 21334) と答える。21333 ちょうどと答えると、alsa-lib の dmix がレートと合わないと言って開けない
+- リングバッファを mmap したままなら、HW_FREE と HW_PARAMS は EBADFD。fd を閉じても、写しがあるうちはページを返さない (Linux の
+  vm_file)。test/snd.c の ring
 - HD Audio の既定は dmix なので、いくつものプログラムが同時に鳴らせる。alsa-lib は `/etc/group` の `audio` を探すので、ないと開けない
 - ジャックのあるカードがカード 0 (既定)。音量と出口 (モニタか、ジャックか) は `ap -S aivol`: バーのアイコンか、コマンドで
   (`aivol output`、`aivol set 60`)。選ばなければ、何かささっているジャック、音の出るモニタ (ELD のあるもの) の順に選ぶ。

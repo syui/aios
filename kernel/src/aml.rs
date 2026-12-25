@@ -190,7 +190,16 @@ pub fn nodes() -> &'static [Node] {
 
 // ---- 読む ----
 
+/// Buffer の大きさの上限 (おかしな表でメモリを使いきらないように)
+const BUF_MAX: u64 = 1 << 20;
+
+/// PkgLength (中身の長さ (自分もふくむ) と、自分のバイト数)。b をはみ出す、おかしな表なら None
 fn pkglen(b: &[u8], i: usize) -> Option<(usize, usize)> {
+    bitlen(b, i).filter(|&(len, n)| len >= n && len <= b.len() - i)
+}
+
+/// 同じ形の数 (Field のビットの数)
+fn bitlen(b: &[u8], i: usize) -> Option<(usize, usize)> {
     let lead = *b.get(i)?;
     let n = (lead >> 6) as usize;
     if n == 0 {
@@ -265,7 +274,7 @@ fn data(b: &[u8], i: usize) -> Option<(Obj, usize)> {
         0x11 => {
             let (len, n) = pkglen(b, i + 1)?;
             let (sz, m) = data(b, i + 1 + n)?;
-            let Obj::Int(sz) = sz else { return None };
+            let Obj::Int(sz @ 0..=BUF_MAX) = sz else { return None };
             let body = b.get(i + 1 + n + m..i + 1 + len)?;
             let mut v = body[..(sz as usize).min(body.len())].to_vec();
             v.resize(sz as usize, 0);
@@ -368,7 +377,7 @@ fn fields(ns: &mut Vec<Node>, b: &[u8], mut i: usize, end: usize, cur: usize, (r
         match b[i] {
             // ReservedField (飛ばすビットの数)
             0x00 => {
-                let Some((bits, n)) = pkglen(b, i + 1) else { return };
+                let Some((bits, n)) = bitlen(b, i + 1) else { return };
                 off += bits as u32;
                 i += 1 + n;
             }
@@ -384,7 +393,7 @@ fn fields(ns: &mut Vec<Node>, b: &[u8], mut i: usize, end: usize, cur: usize, (r
             // NamedField
             c if c == b'_' || c.is_ascii_uppercase() => {
                 let Some(seg) = b.get(i..i + 4).and_then(|s| <[u8; 4]>::try_from(s).ok()) else { return };
-                let Some((bits, n)) = pkglen(b, i + 4) else { return };
+                let Some((bits, n)) = bitlen(b, i + 4) else { return };
                 let mut p = ns[cur].segs.clone();
                 p.push(seg);
                 let at = node_at(ns, &p);
@@ -640,10 +649,10 @@ fn expr_len(ns: &[Node], cur: usize, b: &[u8], i: usize) -> Option<usize> {
 fn field_of(op: u8, x: usize) -> Option<(usize, usize)> {
     Some(match op {
         0x8d => (x, 1),
-        0x8c => (x * 8, 8),
-        0x8b => (x * 8, 16),
-        0x8a => (x * 8, 32),
-        0x8f => (x * 8, 64),
+        0x8c => (x.saturating_mul(8), 8),
+        0x8b => (x.saturating_mul(8), 16),
+        0x8a => (x.saturating_mul(8), 32),
+        0x8f => (x.saturating_mul(8), 64),
         _ => return None,
     })
 }
@@ -949,7 +958,7 @@ fn target_len(b: &[u8], i: usize) -> Option<usize> {
 /// ものは Buffer (ACPICA の acpi_ex_read_data_from_field)
 fn bf_read(f: Option<&mut Frame>, at: Loc, (bit, bits, raw): (usize, usize, bool)) -> Option<Obj> {
     let Obj::Buf(b) = slot(f, at)? else { return None };
-    if bit + bits > b.len() * 8 {
+    if bit.saturating_add(bits) > b.len() * 8 {
         return None;
     }
     let get = |k: usize| (b[k / 8] >> (k % 8)) & 1;
@@ -972,7 +981,7 @@ fn bf_write(f: Option<&mut Frame>, at: Loc, bit: usize, bits: usize, v: &Obj) ->
         _ => return None,
     };
     let Obj::Buf(b) = slot(f, at)? else { return None };
-    if bit + bits > b.len() * 8 {
+    if bit.saturating_add(bits) > b.len() * 8 {
         return None;
     }
     for k in 0..bits {
@@ -1093,7 +1102,7 @@ fn step(r: &mut Run, f: &mut Frame, mut i: usize, end: usize) -> Option<(Flow, u
                 }
             };
             match slot(Some(&mut *f), at)? {
-                Obj::Buf(v) if bits > 0 && bit + bits <= v.len() * 8 => {}
+                Obj::Buf(v) if bits > 0 && bit.saturating_add(bits) <= v.len() * 8 => {}
                 _ => return None,
             }
             i = j + put(f, j, Obj::BufField { at, bit, bits, raw: op == 0x5b })?;
@@ -1118,7 +1127,7 @@ fn term(r: &mut Run, f: &mut Frame, i: usize) -> Option<(Obj, usize)> {
         0x11 => {
             let (len, n) = pkglen(b, i + 1)?;
             let (sz, m) = term(r, f, i + 1 + n)?;
-            let sz = int(&sz)? as usize;
+            let sz = Some(int(&sz)?).filter(|&n| n <= BUF_MAX)? as usize;
             let body = b.get(i + 1 + n + m..i + 1 + len)?;
             let mut v = body[..sz.min(body.len())].to_vec();
             v.resize(sz, 0);
