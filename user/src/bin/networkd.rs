@@ -14,11 +14,22 @@
 //   networkd -n    何をするかだけ出す
 //   networkd -w    決めて、そのまま待ち、あとから出てきたもの (USB の LAN など) も決める (networkd.service。
 //                  systemd-networkd のように rtnetlink の RTNLGRP_LINK を聞く)
+// networkctl という名前で呼ぶと、systemd の networkctl と同じ打ちかたで、見る・決めなおす:
+//   networkctl [list | status [IF]] [--json]   口の一覧、口ごとの番地・道・DNS
+//   networkctl reload | reconfigure IF...      ファイルを読んで決めなおす (合うファイルがなければ DHCP にもどす)
+//   networkctl renew IF...                     DHCP に聞きなおす
+//   networkctl cat [FILE | IF]                 使っている .network のファイル
 #[path = "../lib/netif.rs"]
 #[allow(dead_code)]
 mod netif;
+#[path = "../lib/netlook.rs"]
+#[allow(dead_code)]
+mod netlook;
 
+use netlook::{Look, rtnl};
+use serde_json::{Value, json};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 const DIR: &str = "/etc/systemd/network";
 const RESOLV: &str = "/etc/resolv.conf";
@@ -34,6 +45,10 @@ struct Conf {
 }
 
 fn main() {
+    let me = std::env::args().next().unwrap_or_default();
+    if me.rsplit('/').next() == Some("networkctl") {
+        networkctl(&std::env::args().skip(1).collect::<Vec<_>>());
+    }
     let dry = std::env::args().any(|a| a == "-n");
     // 一覧を見る前に聞きはじめる (あいだに出てきたものも知らせが来る)
     let links = std::env::args().any(|a| a == "-w").then(Links::open);
@@ -49,14 +64,24 @@ fn main() {
     }
 }
 
-/// いまのファイルを読んで、ifs を決める。みなできれば true
-fn configure(ifs: &[String], dry: bool) -> bool {
+/// 書いてあるもの (名前の順)
+fn confs() -> Vec<Conf> {
     let mut files: Vec<_> = std::fs::read_dir(DIR).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "network")).collect()).unwrap_or_default();
     files.sort();
-    let confs: Vec<Conf> = files.iter().filter_map(|p| parse(p)).collect();
+    files.iter().filter_map(|p| parse(p)).collect()
+}
+
+/// その口に合う、はじめのファイル
+fn conf_of<'a>(confs: &'a [Conf], name: &str) -> Option<&'a Conf> {
+    confs.iter().find(|c| c.names.is_empty() || c.names.iter().any(|n| glob(n, name)))
+}
+
+/// いまのファイルを読んで、ifs を決める。みなできれば true
+fn configure(ifs: &[String], dry: bool) -> bool {
+    let confs = confs();
     let mut ok = true;
     for name in ifs {
-        let Some(c) = confs.iter().find(|c| c.names.is_empty() || c.names.iter().any(|n| glob(n, name))) else {
+        let Some(c) = conf_of(&confs, name) else {
             println!("networkd: {}: no .network file (kernel DHCP)", name);
             continue;
         };
@@ -252,6 +277,214 @@ fn parse(path: &Path) -> Option<Conf> {
         }
     }
     Some(c)
+}
+
+// ---- networkctl ----
+
+const HELP: &str = "usage: networkctl [list | status [IF]] [--json=short|pretty]
+       networkctl reload                 read /etc/systemd/network/*.network again and apply
+       networkctl reconfigure IF...      the same for IF (no file: back to DHCP)
+       networkctl renew IF...            ask DHCP again
+       networkctl cat [FILE | IF]        the .network file in use
+  whether it reaches the internet, and if not why: aios net [HOST[:PORT]]      addresses and routes: ip";
+
+fn networkctl(args: &[String]) -> ! {
+    let (mut words, mut as_json, mut legend) = (Vec::new(), None, true);
+    for a in args {
+        match a.as_str() {
+            "-h" | "--help" | "help" => {
+                println!("{}", HELP);
+                std::process::exit(0)
+            }
+            "--json=short" => as_json = Some(false),
+            "--json" | "--json=pretty" => as_json = Some(true),
+            "--no-legend" => legend = false,
+            "--no-pager" | "-a" | "--all" | "-l" | "--full" | "-s" | "--stats" | "--no-ask-password" | "--json=off" => {}
+            a if a.starts_with('-') => stop(1, &format!("unknown option {}\n{}", a, HELP)),
+            a => words.push(a),
+        }
+    }
+    let (cmd, rest) = words.split_first().map_or(("list", &[][..]), |(c, r)| (*c, r));
+    let look = netlook::look().unwrap_or_else(|| stop(1, "cannot ask the kernel (netlink)"));
+    // 口の名前 (番号でも、* でも)。書かなければ、みな
+    let pick = |all: bool| -> Vec<String> {
+        if rest.is_empty() && !all {
+            stop(1, &format!("{} which interface? networkctl {} {}", cmd, cmd, look.main().map_or("IF", |l| &l.name)));
+        }
+        let v: Vec<String> = look.links.iter().filter(|l| rest.is_empty() || rest.iter().any(|w| glob(w, &l.name) || w.parse() == Ok(l.index))).map(|l| l.name.clone()).collect();
+        if let Some(w) = rest.iter().find(|w| !look.links.iter().any(|l| glob(w, &l.name) || w.parse() == Ok(l.index))) {
+            stop(1, &format!("Interface \"{}\" not found.", w));
+        }
+        v
+    };
+    match cmd {
+        "list" => list(&look, &pick(true), as_json, legend),
+        "status" => {
+            let v = if rest.is_empty() { look.main().map(|l| vec![l.name.clone()]).unwrap_or_default() } else { pick(false) };
+            status(&look, &v, as_json)
+        }
+        "reload" | "reconfigure" | "renew" => {
+            let ifs: Vec<String> = if cmd == "reload" { look.links.iter().map(|l| l.name.clone()).collect() } else { pick(false) };
+            if unsafe { libc::geteuid() } != 0 {
+                stop(1, &format!("{} needs root: sudo networkctl {}", cmd, words.join(" ")));
+            }
+            let ok = again(cmd, &ifs.into_iter().filter(|n| n != "lo").collect::<Vec<_>>());
+            std::process::exit(!ok as i32)
+        }
+        "cat" => {
+            let c = confs();
+            let files: Vec<String> = if rest.is_empty() { c.iter().map(|c| c.file.clone()).collect() } else { rest.iter().map(|w| conf_of(&c, w).filter(|_| look.links.iter().any(|l| l.name == *w)).map_or(w.to_string(), |c| c.file.clone())).collect() };
+            if files.is_empty() {
+                println!("# no file in {}: the kernel asks DHCP", DIR);
+            }
+            for f in files {
+                let p = Path::new(DIR).join(&f);
+                match std::fs::read_to_string(&p) {
+                    Ok(t) => println!("# {}\n{}", p.display(), t.trim_end()),
+                    Err(_) => stop(1, &format!("no .network file for {} (the kernel asks DHCP)", f)),
+                }
+            }
+        }
+        "up" | "down" => stop(1, &format!("{}: aios keeps its interface up. To stop the traffic: a firewall (nft), or sudo ip addr flush dev IF (back: networkctl reconfigure IF)", cmd)),
+        "lldp" | "label" | "delete" | "forcerenew" | "edit" | "mask" | "unmask" | "persistent-storage" => stop(1, &format!("{}: aios does not have this. The files are in {}, or net in /etc/aios.json", cmd, DIR)),
+        c => stop(1, &format!("Unknown command verb '{}'.\n{}", c, HELP)),
+    }
+    std::process::exit(0)
+}
+
+fn stop(code: i32, t: &str) -> ! {
+    eprintln!("networkctl: {}", t);
+    std::process::exit(code)
+}
+
+/// OPERATIONAL (networkd の operstate): off、no-carrier、carrier、degraded (link-local だけ)、routable
+fn oper(look: &Look, l: &rtnl::Link) -> &'static str {
+    let a: Vec<_> = look.addrs_of(l.index).collect();
+    match () {
+        _ if l.flags & rtnl::UP == 0 => "off",
+        _ if l.flags & rtnl::LOOPBACK != 0 => "carrier",
+        _ if l.flags & rtnl::RUNNING == 0 => "no-carrier",
+        _ if a.iter().any(|a| a.scope < 253) => "routable",
+        _ if !a.is_empty() => "degraded",
+        _ => "carrier",
+    }
+}
+
+fn setup(look: &Look, l: &rtnl::Link) -> &'static str {
+    match oper(look, l) {
+        _ if l.flags & rtnl::LOOPBACK != 0 => "unmanaged",
+        "routable" => "configured",
+        "off" | "no-carrier" => "pending",
+        _ => "configuring",
+    }
+}
+
+fn print_json(v: &Value, pretty: bool) {
+    println!("{}", if pretty { serde_json::to_string_pretty(v) } else { serde_json::to_string(v) }.unwrap_or_default());
+}
+
+fn row(look: &Look, l: &rtnl::Link) -> Value {
+    let kind = if l.flags & rtnl::LOOPBACK != 0 { "loopback" } else { "ether" };
+    json!({ "Index": l.index, "Name": l.name, "Type": kind, "OperationalState": oper(look, l), "AdministrativeState": setup(look, l) })
+}
+
+fn list(look: &Look, names: &[String], as_json: Option<bool>, legend: bool) {
+    let v: Vec<Value> = look.links.iter().filter(|l| names.contains(&l.name)).map(|l| row(look, l)).collect();
+    if let Some(p) = as_json {
+        return print_json(&json!({ "Interfaces": v }), p);
+    }
+    let w = v.iter().map(|x| x["Name"].as_str().unwrap_or("").len()).max().unwrap_or(0).max(4);
+    if legend {
+        println!("IDX {:<w$} TYPE     OPERATIONAL SETUP", "LINK");
+    }
+    let s = |x: &Value, k: &str| x[k].as_str().unwrap_or("").to_string();
+    for x in &v {
+        println!("{:>3} {:<w$} {:<8} {:<11} {}", x["Index"].as_i64().unwrap_or(0), s(x, "Name"), s(x, "Type"), s(x, "OperationalState"), s(x, "AdministrativeState"));
+    }
+    if legend {
+        println!("\n{} links listed.", v.len());
+    }
+}
+
+fn status(look: &Look, names: &[String], as_json: Option<bool>) {
+    let conf = confs();
+    let mut all = Vec::new();
+    for l in look.links.iter().filter(|l| names.contains(&l.name)) {
+        let file = conf_of(&conf, &l.name).map(|c| format!("{}/{}", DIR, c.file));
+        let addrs: Vec<String> = look.addrs_of(l.index).map(|a| format!("{}{}", a.local, if a.family == rtnl::INET && look.dhcp && a.scope == 0 && a.flags & rtnl::SECONDARY == 0 { " (DHCPv4)" } else { "" })).collect();
+        let gws: Vec<String> = [rtnl::INET, rtnl::INET6].iter().filter_map(|&f| look.default(f)).filter(|r| r.oif == Some(l.index)).filter_map(|r| r.gw.map(|g| g.to_string())).collect();
+        let dns: Vec<String> = if l.flags & rtnl::LOOPBACK == 0 { look.dns.iter().map(|d| d.to_string()).collect() } else { vec![] };
+        if as_json.is_some() {
+            let mut v = row(look, l);
+            v["HardwareAddress"] = json!(rtnl::mac(&l.mac));
+            v["MTU"] = json!(l.mtu);
+            v["NetworkFile"] = json!(file);
+            v["Addresses"] = json!(look.addrs_of(l.index).map(|a| format!("{}/{}", a.local, a.prefix)).collect::<Vec<_>>());
+            v["Gateways"] = json!(gws);
+            v["DNS"] = json!(dns);
+            all.push(v);
+            continue;
+        }
+        println!("● {}: {}", l.index, l.name);
+        let line = |k: &str, v: &[String]| {
+            for (i, x) in v.iter().enumerate() {
+                println!("{:>18}{} {}", if i == 0 { k } else { "" }, if i == 0 { ":" } else { " " }, x);
+            }
+        };
+        line("Network File", &[file.unwrap_or("n/a (the kernel asks DHCP)".into())]);
+        line("State", &[format!("{} ({})", oper(look, l), setup(look, l))]);
+        line("Hardware Address", &[rtnl::mac(&l.mac)]);
+        line("MTU", &[l.mtu.to_string()]);
+        line("Address", &addrs);
+        line("Gateway", &gws);
+        line("DNS", &dns);
+        let bad: Vec<String> = look.checks().iter().filter(|c| c.status != "ok" && l.flags & rtnl::LOOPBACK == 0).map(|c| c.what.clone()).collect();
+        line("Problem", &bad);
+    }
+    if let Some(p) = as_json {
+        print_json(&if all.len() == 1 { all.remove(0) } else { json!({ "Interfaces": all }) }, p);
+    }
+}
+
+/// 決めなおして、番地がつくまで待つ (10 秒まで)。DHCP で番地がなかったら、そう言う
+fn again(cmd: &str, ifs: &[String]) -> bool {
+    let conf = confs();
+    let mut ok = true;
+    for n in ifs {
+        let c = conf_of(&conf, n).filter(|c| !c.dhcp && c.address.is_some());
+        if let Some(c) = c.filter(|_| cmd == "renew") {
+            eprintln!("networkctl: {} has a fixed address ({}/{}), not DHCP", n, DIR, c.file);
+            ok = false;
+            continue;
+        }
+        // 手で決めたものでなければ、はじめから聞きなおす。DNS もカーネルの DHCP のものに (.network に DNS= があれば、それ)
+        if let Err(e) = if c.is_none() { netif::set_dhcp(n) } else { Ok(()) } {
+            eprintln!("networkctl: {}: {}", n, e);
+            ok = false;
+        }
+    }
+    if cmd != "renew" {
+        ok &= configure(ifs, false);
+    }
+    let t0 = Instant::now();
+    for n in ifs {
+        loop {
+            let look = netlook::look().unwrap_or_default();
+            let Some(l) = look.links.iter().find(|l| l.name == *n) else { break };
+            if let Some(a) = look.addrs_of(l.index).find(|a| a.family == rtnl::INET) {
+                let gw = look.default(rtnl::INET).and_then(|r| r.gw).map_or(String::new(), |g| format!(" via {}", g));
+                println!("{}: {}/{}{}", n, a.local, a.prefix, gw);
+                break;
+            }
+            if t0.elapsed() > Duration::from_secs(10) {
+                eprintln!("networkctl: {}: no address after 10 s: {}", n, look.checks().iter().find(|c| c.status == "crit").map_or("DHCP has not answered".into(), |c| c.what.clone()));
+                ok = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    ok
 }
 
 /// * と ? だけのワイルドカード

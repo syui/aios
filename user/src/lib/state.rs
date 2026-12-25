@@ -17,6 +17,9 @@ pub mod events;
 mod initctl;
 #[path = "klog.rs"]
 pub mod klog;
+#[path = "netlook.rs"]
+#[allow(dead_code)]
+pub mod netlook;
 #[path = "pkglog.rs"]
 #[allow(dead_code)]
 pub mod pkglog;
@@ -341,25 +344,25 @@ fn pkg() -> Value {
 // ---- net ----
 
 fn net() -> Value {
-    let mut ifs = Vec::new();
-    for name in crate::netif::names().unwrap_or_default() {
-        let Ok(i) = crate::netif::get(&name) else { continue };
-        ifs.push(json!({
-            "name": name,
-            "addr": i.addr.map(|a| format!("{}/{}", crate::netif::fmt(a), i.prefix)),
-            "dhcp": i.dhcp,
-        }));
-    }
-    let routes: Vec<Value> = crate::netif::routes()
+    let look = netlook::look();
+    // netlink のない砂場では、前からの口 (ioctl) だけで
+    let ifs = look.as_ref().map_or_else(netlook::plain_interfaces, |l| l.interfaces());
+    let mut routes: Vec<Value> = crate::netif::routes()
         .into_iter()
         .map(|(dev, dst, gw, prefix)| json!({ "dev": dev, "dst": format!("{}/{}", crate::netif::fmt(dst), prefix), "gw": gw.map(crate::netif::fmt) }))
         .collect();
+    if let Some(l) = &look {
+        use netlook::rtnl;
+        let v6 = l.routes.iter().filter(|r| r.family == rtnl::INET6 && r.typ == rtnl::UNICAST);
+        routes.extend(v6.map(|r| json!({ "dev": rtnl::name_of(&l.links, r.oif.unwrap_or(0)), "dst": format!("{}/{}", r.dst.map_or("::".into(), |d| d.to_string()), r.dst_len), "gw": r.gw.map(|g| g.to_string()) })));
+    }
     let dns: Vec<Value> = read("/etc/resolv.conf")
         .unwrap_or_default()
         .lines()
         .filter_map(|l| l.strip_prefix("nameserver").map(|s| json!(s.trim())))
         .collect();
-    json!({ "interfaces": ifs, "routes": routes, "dns": dns, "firewall": firewall() })
+    let listen: Vec<Value> = netlook::listening().iter().map(|l| l.json()).collect();
+    json!({ "interfaces": ifs, "routes": routes, "dns": dns, "listen": listen, "firewall": firewall() })
 }
 
 /// net.firewall: nftables のいまの様子 (/proc/ai/fw のまとめ: root と wheel の人だけ読める)、aios が入れた決まり
@@ -509,8 +512,8 @@ fn log() -> Value {
 //
 // いまの見たて (aios get health): ほかの根と /proc/ai から「どこがおかしいか」を集め、1 つずつ status (ok / info / warn /
 // crit)、what (何が)、hint (次に使う道具: aios get、aish のツール、コマンド) を出す。いちばん悪いものが全体の status。
-// AI がまず見るところ。読めないもの (/proc/ai は root と wheel) は見ずに、そう書く。ネットは見ない (ap -Qu は
-// いちばん新しい ap -Sy の同期データベースとくらべる)
+// AI がまず見るところ。読めないもの (/proc/ai は root と wheel) は見ずに、そう書く。ネットへは出ない (net は口や道の
+// 姿だけ: 出てためすのは aios net。ap -Qu はいちばん新しい ap -Sy の同期データベースとくらべる)
 
 /// 1 つの見たて
 fn check(name: &str, status: &str, what: String, hint: &str) -> Value {
@@ -748,6 +751,12 @@ fn health() -> Value {
         } else {
             check("pkg", "info", format!("{} can be upgraded ({}): {}", lines.len(), age, lines.iter().take(8).cloned().collect::<Vec<_>>().join(", ")), "sudo ap -Syu")
         });
+    }
+
+    // ネット (パケットは出さずに、いまの姿から: 口、番地、既定の道、ゲートウェイ、DNS)
+    if let Some(l) = netlook::look() {
+        let c = netlook::health(&l);
+        cs.push(check(c.name, c.status, c.what, &c.hint));
     }
 
     let worst = cs.iter().map(|c| c["status"].as_str().unwrap_or("ok")).max_by_key(|s| rank(s)).unwrap_or("ok").to_string();

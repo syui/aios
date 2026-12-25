@@ -34,6 +34,16 @@ pub fn parse_url(url: &str) -> io::Result<Url<'_>> {
     Ok(Url { scheme, host, port, path })
 }
 
+/// url を取れなかった (e) わけを調べる命令: aios net SCHEME://HOST。相手が HTTP の番号で答えているとき (404 など) は、つながって
+/// いるので、いらない
+#[allow(dead_code)]
+pub fn why(url: &str, e: &dyn std::fmt::Display) -> Option<String> {
+    let u = parse_url(url).ok()?;
+    let answered = e.to_string().rsplit_once("HTTP ").is_some_and(|(_, c)| c.len() == 3 && c.parse::<u16>().is_ok());
+    let site = &url[..url.len() - u.path.len().min(url.len() - url.find("://")? - 3)];
+    (!answered && std::path::Path::new("/usr/bin/aios").exists()).then(|| format!("aios net {}/", site.trim_end_matches('/')))
+}
+
 /// 中身を out へ (Content-Length / chunked / 切断まで)。書いたバイト数
 fn read_body_to(r: &mut impl BufRead, headers: &[(String, String)], out: &mut dyn Write) -> io::Result<u64> {
     let h = |k: &str| headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str());
@@ -140,7 +150,7 @@ fn env_any(names: &[&str]) -> Option<String> {
 }
 
 /// 使うプロキシの URL (no_proxy に当たれば None)
-fn proxy_for(url: &Url) -> Option<String> {
+pub fn proxy_for(url: &Url) -> Option<String> {
     let p = if url.scheme == "https" {
         env_any(&["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"])
     } else {
@@ -155,18 +165,24 @@ fn proxy_for(url: &Url) -> Option<String> {
     (!skip).then_some(p)
 }
 
-/// プロキシ (http://[user:pass@]host:port) に CONNECT host:port を送る
-fn connect_via(proxy: &str, url: &Url) -> io::Result<TcpStream> {
+/// http://[user:pass@]host:port のプロキシ: (user:pass、host、port)
+pub fn proxy_parts(proxy: &str) -> io::Result<(Option<&str>, &str, u16)> {
     let rest = proxy.split_once("://").map_or(proxy, |(_, r)| r);
     let rest = rest.trim_end_matches('/');
     let (auth, hostport) = match rest.rsplit_once('@') {
         Some((a, h)) => (Some(a), h),
         None => (None, rest),
     };
-    let (ph, pp) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse().map_err(|_| io::Error::other(format!("bad proxy: {}", proxy)))?),
-        None => (hostport, 80),
-    };
+    Ok(match hostport.rsplit_once(':') {
+        // user:pass は、しくじりの文に出さない
+        Some((h, p)) => (auth, h, p.parse().map_err(|_| io::Error::other(format!("bad proxy: {}", hostport)))?),
+        None => (auth, hostport, 80),
+    })
+}
+
+/// プロキシに CONNECT host:port を送る
+fn connect_via(proxy: &str, url: &Url) -> io::Result<TcpStream> {
+    let (auth, ph, pp) = proxy_parts(proxy)?;
     let mut s = connect(ph, pp)?;
     s.set_read_timeout(Some(Duration::from_secs(60)))?;
     let target = format!("{}:{}", url.host, url.port);
@@ -188,7 +204,7 @@ fn connect_via(proxy: &str, url: &Url) -> io::Result<TcpStream> {
     let status = String::from_utf8_lossy(&head);
     let code = status.split_whitespace().nth(1).unwrap_or("");
     if code != "200" {
-        return Err(io::Error::other(format!("proxy {}: CONNECT {}: {}", hostport, target, status.lines().next().unwrap_or(""))));
+        return Err(io::Error::other(format!("proxy {}:{}: CONNECT {}: {}", ph, pp, target, status.lines().next().unwrap_or(""))));
     }
     Ok(s)
 }

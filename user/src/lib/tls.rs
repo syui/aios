@@ -14,7 +14,7 @@ mod pqkx;
 
 const CA_FILE: &str = "/etc/ssl/certs/ca-certificates.crt";
 
-fn config() -> io::Result<Arc<ClientConfig>> {
+pub fn config() -> io::Result<Arc<ClientConfig>> {
     let mut roots = RootCertStore::empty();
     if let Ok(certs) = CertificateDer::pem_file_iter(CA_FILE) {
         for c in certs.flatten() {
