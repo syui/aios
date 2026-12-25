@@ -16,7 +16,8 @@ use crate::vfs::{self, InodeRef};
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 use alloc::string::String;
-use core::cell::{Cell, RefCell};
+use crate::cell::RefCell;
+use core::cell::Cell;
 
 const EPERM: i64 = 1;
 const ENOENT: i64 = 2;

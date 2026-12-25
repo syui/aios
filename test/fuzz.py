@@ -52,10 +52,10 @@ def main():
         p.kill()
         p.wait()
     text = open(log, errors="replace").read().replace("\r", "")
-    ok = "\nfuzz: alive\n" in text and not re.search(r"panic: |Kernel panic|BUG:", text)
+    ok = "\nfuzz: alive\n" in text and not re.search(r"panic: |Kernel panic|BUG:|borrowed: ", text)
     for l in text.split("\n"):
         # 端末にでたらめを書くものもあるので、行の途中からでも
-        m = re.search(r"\d+ rounds, .*|accepted: .*|mem \w+.*kB|left: .*|seed \d+: .*|panic: .*|watchdog: .*|heap: no.*|backtrace: .*|NMI backtrace.*", l)
+        m = re.search(r"\d+ rounds, .*|accepted: .*|mem \w+.*kB|left: .*|seed \d+: .*|panic: .*|watchdog: .*|heap: no.*|borrowed: .*|backtrace: .*|NMI backtrace.*", l)
         if m:
             print("  " + m.group()[:400])
     if "\nfuzz: " not in text:

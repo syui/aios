@@ -39,6 +39,8 @@ mod console;
 mod tty;
 mod devpts;
 mod blkq;
+#[cfg(aios_yield)]
+mod borrows;
 mod block;
 mod blkqueue;
 mod cred;

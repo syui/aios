@@ -1081,8 +1081,8 @@ pub struct MountNs {
     /// ルート (/) のマウントの番号
     root_id: core::cell::Cell<u32>,
     /// pivot_root でルートにしたマウント (根、もと、種類。at と target は使わない)。None ははじめからのルート (ROOT)
-    top: core::cell::RefCell<Option<Mount>>,
-    list: core::cell::RefCell<Vec<Mount>>,
+    top: crate::cell::RefCell<Option<Mount>>,
+    list: crate::cell::RefCell<Vec<Mount>>,
     /// 大きなロックなしの道が見るもの (None は INIT_VIEW)。list を変えたら mounts_changed
     view: Option<alloc::boxed::Box<View>>,
 }
@@ -1118,8 +1118,8 @@ fn init_mnt() -> Rc<MountNs> {
                 id: crate::ns::INIT_MNT,
                 owner: crate::ns::INIT_USER,
                 root_id: core::cell::Cell::new(new_mnt_id()),
-                top: core::cell::RefCell::new(None),
-                list: core::cell::RefCell::new(Vec::new()),
+                top: crate::cell::RefCell::new(None),
+                list: crate::cell::RefCell::new(Vec::new()),
                 view: None,
             })
         })
@@ -1217,7 +1217,7 @@ pub fn new_mnt_ns(id: u64, owner: u64) -> Rc<MountNs> {
     });
     let view = alloc::boxed::Box::new(View::new());
     view.refresh(&list);
-    let n = Rc::new(MountNs { id, owner, root_id: core::cell::Cell::new(root_id), top: core::cell::RefCell::new(top), list: core::cell::RefCell::new(list), view: Some(view) });
+    let n = Rc::new(MountNs { id, owner, root_id: core::cell::Cell::new(root_id), top: crate::cell::RefCell::new(top), list: crate::cell::RefCell::new(list), view: Some(view) });
     let all = ALL_MNT.get();
     all.retain(|w| w.strong_count() > 0);
     all.push(Rc::downgrade(&n));
@@ -1953,7 +1953,7 @@ pub fn pivot_root(root: &str, new: &str, old: &str, old_id: (usize, u64)) -> Res
 /// いっしょに写した下のもの (target は根からの相対。根は "")。口 (O_PATH の fd) が閉じたら捨てる
 struct Detached {
     mounts: Vec<Mount>,
-    file: Option<alloc::rc::Weak<core::cell::RefCell<crate::file::OpenFile>>>,
+    file: Option<alloc::rc::Weak<crate::cell::RefCell<crate::file::OpenFile>>>,
 }
 
 static DETACHED: Bkl<alloc::collections::BTreeMap<u32, Detached>> = Bkl::new(alloc::collections::BTreeMap::new());

@@ -28,7 +28,7 @@
 //
 // 大きなロックの中で動く (Rc と RefCell)。借りたまま眠らない、2 つのソケットを同時に借りない (自分につないだものは
 // 相手が自分)
-use crate::cell::Bkl;
+use crate::cell::{Bkl, RefCell};
 use crate::file::{self, FileRef, Kind, Stat};
 use crate::net;
 use crate::proc;
@@ -37,7 +37,6 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::{Rc, Weak};
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use smoltcp::iface::{SocketHandle, SocketSet, TcpDoor};
 use smoltcp::socket::{tcp, udp};
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpRepr, IpVersion, Ipv4Address, Ipv6Address, TcpControl, TcpRepr};

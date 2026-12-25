@@ -1,5 +1,5 @@
 // tmpfs: メモリ上のファイルシステム
-use crate::cell::Bkl;
+use crate::cell::{Bkl, RefCell};
 use crate::vfs::*;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
@@ -7,7 +7,6 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::memlayout::PGSIZE;
 

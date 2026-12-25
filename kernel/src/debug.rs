@@ -314,6 +314,24 @@ pub fn should_fail_alloc_page() -> bool {
     hit
 }
 
+/// 試し用のビルド (AIOS_YIELD=1) だけ: ユーザーのメモリを写す前に、ときどきゆずるか、少し眠る。写す相手が FUSE のファイルを写した
+/// ページなら、写すところはどこでも、サーバーの答えを待って眠る (ふつうの人が、いつでも起こせる)。そのあいだに、大きなロックの
+/// 中のものはみな変わる: 持ったままの参照や借りがあれば、fuzz がここで見つける
+#[cfg(aios_yield)]
+pub fn uaccess_yield() {
+    if !crate::smp::holding() || crate::proc::try_current().is_none() || crate::proc::noio_on() {
+        return;
+    }
+    if crate::borrows::check("copied user memory") {
+        return;
+    }
+    match crate::rand::u32() % 64 {
+        0 => crate::proc::sleep_nointr_until_ns(0, crate::timer::uptime_ns() + 1_000_000),
+        1..=31 => crate::proc::yield_now(),
+        _ => {}
+    }
+}
+
 /// ディスクへの書き出しを EIO にするか (Linux の should_fail_request: fail_make_request。block.rs の書くところ)
 pub fn should_fail_io() -> bool {
     FAIL_ON.load(Relaxed) && FAULT.val().io()

@@ -24,7 +24,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::cell::{Cell, RefCell};
+use crate::cell::RefCell;
+use core::cell::Cell;
 
 const ATTR_RO: u8 = 0x01;
 const ATTR_VOLUME: u8 = 0x08;

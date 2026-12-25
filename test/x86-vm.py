@@ -7,6 +7,8 @@
 #   カーネルは動かすたびにビルドする (AIOS_KERNEL に ELF があればそれを)。/dev/kvm が使えれば KVM で (AIOS_ACCEL で決められる)
 #   AIOS_NVIDIA (kernel/nvidia/build.sh の nvidia.o) があれば、それを入れたカーネルで、aios.nvidia=test もいっしょに走らせる (装置は QEMU の edu)。
 #   AIOS_SMP (4)、AIOS_MEM (4G)、AIOS_CPU、AIOS_QEMU_ARGS、AIOS_ARGS (コマンドラインに足す。pti=on なら、どの CPU でも KPTI で)。AIOS_DISK_BUS=usb なら root を USB のストレージに。mke2fs と debugfs (e2fsprogs) が要る。しくじった数を終了コードで
+#   いちどに 2 つ動かすなら、AIOS_WORK に別の置き場を (root.img と serial.log。同じ置き場の 2 つめは断る)
+import fcntl
 import os
 import platform
 import re
@@ -18,6 +20,7 @@ import time
 
 top = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 out = os.path.join(top, "build", "x86-vm")
+work = os.path.abspath(os.environ.get("AIOS_WORK", out))
 # 動かさないもの。はじめの組は aarch64 の命令やレジスタを使うか、作るのに要るものがないもの、次の組は aarch64 の形が前提で
 # x86_64 の Linux でもしくじるもの、終わりの組は aios の x86_64 にまだないもの (doc/todo.json の x86) と、この root にない
 # もの (aios の timesyncd と init) がいるもの
@@ -91,7 +94,7 @@ def build(busybox):
 
 
 def root(what, names):
-    r = os.path.join(out, "root")
+    r = os.path.join(work, "root")
     b = os.path.join(out, "bin")
     if not os.path.isfile(os.path.join(b, "busybox")):
         sys.exit("x86-vm: no %s: run `python3 test/x86-vm.py build` on an x86_64 Linux first" % os.path.relpath(b, top))
@@ -120,7 +123,7 @@ def root(what, names):
     if "sysdiff" in what:
         todo += "sh /t/sysdiff-ci.sh run; cp -r /tmp/sysdiff /home/ai/sysdiff\n"
     put("t/todo.sh", todo)
-    img = os.path.join(out, "root.img")
+    img = os.path.join(work, "root.img")
     with open(img, "wb") as f:
         f.truncate(2 << 30)
     subprocess.run([tool("mke2fs"), "-q", "-F", "-t", "ext4", "-d", r, "-E", "root_owner=0:0", img], check=True)
@@ -143,6 +146,12 @@ def run(args):
     what = what or {"ctests", "sysdiff"}
     accel = os.environ.get("AIOS_ACCEL", "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
     usb = os.environ.get("AIOS_DISK_BUS") == "usb"
+    os.makedirs(work, exist_ok=True)
+    lock = open(os.path.join(work, "lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit("x86-vm: another one is running in %s (AIOS_WORK=DIR for a second one)" % work)
     img = root(what, names or [n for n in tests() if accel == "kvm" or n not in SLOW])
     qemu = ["qemu-system-x86_64", "-M", "q35", "-accel", accel, "-cpu", os.environ.get("AIOS_CPU", "host" if accel == "kvm" else "max"), "-smp", os.environ.get("AIOS_SMP", "4"),
             "-m", os.environ.get("AIOS_MEM", "4G"), "-nographic", "-no-reboot", "-kernel", kernel(), "-append", "console=ttyS0 init=/init" + (" root=/dev/sda" if usb else "") + (" aios.nvidia=test" if os.environ.get("AIOS_NVIDIA") else "") + " " + os.environ.get("AIOS_ARGS", ""),
@@ -164,15 +173,17 @@ def run(args):
                 n = buf.index(b"\n", shown)
                 line = buf[shown:n].decode(errors="replace")
                 shown = n + 1
-                if re.match(r"(ok|FAIL) [\w-]+|x86-vm:|ctests:|sysdiff-ci:|smp:|panic|  ", line):
+                if re.match(r"(ok|FAIL) [\w-]+|x86-vm:|ctests:|sysdiff-ci:|smp:|panic|borrowed: |  ", line):
                     print(line, flush=True)
             if b"\nx86-vm: done\n" in buf:
                 break
     p.kill()
     p.wait()
-    open(os.path.join(out, "serial.log"), "wb").write(buf)
+    log = os.path.join(work, "serial.log")
+    open(log, "wb").write(buf)
     text = buf.decode(errors="replace")
-    bad = 0
+    # borrowed: は、借りたままユーザーのメモリを写した道 (AIOS_YIELD=1 で作ったカーネルが言う)
+    bad = len(re.findall(r"^borrowed: ", text, re.M))
     if "\nx86-vm: done\n" not in text:
         print("\n".join(text.split("\n")[-40:]))
         print("FAIL x86-vm: it did not come to the end")
@@ -181,11 +192,11 @@ def run(args):
         m = re.search(r"^ctests: (\d+) failed", text, re.M)
         bad += int(m.group(1)) if m else 1
     if "sysdiff" in what:
-        to = os.path.join(out, "sysdiff")
+        to = os.path.join(work, "sysdiff")
         shutil.rmtree(to, ignore_errors=True)
-        subprocess.run([tool("debugfs"), "-R", "rdump /home/ai/sysdiff %s" % out, img], stderr=subprocess.DEVNULL, check=True)
+        subprocess.run([tool("debugfs"), "-R", "rdump /home/ai/sysdiff %s" % work, img], stderr=subprocess.DEVNULL, check=True)
         bad += subprocess.run(["sh", os.path.join(top, "test", "sysdiff-ci.sh"), "compare", to]).returncode != 0
-    print("x86-vm: %d failed (the serial log is build/x86-vm/serial.log)" % bad)
+    print("x86-vm: %d failed (the serial log is %s)" % (bad, os.path.relpath(log)))
     return min(bad, 125)
 
 

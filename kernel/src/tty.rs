@@ -3,14 +3,13 @@
 // 疑似端末は /dev/ptmx を開くと 1 組でき、親 (master) の口がその fd、
 // 子 (slave) の口が /dev/pts/N になる。親に書いたものは子の入力として
 // 行規律を通り、子に書いたものは親から読める。部屋やコンテナの /dev/pts は、マウントごとに別の組 (devpts.rs)。
-use crate::cell::Bkl;
+use crate::cell::{Bkl, RefCell};
 use crate::proc;
 use crate::signal::{self, SigInfo};
 use crate::uart;
 use alloc::collections::VecDeque;
 use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
 const EIO: i64 = 5;
 const EINTR: i64 = 4;

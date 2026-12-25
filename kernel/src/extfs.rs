@@ -15,7 +15,8 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::cell::{Cell, RefCell};
+use crate::cell::RefCell;
+use core::cell::Cell;
 use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -236,12 +237,12 @@ fn map_edit<T>(f: impl FnOnce() -> T) -> T {
 struct Shared<T>(RefCell<T>, &'static BookLock);
 
 struct SharedRef<'a, T> {
-    r: core::cell::Ref<'a, T>,
+    r: crate::cell::Ref<'a, T>,
     _b: BookGuard,
 }
 
 struct SharedMut<'a, T> {
-    r: core::cell::RefMut<'a, T>,
+    r: crate::cell::RefMut<'a, T>,
     _b: BookGuard,
 }
 

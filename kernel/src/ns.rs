@@ -156,7 +156,7 @@ pub struct Pid {
     dead: core::cell::Cell<bool>,
     /// 終わって回収されたが、そのグループかセッションにまだ人がいるもの (本当の番号, 中の番号)。Linux の struct pid は、
     /// PGID や SID として使われているあいだ残るので (a | b の a が先に終わっても、fg や kill(-a) がその番号でできる)
-    gone: core::cell::RefCell<alloc::vec::Vec<(u32, u32)>>,
+    gone: crate::cell::RefCell<alloc::vec::Vec<(u32, u32)>>,
 }
 
 impl Pid {

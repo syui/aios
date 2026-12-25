@@ -2524,6 +2524,8 @@ fn sched() {
     let seg = crate::smp::seg_pause();
     let off = crate::debug::prof_off_cpu();
     // ext4 のロックは眠るあいだ手放す (大きなロックと同じく、ほかがそのあいだに ext4 に入れるように)
+    #[cfg(aios_yield)]
+    crate::borrows::check("slept");
     let fs = crate::smp::fs_unlock_for_sleep();
     unsafe {
         fp_save(&mut p.fp);

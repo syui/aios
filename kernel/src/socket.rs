@@ -1,7 +1,7 @@
 // BSD ソケットのシステムコール。AF_UNIX は unix.rs、AF_INET の TCP と UDP は inet.rs、ICMP の echo (ping) と raw は
 // ここで smoltcp のソケットを使う
 use crate::apparmor::InetOp;
-use crate::cell::Bkl;
+use crate::cell::{Bkl, RefCell};
 use crate::file::{self, FileRef, Kind};
 use crate::inet::InetRef;
 use crate::net;
@@ -10,7 +10,6 @@ use crate::unix::UnixRef;
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::{icmp, raw};
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpVersion, Ipv4Address};

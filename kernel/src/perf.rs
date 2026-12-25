@@ -32,14 +32,14 @@
 // 間は Linux の armpmu_event_set_period (-left を書く)、あふれは PMU の割り込みで (EL0 で鳴ったらすぐ、EL1 なら
 // 次に EL0 へ戻るところか止まったところで)。
 // まだないもの: CPU ごとの (pid -1) PMU のもの、カウンタが足りないときの回し (multiplex)
-use crate::cell::Bkl;
+use crate::cell::{Bkl, RefCell};
 use crate::file::{self, Kind};
 use crate::hwdebug;
 use crate::proc::{self, Proc};
 use alloc::collections::BTreeMap;
 use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
 
 type R = Result<i64, i64>;

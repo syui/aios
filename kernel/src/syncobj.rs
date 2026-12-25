@@ -8,7 +8,7 @@
 // fence はまだ終わっていないもの (Pend: NVIDIA の GPU の命令、画面の page flip) もあれば、はじめから終わっているもの
 // (virtio-gpu の命令はホストが終えてから返る) もある。終わったものの後始末 (待つ人、poll、eventfd、つづく fence) は signal が
 // 呼ぶ。timeline の前の点は、終わっていれば、たどるときに外す (Linux の dma_fence_chain_walk)
-use crate::cell::Bkl;
+use crate::cell::{Bkl, RefCell};
 use crate::file::{self, FileOps, Kind};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -17,7 +17,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const ENOENT: i64 = 2;

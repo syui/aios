@@ -619,6 +619,8 @@ static void boot(double *secs, uint64_t *seed, int *n) {
     mkdir("/dev/pts", 0755), mkdir("/dev/shm", 01777), mount("pts", "/dev/pts", "devpts", 0, 0);
     int d = open("/dev/console", O_RDWR);
     for (int i = 0; i < 3 && d >= 0; i++) dup2(d, i);
+    // aios: 放したヒープとページを埋める (ぶら下がった参照がわかるように)
+    for (int i = 0; i < 2; i++) { int c = open("/proc/ai/ctl", O_WRONLY); (void)!(i ? write(c, "page poison on", 14) : write(c, "heap poison on", 14)), close(c); }
     char l[4096] = "", *p;
     FILE *f = fopen("/proc/cmdline", "r");
     if (f) (void)!fgets(l, sizeof l, f), fclose(f);
