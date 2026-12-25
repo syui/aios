@@ -207,7 +207,8 @@ impl Data {
     fn read(&self, off: usize, buf: &mut [u8]) -> usize {
         match self {
             Data::Static(b) => {
-                let n = buf.len().min(b.len().saturating_sub(off));
+                let off = off.min(b.len());
+                let n = buf.len().min(b.len() - off);
                 buf[..n].copy_from_slice(&b[off..off + n]);
                 n
             }
@@ -338,6 +339,18 @@ pub fn inodes() -> (usize, usize) {
 impl Drop for TmpInode {
     fn drop(&mut self) {
         *INODES.get() -= 1;
+        // 中のものは 1 つずつ (ふつうに落とすと、深いディレクトリでカーネルのスタックがあふれる)
+        let mut kids: Vec<Rc<TmpInode>> = match self.node.get_mut() {
+            Node::Dir(m) => core::mem::take(m).into_values().collect(),
+            _ => Vec::new(),
+        };
+        while let Some(c) = kids.pop() {
+            if Rc::strong_count(&c) == 1
+                && let Node::Dir(m) = &mut *c.node.borrow_mut()
+            {
+                kids.extend(core::mem::take(m).into_values());
+            }
+        }
         // 写したページ (MAP_PRIVATE) がページキャッシュに残っていれば捨てる (番号はまた使わないが、残ったままになる)
         crate::vm::file_changed((self.fs, self.ino));
     }
@@ -1121,13 +1134,17 @@ fn fsid(fs: usize) -> u64 {
 
 /// dir の中 (自分も含む) に ino のディレクトリがあるか
 fn contains(dir: &Rc<TmpInode>, ino: u64) -> bool {
-    if dir.ino == ino {
-        return true;
+    // 深くてもカーネルのスタックを使わない
+    let mut todo = alloc::vec![dir.clone()];
+    while let Some(d) = todo.pop() {
+        if d.ino == ino {
+            return true;
+        }
+        if let Node::Dir(m) = &*d.node.borrow() {
+            todo.extend(m.values().filter(|c| matches!(*c.node.borrow(), Node::Dir(_))).cloned());
+        }
     }
-    match &*dir.node.borrow() {
-        Node::Dir(m) => m.values().any(|c| contains(c, ino)),
-        _ => false,
-    }
+    false
 }
 
 pub fn statfs_bytes(magic: u64, bsize: u64, blocks: u64, bfree: u64, files: u64, ffree: u64) -> [u8; 120] {

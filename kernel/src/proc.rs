@@ -122,6 +122,8 @@ impl<T> Clone for Shared<T> {
 
 /// アドレス空間
 pub struct Mm {
+    /// 番号 (使いまわさない)。開いた /proc/PID/mem などが、そのときのメモリかを見る
+    pub id: u64,
     pub pt: PageTable,
     /// brk の下限 (ELF の末尾) と現在値
     pub heap_start: usize,
@@ -161,6 +163,11 @@ pub struct Mm {
 
 /// coredump_filter の既定 (MMF_DUMP_FILTER_DEFAULT: 無名の private と shared、ELF の頭、hugetlb の private)
 pub const COREDUMP_FILTER_DEFAULT: u32 = 0x33;
+
+fn mm_id() -> u64 {
+    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
 
 impl Mm {
     /// 作る (exe_id の箱を数える: maybe_executing)
@@ -1226,7 +1233,7 @@ impl Proc {
         self.personality = self.exec_personality(img.per_clear);
         // exec で受けつぐ印 (PR_SET_THP_DISABLE と coredump_filter) は、呼ぶ側が前のアドレス空間から写す (exec はここへ来る
         // 前に前のものを外している)
-        self.mm = Some(Mm::shared(Mm { pt: img.pagetable, heap_start: img.brk, brk: img.brk, start_stack: img.sp, vdso: img.vdso, mmap_next: img.mmap, exe: img.exe, exe_id: img.exe_id, args: img.args, dumpable: 1, auxv: img.auxv, thp_disable: false, def_lock: 0, membarrier: AtomicU32::new(0), peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: img.held }));
+        self.mm = Some(Mm::shared(Mm { id: mm_id(), pt: img.pagetable, heap_start: img.brk, brk: img.brk, start_stack: img.sp, vdso: img.vdso, mmap_next: img.mmap, exe: img.exe, exe_id: img.exe_id, args: img.args, dumpable: 1, auxv: img.auxv, thp_disable: false, def_lock: 0, membarrier: AtomicU32::new(0), peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: img.held }));
         let tf = self.tf();
         *tf = TrapFrame::zeroed();
         tf.start_user(img.entry as u64, img.sp as u64);
@@ -2221,7 +2228,7 @@ pub fn kthread(name: &[u8], main: extern "C" fn() -> !) -> Option<u32> {
     let pt = PageTable::new()?;
     let p = alloc_proc().ok()?;
     p.kthread = true;
-    p.mm = Some(Mm::shared(Mm { pt, heap_start: 0, brk: 0, start_stack: 0, vdso: 0, mmap_next: crate::aslr::MMAP, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, auxv: Vec::new(), thp_disable: false, def_lock: 0, membarrier: AtomicU32::new(0), peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }));
+    p.mm = Some(Mm::shared(Mm { id: mm_id(), pt, heap_start: 0, brk: 0, start_stack: 0, vdso: 0, mmap_next: crate::aslr::MMAP, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, auxv: Vec::new(), thp_disable: false, def_lock: 0, membarrier: AtomicU32::new(0), peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }));
     p.files = Some(Shared::new(Files { fds: Vec::new(), cwd: String::new(), cwd_ino: None, cwd_seen: Seen::default(), root: String::new(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false }));
     p.sigacts = Some(crate::signal::new_table());
     p.set_comm(name);
@@ -3426,7 +3433,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
             None => m.pt.fork(),
         };
         let pt = pt.ok_or(-ENOMEM)?;
-        Mm::shared(Mm { pt, heap_start: m.heap_start, brk: m.brk, start_stack: m.start_stack, vdso: m.vdso, mmap_next: m.mmap_next, exe: m.exe.clone(), exe_id: m.exe_id, args: m.args, dumpable: m.dumpable, auxv: m.auxv.clone(), thp_disable: m.thp_disable, def_lock: 0, membarrier: AtomicU32::new(m.membarrier.load(core::sync::atomic::Ordering::Relaxed)), peak_vm: m.peak_vm, coredump_filter: m.coredump_filter, files: m.files.clone() })
+        Mm::shared(Mm { id: mm_id(), pt, heap_start: m.heap_start, brk: m.brk, start_stack: m.start_stack, vdso: m.vdso, mmap_next: m.mmap_next, exe: m.exe.clone(), exe_id: m.exe_id, args: m.args, dumpable: m.dumpable, auxv: m.auxv.clone(), thp_disable: m.thp_disable, def_lock: 0, membarrier: AtomicU32::new(m.membarrier.load(core::sync::atomic::Ordering::Relaxed)), peak_vm: m.peak_vm, coredump_filter: m.coredump_filter, files: m.files.clone() })
     };
     let files = if flags & CLONE_FILES != 0 {
         parent.files.clone().unwrap()

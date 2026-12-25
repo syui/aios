@@ -28,6 +28,7 @@ use core::any::Any;
 
 const EACCES: i64 = 13;
 const EIO: i64 = 5;
+const ESRCH: i64 = 3;
 const ERANGE: i64 = 34;
 const CAP_SYS_TIME: u32 = 25;
 const PROC_SUPER_MAGIC: u64 = 0x9fa0;
@@ -217,10 +218,14 @@ enum Node {
 pub struct ProcInode {
     fs: usize,
     node: Node,
+    /// 開いたときのメモリ (Mm::id。0 はなし)。メモリを見せるもの (open_file) だけ。None は開いたものでない
+    mm: Option<u64>,
+    /// 開いたときの auxv (Linux の auxv_read は、つかんだ mm の saved_auxv を、その mm が終わっていても見せる)
+    auxv: Vec<u64>,
 }
 
 pub fn new_root() -> InodeRef {
-    Rc::new(ProcInode { fs: new_fs_id(), node: Node::Root })
+    Rc::new(ProcInode { fs: new_fs_id(), node: Node::Root, mm: None, auxv: Vec::new() })
 }
 
 /// /proc/PID/attr の中 (LSM の属性: AppArmor が使うもの)
@@ -315,8 +320,28 @@ fn leader_any(pid: u32) -> Result<&'static mut Proc, i64> {
 }
 
 impl ProcInode {
+    /// プロセスのメモリ。開いたときのものでなくなっていれば (exec した、終わった) None: 読めるものも書けるものもない
+    /// (Linux は開くときに mm_access で得た mm を持ち、使うときに mmget_not_zero。exec のあとの、権限の上がったプログラムの
+    /// メモリを、その前に開いた口でさわれない)
+    fn mm_of(&self, p: &Proc) -> Option<proc::Shared<proc::Mm>> {
+        p.mm_get().filter(|m| self.mm.is_none_or(|id| m.get().id == id))
+    }
+
+    /// 開いた口の、いまのメモリ (mem、pagemap、environ: 相手が片づいたあとも 0 バイト。Linux はプロセスを引きなおさない)
+    fn opened_mm(&self, pid: u32) -> Result<Option<proc::Shared<proc::Mm>>, i64> {
+        match leader(pid) {
+            Err(_) if self.mm.is_some() => Ok(None),
+            p => Ok(self.mm_of(p?)),
+        }
+    }
+
+    /// 開いた maps、smaps、smaps_rollup のプロセス。片づいていれば ESRCH (Linux の m_start の get_proc_task)
+    fn opened_task(&self, pid: u32) -> Result<&'static mut Proc, i64> {
+        leader(pid).map_err(|e| if self.mm.is_some() { -ESRCH } else { e })
+    }
+
     fn child(&self, node: Node) -> InodeRef {
-        Rc::new(ProcInode { fs: self.fs, node })
+        Rc::new(ProcInode { fs: self.fs, node, mm: None, auxv: Vec::new() })
     }
 
     fn ino(&self) -> u64 {
@@ -584,16 +609,18 @@ impl ProcInode {
             }
             Node::Stat(pid) => stat_line(leader_any(pid)?, true),
             Node::Maps(pid) => {
-                let p = leader(pid)?;
+                let p = self.opened_task(pid)?;
+                let Some(mm) = self.mm_of(p) else { return Ok(String::new()) };
                 let n = map_names(p);
-                let pt = &p.mm().pt;
+                let pt = &mm.get().pt;
                 let _h = pt.hold();
                 pt.maps_text_named(n)
             }
             Node::Smaps(pid) => {
-                let p = leader(pid)?;
+                let p = self.opened_task(pid)?;
+                let Some(mm) = self.mm_of(p) else { return Ok(String::new()) };
                 let n = map_names(p);
-                let pt = &p.mm().pt;
+                let pt = &mm.get().pt;
                 let _h = pt.hold();
                 pt.smaps_text(n)
             }
@@ -613,8 +640,7 @@ impl ProcInode {
             }
             Node::Cmdline(pid) => {
                 let p = leader(pid)?;
-                let (a, e, _) = p.mm.as_ref().map_or((0, 0, 0), |m| m.get().args);
-                match user_bytes(p, a, e) {
+                match p.mm_get().and_then(|m| user_bytes(&m, m.get().args.0, m.get().args.1)) {
                     Some(b) if !b.is_empty() => String::from_utf8_lossy(&b).into_owned(),
                     // カーネルのスレッド (proc::kthread): Linux と同じく空 (ps はこれで [flush] と出す)
                     _ if p.kthread => String::new(),
@@ -631,9 +657,8 @@ impl ProcInode {
             }
             // 開くときに mm_access (permission)
             Node::Environ(pid) => {
-                let p = leader(pid)?;
-                let (_, e, end) = p.mm.as_ref().map_or((0, 0, 0), |m| m.get().args);
-                String::from_utf8_lossy(&user_bytes(p, e, end).unwrap_or_default()).into_owned()
+                let b = self.opened_mm(pid)?.and_then(|m| user_bytes(&m, m.get().args.1, m.get().args.2));
+                String::from_utf8_lossy(&b.unwrap_or_default()).into_owned()
             }
             // statm (Linux の task_statm: size resident shared text lib data dt。shared はファイルと共有メモリの RSS、text は
             // VmExe、data は VmData と VmStk、lib と dt は 0)
@@ -729,7 +754,8 @@ impl ProcInode {
             Node::Timers(pid) => timers_text(leader(pid)?),
             Node::Sched(pid) => sched_text(leader_any(pid)?),
             Node::SmapsRollup(pid) => {
-                let pt = &leader(pid)?.mm().pt;
+                let mm = self.mm_of(self.opened_task(pid)?).ok_or(-ESRCH)?;
+                let pt = &mm.get().pt;
                 let _h = pt.hold();
                 pt.smaps_rollup_text()
             }
@@ -959,12 +985,11 @@ fn limits_text(p: &Proc) -> String {
 }
 
 /// プロセスのメモリの [start, end) (引数や環境の文字列。64 KiB まで)
-fn user_bytes(p: &mut Proc, start: usize, end: usize) -> Option<Vec<u8>> {
+fn user_bytes(mm: &proc::Shared<proc::Mm>, start: usize, end: usize) -> Option<Vec<u8>> {
     if start == 0 || end <= start {
         return None;
     }
     let mut b = alloc::vec![0u8; (end - start).min(64 << 10)];
-    let mm = p.mm_get()?;
     let pt = &mut mm.get().pt;
     let _h = pt.hold();
     pt.copy_in(&mut b, start)?;
@@ -1353,6 +1378,21 @@ impl Inode for ProcInode {
         (self.fs, self.ino())
     }
 
+    /// メモリを見せるものは、開いたときのメモリにむすぶ (mm_of)。許しも、むすぶそのときのものに (permission を見てからここまでに、
+    /// 相手が exec しているかもしれない)
+    fn open_file(&self, _flags: u32) -> Option<Result<InodeRef, i64>> {
+        let (pid, may) = match self.node {
+            Node::Maps(pid) | Node::Smaps(pid) | Node::SmapsRollup(pid) | Node::Environ(pid) | Node::Auxv(pid) | Node::Pagemap(pid) => (pid, mm_access(pid)),
+            Node::Mem(pid) => (pid, ptrace_may(pid, false).map_err(|_| -EACCES)),
+            _ => return None,
+        };
+        Some(may.and_then(|_| leader(pid)).map(|p| {
+            let mm = p.mm_get();
+            let auxv = mm.as_ref().filter(|_| matches!(self.node, Node::Auxv(_))).map_or(Vec::new(), |m| m.get().auxv.clone());
+            Rc::new(ProcInode { fs: self.fs, node: self.node, mm: Some(mm.map_or(0, |m| m.get().id)), auxv }) as InodeRef
+        }))
+    }
+
     fn permission(&self, m: &Meta, _cred: &crate::cred::Cred, want: u32) -> Option<Result<(), i64>> {
         let c = crate::cred::current();
         match self.node {
@@ -1516,8 +1556,7 @@ impl Inode for ProcInode {
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
         // /proc/PID/mem (mem_rw): 位置は番地。読めたところまで。はじめから読めなければ EIO。カーネルのスレッドは 0
         if let Node::Mem(pid) = self.node {
-            let p = leader(pid)?;
-            let Some(mm) = p.mm_get() else { return Ok(0) };
+            let Some(mm) = self.opened_mm(pid)? else { return Ok(0) };
             let pt = &mut mm.get().pt;
             let _h = pt.hold();
             let n = pt.read_remote(off, buf);
@@ -1529,8 +1568,7 @@ impl Inode for ProcInode {
             if off % 8 != 0 || buf.len() % 8 != 0 {
                 return Err(crate::why::inval());
             }
-            let p = leader(pid)?;
-            let Some(mm) = p.mm.as_ref().filter(|_| !p.kthread) else { return Ok(0) };
+            let Some(mm) = self.opened_mm(pid)? else { return Ok(0) };
             let pt = &mm.get().pt;
             let _h = pt.hold();
             let show = crate::cred::current().capable(crate::cred::CAP_SYS_ADMIN);
@@ -1552,8 +1590,8 @@ impl Inode for ProcInode {
         }
         // /proc/PID/auxv: 型と値の 8 バイトずつ (AT_NULL まで: Linux の auxv_read)
         if let Node::Auxv(pid) = self.node {
-            let p = leader(pid)?;
-            let b: Vec<u8> = p.mm.as_ref().map_or(Vec::new(), |m| m.get().auxv.iter().flat_map(|v| v.to_le_bytes()).collect());
+            let v = if self.mm.is_some() { self.auxv.clone() } else { self.mm_of(leader(pid)?).map_or(Vec::new(), |m| m.get().auxv.clone()) };
+            let b: Vec<u8> = v.iter().flat_map(|v| v.to_le_bytes()).collect();
             if off >= b.len() {
                 return Ok(0);
             }
@@ -1649,8 +1687,7 @@ impl Inode for ProcInode {
         }
         // /proc/PID/mem: 書ける領域に書けたところまで (はじめから書けなければ EIO)
         if let Node::Mem(pid) = self.node {
-            let p = leader(pid)?;
-            let Some(mm) = p.mm_get() else { return Ok(0) };
+            let Some(mm) = self.opened_mm(pid)? else { return Ok(0) };
             let pt = &mut mm.get().pt;
             let _h = pt.hold();
             let n = pt.write_remote(off, b);
@@ -2004,7 +2041,7 @@ impl Inode for ProcInode {
             }
             (Node::Task(p, t), n) if TASK_FILES.contains(&n) => Node::TaskFile(p, t, TASK_FILES.iter().position(|x| *x == n).unwrap() as u8),
             // ほかはプロセスのもの (スレッドの中にないもの: task、map_files、mountstats、timens_offsets、timerslack_ns)
-            (Node::Task(p, _), n) if TASK_SHARED.contains(&n) => return ProcInode { fs: self.fs, node: Node::Pid(p) }.lookup(n),
+            (Node::Task(p, _), n) if TASK_SHARED.contains(&n) => return ProcInode { fs: self.fs, node: Node::Pid(p), mm: None, auxv: Vec::new() }.lookup(n),
             (Node::NsDir(p), n) => Node::NsLink(p, NS_KINDS.iter().position(|k| *k == n).ok_or(-ENOENT)? as u8),
             (Node::FdDir(p), _) => {
                 let n = num.ok_or(-ENOENT)? as usize;
@@ -2024,7 +2061,7 @@ impl Inode for ProcInode {
     fn readdir(&self) -> Result<Vec<DirEntry>, i64> {
         let mut v = Vec::new();
         let mut add = |name: String, node: Node| {
-            let c = ProcInode { fs: self.fs, node };
+            let c = ProcInode { fs: self.fs, node, mm: None, auxv: Vec::new() };
             v.push(DirEntry { name, ino: c.ino(), mode: c.meta().mode });
         };
         match self.node {
@@ -2199,7 +2236,7 @@ impl Inode for ProcInode {
                 for (i, n) in TASK_FILES.iter().enumerate() {
                     add((*n).into(), Node::TaskFile(p, t, i as u8));
                 }
-                let pd = ProcInode { fs: self.fs, node: Node::Pid(p) };
+                let pd = ProcInode { fs: self.fs, node: Node::Pid(p), mm: None, auxv: Vec::new() };
                 for n in TASK_SHARED {
                     if let Ok(i) = pd.lookup(n)
                         && let Some(c) = i.as_any().downcast_ref::<ProcInode>()

@@ -247,6 +247,10 @@ smaps_rollup (vm.rs の smaps_text) は Linux と同じ欄と形。何人で写�
 
 ### mem、pagemap、map_files
 
+mem、pagemap、maps、smaps、smaps_rollup、environ、auxv の口は、開いたときのメモリのもの (procfs.rs の opened_mm と opened_task。
+Linux は開くときに mm をつかむ)。開いてから相手が exec しても、新しいプログラムのメモリは見えない: 読めば 0 バイト
+(smaps_rollup は ESRCH、auxv は開いたときのまま)。test/memexec.c は Linux と同じ。
+
 mem は FOLL_FORCE なし (手本の Linux は PROC_MEM_NO_FORCE): 領域の許しのとおり読み書きし、だめなところは EIO。開くのは ptrace の
 ATTACH ができる人。pagemap の PFN は CAP_SYS_ADMIN だけ。map_files の readlink はだれでも、たどって開くのは CAP_SYS_ADMIN。
 ちがい: aios の tmpfs のページは、ファイルシステムと写しの両方が参照を持つので、pagemap の exclusive がずれることがある。

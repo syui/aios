@@ -2257,7 +2257,12 @@ impl OpenFile {
             }),
             _ => return Err(crate::why::inval()),
         };
-        let new = base.checked_add(off).filter(|&n| n >= 0).ok_or_else(|| crate::why::inval())?;
+        // ファイルの大きさの上限 (s_maxbytes) まで (Linux の vfs_setpos。いまの位置を聞くだけならよい)
+        let max = match &self.kind {
+            Kind::Inode(ino, _) => ino.max_bytes() as i64,
+            _ => i64::MAX,
+        };
+        let new = base.checked_add(off).filter(|&n| n >= 0 && (n <= max || n == self.offset as i64)).ok_or_else(|| crate::why::inval())?;
         self.offset = new as usize;
         Ok(self.offset)
     }
@@ -3317,15 +3322,24 @@ impl Pipe {
             _ => Kind::PipeWrite(p.clone()),
         };
         if !(read && write) && !nonblock {
-            // 相手がいるか、待っている間に一度でも来たら進む。
-            // 割り込まれたら kind が落ちて数は戻る
+            // 相手がいるか、待っている間に一度でも来たら進む
             loop {
                 let pp = p.borrow_mut();
                 let (now, opened) = if read { (pp.writers, pp.w_opened) } else { (pp.readers, pp.r_opened) };
                 if now > 0 || opened != seen {
                     break;
                 }
-                Pipe::sleep(p, pp)?;
+                if let Err(e) = Pipe::sleep(p, pp) {
+                    // シグナルで開けなかった: 数えた口をもどす (Linux の fifo_open の err_rd と err_wr。もどさないと、いない
+                    // 相手がいることになり、書く人が EPIPE にも ENXIO にもならない)
+                    let mut pp = p.borrow_mut();
+                    pp.readers -= read as usize;
+                    pp.writers -= write as usize;
+                    pp.generation += 1;
+                    drop(pp);
+                    Pipe::wake(p);
+                    return Err(e);
+                }
             }
         }
         Ok(kind)

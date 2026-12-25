@@ -744,13 +744,17 @@ fn fsize_exceeded() -> i64 {
     -27
 }
 
-/// RLIMIT_FSIZE (Linux の generic_write_check_limits): ふつうのファイルの off から len バイト書くとき、書ける長さ (上限
-/// まで)。上限から先なら SIGXFSZ を送って EFBIG
+/// RLIMIT_FSIZE とファイルの大きさの上限 (Linux の generic_write_check_limits): ふつうのファイルの off から len バイト書くとき、
+/// 書ける長さ (上限まで)。RLIMIT_FSIZE から先なら SIGXFSZ を送って EFBIG、max_bytes から先も EFBIG
 pub fn fsize_write(ino: &InodeRef, off: usize, len: usize) -> Result<usize, i64> {
     if len == 0 || ino.meta().mode & S_IFMT != S_IFREG {
         return Ok(len);
     }
-    fsize_limit(off, len)
+    let len = fsize_limit(off, len)?;
+    match ino.max_bytes().saturating_sub(off as u64) {
+        0 => Err(-27),
+        room => Ok(len.min(room.min(usize::MAX as u64) as usize)),
+    }
 }
 
 /// fsize_write の上限のところ (ふつうのファイルへ、off から len バイト: ファイルシステムがロックの中で決めた位置で)
@@ -771,6 +775,9 @@ pub fn fsize_grow(ino: &InodeRef, size: u64) -> Result<(), i64> {
     let lim = crate::proc::rlimit(crate::proc::current(), crate::proc::RLIMIT_FSIZE)[0];
     if lim != crate::proc::RLIM_INFINITY && size > ino.meta().size && size > lim {
         return Err(fsize_exceeded());
+    }
+    if size > ino.max_bytes() && size > ino.meta().size {
+        return Err(-27);
     }
     Ok(())
 }

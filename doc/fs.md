@@ -187,6 +187,25 @@ test/fchroot.c は root で Linux と 8 行同じ。
   から手もとへ。待つのは SPLICE_F_NONBLOCK がないときだけで、fd の O_NONBLOCK は見ない。入れるのはそのときの写し (aios が
   えらんだちがい vmsplice-snapshot)。test/vmsplice.c は Linux と 23 行同じ
 
+### いっぱいのディスクと上限
+
+しくじった操作が、もうあるデータや名前をなくさない (test/fsfull.c、test/fatfull.c。Linux と同じ答え):
+
+- ext4 の extent の木: 分けるのに要る新しいブロックは、木を書きかえる前にみなとる (extfs.rs の ext_need と ext_spares。余れば
+  返す)。とれなければ ENOSPC で、木はもとのまま (未初期化の extent のとちゅうへの書きこみ、PUNCH_HOLE)
+- ext4 の索引つき (htree) のディレクトリ: 索引がいっぱいなら、葉を分ける前に索引を広げる (htree.rs の dx_grow。Linux の
+  ext4_dx_add_entry)。葉は長さで半分に分ける (do_split)
+- 作るとちゅうでしくじれば、とった inode とブロックを返す。親のリンクの数は、名前がついてから
+- vfat: rename は新しい名前を作ってから古いほうを消す。mkdir は中身を先に書き、しくじればクラスタを返す。write は入る分だけ
+
+上限 (test/fslimits.c): ファイルの大きさは s_maxbytes (Inode::max_bytes: ext4 は 4 KiB のブロックで 16 TiB - 4 KiB、vfat は
+4 GiB - 1)。そこから先への書きこみ、ftruncate、fallocate は EFBIG、またぐ書きこみは上限まで、lseek は EINVAL。ext4 の
+リンクは 65000 まで (EMLINK)。ディレクトリの数は、索引つきで 65000 をこえると 1 (数えない: RO_COMPAT の dir_nlink)。
+
+vfat (vfat.rs) の inode の番号はエントリの場所から決めるが、使っているあいだ (開いた口、cwd) は、名前を変えても、消しても
+そのまま (Slot)。開いたまま消したファイルのクラスタは、閉じるまで返さない。マウントできるのはディスクと区画だけ (loop は
+ENXIO)。test/badfat.py が test/fatfull.c を区画で動かし、そのあとこわれた FAT を test/badfat.c でためす。
+
 ### fstrim (FITRIM)
 
 ext4 の FITRIM (Linux の ext4_trim_fs): ファイルシステムのどのファイルの口からでも、struct fstrim_range の
@@ -369,7 +388,8 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   SETATTR、FSYNC の順)、close (ページと時刻のあとに FLUSH。FOPEN_NOFLUSH でも書く。そのあとの stat は GETATTR で聞きなおす:
   STATX_BLOCKS)、最後の書ける口を閉じたとき (RELEASE の前)、sync(2) と syncfs (SETATTR は書き出しのスレッドから)、ときどきの
   書き出し、1 つのファイルの汚れたページが 1024 になったとき (Linux の balance_dirty_pages)。写し (MAP_SHARED) ではじめて
-  書くと時刻をいまに (Linux の page_mkwrite の file_update_time)。chmod、chown、utimes は書き出してから SETATTR (ctime は
+  書くと時刻をいまに (Linux の page_mkwrite の file_update_time)。WRITE の答えを待つあいだに同じページに書いてもよく、
+  あとでまた書き出す (汚れた印は送る前に消す。test/fusewb.c)。chmod、chown、utimes は書き出してから SETATTR (ctime は
   カーネルでいまに)。切りつめは SETATTR (SIZE、LOCKOWNER と、大きさが変わるか ftruncate なら MTIME、CTIME も) で、大きさは
   サーバーの答え。新しい終わりより先の汚れたページは捨て、のこりを書き出してからキャッシュを捨てる。書き出したあとも属性を
   聞きなおさない (Linux の fuse_writepage_end)。aios のちがい: 汚れたページの上限はファイルごと (Linux はシステムの

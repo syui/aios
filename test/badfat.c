@@ -18,6 +18,7 @@
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -161,6 +162,13 @@ int main(int argc, char **argv) {
     int secs = argc > 2 ? atoi(argv[2]) : 15;
     if (argc > 1) disk = argv[1];
     if (argc > 3) seed = strtoull(argv[3], 0, 0);
+    if (getpid() == 1 && !access("/fatfull", X_OK)) {
+        int st = -1;
+        if (!fork()) execl("/fatfull", "fatfull", disk, (char *)0), _exit(127);
+        wait(&st);
+        printf("%s fatfull: status %x\n", st ? "FAIL" : "ok  ", st);
+        bad += st != 0;
+    }
     img = mmap(0, T32 * SEC, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     back = open(disk, O_RDWR);
     if (!mkdtemp(at) || back < 0) { perror("badfat"); return 2; }
