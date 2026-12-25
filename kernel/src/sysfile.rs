@@ -3185,7 +3185,7 @@ pub fn utimens(dirfd: i64, pathp: usize, t: Option<[(i64, i64); 2]>, flags: u64)
             let mtime = match t.map(|t| t[1]) {
                 Some((_, UTIME_OMIT)) => None,
                 None | Some((_, UTIME_NOW)) => Some(now),
-                Some((sec, ns)) => Some(sec.max(0) as u64 * 1_000_000_000 + ns as u64),
+                Some((sec, ns)) => Some((sec.max(0) as u64).saturating_mul(1_000_000_000).saturating_add(ns as u64)),
             };
             if let Some(p) = &pipe {
                 if let Some(m) = mtime {
@@ -3240,7 +3240,7 @@ pub fn utimens(dirfd: i64, pathp: usize, t: Option<[(i64, i64); 2]>, flags: u64)
         Some(t) => match t[i] {
             (_, UTIME_OMIT) => None,
             (_, UTIME_NOW) => Some(now),
-            (sec, ns) => Some(sec.max(0) as u64 * 1_000_000_000 + ns as u64),
+            (sec, ns) => Some((sec.max(0) as u64).saturating_mul(1_000_000_000).saturating_add(ns as u64)),
         },
     };
     break_deleg(&ino)?;
@@ -4457,10 +4457,7 @@ pub fn ppoll(fds: usize, nfds: usize, tmo: usize) -> R {
     let deadline = if tmo == 0 {
         None
     } else {
-        let mut ts = [0u8; 16];
-        proc::current().pt().copy_in(&mut ts, tmo).ok_or(-EFAULT)?;
-        let ns = u64::from_le_bytes(ts[..8].try_into().unwrap()) * 1_000_000_000 + u64::from_le_bytes(ts[8..].try_into().unwrap());
-        Some(proc::timeout_at(ns))
+        Some(proc::timeout_at(crate::syscall::read_timespec(tmo)?))
     };
     poll_until(fds, nfds, deadline)
 }
@@ -4606,10 +4603,7 @@ pub fn pselect6(nfds: usize, rd: usize, wr: usize, ex: usize, tmo: usize) -> R {
     let deadline = if tmo == 0 {
         None
     } else {
-        let mut ts = [0u8; 16];
-        proc::current().pt().copy_in(&mut ts, tmo).ok_or(-EFAULT)?;
-        let ns = u64::from_le_bytes(ts[..8].try_into().unwrap()) * 1_000_000_000 + u64::from_le_bytes(ts[8..].try_into().unwrap());
-        Some(proc::timeout_at(ns))
+        Some(proc::timeout_at(crate::syscall::read_timespec(tmo)?))
     };
     select_until(nfds, rd, wr, ex, deadline)
 }

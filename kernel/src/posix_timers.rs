@@ -31,12 +31,6 @@ pub fn sys(n: u64, a: &[u64; 6]) -> R {
     }
 }
 
-fn read_timespec(va: usize) -> Result<u64, i64> {
-    let mut b = [0u8; 16];
-    proc::current().pt().copy_in(&mut b, va).ok_or(-EFAULT)?;
-    Ok(u64::from_le_bytes(b[..8].try_into().unwrap()) * 1_000_000_000 + u64::from_le_bytes(b[8..].try_into().unwrap()))
-}
-
 fn timespec(ns: u64) -> [u8; 16] {
     let mut b = [0u8; 16];
     b[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
@@ -173,8 +167,8 @@ fn timer_settime(id: i32, flags: u64, new: usize, old: usize) -> R {
     if old != 0 {
         timer_gettime(id, old)?;
     }
-    let interval = read_timespec(new)?;
-    let value = read_timespec(new + 16)?;
+    let interval = crate::syscall::read_timespec(new)?;
+    let value = crate::syscall::read_timespec(new + 16)?;
     let t = timer_of(id)?;
     // 来ていてまだ受けとられていないシグナルは、受けとるときに捨てる (Linux の it_signal_seq)
     (t.queued, t.sig_seq) = (false, 0);

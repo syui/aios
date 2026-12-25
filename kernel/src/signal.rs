@@ -1246,10 +1246,7 @@ pub fn rt_sigtimedwait(set: usize, info: usize, timeout: usize) -> R {
     let deadline = if timeout == 0 {
         0
     } else {
-        let mut b = [0u8; 16];
-        proc::current().pt().copy_in(&mut b, timeout).ok_or(-EFAULT)?;
-        let ns = u64::from_le_bytes(b[..8].try_into().unwrap()) * 1_000_000_000 + u64::from_le_bytes(b[8..].try_into().unwrap());
-        proc::timeout_at(ns)
+        proc::timeout_at(crate::syscall::read_timespec(timeout)?)
     };
     loop {
         let p = proc::current();

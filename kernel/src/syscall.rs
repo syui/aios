@@ -2653,7 +2653,7 @@ fn sys_getrandom(buf: usize, len: usize, flags: u32) -> R {
 }
 
 /// timespec を読んで、正しいか (秒が負でなく、ns が 10 億より下: Linux の timespec64_valid。でなければ EINVAL)
-fn read_valid_timespec(va: usize) -> Result<u64, i64> {
+pub fn read_timespec(va: usize) -> Result<u64, i64> {
     let mut ts = [0u8; 16];
     proc::current().pt().copy_in(&mut ts, va).ok_or(-EFAULT)?;
     let sec = i64::from_le_bytes(ts[..8].try_into().unwrap());
@@ -2679,10 +2679,10 @@ fn sys_clock_nanosleep(clock: u64, flags: u64, req: usize, rem: usize) -> R {
         _ => return Err(crate::why::inval()),
     }
     if clk != 2 && clk >= 0 {
-        read_valid_timespec(req)?;
+        read_timespec(req)?;
         return sys_nanosleep(clock, flags, req, rem);
     }
-    let want = read_valid_timespec(req)?;
+    let want = read_timespec(req)?;
     let c = timer::clock_of(clk, false)?;
     let me = proc::current();
     if let timer::Clock::Cpu { thread: true, pid, .. } = c {
@@ -2720,7 +2720,7 @@ fn sys_clock_nanosleep(clock: u64, flags: u64, req: usize, rem: usize) -> R {
 /// シグナルがつづくと rem でやりなおしても終わらないことがある (nanosleep(2) の BUGS)
 fn sys_nanosleep(clock: u64, flags: u64, req: usize, rem: usize) -> R {
     const TIMER_ABSTIME: u64 = 1;
-    let want = read_valid_timespec(req)?;
+    let want = read_timespec(req)?;
     // 時刻 (TIMER_ABSTIME): その時計で待つ (壁の時計を合わせたら、合わせた時計で: Linux の hrtimer の CLOCK_REALTIME)。同じ
     // 引数でやりなおせば同じ期限
     if flags & TIMER_ABSTIME != 0 {

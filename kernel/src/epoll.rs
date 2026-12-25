@@ -525,14 +525,7 @@ pub fn pwait(epfd: i64, events: usize, max: i64, timeout_ns: Option<u64>) -> Res
 
 /// epoll_pwait2: 待つ時間は timespec (NULL なら無限)
 pub fn pwait2(epfd: i64, events: usize, max: i64, ts: usize) -> Result<i64, i64> {
-    let t = if ts == 0 {
-        None
-    } else {
-        let mut b = [0u8; 16];
-        proc::current().pt().copy_in(&mut b, ts).ok_or(-EFAULT)?;
-        let ns = u64::from_le_bytes(b[..8].try_into().unwrap()) * 1_000_000_000 + u64::from_le_bytes(b[8..].try_into().unwrap());
-        Some(ns)
-    };
+    let t = if ts == 0 { None } else { Some(crate::syscall::read_timespec(ts)?) };
     pwait(epfd, events, max, t)
 }
 
