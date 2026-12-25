@@ -3,8 +3,8 @@
 #   uutils の tar には -C -J -j --strip-components --exclude がまだないので、tar はこちらに入れかわる
 #   (provides / conflicts / replaces: ap -Syu で uutils の tar と入れかわる。tar と unzip は bsdtar と bsdunzip へのリンク)
 pkgname=libarchive
-pkgver=3.8.11
-pkgrel=8
+pkgver=3.8.12
+pkgrel=1
 pkgdesc='Multi-format archive and compression library, with bsdtar as tar (static, for aios)'
 arch=('aarch64' 'x86_64')
 url='https://libarchive.org/'
@@ -14,7 +14,7 @@ conflicts=('tar')
 replaces=('tar')
 source=("https://www.libarchive.org/downloads/libarchive-$pkgver.tar.xz"
         one-uid.patch)
-sha256sums=('a3dc0872b1b39da34dc18ef1b944f0f11ffd37425d70ae04be679279f1cf43d2'
+sha256sums=('eee4c0cd98fd69ca77fa1d8aaca8fc5ecbb93551f3f577ab4fa81cee86faa950'
             'SKIP')
 
 prepare() {

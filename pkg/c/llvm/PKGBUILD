@@ -5,7 +5,7 @@
 #   入るもの: libLLVM.so、ヘッダー、llvm-config (aios で動かすか、qemu-aarch64 で動かす)
 #   ビルドには cmake、ninja、clang-20 が要る。4 コアで 1 時間ほど
 pkgname=llvm
-pkgver=23.1.7
+pkgver=23.1.8
 pkgrel=1
 pkgdesc='Compiler infrastructure: libLLVM.so for the AArch64 target (for aios)'
 arch=('aarch64')
@@ -14,7 +14,7 @@ license=('Apache-2.0 WITH LLVM-exception')
 depends=('musl')
 makedepends=('cmake' 'ninja' 'clang')
 source=("https://github.com/llvm/llvm-project/releases/download/llvmorg-$pkgver/llvm-project-$pkgver.src.tar.xz")
-sha256sums=('dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c')
+sha256sums=('3c29e3e3f31b01df916fabbbf3590bb1901e6e88f96daa1891f9722a33916433')
 
 # ビルドするマシンの clang (llvm-tblgen などを作る)
 _host_llvm=${HOST_LLVM:-20}
