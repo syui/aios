@@ -1211,10 +1211,10 @@ pub fn rt_sigsuspend(set: usize) -> R {
     p.saved_mask = Some(p.sig_mask);
     p.sig_mask = new;
     loop {
-        if deliverable(proc::current()) {
+        // 殺されるとき (killed: ほかのスレッドの exit_group、PID の namespace の 1 番の終わり) は、シグナルがなくても出る
+        if deliverable(proc::current()) || proc::sleep_until(0, 0).is_err() {
             return Err(-EINTR);
         }
-        proc::sleep_until(0, 0).ok();
     }
 }
 

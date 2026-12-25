@@ -2485,14 +2485,20 @@ fn sys_mincore(addr: usize, len: usize, vec: usize) -> R {
     }
     let p = proc::current();
     let c = &p.cred;
-    let (v, gap) = p.mm().pt.mincore(addr, n, |ino| {
-        let m = ino.meta();
-        m.uid == c.fsuid || c.may(&m, crate::cred::W, false)
-    });
-    if !v.is_empty() {
-        out(vec, &v)?;
+    // Linux と同じく 4096 ページずつ (大きさは呼ぶ人の言うままなので、まとめて持たない)
+    for i in (0..n).step_by(4096) {
+        let (v, gap) = p.mm().pt.mincore(addr + i * 4096, (n - i).min(4096), |ino| {
+            let m = ino.meta();
+            m.uid == c.fsuid || c.may(&m, crate::cred::W, false)
+        });
+        if !v.is_empty() {
+            out(vec + i, &v)?;
+        }
+        if gap {
+            return Err(-ENOMEM);
+        }
     }
-    if gap { Err(-ENOMEM) } else { Ok(0) }
+    Ok(0)
 }
 
 /// capget と capset の頭 (Linux の cap_validate_magic): 版 1 は 1 組 (下の 32 ビット)、版 2 と 3 は 2 組。ほかの版なら、
