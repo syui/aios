@@ -283,8 +283,8 @@ pub fn reserve(pa: usize, len: usize) {
 
 /// init の前に: [pa, pa + len) がどのよける範囲にもかからなければ、よけて true
 pub fn reserve_unused(pa: usize, len: usize) -> bool {
-    let (r, n) = RESV.val();
-    let free = pa + len <= phystop() && r[..n].iter().all(|&(a, l)| a + l <= pa || a >= pa + len);
+    let (r, n) = RESV.get();
+    let free = pa + len <= phystop() && r[..*n].iter().all(|&(a, l)| a + l <= pa || a >= pa + len);
     if free {
         reserve(pa, len);
     }
