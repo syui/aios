@@ -167,6 +167,12 @@ stale() {
       echo "pkg: $1 $p ${v:-?} is up to date" >&2
     elif [ -n "$old" ] && ! git cat-file -e "$old^{commit}" 2>/dev/null && [ "$(rev "$v")" = "$(rev "$(now_ver "$p")")" ]; then
       echo "pkg: $1 $p $v is up to date (g$old is not in this history; same r$(rev "$v"), taken as rewritten)" >&2
+    elif [ "$v" = "$(now_ver "$p")-$(sed -n 's/^pkgrel=//p' "pkg/rust/$p/PKGBUILD")" ]; then
+      # ほかのプラグインが増えて shell/Cargo.lock だけが変わったとき。版が同じものは、送っても ap は入れなおさない
+      echo "pkg: $1 $p $v is up to date (only files that it shares with others changed)" >&2
+    elif [ -n "$v" ] && [ "$(rev "$v")" -gt "$(rev "$(now_ver "$p")")" ]; then
+      # CI を待つあいだに、ほかの箱が、もっと新しい main から出していた
+      echo "pkg: $1 $p $v is newer than this commit" >&2
     else
       echo "pkg: $1 $p ${v:-none} -> this commit" >&2
       echo "$p"
@@ -209,4 +215,10 @@ for p in $x86; do
   ls -t "repo/x86_64/rust/$p"-[0-9]*-x86_64.pkg.tar.zst | sed 1d | while read -r old; do rm -f "$old"; done
   ls "repo/x86_64/rust/$p"-[0-9]*-x86_64.pkg.tar.zst
 done
-bin/gitea.sh pkg $x86
+# 作っているあいだに、ほかの箱が出したものは、送らない
+left=$(stale x86_64 2>/dev/null)
+send=
+for p in $x86; do
+  case " $(echo $left) " in *" $p "*) send="$send $p" ;; *) echo "pkg: x86_64 $p: another machine sent it while this one was building" >&2 ;; esac
+done
+[ -z "$send" ] || bin/gitea.sh pkg $send
