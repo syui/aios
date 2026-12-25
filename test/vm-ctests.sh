@@ -74,7 +74,7 @@ run)
     remountro) cmd="sudo -n ./$t" ;;
     tmpfssize) cmd="sudo -n ./$t" ;;
     # memcgpeer (上限に当たった入れものが、ほかを止めない) は cgroup を作るので root で、ext4 (ホーム) で
-    memcgpeer) cmd="cd $HOME; sudo -n ./$t" ;;
+    memcgpeer) cmd="sudo -n ./$t $HOME" ;;
     # pipeslots は ext4 (ホーム) のファイルから sendfile する
     pipeslots) cmd="./$t $HOME/.pipeslots" ;;
     # fsx は ext4 (ホーム) と tmpfs (/tmp) で、ふつうと frag

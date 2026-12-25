@@ -4,7 +4,8 @@
 //   キャッシュを 192 MiB ためてから、memory.high 4 MiB、memory.max 8 MiB の入れものの中で 16 MiB を書き、32 MiB のファイルを読んで
 //   写すのをくりかえす。
 //   そのあいだ、外で 10 ms ずつ眠るものがいちばん長く待った時間が 0.5 秒より短いこと
-// root で動かす (test/ldiff.sh --root memcgpeer)。しくじれば 1
+//   memcgpeer [ファイルを置くところ [秒]]
+// root で動かす (test/ldiff.sh --root memcgpeer @home)。しくじれば 1
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -74,11 +75,12 @@ static void inside(double until) {
 }
 
 int main(int argc, char **argv) {
-  double secs = argc > 1 ? atof(argv[1]) : 4;
+  double secs = argc > 2 ? atof(argv[2]) : 4;
   if (getuid() != 0) {
-    puts("run as root (test/ldiff.sh --root memcgpeer)");
+    puts("run as root (test/ldiff.sh --root memcgpeer @home)");
     return 2;
   }
+  if (argc > 1) need(argv[1], chdir(argv[1]) ? -errno : 0);
   fill("peer.big", 192);
   fill("peer.small", 32);
   int fd = open("peer.big", O_RDONLY);
@@ -108,7 +110,7 @@ int main(int argc, char **argv) {
   int st;
   waitpid(p, &st, 0);
   if (WIFEXITED(st) && WEXITSTATUS(st)) printf("inside: exit %d\n", WEXITSTATUS(st));
-  if (argc > 1) printf("worst %.3f s\n", worst);
+  if (argc > 2) printf("worst %.3f s\n", worst);
   for (int i = 0; i < 200 && rmdir(g); i++) usleep(10000);
   umount(M);
   rmdir(M);
