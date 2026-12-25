@@ -47,6 +47,29 @@ enum Fold {
 
 const BLANK: Cell = Cell { c: ' ', fg: FG, bg: BG, bold: false, ul: false, fold: Fold::No };
 
+/// 見えている字と、その升目 (find)
+struct Seen {
+    c: char,
+    x: usize,
+    y: usize,
+    w: usize,
+}
+
+/// row の at から words (あいだは空白) が書いてあれば、その終わり
+fn spelled(row: &[Seen], at: usize, words: &[&str]) -> Option<usize> {
+    let mut i = at;
+    for (n, word) in words.iter().enumerate() {
+        let blank = if n > 0 { row[i..].iter().take_while(|s| s.c == ' ').count() } else { 1 };
+        i += if n > 0 { blank } else { 0 };
+        let len = word.chars().count();
+        if blank == 0 || row.len() - i < len || word.chars().zip(&row[i..]).any(|(c, s)| s.c != c) {
+            return None;
+        }
+        i += len;
+    }
+    Some(i)
+}
+
 /// 2 マスの字 (日本語など) の右半分に置く印 (描かない)
 pub const WIDE_CONT: char = '\0';
 
@@ -246,6 +269,46 @@ impl Term {
         let first = self.lines_end() - self.rows - back.min(self.history.len());
         let row = |n: usize| self.line(n).iter().filter(|c| c.c != WIDE_CONT).map(|c| c.c).collect::<String>().trim_end_matches(' ').to_string();
         (first..self.lines_end()).map(row).collect::<Vec<_>>().join("\n")
+    }
+
+    /// 字 want が、いま見えているところのどこにあるか: 升目の (桁, 行, 幅, 高さ)。空白は、いくつでも同じ。端末が折りかえした行は
+    /// つなぐ。want が何行かなら、つづく行に 1 つずつ (行のはじめに、字下げや vim の行番号があってもよい)
+    pub fn find(&self, want: &str) -> Vec<(usize, usize, usize, usize)> {
+        let want: Vec<Vec<&str>> = want.trim().lines().map(|l| l.split_whitespace().collect()).collect();
+        let Some((first, more)) = want.split_first() else { return vec![] };
+        let from = self.lines_end() - self.rows - self.view;
+        let mut rows: Vec<Vec<Seen>> = vec![vec![]];
+        for y in 0..self.rows {
+            let line = self.line(from + y);
+            for (x, c) in line.iter().enumerate().filter(|(_, c)| c.c != WIDE_CONT && c.fold != Fold::Gap) {
+                let w = if line.get(x + 1).is_some_and(|n| n.c == WIDE_CONT) { 2 } else { 1 };
+                rows.last_mut().unwrap().push(Seen { c: c.c, x, y, w });
+            }
+            if line.last().is_none_or(|c| c.fold == Fold::No) {
+                rows.push(vec![]);
+            }
+        }
+        let mut out = vec![];
+        for (n, row) in rows.iter().enumerate() {
+            let mut at = 0;
+            while at < row.len() {
+                let Some(end) = spelled(row, at, first) else {
+                    at += 1;
+                    continue;
+                };
+                let next = |(i, words): (usize, &Vec<&str>)| {
+                    let row = rows.get(n + 1 + i)?;
+                    (0..=row.len()).find_map(|a| Some(&row[a..spelled(row, a, words)?]))
+                };
+                if let Some(more) = more.iter().enumerate().map(next).collect::<Option<Vec<_>>>() {
+                    let all = || row[at..end].iter().chain(more.iter().copied().flatten());
+                    let (x, y) = (all().map(|s| s.x).min().unwrap(), row[at].y);
+                    out.push((x, y, all().map(|s| s.x + s.w).max().unwrap() - x, all().map(|s| s.y + 1).max().unwrap() - y));
+                }
+                at = end;
+            }
+        }
+        out
     }
 
     /// シェルの印 (OSC 133 の ; のあと)
@@ -1025,6 +1088,22 @@ mod tests {
         let t = term(10, 3, &format!("\x1b]2;{}\x07", "あ".repeat(200)));
         assert_eq!(t.title, Some("あ".repeat(84)));
         assert_eq!(term(10, 3, "\x1b]2;日本 — vim\x07").title.as_deref(), Some("日本 — vim"));
+    }
+
+    #[test]
+    fn finding() {
+        let mut t = term(14, 5, "  1 fn a() {\r\n  2   日本 b\r\n  3 }\r\nbb");
+        assert_eq!((t.find("fn a"), t.find("本  b")), (vec![(4, 0, 4, 1)], vec![(8, 1, 4, 1)]));
+        assert_eq!(t.find("b"), [(11, 1, 1, 1), (0, 3, 1, 1), (1, 3, 1, 1)]);
+        // 何行も: 字下げと行番号はとばす。空の行は、何でもよい
+        assert_eq!((t.find("fn a() {\n    日本\n}\n"), t.find("fn\n\n}")), (vec![(4, 0, 8, 3)], vec![(4, 0, 2, 3)]));
+        assert!(["fn a() {\n}", "bb\nb", "fna", "", " \n "].iter().all(|w| t.find(w).is_empty()));
+        // さかのぼって見ていれば、見えているところから。折りかえしは、つなぐ
+        t.feed(b"\r\n\r\n");
+        assert_eq!((t.find("fn a"), t.find("bb")), (vec![], vec![(0, 2, 2, 1)]));
+        t.scroll_view(1);
+        assert_eq!(t.find("fn a"), [(4, 0, 4, 1)]);
+        assert_eq!(term(5, 3, "abcdefg").find("def"), [(0, 0, 5, 2)]);
     }
 
     #[test]
