@@ -162,6 +162,7 @@ rc 0 aios net $WWW
 $S ip route add default via 10.0.2.99
 rc 1 aios net -t 4 1.1.1.1:443
 has 'a gateway that is not there' "$out" '10.0.2.99 does not answer'
+hasnt 'and it does not blame a router' "$out" 'a router on the way'
 $S ip route replace default via 10.0.2.2
 is 'the route is back' "$(ip route show default)" 'default via 10.0.2.2 dev eth0 '
 

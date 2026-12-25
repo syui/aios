@@ -85,6 +85,21 @@ impl Look {
         self.routes.iter().filter(|r| r.family == family && r.dst_len == 0 && r.gw.is_some() && r.typ == rtnl::UNICAST).min_by_key(|r| r.metric.unwrap_or(0))
     }
 
+    /// ためしたあとの姿として見る: まだ MAC がないもの (INCOMPLETE) は、答えなかった (FAILED)。しくじったものも、ほかのだれかが
+    /// また送ると、聞いているとちゅうにもどるので
+    pub fn tried(mut self) -> Look {
+        for n in self.neighs.iter_mut().filter(|n| n.state & rtnl::INCOMPLETE != 0) {
+            n.state = rtnl::FAILED;
+        }
+        self
+    }
+
+    /// 答えないゲートウェイ (family の既定の道の)
+    pub fn dead_gateway(&self, family: u8) -> Option<IpAddr> {
+        let g = self.default(family)?.gw?;
+        self.neigh(&g).filter(|n| n.state & rtnl::FAILED != 0).map(|_| g)
+    }
+
     /// インターネットの IPv6 の番地 (2000::/3) と道があるか
     pub fn global6(&self) -> bool {
         self.default(INET6).is_some() && self.addrs.iter().any(|a| matches!(a.local, IpAddr::V6(x) if x.segments()[0] & 0xe000 == 0x2000))
@@ -341,6 +356,11 @@ mod tests {
         assert!(first_bad(&l).starts_with("dns: no DNS server"));
         l.neighs = vec![Neigh { gone: false, family: INET, index: 2, state: rtnl::FAILED, flags: 0, dst: Some(ip("10.0.2.2")), mac: vec![], probes: None, cache: vec![] }];
         assert_eq!(first_bad(&l), "gateway: 10.0.2.2 does not answer (ARP)");
+        // だれかがまた聞いているとちゅう: ためしたあとなら、答えなかったもの
+        l.neighs[0].state = rtnl::INCOMPLETE;
+        assert_eq!((first_bad(&l).as_str(), l.dead_gateway(INET)), ("dns: no DNS server in /etc/resolv.conf: no name can be looked up", None));
+        l = l.tried();
+        assert_eq!((first_bad(&l).as_str(), l.dead_gateway(INET)), ("gateway: 10.0.2.2 does not answer (ARP)", Some(ip("10.0.2.2"))));
         l.routes = vec![gateway("10.0.3.2")];
         assert!(first_bad(&l).starts_with("route: the gateway 10.0.3.2 is not in the network of eth0"));
         l.routes.clear();

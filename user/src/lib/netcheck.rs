@@ -466,6 +466,7 @@ fn why_not(l: &Look, t: &Try, e: &std::io::Error) -> Check {
         Some(libc::ENETUNREACH | libc::EADDRNOTAVAIL) if a.is_ipv6() => c(format!("no IPv6 route to {}: this network gives no IPv6", a), "use its IPv4 address (curl -4, ssh -4)".into()),
         Some(libc::ENETUNREACH | libc::EADDRNOTAVAIL) => c(format!("no route to {}", a), "ip route; aios net (without a target) says what is missing".into()),
         Some(libc::EHOSTUNREACH) if near.is_some() => c(format!("no machine has the address {} on this network (no answer to ARP)", a), "it is off, or it got another address: ip neigh shows who is here".into()),
+        Some(libc::EHOSTUNREACH) if let Some(g) = l.dead_gateway(rtnl::family(&a)) => c(format!("no way to {}: the gateway {} does not answer", a, g), "the router is off, or it has another address: ip route".into()),
         Some(libc::EHOSTUNREACH) => c(format!("a router on the way says {} cannot be reached", a), "the network of the other side is down, or a router refuses the way".into()),
         Some(libc::ECONNRESET) => c(format!("{} cut the connection to port {} at once", a, port), "a filter on the way, or a proxy in front of the service that has nothing behind it".into()),
         _ if near.is_some() && l.neigh(&a).is_some_and(|n| n.state & (rtnl::REACHABLE | rtnl::STALE | 8 | 0x10) != 0) => {
@@ -477,8 +478,8 @@ fn why_not(l: &Look, t: &Try, e: &std::io::Error) -> Check {
 }
 
 /// この側の見たてのうち、だめなもの (相手のせいでないなら、こちらがわけ)
-fn base(r: &mut Report, a: Option<&IpAddr>) {
-    let Some(l) = netlook::look() else { return };
+fn base(r: &mut Report, a: Option<&IpAddr>, l: Option<&Look>) {
+    let Some(l) = l else { return };
     // 同じ網の相手なら、道やゲートウェイは関係ない
     let near = a.is_some_and(|a| l.addrs.iter().any(|x| x.prefix > 0 && x.prefix < 32 && rtnl::inside(a, &x.local, x.prefix)));
     let mut v: Vec<Check> = l.checks_for(a.map_or(0, rtnl::family)).into_iter().filter(|c| c.status == "crit" && !(near && matches!(c.name, "route" | "gateway" | "dns")) && !(a.is_some() && c.name == "dns")).collect();
@@ -505,9 +506,14 @@ fn reach(r: &mut Report, l: &Look, to: &[IpAddr], ports: &[u16], wait: Duration)
             r.add(Check::new("connect", "warn", format!("the machine {} is there, but nothing listens on {}", t.to.ip(), ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ")), "say which port: aios net HOST:PORT"), Some(t.took));
             return None;
         }
-        r.add(why_not(&netlook::look().unwrap_or_default(), t, &e), Some(t.took));
+        // いまの姿。1 秒ためしたか、つながらないと言われたなら、まだ答えのない ARP は、答えないもの
+        let mut now = netlook::look();
+        if e.raw_os_error() == Some(libc::EHOSTUNREACH) || t.took >= Duration::from_secs(1) {
+            now = now.map(Look::tried);
+        }
+        r.add(why_not(now.as_ref().unwrap_or(&Default::default()), t, &e), Some(t.took));
         if weight(&e) >= 2 && !l.mine(&t.to.ip()) {
-            base(r, Some(&t.to.ip()));
+            base(r, Some(&t.to.ip()), now.as_ref());
         }
         return None;
     };
@@ -600,7 +606,7 @@ fn host(r: &mut Report, h: &str, port: Option<u16>, wait: Duration) {
     let l = netlook::look().unwrap_or_default();
     let v = name(r, &l, h, wait);
     if v.is_empty() {
-        return base(r, None);
+        return base(r, None, netlook::look().as_ref());
     }
     if v.iter().all(|a| l.mine(a)) {
         if let Some(p) = port {
@@ -687,7 +693,7 @@ fn url(r: &mut Report, t: &str, wait: Duration) {
             r.add(Check::new("proxy", "info", format!("goes through the proxy {}:{} (from the environment)", ph, pp), ""), None);
             let v = name(r, &l, ph, wait);
             if v.is_empty() {
-                return base(r, None);
+                return base(r, None, netlook::look().as_ref());
             }
             if reach(r, &l, &v, &[pp], wait).is_none() {
                 return;
@@ -704,7 +710,7 @@ fn url(r: &mut Report, t: &str, wait: Duration) {
         None => {
             let v = name(r, &l, h, wait);
             if v.is_empty() {
-                return base(r, None);
+                return base(r, None, netlook::look().as_ref());
             }
             if !v.iter().all(|a| l.mine(a)) {
                 route(r, &v);
