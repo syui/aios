@@ -116,7 +116,8 @@ struct Table {
 /// IPC の namespace の番号ごとの表
 static TABLES: Bkl<BTreeMap<u64, Table>> = Bkl::new(BTreeMap::new());
 
-/// いまのプロセスの IPC の namespace の表
+/// いまのプロセスの IPC の namespace の表。眠ったあと (ユーザーのメモリを写したあとも) は取りなおす: そのあいだに、ほかの
+/// namespace ができたり消えたりすると動く
 fn table() -> &'static mut Table {
     let all = TABLES.get();
     // なくなった namespace の表 (かたまりの中身は、つないでいる写しが外れたときに消える)
@@ -403,8 +404,9 @@ fn shmctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
             for (i, v) in [SHMMAX, SHMMIN as u64, SHMMNI as u64, SHMMNI as u64, SHMALL].iter().enumerate() {
                 b[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
             }
+            let last = max_idx(t);
             proc::put_user(buf, &b)?;
-            Ok(max_idx(t))
+            Ok(last)
         }
         SHM_INFO => {
             // struct shm_info: used_ids、shm_tot、shm_rss、shm_swp (ページ)、swap_attempts、swap_successes
@@ -414,8 +416,9 @@ fn shmctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
             b[0..4].copy_from_slice(&(t.segs.len() as i32).to_le_bytes());
             b[8..16].copy_from_slice(&tot.to_le_bytes());
             b[16..24].copy_from_slice(&rss.to_le_bytes());
+            let last = max_idx(t);
             proc::put_user(buf, &b)?;
-            Ok(max_idx(t))
+            Ok(last)
         }
         // 位置で見る (ipcs)。答えは番号
         SHM_STAT | SHM_STAT_ANY => {
@@ -423,8 +426,9 @@ fn shmctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
             if cmd == SHM_STAT && !perms(s, 0o444) {
                 return Err(-EACCES);
             }
+            let at = s.id(id as usize) as i64;
             proc::put_user(buf, &stat_bytes(s))?;
-            Ok(s.id(id as usize) as i64)
+            Ok(at)
         }
         IPC_STAT => {
             let idx = find(t, id)?;
@@ -438,6 +442,7 @@ fn shmctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
         IPC_SET => {
             let mut b = [0u8; 112];
             proc::current().pt().copy_in(&mut b, buf).ok_or(-EFAULT)?;
+            let t = table();
             let idx = find(t, id)?;
             let s = t.segs.get_mut(&idx).unwrap();
             if !owner(s) {

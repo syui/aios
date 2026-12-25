@@ -163,7 +163,7 @@ fn callers() -> [usize; DEPTH] {
 
 #[inline(never)]
 // [lockless]
-fn callers_from(skip0: usize) -> [usize; DEPTH] {
+pub fn callers_from(skip0: usize) -> [usize; DEPTH] {
     let mut at = [0; DEPTH];
     let mut fp = crate::arch::frame_pointer();
     let mut i = 0;

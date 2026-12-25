@@ -8,7 +8,7 @@
 //               fd は mmap と DMA_BUF_IOCTL_SYNC。同じファイルにもどせば同じハンドル
 //   sync_file   終わりの印 (fence: syncobj.rs) の fd。poll で待ち、SYNC_IOC_MERGE でまとめる
 // 番号と形とエラーの順は Linux と同じ (test/drm-linux.sh と test/nvidia-kms.c の答え)
-use crate::cell::Bkl;
+use crate::cell::{Bkl, RefCell};
 use crate::file::{self, FileOps, FileRef, Kind};
 use crate::syncobj::Fence;
 use alloc::boxed::Box;
@@ -19,7 +19,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 
 const MAJOR: u32 = 226;
 const RENDER: u32 = 128;

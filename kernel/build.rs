@@ -24,6 +24,12 @@ fn main() {
         println!("cargo:rustc-cfg=aios_test_hang");
     }
     println!("cargo::rustc-check-cfg=cfg(aios_test_hang)");
+    // ユーザーのメモリを写すたびに、ときどきゆずる (test/fuzz.py。debug::uaccess_yield)
+    println!("cargo:rerun-if-env-changed=AIOS_YIELD");
+    if std::env::var("AIOS_YIELD").is_ok_and(|v| !v.is_empty()) {
+        println!("cargo:rustc-cfg=aios_yield");
+    }
+    println!("cargo::rustc-check-cfg=cfg(aios_yield)");
     println!("cargo:rerun-if-env-changed=AIOS_NVIDIA");
     if let Some(o) = std::env::var("AIOS_NVIDIA").ok().filter(|v| !v.is_empty()) {
         let o = fs::canonicalize(&o).unwrap_or_else(|e| panic!("AIOS_NVIDIA={o}: {e} (kernel/nvidia/build.sh で建てる)"));

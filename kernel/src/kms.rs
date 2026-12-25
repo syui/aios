@@ -254,6 +254,8 @@ pub struct Fb {
     pub data: Box<dyn Any>,
 }
 
+const BLOB_MAX: usize = 1 << 20;
+
 /// 中身だけのもの (Linux の drm_property_blob)
 struct Blob {
     /// 作ったファイル (0 はカーネルのもの)
@@ -1037,6 +1039,10 @@ pub fn ioctl(f: &DrmFile, nr: u32, a: &mut [u8]) -> Result<(), i64> {
             if len == 0 || len > i32::MAX as usize - 64 {
                 return Err(-EINVAL);
             }
+            // 大きいものは断る (Linux は kvzalloc が取れるだけ。使うのはガンマの表などの数十 KiB まで)
+            if len > BLOB_MAX {
+                return Err(-ENOMEM);
+            }
             let mut b = crate::heap::try_vec(len, false)?;
             copy_in(le64(a, 0), &mut b)?;
             let id = k.new_id();
@@ -1386,9 +1392,10 @@ fn setprop(k: &mut Kms, f: &DrmFile, obj: u32, typ: u32, prop: u32, v: u64) -> R
 }
 
 fn getpropblob(k: &Kms, a: &mut [u8]) -> Result<(), i64> {
-    let data = &k.blobs.get(&le32(a, 0)).ok_or(-ENOENT)?.data;
+    // 写すあいだに消されてもよいように、写しを
+    let data = k.blobs.get(&le32(a, 0)).ok_or(-ENOENT)?.data.to_vec();
     if le32(a, 4) as usize == data.len() {
-        copy_out(le64(a, 8), data)?;
+        copy_out(le64(a, 8), &data)?;
     }
     set32(a, 4, data.len() as u32);
     Ok(())

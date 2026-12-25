@@ -11,7 +11,7 @@
 // 番号 (オブジェクトもプロパティも) は Linux とちがう (Linux も作った順でかわる)。
 // まだ: 色の表 (gamma、CTM、NV_* のプロパティ)、HDR、HDCP、ほかのプロセスに画面を貸す GRANT_PERMISSIONS、昔の PRIME の fence と
 // dma-buf につける fence (SEMSURF_FENCE_ATTACH)、ユーザーのメモリの GEM (どれも EOPNOTSUPP)
-use crate::cell::Bkl;
+use crate::cell::{Bkl, RefCell};
 use crate::drm::{Device, DrmFile, Gem, GemObj, Spec, le32, le64, set32, set64, sync_file_fd, sync_file_fence};
 use crate::edid::{self, Mode};
 use crate::kms::{self, Caps, Connector, Encoder, Fb, Kms, P_BITMASK, P_ENUM, P_IMMUTABLE, P_RANGE, PLANE_PROPS, Plane, Prop, State, extra};
@@ -24,7 +24,7 @@ use alloc::rc::{Rc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use core::ffi::{c_int, c_void};
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, Ordering::*};

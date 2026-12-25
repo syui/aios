@@ -15,13 +15,12 @@
 // aios のちがい: ブロック装置のページキャッシュがない (読み書きはそのままファイルへ。Linux は loop の読み書きを
 // キャッシュに持ち、fsync まで元のファイルに書かない)。区画を読まない (PARTSCAN は印だけ)。DIRECT_IO はない (0 だけ
 // 受ける)。/sys/block/loopN はない
-use crate::cell::Bkl;
+use crate::cell::{Bkl, RefCell};
 use crate::file::{self, FileOps, FileRef, Kind};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
-use core::cell::RefCell;
 
 pub const MAJOR: u32 = 7;
 const CTL_MINOR: u32 = 237;

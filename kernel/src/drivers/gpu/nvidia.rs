@@ -1614,7 +1614,7 @@ fn test_edu() -> Option<bool> {
 struct TestDev {
     bar: u64,
     size: u64,
-    pins: core::cell::RefCell<Vec<*mut u8>>,
+    pins: crate::cell::RefCell<Vec<*mut u8>>,
 }
 
 const TEST: u32 = 253;
@@ -1625,7 +1625,7 @@ fn open_test(_minor: u32, _flags: u32) -> Option<Result<Kind, i64>> {
         aios_nv_pci_info(i as u64 + 1, &mut p);
         (p.bar[0], p.size[0])
     });
-    Some(Ok(Kind::Ops(Rc::new(TestDev { bar, size, pins: core::cell::RefCell::new(Vec::new()) }) as Rc<dyn FileOps>)))
+    Some(Ok(Kind::Ops(Rc::new(TestDev { bar, size, pins: crate::cell::RefCell::new(Vec::new()) }) as Rc<dyn FileOps>)))
 }
 
 impl Drop for TestDev {

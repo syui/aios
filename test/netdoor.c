@@ -28,12 +28,24 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-// strerror の文は、libc でちがう (CI の箱では glibc、ほかでは musl)。netdoor.py がくらべるものは、ここで決める
-static const char *why(int e) {
-    return e == EHOSTUNREACH ? "Host is unreachable" : e == EADDRNOTAVAIL ? "Address not available" : e == ETIMEDOUT ? "Operation timed out" : strerror(e);
-}
-
 enum { N = 13 }; // 待ち受けるソケット
+
+// エラーの名前 (strerror の文は libc でちがう: EHOSTUNREACH は glibc で No route to host、musl で Host is unreachable)
+static const char *ename(int e) {
+    static char other[32];
+    switch (e) {
+    case ECONNREFUSED: return "ECONNREFUSED";
+    case ECONNRESET: return "ECONNRESET";
+    case EHOSTUNREACH: return "EHOSTUNREACH";
+    case ENETUNREACH: return "ENETUNREACH";
+    case EADDRNOTAVAIL: return "EADDRNOTAVAIL";
+    case EADDRINUSE: return "EADDRINUSE";
+    case ETIMEDOUT: return "ETIMEDOUT";
+    case EPROTO: return "EPROTO";
+    }
+    snprintf(other, sizeof other, "errno %d", e);
+    return other;
+}
 
 static int tcp(int fam, const char *addr, int port, int only) {
     int s = socket(fam, SOCK_STREAM | SOCK_NONBLOCK, 0), one = 1;
@@ -43,7 +55,7 @@ static int tcp(int fam, const char *addr, int port, int only) {
     if (addr) inet_pton(AF_INET, addr, &a.sin_addr);
     if (fam == AF_INET6) setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &only, sizeof only);
     if (bind(s, fam == AF_INET ? (void *)&a : (void *)&b, fam == AF_INET ? sizeof a : sizeof b) || listen(s, 64))
-        printf("netdoor: port %d: %s\n", port, why(errno));
+        printf("netdoor: port %d: %s\n", port, ename(errno));
     return s;
 }
 
@@ -86,7 +98,7 @@ static void modules(void) {
     while (f && fgets(l, sizeof l, f)) {
         l[strcspn(l, "\n")] = 0;
         int m = open(l, O_RDONLY);
-        if (syscall(SYS_finit_module, m, "", 0) && errno != EEXIST) printf("netdoor: module %s: %s\n", l, why(errno));
+        if (syscall(SYS_finit_module, m, "", 0) && errno != EEXIST) printf("netdoor: module %s: %s\n", l, ename(errno));
         close(m);
     }
     if (f) fclose(f);
@@ -107,7 +119,7 @@ static int udp(int port, int from) {
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)}, b = {.sin_family = AF_INET, .sin_port = htons(from)};
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     inet_pton(AF_INET, "10.0.9.1", &b.sin_addr);
-    if (bind(s, (void *)&a, sizeof a) || (from && connect(s, (void *)&b, sizeof b))) printf("netdoor: udp %d: %s\n", port, why(errno));
+    if (bind(s, (void *)&a, sizeof a) || (from && connect(s, (void *)&b, sizeof b))) printf("netdoor: udp %d: %s\n", port, ename(errno));
     return s;
 }
 
@@ -119,7 +131,7 @@ static void box(void) {
     struct ifreq lo = {.ifr_name = "lo", .ifr_flags = IFF_UP};
     int s, e = unshare(CLONE_NEWNET) || (s = socket(AF_INET, SOCK_DGRAM, 0)) < 0 || ioctl(s, SIOCSIFFLAGS, &lo);
     const char *what = e ? "lo" : setsockopt(t, 0xa105, 2, &rule, sizeof rule) ? "GATE_OUT" : setsockopt(out, 0xa105, 1, &inner, 4) ? "GATE_PORT" : 0;
-    if (what) { printf("box: no %s: %s\n", what, why(errno)); _exit(0); }
+    if (what) { printf("box: no %s: %s\n", what, ename(errno)); _exit(0); }
     struct pollfd p[2] = {{udp(53, 7101), POLLIN}, {udp(53, 0), POLLIN}};
     printf("box: ready\n");
     for (;;) {
@@ -131,7 +143,7 @@ static void box(void) {
             int r = p[i].revents ? recvfrom(p[i].fd, b, sizeof b, 0, (void *)&f, &n) : -1;
             if (r < 0) continue;
             printf("got udp %d %d from %s\n", ntohs(f.sin_port), i ? 53 : 10053, inet_ntoa(f.sin_addr));
-            if (sendto(p[i].fd, b, r, 0, (void *)&f, n) != r) printf("box: answer: %s\n", why(errno));
+            if (sendto(p[i].fd, b, r, 0, (void *)&f, n) != r) printf("box: answer: %s\n", ename(errno));
         }
     }
 }
@@ -171,7 +183,7 @@ int main(void) {
     setsockopt(l[7], IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(7000)};
     struct sockaddr_in6 b = {.sin6_family = AF_INET6, .sin6_port = htons(7006)};
-    if (bind(l[6], (void *)&a, sizeof a) || bind(l[7], (void *)&b, sizeof b)) printf("netdoor: udp: %s\n", why(errno));
+    if (bind(l[6], (void *)&a, sizeof a) || bind(l[7], (void *)&b, sizeof b)) printf("netdoor: udp: %s\n", ename(errno));
     l[8] = udp(7001, 0), l[9] = udp(7001, 7101), l[10] = udp(7002, 7101), l[11] = udp(7002, 0), l[12] = tcp(AF_INET, 0, 8004, 0);
     box();
     // IPv6 の番地の DAD が終わるまで
@@ -199,7 +211,7 @@ int main(void) {
                 int two = 2;
                 if (i == 12 && (setsockopt(r, SOL_SOCKET, SO_KEEPALIVE, &one, 4) || setsockopt(r, IPPROTO_TCP, TCP_KEEPIDLE, &one, 4) ||
                                 setsockopt(r, IPPROTO_TCP, TCP_KEEPINTVL, &one, 4) || setsockopt(r, IPPROTO_TCP, TCP_KEEPCNT, &two, 4)))
-                    printf("netdoor: keepalive: %s\n", why(errno));
+                    printf("netdoor: keepalive: %s\n", ename(errno));
                 printf("got tcp %d %d from %s\n", sport, port[i], s);
                 if (nc < 4096) { con[nc] = r; from[nc++] = sport * 10 + (i < 6 ? i : 3); }
                 continue;
@@ -210,7 +222,7 @@ int main(void) {
                 struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(atoi(buf + 1))};
                 inet_pton(AF_INET, "10.0.9.1", &to.sin_addr);
                 int s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
-                if (connect(s, (void *)&to, sizeof to) && errno != EINPROGRESS) printf("connect: %s\n", why(errno));
+                if (connect(s, (void *)&to, sizeof to) && errno != EINPROGRESS) printf("connect: %s\n", ename(errno));
                 con[nc] = s; from[nc++] = atoi(buf + 1) * 10 + 9;
             }
             if (i == 6 && buf[0] == 'R') {
@@ -220,10 +232,10 @@ int main(void) {
                 for (int k = 0; k < 2; k++) {
                     int s = socket(AF_INET, SOCK_STREAM | (k ? SOCK_NONBLOCK : 0), 0);
                     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-                    if (bind(s, (void *)&me, sizeof me)) printf("again: bind: %s\n", why(errno));
+                    if (bind(s, (void *)&me, sizeof me)) printf("again: bind: %s\n", ename(errno));
                     errno = 0;
                     connect(s, (void *)&to, sizeof to);
-                    printf("again %d: %s\n", k, errno ? why(errno) : "connected");
+                    printf("again %d: %s\n", k, errno ? ename(errno) : "connected");
                     close(s);
                 }
             }
@@ -243,7 +255,7 @@ int main(void) {
             if (!p[N + i].revents) continue;
             int which = from[i] % 10, sport = from[i] / 10, n = read(con[i], buf, sizeof buf);
             if (n < 0 && errno == EAGAIN) continue;
-            if (n <= 0) printf("end %d %s\n", sport, n ? why(errno) : "closed");
+            if (n <= 0) printf("end %d %s\n", sport, n ? ename(errno) : "closed");
             else printf("read %d %d\n", sport, n);
             if (n > 0 && which < 4) continue;
             if (n > 0) {
