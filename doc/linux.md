@@ -302,14 +302,20 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
 - 写しで書いたページを書き出したら (ときどきの書き出し、fsync、msync、sync)、書いていないことにもどして、どの写しも書き
   こみ禁止にする (vm::sync_shared と take_dirty: Linux の clear_page_dirty_for_io と page_mkclean)。また書けばフォルトで
   印がつき、更新時刻も進む。前は印をそのままにして、写しているあいだずっと、書き出しと fsync のたびに同じページを
-  ディスクへ書きなおしていた。tmpfs (memfd、System V の共有メモリ) は書き戻すところがないので、しない
-  (Inode::mapped_writeback)。test/mapclean.c (`test/ldiff.sh --root mapclean @home`) がたしかめる
+  ディスクへ書きなおしていた。tmpfs (memfd、System V の共有メモリ、MAP_SHARED の無名) は書き戻すところがない
+  (Inode::mapped_writeback) ので、写しの表を通さず、ファイルのページをはじめから書けるように写す (Vma::shmem)。
+  test/mapclean.c (`test/ldiff.sh --root mapclean @home`) がたしかめる
 - 穴の写しは vm.rs が 0 のページを持ち、ブロックをとるときファイルシステムがそれを使う (adopt_hole)。切りつめたところと穴を
   あけたところは写しから外す (drop_file_pages)。終わりの先に写しで書いたものは、伸ばすときに 0 にする (tmpfs でも)
 - MAP_PRIVATE に書く (コピーオンライト) ときも、ファイルのページをとってから写す (Linux の do_cow_fault)。tmpfs は
   写しで穴のページにさわると、読むだけでも MAP_PRIVATE に書いても、そのページをファイルに作る (shmem_fault の
   SGP_CACHE: SEEK_DATA と st_blocks に見える)。read(2) と、まわりのページ (fault-around) は作らない。
   test/mmaphole.c が tmpfs と ext4 でたしかめる
+- MAP_SHARED の無名と /dev/zero の写しは、名前のない tmpfs のファイル (tmpfs::shared_anon。Linux の shmem_zero_setup)。
+  ページはさわったときにとり、fork した子は表を受けつがずに、さわったときに写す。前は mmap のときに全部のページを作っていた。
+  tmpfs の fallocate は場所をほんとうにとる (とっただけのページは、書くまで穴に見える: tmpfs::Frame)。とれなければ、とりかけた
+  ものを返して ENOSPC: PostgreSQL は /dev/shm の共有メモリをこう作り、できたと言われれば SIGBUS にならないと信じる。
+  test/shmem.c がたしかめる
 - ブロックのキャッシュは写されているページを捨てず、RAM の半分まで覚える (足りなくなれば vm::reclaim が捨てる)。命令
   キャッシュは実行できるように写すときにだけあわせる。動いているプログラムを書くために開く、切りつめるのは ETXTBSY
 - test/mmapcoh.c が ext4 と tmpfs でたしかめる (tmpfs の「伸ばしたら 0」だけ Linux がちがう: 手本のまちがい tmpfs-extend)。

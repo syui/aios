@@ -1988,6 +1988,11 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
                 dev_name = Some(o.describe());
                 o.mmap(&fr, off, len, prot).unwrap_or(Err(-ENODEV))?
             }
+            // /dev/zero は無名のメモリ (Linux の mmap_zero_prepare)。名前は maps に (共有のものは map_commit がつける)
+            crate::file::Kind::Zero => {
+                path = (flags & MAP_SHARED == 0).then(|| "/dev/zero".into());
+                Backing::Anon
+            }
             _ => return Err(-ENODEV),
         }
     } else {
@@ -2526,15 +2531,19 @@ fn madvise_in(pt: &mut crate::vm::PageTable, addr: usize, len: usize, advice: u6
             gap
         }
         FREE => pt.check_areas(addr, end, |v| if anon_private(v) { Ok(()) } else { Err(crate::why::inval()) })?,
-        REMOVE => pt.check_areas(
-            addr,
-            end,
-            |v| match &v.back {
-                Backing::File { .. } if v.shared && v.prot & crate::vm::PROT_WRITE != 0 => Err(-EOPNOTSUPP),
+        // 写しているファイルのそこに穴をあける (Linux の madvise_remove)
+        REMOVE => {
+            let gap = pt.check_areas(addr, end, |v| match &v.back {
+                Backing::File { .. } if v.locked => Err(crate::why::inval()),
+                Backing::File { .. } if v.shared && !v.nowrite => Ok(()),
                 Backing::File { .. } => Err(-EACCES),
                 _ => Err(crate::why::inval()),
-            },
-        )?,
+            })?;
+            for (ino, off, len) in pt.file_parts(addr, end) {
+                crate::sysfile::punch(&ino, off, len)?;
+            }
+            gap
+        }
         DONTFORK | DOFORK => pt.advise(addr, end, |_| Ok(()), |v| v.dontcopy = advice == DONTFORK)?,
         WIPEONFORK => pt.advise(addr, end, |v| if anon_private(v) { Ok(()) } else { Err(crate::why::inval()) }, |v| v.wipe = true)?,
         KEEPONFORK => pt.advise(addr, end, |v| if v.droppable { Err(crate::why::inval()) } else { Ok(()) }, |v| v.wipe = false)?,

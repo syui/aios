@@ -10,9 +10,10 @@ use core::any::Any;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::memlayout::PGSIZE;
 
-/// tmpfs のファイルが持っているページの数 (ぜんぶの tmpfs で)
-/// (BKL を持たない速いフォールトからも足し引きするので atomic)
+/// tmpfs のファイルが持っているページの数 (ぜんぶの tmpfs と memfd で)
 static USED: AtomicUsize = AtomicUsize::new(0);
+/// 共有の無名の写しのページの数 (tmpfs の上限には数えない)
+static ANON: AtomicUsize = AtomicUsize::new(0);
 
 /// tmpfs に使えるのは、どの tmpfs と memfd もあわせて RAM の半分まで (Linux は 1 つごとにだけ)。
 /// それより書くと ENOSPC (メモリを使いきって止まらないように。tmpfs のページはスワップへ出せない)
@@ -29,12 +30,18 @@ pub struct Sb {
     /// nr_inodes。つけたしたリンクも 1 つに数える (Linux の shmem_link)
     max_inodes: AtomicUsize,
     inodes: AtomicUsize,
+    /// 共有の無名の写しのもの: tmpfs みなの上限を見ない (無名のメモリと同じ。Linux のカーネルの中の shm_mnt)
+    anon: bool,
 }
 
 impl Sb {
     /// 言わなければ、どちらも RAM のページの半分 (Linux の shmem_default_max_blocks と max_inodes)
     fn new(max_blocks: usize, max_inodes: usize) -> Arc<Sb> {
-        Arc::new(Sb { id: new_fs_id(), max_blocks: AtomicUsize::new(max_blocks), blocks: AtomicUsize::new(0), max_inodes: AtomicUsize::new(max_inodes), inodes: AtomicUsize::new(0) })
+        Self::with(max_blocks, max_inodes, false)
+    }
+
+    fn with(max_blocks: usize, max_inodes: usize, anon: bool) -> Arc<Sb> {
+        Arc::new(Sb { anon, id: new_fs_id(), max_blocks: AtomicUsize::new(max_blocks), blocks: AtomicUsize::new(0), max_inodes: AtomicUsize::new(max_inodes), inodes: AtomicUsize::new(0) })
     }
 
     /// n を 1 つふやす。上限までなら
@@ -69,26 +76,66 @@ impl Sb {
     }
 }
 
-fn take_page(sb: &Sb) -> Result<*mut u8, i64> {
-    if USED.load(Ordering::Relaxed) >= limit() {
-        return Err(-ENOSPC);
+impl Sb {
+    fn used(&self) -> &'static AtomicUsize {
+        if self.anon { &ANON } else { &USED }
     }
-    Sb::take(&sb.blocks, &sb.max_blocks)?;
-    let Some(p) = crate::kalloc::alloc() else {
-        sb.blocks.fetch_sub(1, Ordering::Relaxed);
-        return Err(-ENOSPC);
-    };
-    USED.fetch_add(1, Ordering::Relaxed);
-    // 書いた人の memory の入れものの shmem (file にも数える)。上限は見ない (aios は tmpfs で OOM を起こさない)
-    crate::memcg::charge(p, crate::memcg::SHMEM, crate::memcg::Limit::None);
-    Ok(p)
 }
 
-fn put_page(sb: &Sb, p: *mut u8) {
+const ENOMEM: i64 = 12;
+
+fn take_page(p: &Pages) -> Result<*mut u8, i64> {
+    let sb = &p.sb;
+    if !sb.anon && USED.load(Ordering::Relaxed) >= limit() {
+        return Err(-ENOSPC);
+    }
+    // 残りはカーネルのもの (vm の alloc_page と同じところまで。空けるのは、呼ぶ人が先に: free_room)
+    let least = crate::kalloc::wmark_min() / 2;
+    if crate::kalloc::nfree_near() < least && crate::kalloc::nfree() < least && !crate::oom::may_dip() {
+        return Err(-ENOMEM);
+    }
+    Sb::take(&sb.blocks, &sb.max_blocks)?;
+    let Some(page) = crate::kalloc::alloc() else {
+        sb.blocks.fetch_sub(1, Ordering::Relaxed);
+        return Err(-ENOMEM);
+    };
+    sb.used().fetch_add(1, Ordering::Relaxed);
+    // 約束してあった分から
+    if p.paid.is_some() {
+        crate::commit::add(-1);
+    }
+    // 書いた人の memory の入れものの shmem (file にも数える)。上限は見ない (aios は tmpfs で OOM を起こさない)
+    crate::memcg::charge(page, crate::memcg::SHMEM, crate::memcg::Limit::None);
+    Ok(page)
+}
+
+fn put_page(sb: &Sb, paid: bool, f: Frame) {
     sb.blocks.fetch_sub(1, Ordering::Relaxed);
+    if paid {
+        crate::commit::add(1);
+    }
     // ページは参照で持つ (写しているところがまだ見ているかもしれない)
-    crate::kalloc::put(p);
-    USED.fetch_sub(1, Ordering::Relaxed);
+    crate::kalloc::put(f.at());
+    sb.used().fetch_sub(1, Ordering::Relaxed);
+}
+
+/// ファイルのページ。下の 1 ビットは、場所をとっただけ (fallocate) で、まだだれも書いていない印 (Linux の uptodate でない
+/// folio): 中身は 0、SEEK_DATA と mincore では穴、場所をとるのをとちゅうでやめたら返す
+#[derive(Clone, Copy)]
+struct Frame(usize);
+
+impl Frame {
+    fn new(p: *mut u8, blank: bool) -> Frame {
+        Frame(p as usize | blank as usize)
+    }
+
+    fn at(self) -> *mut u8 {
+        (self.0 & !1) as *mut u8
+    }
+
+    fn blank(self) -> bool {
+        self.0 & 1 != 0
+    }
 }
 
 /// (いま使っているページ, 上限)。ぜんぶの tmpfs と memfd で。/proc/ai/mem と /proc/ai/fs
@@ -98,7 +145,7 @@ pub fn stats() -> (usize, usize) {
 
 /// tmpfs、memfd、共有の無名の写しのページの数 (Linux の NR_SHMEM: /proc/meminfo の Shmem、sysinfo の sharedram)
 pub fn shmem_pages() -> usize {
-    USED.load(Ordering::Relaxed)
+    USED.load(Ordering::Relaxed) + ANON.load(Ordering::Relaxed)
 }
 
 /// ファイルの中身をページ (4KiB) で持つ。書いたページだけを番号で引く表に入れ、ないところ (穴) は 0 として読む
@@ -106,13 +153,15 @@ pub fn shmem_pages() -> usize {
 /// そこまで伸ばしたので、ヒープを使いきって止まった)
 pub struct Pages {
     sb: Arc<Sb>,
-    pages: BTreeMap<usize, *mut u8>,
+    pages: BTreeMap<usize, Frame>,
     len: usize,
+    /// 先にした、大きさぶんのメモリの約束 (共有の無名の写し)
+    paid: Option<crate::commit::Shared>,
 }
 
 impl Pages {
     fn new(sb: &Arc<Sb>) -> Self {
-        Pages { sb: sb.clone(), pages: BTreeMap::new(), len: 0 }
+        Pages { sb: sb.clone(), pages: BTreeMap::new(), len: 0, paid: None }
     }
 
     fn read(&self, off: usize, buf: &mut [u8]) -> usize {
@@ -123,7 +172,7 @@ impl Pages {
             let (pi, po) = (pos / PGSIZE, pos % PGSIZE);
             let k = (PGSIZE - po).min(n - done);
             match self.pages.get(&pi) {
-                Some(&p) => unsafe { core::ptr::copy_nonoverlapping(p.add(po), buf[done..].as_mut_ptr(), k) },
+                Some(f) => unsafe { core::ptr::copy_nonoverlapping(f.at().add(po), buf[done..].as_mut_ptr(), k) },
                 None => buf[done..done + k].fill(0),
             }
             done += k;
@@ -133,11 +182,43 @@ impl Pages {
 
     /// [from, upto) のうち、ページ pi の中を 0 に (ページがあれば)
     fn zero_in(&self, pi: usize, from: usize, upto: usize) {
-        if let Some(&p) = self.pages.get(&pi) {
+        if let Some(f) = self.pages.get(&pi) {
             let (a, b) = (from.max(pi * PGSIZE) - pi * PGSIZE, upto.min((pi + 1) * PGSIZE) - pi * PGSIZE);
             if a < b {
-                unsafe { core::ptr::write_bytes(p.add(a), 0, b - a) };
+                unsafe { core::ptr::write_bytes(f.at().add(a), 0, b - a) };
             }
+        }
+    }
+
+    /// 書くか写すページ pi (なければとる)。もう穴ではない
+    fn frame(&mut self, pi: usize) -> Result<*mut u8, i64> {
+        if let Some(f) = self.pages.get_mut(&pi) {
+            *f = Frame::new(f.at(), false);
+            return Ok(f.at());
+        }
+        let p = take_page(self)?;
+        self.pages.insert(pi, Frame::new(p, false));
+        Ok(p)
+    }
+
+    /// 場所をとる (Linux の shmem_fallocate): ページ [from, to) のうち、ないものを多くて max 枚。次に見るところ
+    fn reserve(&mut self, from: usize, to: usize, max: usize) -> Result<usize, i64> {
+        let to = to.min(from.saturating_add(max));
+        for pi in from..to {
+            if !self.pages.contains_key(&pi) {
+                let p = take_page(self)?;
+                self.pages.insert(pi, Frame::new(p, true));
+            }
+        }
+        Ok(to)
+    }
+
+    /// ページ [from, to) のうち、場所をとっただけのものを返す (Linux の shmem_undo_range の unfalloc)
+    fn unreserve(&mut self, from: usize, to: usize) {
+        let blank: Vec<usize> = self.pages.range(from..to).filter(|(_, f)| f.blank()).map(|(&pi, _)| pi).collect();
+        for pi in blank {
+            let f = self.pages.remove(&pi).unwrap();
+            put_page(&self.sb, self.paid.is_some(), f);
         }
     }
 
@@ -153,16 +234,10 @@ impl Pages {
             let pos = off + done;
             let (pi, po) = (pos / PGSIZE, pos % PGSIZE);
             let k = (PGSIZE - po).min(buf.len() - done);
-            let p = match self.pages.get(&pi) {
-                Some(&p) => p,
-                None => match take_page(&self.sb) {
-                    Ok(p) => {
-                        self.pages.insert(pi, p);
-                        p
-                    }
-                    Err(e) if done == 0 => return Err(e),
-                    Err(_) => break,
-                },
+            let p = match self.frame(pi) {
+                Ok(p) => p,
+                Err(e) if done == 0 => return Err(e),
+                Err(_) => break,
             };
             unsafe { core::ptr::copy_nonoverlapping(buf[done..].as_ptr(), p.add(po), k) };
             done += k;
@@ -178,17 +253,16 @@ impl Pages {
             // 伸ばす: 終わりのページの、終わりの先を 0 に (写しで書いたものがあれば消える)
             self.zero_in(self.len / PGSIZE, self.len, len);
         }
-        if len < self.len {
+        // 同じ大きさでも、終わりの先にとってある場所 (KEEP_SIZE の fallocate) は返す (Linux の shmem_setattr)
+        if len <= self.len {
             let keep = len.div_ceil(PGSIZE);
-            for (_, p) in self.pages.split_off(&keep) {
-                put_page(&self.sb, p);
+            for (_, f) in self.pages.split_off(&keep) {
+                put_page(&self.sb, self.paid.is_some(), f);
             }
+        }
+        if len < self.len {
             // 残ったページの後ろを 0 に
-            if len % PGSIZE != 0
-                && let Some(&p) = self.pages.get(&(len / PGSIZE))
-            {
-                unsafe { core::ptr::write_bytes(p.add(len % PGSIZE), 0, PGSIZE - len % PGSIZE) };
-            }
+            self.zero_in(len / PGSIZE, len, usize::MAX);
         }
         self.len = len;
     }
@@ -199,44 +273,35 @@ impl Pages {
         if from >= to {
             return;
         }
-        let zero = |pages: &BTreeMap<usize, *mut u8>, pi: usize, a: usize, b: usize| {
-            if let Some(&p) = pages.get(&pi) {
-                unsafe { core::ptr::write_bytes(p.add(a), 0, b - a) };
-            }
-        };
-        if from / PGSIZE == (to - 1) / PGSIZE && (from % PGSIZE != 0 || to % PGSIZE != 0) {
-            zero(&self.pages, from / PGSIZE, from % PGSIZE, (to - 1) % PGSIZE + 1);
-        } else {
-            if from % PGSIZE != 0 {
-                zero(&self.pages, from / PGSIZE, from % PGSIZE, PGSIZE);
-            }
-            if to % PGSIZE != 0 {
-                zero(&self.pages, to / PGSIZE, 0, to % PGSIZE);
-            }
+        if from % PGSIZE != 0 {
+            self.zero_in(from / PGSIZE, from, to);
+        }
+        if to % PGSIZE != 0 {
+            self.zero_in(to / PGSIZE, from, to);
         }
         let (first, last) = (from.div_ceil(PGSIZE), to / PGSIZE);
         if first < last {
             let mut mid = self.pages.split_off(&first);
             let mut rest = mid.split_off(&last);
-            for (_, p) in mid {
-                put_page(&self.sb, p);
+            for (_, f) in mid {
+                put_page(&self.sb, self.paid.is_some(), f);
             }
             self.pages.append(&mut rest);
         }
     }
 
-    /// SEEK_DATA / SEEK_HOLE (Linux の mapping_seek_hole_data: ページがあればデータ)。off はファイルの中
+    /// SEEK_DATA / SEEK_HOLE (Linux の mapping_seek_hole_data: 書いたページがあればデータ)。off はファイルの中
     fn seek(&self, off: usize, hole: bool) -> Result<usize, i64> {
         const ENXIO: i64 = 6;
         let pi = off / PGSIZE;
         if !hole {
-            return match self.pages.range(pi..).next() {
+            return match self.pages.range(pi..).find(|(_, f)| !f.blank()) {
                 Some((&k, _)) if (k * PGSIZE).max(off) < self.len => Ok((k * PGSIZE).max(off)),
                 _ => Err(-ENXIO),
             };
         }
         let mut cur = pi;
-        while self.pages.contains_key(&cur) {
+        while self.pages.get(&cur).is_some_and(|f| !f.blank()) {
             cur += 1;
         }
         Ok((cur * PGSIZE).max(off).min(self.len))
@@ -245,8 +310,8 @@ impl Pages {
 
 impl Drop for Pages {
     fn drop(&mut self) {
-        for (_, p) in core::mem::take(&mut self.pages) {
-            put_page(&self.sb, p);
+        for (_, f) in core::mem::take(&mut self.pages) {
+            put_page(&self.sb, self.paid.is_some(), f);
         }
     }
 }
@@ -521,6 +586,24 @@ pub fn anon_file(uid: u32, gid: u32, mode: u32, seals: u32) -> InodeRef {
     t
 }
 
+/// 共有の無名の写し (MAP_SHARED | MAP_ANONYMOUS と、/dev/zero の MAP_SHARED) の中身: 名前のないファイル (Linux の
+/// shmem_zero_setup)。ページはさわったときに作り、fork しても、mremap で動かしても、もう 1 つ写しても、同じもの。reserve なら
+/// 大きさぶんを先に約束する (VM_NORESERVE でないもの)
+pub fn shared_anon(len: usize, reserve: bool) -> InodeRef {
+    static SB: Bkl<Option<Arc<Sb>>> = Bkl::new(None);
+    let sb = SB.get().get_or_insert_with(|| Sb::with(0, 0, true));
+    let mut pages = Pages::new(sb);
+    pages.len = len;
+    pages.paid = reserve.then(|| crate::commit::Shared::new(len / PGSIZE));
+    let t = TmpInode::new(sb, S_IFREG | 0o777, Node::File(Data::Owned(pages))).unwrap_or_else(|_| unreachable!());
+    {
+        let mut a = t.attr.borrow_mut();
+        let c = &crate::proc::current().cred;
+        (a.uid, a.gid, a.nlink) = (c.fsuid, c.fsgid, 0);
+    }
+    t
+}
+
 pub fn new_root() -> Rc<TmpInode> {
     sized_root(None, None)
 }
@@ -686,6 +769,47 @@ pub fn parse_data(data: &str) -> Result<Options, i64> {
     Ok(o)
 }
 
+impl TmpInode {
+    /// ファイルのページ [first, last) の場所をとる (fallocate)。長いので少しずつ: あいだでは何も借りずに、空きをつくり、
+    /// memory.max を見て、大きなロックをゆずる
+    fn reserve(&self, first: usize, last: usize) -> Result<(), i64> {
+        const EINTR: i64 = 4;
+        const STEP: usize = 64;
+        let max = self.sb.max_blocks.load(Ordering::Relaxed);
+        if last - first > limit() || (max != 0 && last - first > max) {
+            return Err(-ENOSPC);
+        }
+        let with = |f: &mut dyn FnMut(&mut Pages) -> Result<usize, i64>| match &mut *self.node.borrow_mut() {
+            Node::File(d) => f(d.owned(&self.sb)?),
+            _ => Err(-EOPNOTSUPP),
+        };
+        let mut at = first;
+        while at < last {
+            crate::vm::free_room(STEP * PGSIZE);
+            let mut r = with(&mut |p| p.reserve(at, last, STEP));
+            let me = crate::proc::current();
+            if me.memcg_high != 0 {
+                crate::memcg::handle_high();
+            }
+            crate::proc::give_way();
+            if me.killed || crate::signal::fatal_pending(me) {
+                r = Err(-EINTR);
+            }
+            match r {
+                Ok(next) => at = next,
+                Err(e) => {
+                    let _ = with(&mut |p| {
+                        p.unreserve(first, last.min(at + STEP));
+                        Ok(0)
+                    });
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Inode for TmpInode {
     // ディレクトリの中の 1 つと、呼ぶ人の 1 つ (リンクがいくつもあれば、いつも true)
     fn others(&self, rc: usize) -> bool {
@@ -786,13 +910,13 @@ impl Inode for TmpInode {
     fn resident(&self, foff: usize) -> Option<bool> {
         match &*self.node.borrow() {
             Node::File(Data::Static(b)) => Some(foff < b.len()),
-            Node::File(Data::Owned(p)) => Some(p.pages.contains_key(&(foff / PGSIZE))),
+            Node::File(Data::Owned(p)) => Some(p.pages.get(&(foff / PGSIZE)).is_some_and(|f| !f.blank())),
             _ => None,
         }
     }
 
     /// ファイルの foff のページそのもの (参照をひとつ足して)。Linux の tmpfs (shmem_fault) と同じく、読むだけでも
-    /// ページをとる (穴は 0 のページに。とれなければ ENOSPC: SIGBUS)。まわりのページ (fault-around: noio で呼ぶ) の穴は
+    /// ページをとる (穴は 0 のページに。上限なら ENOSPC: SIGBUS)。まわりのページ (fault-around: noio で呼ぶ) の穴は
     /// None で、ページを作らない (Linux の filemap_map_pages はページキャッシュにあるものだけを写す)
     fn page_frame(&self, foff: usize, _alloc: bool) -> Result<Option<*mut u8>, i64> {
         if foff % PGSIZE != 0 {
@@ -802,15 +926,10 @@ impl Inode for TmpInode {
             Node::File(d) => {
                 let p = d.owned(&self.sb)?;
                 let pi = foff / PGSIZE;
-                let frame = match p.pages.get(&pi) {
-                    Some(&f) => f,
-                    None if crate::proc::noio_on() => return Ok(None),
-                    None => {
-                        let f = take_page(&self.sb)?;
-                        p.pages.insert(pi, f);
-                        f
-                    }
-                };
+                if crate::proc::noio_on() && p.pages.get(&pi).is_none_or(|f| f.blank()) {
+                    return Ok(None);
+                }
+                let frame = p.frame(pi)?;
                 crate::kalloc::get(frame);
                 Ok(Some(frame))
             }
@@ -818,7 +937,7 @@ impl Inode for TmpInode {
         }
     }
 
-    /// 写しで書いた: 中身はもうページにある。はじめてなら更新時刻をいまに
+    /// 写しで書いた: 中身はもうページにある。更新時刻をいまに
     fn page_written(&self, _foff: usize, touch: bool) -> Result<(), i64> {
         if touch {
             self.touch();
@@ -878,7 +997,9 @@ impl Inode for TmpInode {
         const PUNCH_HOLE: u32 = 0x02;
         const ZERO_RANGE: u32 = 0x10;
         // Linux の shmem_fallocate: できるのは KEEP_SIZE と PUNCH_HOLE だけ。封を見て、うまくいったら file_modified。
-        // 場所をとるとき (mode 0) もページは作らない (Linux でも、書くまで穴として読む)。
+        // 場所をとるときは、ページをほんとうにとる (Frame::blank: 書くまで穴として読む)。とれなければ、とっただけのものを返して
+        // ENOSPC か ENOMEM: posix_fallocate ができたと言えば、あとから写しで書いても SIGBUS にならない (PostgreSQL は
+        // /dev/shm の共有メモリをそうして作る)
         // aios がえらんだちがい (zero-range-tmpfs): ZERO_RANGE もできる (ext4 と同じく 0 にして、KEEP_SIZE でなければ
         // 大きくする)。穴をあけてから場所をとるのと同じで、封は先に両方 (書く、大きくする) を見る。Linux の tmpfs は
         // EOPNOTSUPP で、使う人は穴をあけて場所をとりなおす。doc/linux.md の「aios がえらんだちがい」
@@ -914,11 +1035,17 @@ impl Inode for TmpInode {
                     drop_pages(off as usize, end);
                     d.owned(&self.sb)?.punch(off as usize, end);
                 }
-                if mode & KEEP_SIZE == 0 && end > d.len() {
-                    d.owned(&self.sb)?.truncate(end);
-                }
             }
             _ => return Err(-EOPNOTSUPP),
+        }
+        if mode & PUNCH_HOLE == 0 {
+            self.reserve(off as usize / PGSIZE, end.div_ceil(PGSIZE))?;
+            if let Node::File(d) = &mut *self.node.borrow_mut()
+                && mode & KEEP_SIZE == 0
+                && end > d.len()
+            {
+                d.owned(&self.sb)?.truncate(end);
+            }
         }
         crate::vm::file_changed(self.id());
         modified()?;

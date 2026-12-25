@@ -2841,6 +2841,17 @@ pub fn fallocate(fd: u64, mode: u64, off: i64, len: i64) -> R {
     Ok(0)
 }
 
+/// 写しているファイルの off から len を穴に (MADV_REMOVE。Linux の madvise_remove の vfs_fallocate)
+pub fn punch(ino: &InodeRef, off: usize, len: usize) -> Result<(), i64> {
+    const PUNCH_HOLE_KEEP_SIZE: u32 = 0x03;
+    // 足すだけのもの (chattr +a) と変えられないもの (+i)
+    if ino.guard_flags() & 0x30 != 0 {
+        return Err(-vfs::EPERM);
+    }
+    ino.ready(vfs::Soon::Punch(off, len));
+    ino.fallocate(PUNCH_HOLE_KEEP_SIZE, off as u64, len as u64, &|| vfs::drop_privs(ino))
+}
+
 pub fn truncate(pathp: usize, len: i64) -> R {
     if len < 0 {
         return Err(crate::why::inval());
