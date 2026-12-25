@@ -83,6 +83,8 @@ enum Proto {
 pub struct Socket {
     proto: Proto,
     handle: Option<SocketHandle>,
+    /// 変わったときの知らせの口
+    wake: Rc<net::Wake>,
     /// bind した場所 (ICMP は id)
     local: Option<IpListenEndpoint>,
     /// connect 先
@@ -135,6 +137,7 @@ struct RawMatch {
     ipproto: u8,
     ident: Option<u16>,
     netns: u64,
+    wake: Rc<net::Wake>,
 }
 
 static MATCH: Bkl<alloc::collections::BTreeMap<u64, RawMatch>> = Bkl::new(alloc::collections::BTreeMap::new());
@@ -249,6 +252,7 @@ pub fn icmp_err(ip: &[u8], ifindex: u32) {
     let echo = (iproto == 1 && l4[0] == 8 && l4[1] == 0).then(|| u16::from_be_bytes([l4[4], l4[5]]));
     let mut ping = false;
     let mut hits = Vec::new();
+    let mut bells = Vec::new();
     for m in MATCH.get().values().filter(|m| m.netns == 0) {
         let hit = match m.proto {
             Proto::Raw => m.ipproto == iproto && m.peer.is_none_or(|p| p == a(idst)) && m.local.is_none_or(|l| l == a(isrc)),
@@ -258,6 +262,7 @@ pub fn icmp_err(ip: &[u8], ifindex: u32) {
         if let Some(u) = m.mc.clone().filter(|_| hit) {
             ping |= m.proto == Proto::Icmp;
             hits.push((u, m.proto == Proto::Icmp, m.peer.is_some()));
+            bells.push(m.wake.clone());
         }
     }
     for (u, ping, connected) in &hits {
@@ -275,9 +280,7 @@ pub fn icmp_err(ip: &[u8], ifindex: u32) {
         };
         crate::inet::sk_icmp_err(u, &e, *connected);
     }
-    if !hits.is_empty() {
-        proc::wakeup(net::chan());
-    }
+    bells.iter().for_each(|w| w.ring());
 }
 
 /// 自分あての ICMPv6 のエラー (IPv6 の頭から。中は ICMPv6 のもの: at はその頭の場所) を raw の ICMPv6 のソケットに
@@ -294,10 +297,12 @@ pub fn icmp6_err(ip: &[u8], at: usize, ifindex: u32) {
     let raw = |m: &RawMatch| m.proto == Proto::Raw6 && m.peer.is_none_or(|p| p == a(idst)) && m.local.is_none_or(|l| l == a(isrc));
     let ping = |m: &RawMatch| m.proto == Proto::Icmp6 && echo.is_some() && m.ident == echo && m.local.is_none_or(|l| l == a(a6(24)));
     let mut hits: Vec<(InetRef, bool, bool)> = Vec::new();
+    let mut bells = Vec::new();
     for m in MATCH.get().values().filter(|m| m.netns == 0) {
         let p = ping(m) && !hits.iter().any(|h| h.1);
         if let Some(u) = m.mc.clone().filter(|_| p || raw(m)) {
             hits.push((u, p, m.peer.is_some()));
+            bells.push(m.wake.clone());
         }
     }
     for (u, ping, connected) in &hits {
@@ -315,9 +320,7 @@ pub fn icmp6_err(ip: &[u8], at: usize, ifindex: u32) {
         };
         crate::inet::sk_icmp_err(u, &e, *connected);
     }
-    if !hits.is_empty() {
-        proc::wakeup(net::chan());
-    }
+    bells.iter().for_each(|w| w.ring());
 }
 
 pub type SockRef = Rc<RefCell<Socket>>;
@@ -373,9 +376,10 @@ fn smol_recv(s: &Rc<RefCell<Socket>>, buf: &mut [u8], dontwait: bool, peek: bool
             return Err(-EAGAIN);
         }
         let deadline = proc::wait_end(timeo, &mut end);
+        let key = s.borrow().wake.key();
         if deadline == 0 {
-            proc::sleep(net::chan())?;
-        } else if !proc::sleep_until(net::chan(), deadline)? {
+            proc::sleep(key)?;
+        } else if !proc::sleep_until(key, deadline)? {
             return Err(-EAGAIN);
         }
     }
@@ -442,6 +446,7 @@ impl Socket {
         Socket {
             proto,
             handle: None,
+            wake: net::Wake::new(0),
             local: None,
             peer: None,
             nonblock: flags & SOCK_NONBLOCK != 0,
@@ -509,6 +514,7 @@ impl Socket {
                 ipproto: self.ipproto,
                 ident: self.local.map(|l| l.port).filter(|_| self.ping() && self.handle.is_some()),
                 netns: self.netns,
+                wake: self.wake.clone(),
             };
             MATCH.get().insert(self.ino, m);
         }
@@ -815,6 +821,7 @@ impl Socket {
         let mut sock = raw::Socket::new(ver, proto, raw::PacketBuffer::sized(16, PKT_RX), raw::PacketBuffer::sized(16, PKT_TX));
         sock.set_filter(Some((raw_filter, self.ino)));
         let h = n()?.sockets.add(sock);
+        net::belongs(h, Some(self.wake.clone()));
         self.handle = Some(h);
         Ok(h)
     }
@@ -838,6 +845,7 @@ impl Socket {
         sock.set_hop_limit(self.ttl);
         sock.set_filter(Some((ping_filter, self.ino)));
         let h = n()?.sockets.add(sock);
+        net::belongs(h, Some(self.wake.clone()));
         let addr = self.local.and_then(|l| l.addr);
         self.local = Some(IpListenEndpoint { addr, port: id });
         self.handle = Some(h);
@@ -3220,7 +3228,8 @@ impl file::FileOps for SockFile {
     }
     /// エラーの行列に入れたときも進む (組を持つもの)
     fn event_gen(&self) -> u64 {
-        crate::net::generation() + self.0.borrow().mc.as_ref().map_or(0, |u| crate::inet::holder_wake(u).0)
+        let s = self.0.borrow();
+        s.wake.count() + s.mc.as_ref().map_or(0, |u| crate::inet::holder_wake(u).0)
     }
     fn pending(&self) -> Option<u64> {
         Some(self.0.borrow().available() as u64)
@@ -3246,10 +3255,11 @@ impl file::FileOps for SockFile {
     fn readiness(&self) -> (bool, bool, bool) {
         self.0.borrow().readiness()
     }
-    /// ネットワークで何か変わると net::poll が net::chan() を、エラーの行列に入れると組を持つものの印を起こす
+    /// 届くと net::poll が知らせの口を、エラーの行列に入れると組を持つものの印を起こす
     fn poll_keys(&self) -> Option<Vec<usize>> {
-        let mut v = vec![crate::net::chan()];
-        v.extend(self.0.borrow().mc.as_ref().map(|u| crate::inet::holder_wake(u).1));
+        let s = self.0.borrow();
+        let mut v = vec![s.wake.key()];
+        v.extend(s.mc.as_ref().map(|u| crate::inet::holder_wake(u).1));
         Some(v)
     }
     fn lockable(&self) -> bool {

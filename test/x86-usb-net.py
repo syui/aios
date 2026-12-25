@@ -5,7 +5,8 @@
 #     plain  DHCP、受けと送り (md5)、長さ 0 のパケットがいるところの大きさ、外からの接続 (先に待っているサーバーへ)、リンクの上げ下げ、
 #            抜き差しと、抜いたあとの答え、/sys
 #     stall  bulk の IN と OUT が途中で止まっても、もどって続くか
-#     peer   むこうのできることごとに、MAC に書く値 (Linux と同じ) と、チップごとの起こしかた
+#     peer   むこうのできることごとに、MAC に書く値 (PAUSE を使わないほかは Linux と同じ)、PHY に書くこちらのできること、
+#            チップごとの起こしかた
 #   装置のまねは、まちがった使いかたを asixcheck: に書く (手本の Linux のドライバでは 1 つも出ない)。しくじった数を終了コードで
 import hashlib
 import http.server
@@ -184,15 +185,22 @@ def main():
         n = len(re.findall("asix: clear halt", log))
         print("%s %s: %d halts are cleared" % ("ok" if n == 2 else "FAIL", what, n))
         bad += n != 2
-    # (OPTS, MAC の medium mode): Linux の ax88772_mac_link_up と同じ値
-    for opts, medium in [("lpa=0x0021", 0x104), ("lpa=0x0061", 0x106), ("lpa=0x00a1", 0x304), ("lpa=0x0000", 0x104), ("lpa=0x09e1", 0x316), ("lpa=0x41e1", 0x306), ("lpa=0x45e1", 0x336),
-                         ("chip=0x00", 0x336), ("chip=0x20", 0x336)]:
+    # (OPTS, MAC の medium mode): Linux の ax88772_mac_link_up と同じ値から、PAUSE (0x30) をのぞいたもの
+    for opts, medium in [("lpa=0x0021", 0x104), ("lpa=0x0061", 0x106), ("lpa=0x00a1", 0x304), ("lpa=0x0000", 0x104), ("lpa=0x09e1", 0x306), ("lpa=0x41e1", 0x306), ("lpa=0x45e1", 0x306),
+                         ("chip=0x00", 0x306), ("chip=0x20", 0x306)]:
         log, _ = run(elf, sys.argv[1], "peer", port, "\nget 300000\n", both[1][2], opts)
         check("%s: the MAC is told %#06x" % (opts, medium), log, done + ["get 300000: " + md5(300000)])
         got = re.findall(r"asix: 40 1b v=([0-9a-f]{4})", log)
         if not got or int(got[-1], 16) != medium:
             print("FAIL %s: the medium mode is %s" % (opts, got[-1:]))
             bad += 1
+    # PAUSE をできると言って始まる PHY でも、言わないように書く (受けとるカーネルが止まった機械が、同じスイッチのほかの機械を止めないように)
+    log, _ = run(elf, sys.argv[1], "peer", port, "\nget 300000\n", both[1][2], "anar=0x0de1,lpa=0x45e1")
+    check("a PHY that offers PAUSE at first", log, done + ["get 300000: " + md5(300000)])
+    told = re.findall(r"asix: 40 08 v=[0-9a-f]{4} i=0004 ([0-9a-f]{2}) ([0-9a-f]{2})", log)
+    ok = bool(told) and all(int(hi + lo, 16) & 0xc00 == 0 for lo, hi in told)
+    print("%s the PHY is told not to offer PAUSE: %s" % ("ok" if ok else "FAIL", told))
+    bad += not ok
     print("x86-usb-net: %d failed" % bad)
     return min(bad, 125)
 

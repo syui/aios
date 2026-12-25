@@ -2,7 +2,7 @@
 #   OpenImageIO と libtiff、Blender が使う。pkg/c/zig.sh の cmake_cross で、Zig (aarch64-linux-musl) と cmake で
 #   クロスビルドする。/opt/c に入る。道具 (cjpeg、djpeg ...) は入れない
 pkgname=libjpeg-turbo
-pkgver=3.2.1
+pkgver=3.2.2
 pkgrel=1
 pkgdesc='JPEG image codec with SIMD acceleration: libjpeg and libturbojpeg (shared and static, for aios)'
 arch=('aarch64')
@@ -11,7 +11,7 @@ license=('IJG' 'BSD-3-Clause' 'Zlib')
 depends=('musl')
 makedepends=('cmake' 'ninja')
 source=("https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/$pkgver/libjpeg-turbo-$pkgver.tar.gz")
-sha256sums=('c27ad72a68da151177929aa969ae773a2da5ac2af9ce946079314fdac8cece7f')
+sha256sums=('6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a')
 
 prepare() {
   rm -rf "libjpeg-turbo-$pkgver"

@@ -16,7 +16,7 @@ test/qemu-hs-hub.patch も (どちらが先でもよい)。レジスタと PHY �
    system_ss.add(when: 'CONFIG_USB_STORAGE_MTP', if_true: files('dev-mtp.c'))
 --- /dev/null
 +++ b/hw/usb/dev-asix.c
-@@ -0,0 +1,585 @@
+@@ -0,0 +1,586 @@
 +/*
 + * ASIX AX88772A (USB 2.0 の 10/100 の LAN) のまね。aios の試験用 (test/x86-usb-net.py)。
 + * 記述子は本物のもの。レジスタの動きは Linux の drivers/net/usb/asix_*.c がすることと、本物で見たこと (割り込みの端点は、
@@ -62,7 +62,7 @@ test/qemu-hs-hub.patch も (どちらが先でもよい)。レジスタと PHY �
 +    uint32_t in_n, out_n;
 +    /* 決めるもの: chip (STATMNGSTS の上の 4 ビット)、むこうの能力 (LPA)、何回めの転送で止まるか */
 +    uint8_t chip;
-+    uint16_t lpa;
++    uint16_t lpa, anar;
 +    uint32_t aneg_ms, stall_in, stall_out;
 +    bool log;
 +};
@@ -152,7 +152,7 @@ test/qemu-hs-hub.patch も (どちらが先でもよい)。レジスタと PHY �
 +    s->phy[1] = 0x7809;
 +    s->phy[2] = 0x003b;
 +    s->phy[3] = s->chip == 0 ? 0x1821 : s->chip == 0x10 ? 0x1861 : 0x1881;
-+    s->phy[4] = 0x01e1;
++    s->phy[4] = s->anar;
 +    s->phy[0x14] = 0x442c;
 +    s->phy[0x15] = 0x03c8;
 +    s->phy[0x16] = 0x4044;
@@ -565,6 +565,7 @@ test/qemu-hs-hub.patch も (どちらが先でもよい)。レジスタと PHY �
 +    DEFINE_NIC_PROPERTIES(USBAsix, conf),
 +    DEFINE_PROP_UINT8("chip", USBAsix, chip, 0x10),
 +    DEFINE_PROP_UINT16("lpa", USBAsix, lpa, 0x45e1),
++    DEFINE_PROP_UINT16("anar", USBAsix, anar, 0x01e1),
 +    DEFINE_PROP_UINT32("aneg", USBAsix, aneg_ms, 1500),
 +    DEFINE_PROP_UINT32("stall-in", USBAsix, stall_in, 0),
 +    DEFINE_PROP_UINT32("stall-out", USBAsix, stall_out, 0),

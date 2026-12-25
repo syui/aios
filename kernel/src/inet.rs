@@ -436,6 +436,8 @@ pub struct Inet {
     minttl: u8,
     /// 外 (eth0 の向こう) とのもの: smoltcp のソケット (TCP のつながり、UDP の口) と、外からつないでくるものを待つ口
     ext: Option<SocketHandle>,
+    /// 外との口の知らせ
+    wake: Option<Rc<net::Wake>>,
     ext_listen: Option<Vec<SocketHandle>>,
     /// 分けた NET の、このポートにわたした口 (gate.rs の GATE_PORT)
     gate: Option<(u64, u16)>,
@@ -557,14 +559,33 @@ fn notify(u: &InetRef) {
     let outside = {
         let mut s = u.borrow_mut();
         s.generation += 1;
-        !s.tcp && s.ext.is_some()
+        s.wake.as_ref().map(|w| w.key()).filter(|&k| k != key(u))
     };
     proc::wakeup(key(u));
-    // 外からも受ける UDP の recv は net::chan で眠っている (udp_recv)。中どうしで届いたものやエラーでも起こす
-    if outside {
-        proc::wakeup(net::chan());
+    // 外からも受ける UDP の recv は、同じポートのものみなの口で眠っている (udp_recv)。中どうしで届いたものやエラーでも起こす
+    if let Some(k) = outside {
+        proc::wakeup(k);
     }
     proc::poll_wake(key(u));
+}
+
+/// 外との口の知らせ (net::Wake): TCP は自分の印で起こすもの。同じポートの UDP はみなで 1 つ (届いたものを分けあう)
+fn wake_of(u: &InetRef) -> Rc<net::Wake> {
+    let (tcp, k) = {
+        let s = u.borrow();
+        if let Some(w) = &s.wake {
+            return w.clone();
+        }
+        (s.tcp, (s.net, false, s.num))
+    };
+    let w = if tcp {
+        net::Wake::new(key(u))
+    } else {
+        let same = ports().get(&k).into_iter().flat_map(|m| m.values()).filter_map(|w| w.upgrade());
+        same.filter_map(|o| { let s = o.borrow(); s.wake.clone().filter(|_| s.ext.is_some()) }).next().unwrap_or_else(|| net::Wake::new(0))
+    };
+    u.borrow_mut().wake = Some(w.clone());
+    w
 }
 
 /// O_ASYNC の表に知らせる (fasync.rs。Linux の sk_wake_async)
@@ -789,6 +810,7 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         bind_no_port: false,
         minttl: 0,
         ext: None,
+        wake: None,
         ext_listen: None,
         gate: None,
         gate_net: None,
@@ -2408,12 +2430,6 @@ fn syn(u: &InetRef, in_call: bool) {
     // tcp_rcv_synsent_state_process)
     wake_async(&l, crate::fasync::POLL_IN);
     wake_async(u, crate::fasync::POLL_OUT);
-    // 外 (eth0) からも受ける待ち (0.0.0.0 などに bind したもの: ext_listen) の accept は、ネットワークの知らせ
-    // (net::chan) で眠っている。中どうしのつなぎが来たら、そちらも起こす (でないと、ほかのスレッドで accept して
-    // 眠っているもの (Rust の std や node のサーバー) が起きない)
-    if l.borrow().ext_listen.is_some() {
-        proc::wakeup(net::chan());
-    }
     notify(u);
 }
 
@@ -2739,8 +2755,7 @@ pub fn connect(f: &FileRef, u: &InetRef, a: &[u8]) -> R {
         if nonblock {
             return Err(err);
         }
-        let chan = if u.borrow().ext.is_some() { net::chan() } else { key(u) };
-        match wait(chan, timeo, next, &mut end) {
+        match wait(key(u), timeo, next, &mut end) {
             Ok(()) => {}
             Err(e) if e == -EAGAIN => return Err(err),
             Err(e) => return Err(e),
@@ -2990,8 +3005,7 @@ pub fn accept(f: &FileRef, u: &InetRef) -> Result<InetRef, i64> {
         if nonblock {
             return Err(-EAGAIN);
         }
-        let chan = if u.borrow().ext_listen.is_some() { net::chan() } else { key(u) };
-        wait(chan, timeo, 0, &mut end)?;
+        wait(key(u), timeo, 0, &mut end)?;
     }
 }
 
@@ -4098,8 +4112,7 @@ fn tcp_send(u: &InetRef, src: &Src, len: usize, ctl: &[u8], flags: u64, nonblock
         if nb {
             return Err(-EAGAIN);
         }
-        let chan = if u.borrow().ext.is_some() { net::chan() } else { key(u) };
-        wait(chan, timeo, next, &mut end)?;
+        wait(key(u), timeo, next, &mut end)?;
     }
     if let Some(e) = ctl_err {
         return Err(e);
@@ -6713,7 +6726,7 @@ fn udp_recv(u: &InetRef, len: usize, flags: u64, nonblock: bool) -> Result<Recv,
             return Ok(Recv::new());
         }
         let timeo = s.rcvtimeo;
-        let chan = if s.ext.is_some() { net::chan() } else { key(u) };
+        let chan = s.wake.as_ref().filter(|_| s.ext.is_some()).map_or(key(u), |w| w.key());
         drop(s);
         wait(chan, timeo, 0, &mut end)?;
     }
@@ -6932,12 +6945,12 @@ fn writable(u: &InetRef) -> bool {
     used * 3 <= cap * 2
 }
 
-/// poll で待つときの印: 自分 (外とのものは net::chan() も)
+/// poll で待つときの印: 自分 (外からも受ける UDP は、同じポートのものみなの口も)
 pub fn poll_keys(u: &InetRef) -> Vec<usize> {
     let mut v = alloc::vec![key(u)];
     let s = u.borrow();
-    if s.ext.is_some() || s.ext_listen.is_some() {
-        v.push(net::chan());
+    if !s.tcp && s.ext.is_some() {
+        v.extend(s.wake.as_ref().map(|w| w.key()));
     }
     v
 }
@@ -8122,6 +8135,7 @@ pub fn tick() {
     if now >= *REST.get() {
         *REST.get() = crate::timer::ticks_after(1_000_000_000);
         ext_rest();
+        net::reap();
     }
     loop {
         let Some((&(at, k), _)) = timed().first_key_value() else { return };
@@ -8761,20 +8775,25 @@ fn ext_rest() {
     // これをこえたら、どの箱も 1 ページまで (tcp_mem[2] は [1] の 1.5 倍)。来たものは捨てる
     tcp::aios_set_mem_max(ext_mem() / 2 * 3);
     let now = net::now();
-    for (_, s) in n.sockets.iter_mut() {
-        match s {
-            smoltcp::socket::Socket::Tcp(t) if t.aios_storage() > 0 => {
-                let i = t.aios_info().stats;
-                if i.last_data_in.max(i.last_data_out).is_none_or(|at| now - at >= smoltcp::time::Duration::from_secs(1)) {
-                    t.aios_rest();
-                }
-            }
-            smoltcp::socket::Socket::Udp(s) => s.aios_rest(),
-            smoltcp::socket::Socket::Raw(s) => s.aios_rest(),
-            smoltcp::socket::Socket::Icmp(s) => s.aios_rest(),
+    use smoltcp::socket::Socket;
+    let quiet = |t: &tcp::Socket| {
+        let i = t.aios_info().stats;
+        i.last_data_in.max(i.last_data_out).is_none_or(|at| now - at >= smoltcp::time::Duration::from_secs(1))
+    };
+    n.sockets.change(
+        |s| match s {
+            Socket::Tcp(t) => t.aios_storage() > 0 && quiet(t),
+            Socket::Udp(_) | Socket::Raw(_) | Socket::Icmp(_) => true,
+            _ => false,
+        },
+        |s| match s {
+            Socket::Tcp(t) => t.aios_rest(),
+            Socket::Udp(s) => s.aios_rest(),
+            Socket::Raw(s) => s.aios_rest(),
+            Socket::Icmp(s) => s.aios_rest(),
             _ => {}
-        }
-    }
+        },
+    );
 }
 
 /// TCP_CONGESTION (tcpinfo::CONG の番号) の smoltcp の輻輳制御 (どちらも Linux と同じ、segment で数えるもの)
@@ -8874,6 +8893,7 @@ fn ext_connect(u: &InetRef) -> Result<(), i64> {
         n.sockets.remove(h);
         return Err(crate::why::inval());
     }
+    net::belongs(h, Some(wake_of(u)));
     {
         let mut s = u.borrow_mut();
         s.ext = Some(h);
@@ -9053,7 +9073,7 @@ fn ext_recv(u: &InetRef, len: usize, flags: u64, nonblock: bool) -> Result<Recv,
             let stop = nb || !t.may_recv() || s.err != 0 || s.shutdown & RCV != 0;
             let timeo = s.rcvtimeo;
             drop(s);
-            if stop || wait(net::chan(), timeo, 0, &mut end).is_err() {
+            if stop || wait(key(u), timeo, 0, &mut end).is_err() {
                 return Ok(ext_got(u, got));
             }
             continue;
@@ -9073,7 +9093,7 @@ fn ext_recv(u: &InetRef, len: usize, flags: u64, nonblock: bool) -> Result<Recv,
             return Err(-EAGAIN);
         }
         let timeo = u.borrow().rcvtimeo;
-        wait(net::chan(), timeo, 0, &mut end)?;
+        wait(key(u), timeo, 0, &mut end)?;
     }
 }
 
@@ -9123,7 +9143,7 @@ fn ext_send(u: &InetRef, src: &Src, len: usize, flags: u64, nb: bool, txf: u32) 
             break if done > 0 { Ok(done as i64) } else { Err(-EAGAIN) };
         }
         let timeo = u.borrow().sndtimeo;
-        if let Err(e) = wait(net::chan(), timeo, 0, &mut end) {
+        if let Err(e) = wait(key(u), timeo, 0, &mut end) {
             break if done > 0 { Ok(done as i64) } else { Err(e) };
         }
     };
@@ -9342,7 +9362,16 @@ fn ext_udp_open(u: &InetRef, port: u16) {
     }
     udp_sock(h).set_hop_limit(if ttl > 0 { Some(ttl as u8) } else { None });
     udp_sock(h).set_version(version);
+    // ポートが変わっていれば、口も (数は、進んだままに)
+    {
+        let mut s = u.borrow_mut();
+        let old = s.wake.take().map_or(0, |w| w.count());
+        s.generation += old;
+    }
+    net::belongs(h, Some(wake_of(u)));
     u.borrow_mut().ext = Some(h);
+    // 外との口のないうちから眠っている人は、口でも待つように
+    notify(u);
 }
 
 /// 外から届いた UDP をこちらの行列に。同じポートのソケットがいくつもあれば、smoltcp はそのどれか 1 つに渡すだけなので、
@@ -9683,6 +9712,8 @@ pub fn ext_segment(sockets: &mut SocketSet<'_>, ip: &IpRepr, t: &TcpRepr) -> Tcp
         s.cookie_at = now.max(1);
         return TcpDoor::Cookie(syncookie::make(local, remote, t, EXT_RX.min(0xffff) as u16, tcp::Socket::aios_window_shift(ext_rx_max(&s))));
     };
+    let wake = s.wake.get_or_insert_with(|| net::Wake::new(key(&u))).clone();
+    net::belongs(h, Some(wake));
     let sock = sockets.get_mut::<tcp::Socket>(h);
     match came {
         Some(h) => {
@@ -9811,6 +9842,8 @@ fn ext_child(u: &InetRef, h: SocketHandle) {
         }
         c
     };
+    // ここからは、待つ口でなく子のものとして起こす
+    net::belongs(h, Some(wake_of(&c)));
     let port = u.borrow().num;
     hash_port(&c, port);
     {
@@ -9850,7 +9883,8 @@ impl file::FileOps for InetFile {
         (crate::vfs::SOCK_MNT, false)
     }
     fn event_gen(&self) -> u64 {
-        self.0.borrow().generation + crate::net::generation()
+        let s = self.0.borrow();
+        s.generation + s.wake.as_ref().map_or(0, |w| w.count())
     }
     fn debug_state(&self, desc: &str, rw: &str) -> Option<alloc::string::String> {
         Some(alloc::format!("{} {} {}", desc, rw, debug(&self.0)))
@@ -9866,6 +9900,9 @@ impl file::FileOps for InetFile {
     }
     fn poll_keys(&self) -> Option<Vec<usize>> {
         Some(poll_keys(&self.0))
+    }
+    fn poll_fixed(&self) -> bool {
+        true
     }
     fn lockable(&self) -> bool {
         true

@@ -26,17 +26,19 @@ impl InterfaceInner {
 
         // aios: a socket that has this connection first, then a listening one (a retransmitted SYN belongs to the
         // half-open connection, wherever it is in the set)
-        for listening in [false, true] {
-            for tcp_socket in sockets
-                .items_mut()
-                .filter_map(|i| Socket::downcast_mut(&mut i.socket))
-                .filter(|s| (s.state() == crate::socket::tcp::State::Listen) == listening)
-            {
-                if tcp_socket.accepts(self, &ip_repr, &tcp_repr) {
-                    return tcp_socket
-                        .process(self, &ip_repr, &tcp_repr)
-                        .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
-                }
+        let ends = Key::Tcp(
+            IpEndpoint::new(dst_addr, tcp_repr.dst_port),
+            IpEndpoint::new(src_addr, tcp_repr.src_port),
+        );
+        sockets.settle(self);
+        for key in [ends, Key::Listen] {
+            let found = sockets.find(key, |s| {
+                Socket::downcast_mut(s).is_some_and(|s| s.accepts(self, &ip_repr, &tcp_repr))
+            });
+            if let Some(tcp_socket) = found.and_then(Socket::downcast_mut) {
+                return tcp_socket
+                    .process(self, &ip_repr, &tcp_repr)
+                    .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
             }
         }
 
@@ -55,6 +57,7 @@ impl InterfaceInner {
         let (ip, tcp) = match self.tcp_door.map(|f| f(sockets, &ip_repr, &tcp_repr)) {
             Some(TcpDoor::Drop) => return None,
             Some(TcpDoor::Socket(handle)) => {
+                sockets.touch(handle);
                 let tcp_socket = sockets.get_mut::<Socket>(handle);
                 if !tcp_socket.accepts(self, &ip_repr, &tcp_repr) {
                     return None;

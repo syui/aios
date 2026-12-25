@@ -445,6 +445,17 @@ fn wait_json(p: &mut proc::Proc) -> alloc::string::String {
         }
         return alloc::format!("{{\"poll\":[{}],\"epoll\":{}}}", fds.join(","), p.last_sys.0 == crate::syscall::nr::EPOLL_PWAIT);
     }
+    // 知らせてくれるものだけを見張る epoll
+    if p.last_sys.0 == crate::syscall::nr::EPOLL_PWAIT
+        && let Some(files) = p.files.as_ref()
+    {
+        let t = files.get();
+        let watched = (0..t.fds.len()).find_map(|i| crate::epoll::watched_by(&*t.get_other(i as u64)?.0.try_borrow().ok()?, p.chan));
+        if let Some(v) = watched {
+            let v: alloc::vec::Vec<alloc::string::String> = v.iter().map(|fd| alloc::format!("{}", fd)).collect();
+            return alloc::format!("{{\"poll\":[{}],\"epoll\":true}}", v.join(","));
+        }
+    }
     alloc::format!("{{\"chan\":{}}}", p.chan)
 }
 
