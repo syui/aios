@@ -111,6 +111,10 @@ fanotify の FID も同じハンドル。test/fhandle.c は ext4 と tmpfs で L
   ものがあるときだけ、ほかの CPU を安全なところに止めてから (membarrier::stopped: Linux の stop_machine)。ディレクトリでないものは、
   だれかが持っているときだけ見る (Inode::others)。写したものは、上のディレクトリのまとめ (PageTable の name_dirs) で、かかわりの
   ない表を飛ばす。pivot_root と move_mount も同じ書きかえ。ソケットで送っている途中の fd (SCM_RIGHTS) の名前だけは前のまま
+- cwd が消されたとき (rmdir、rename の上書き): 文字のままだと、同じ名前で作りなおしたほかのディレクトリの中を見て、そこに書く。
+  そこを cwd にしている人がいれば (proc::cwd_named)、文字に " (deleted)" をつけ、inode を持たせる (vfs::removed)。相対のパスは
+  その inode からたどる (vfs::dead_cwd): stat(".") と open(".") はでき、中に作るのは ENOENT、.. は上のディレクトリ。/proc/PID/cwd も
+  " (deleted)" つき。大きなロックなしの道は、この印のある cwd では、ふつうの道へ
 - /proc の fd、cwd、root、exe、maps の名前は、読む人の根 (chroot) から (vfs::seen: Linux の d_path)。根の外のものは、はじめの根から
 - test/dirmove.c は ext4 と tmpfs で Linux と同じ
 - aios は fs_struct を fd の表といっしょに持つので、「fs を分けている」は fd の表を分けているか (CLONE_FILES だけで分けた子も)

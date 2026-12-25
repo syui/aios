@@ -1981,6 +1981,63 @@ impl Shift {
     }
 }
 
+/// ファイルシステム fs の中のパスの書きかえ steps を、ns で見える名前で: その場所を見せているマウントごとに
+fn in_ns(ns: &MountNs, fs: usize, steps: &[Shift]) -> Vec<Shift> {
+    let mut seen: Vec<Shift> = Vec::new();
+    let (l, top) = (ns.list.borrow(), ns.top.borrow());
+    let (rfs, rp) = match &*top {
+        Some(t) => (t.root.id().0, t.root_path.as_str()),
+        None => (ROOT.get().as_ref().map_or(0, |r| r.id().0), "/"),
+    };
+    let roots = core::iter::once((None, rfs, rp, "")).chain(l.iter().enumerate().map(|(i, m)| (Some(i), m.root.id().0, m.root_path.as_str(), m.target.as_str())));
+    for (k, _, rp, target) in roots.filter(|r| r.1 == fs) {
+        let rp = rp.trim_matches('/');
+        // 根そのもの (か、その上) の名前が変わっても、マウントの中の名前は変わらない。bind の外へ出たものは、もう名前がない
+        for s in steps.iter().filter(|s| s.from != rp && under(&s.from, rp) && under(&s.to, rp)) {
+            let from = join_rel(target, below(&s.from, rp));
+            // ほかのマウントにかくれているところ
+            if holder(&l, &from) == k {
+                seen.push(Shift { from, to: join_rel(target, below(&s.to, rp)), id: s.id, dir: s.dir });
+            }
+        }
+    }
+    seen
+}
+
+/// 消したディレクトリの名前につける印 (Linux の d_path と同じ)
+pub const DELETED: &str = " (deleted)";
+
+/// ディレクトリ full (ino) を消した (rmdir か、rename で上書きした): そこを cwd か根にしているプロセスに inode を持たせ、文字には印を
+/// つける。同じ名前で作りなおしたほかのディレクトリを指さないように (Linux は dentry を持つ)。だれかがそこにいそうなとき
+/// (proc::cwd_named) だけ、名前を変えるもの (renamed) より先に呼ぶ
+pub fn removed(full: &str, ino: &InodeRef) {
+    let from = place(&current_mnt(), full);
+    let steps = [Shift { to: alloc::format!("{}{}", from, DELETED), from, id: ino.id(), dir: false }];
+    for ns in all_tables() {
+        let seen = in_ns(&ns, ino.id().0, &steps);
+        if seen.is_empty() {
+            continue;
+        }
+        for s in &seen {
+            crate::proc::pin_cwd(ns.id, &s.from, ino);
+        }
+        rewrite(&ns, &[], &|p, id, dir| if dir { seen.iter().find_map(|s| s.apply(p, id)) } else { None });
+    }
+}
+
+/// いまのプロセスの cwd (cwd がその文字なら) が、消したディレクトリなら、その inode
+pub fn dead_cwd(cwd: &str) -> Option<InodeRef> {
+    if !cwd.ends_with(DELETED) {
+        return None;
+    }
+    crate::proc::current().files().dead_cwd(cwd)
+}
+
+/// 開いているディレクトリ (fchdir) の、cwd に覚える名前
+pub fn cwd_name(path: String, ino: &InodeRef) -> String {
+    if ino.meta().nlink == 0 && !path.ends_with(DELETED) { path + DELETED } else { path }
+}
+
 /// 名前を変えた (rename。2 つを入れかえたなら moves は 2 つ) あと、文字で覚えているパスをみな新しい名前に: マウント先と bind の
 /// もと、プロセスの cwd と root、開いたもの、写したもの、動かしているプログラム (proc::rename_paths)。どの namespace のものも、
 /// そこから見える名前で。変えないと、cwd から先のパスが、同じ名前で作りなおしたほかのディレクトリを指し、読むだけのマウントの
@@ -2001,27 +2058,7 @@ pub fn renamed(moves: &[Moved]) {
         }
     };
     for ns in all_tables() {
-        // この namespace で見える名前: ファイルシステムのその場所を見せているマウントごとに
-        let mut seen: Vec<Shift> = Vec::new();
-        {
-            let (l, top) = (ns.list.borrow(), ns.top.borrow());
-            let (rfs, rp) = match &*top {
-                Some(t) => (t.root.id().0, t.root_path.as_str()),
-                None => (ROOT.get().as_ref().map_or(0, |r| r.id().0), "/"),
-            };
-            let roots = core::iter::once((None, rfs, rp, "")).chain(l.iter().enumerate().map(|(i, m)| (Some(i), m.root.id().0, m.root_path.as_str(), m.target.as_str())));
-            for (k, _, rp, target) in roots.filter(|r| r.1 == fs) {
-                let rp = rp.trim_matches('/');
-                // 根そのもの (か、その上) の名前が変わっても、マウントの中の名前は変わらない。bind の外へ出たものは、もう名前がない
-                for s in steps.iter().filter(|s| s.from != rp && under(&s.from, rp) && under(&s.to, rp)) {
-                    let from = join_rel(target, below(&s.from, rp));
-                    // ほかのマウントにかくれているところ
-                    if holder(&l, &from) == k {
-                        seen.push(Shift { from, to: join_rel(target, below(&s.to, rp)), id: s.id, dir: s.dir });
-                    }
-                }
-            }
-        }
+        let seen = in_ns(&ns, fs, &steps);
         let mut moved = false;
         {
             let mut l = ns.list.borrow_mut();
@@ -2898,6 +2935,9 @@ pub fn dir_gone() {
 
 /// いまのディレクトリ (パス cwd) の inode。上のディレクトリを通れなくても (Linux の cwd の dentry)
 pub fn cwd_inode(cwd: &str) -> Result<InodeRef, i64> {
+    if let Some(i) = dead_cwd(cwd) {
+        return Ok(i);
+    }
     match resolve("", cwd, true) {
         Err(e) if e == -crate::cred::EACCES => inode_noperm(cwd),
         r => r,
@@ -2912,6 +2952,13 @@ fn lookup_by_root<T>(cwd: &str, path: &str, follow: bool, f: &impl Fn(&str, &Ino
     // failfs の根からは、絶対パスはみな EOPNOTSUPP (Linux の failfs_permission: 根を通れない)
     if path.starts_with('/') && crate::proc::failfs_root() {
         return Err(-EOPNOTSUPP);
+    }
+    // 消したディレクトリからは、その inode から
+    if !path.starts_with('/')
+        && let Some(i) = dead_cwd(cwd)
+    {
+        let (w, i) = found(lookup_resolve((i, cwd.to_string()), path, follow, 0, false)?)?;
+        return Ok(f(&w, &i));
     }
     // 文字の上で畳むと Linux とちがうパス (normal) は、1 つずつたどる (覚えない)。畳んだパスは使いまわしの
     // 入れもの (NORM) に作り、覚えにあれば鍵を作らずに答える (なかったときだけ、写して鍵にする)
@@ -3980,8 +4027,13 @@ fn resolve_once(start: (InodeRef, String), path: &str, follow: bool, resolve: u6
                 if in_root || at_root {
                     continue;
                 }
-                stack = chain(&stack[0].0)?;
                 at_root = true;
+                // 消したディレクトリの上
+                if stack[0].1.meta().nlink == 0 && !stack[0].0.is_empty() {
+                    stack = chain(stack[0].0.rsplit_once('/').map_or("", |p| p.0))?;
+                    continue;
+                }
+                stack = chain(&stack[0].0)?;
                 if stack.len() == 1 {
                     continue;
                 }

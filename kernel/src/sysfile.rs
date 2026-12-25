@@ -2072,7 +2072,8 @@ pub fn statx(dirfd: i64, pathp: usize, flags: u64, mask: u32, buf: usize) -> R {
     };
     let (s, mg, mnt, ext4) = if path.is_empty() {
         if dirfd == AT_FDCWD {
-            let (full, i) = vfs::lookup("", &proc::current().files().cwd.clone(), true)?;
+            let full = proc::current().files().cwd.clone();
+            let i = vfs::cwd_inode(&full)?;
             i.getattr()?;
             let ext4 = (fs_magic(&i) == EXT4_SUPER_MAGIC).then(|| i.clone());
             (Stat::of_inode(&i), mgtime(&i), vfs::mount_of(&full), ext4)
@@ -2435,16 +2436,21 @@ pub fn unlinkat(dirfd: i64, pathp: usize, flags: u64) -> R {
     }
     // 消えたものへの inotify のため。見張っている人がいるときだけ持っておく (持っていると ext4 は、
     // 消したファイルをまだ使われているものとして orphan のリストに入れ、手を放したときに片づけることになる)
-    let victim = if inotify::active() { parent.lookup(&name).ok() } else { None };
+    let dir = flags & AT_REMOVEDIR != 0;
+    // cwd にしている人のいるディレクトリも (vfs::removed)
+    let here = dir && proc::cwd_named(&name);
+    let victim = if here || inotify::active() { parent.lookup(&name).ok() } else { None };
     let held = vfs::forget_path(&full);
     parent.unlink(&name, flags & AT_REMOVEDIR != 0)?;
     if let Some(id) = held {
         vfs::forget_gone(id);
     }
     vfs::detach_mounts(&mounts);
-    let dir = flags & AT_REMOVEDIR != 0;
     if dir {
         vfs::dir_gone();
+    }
+    if here && let Some(v) = &victim {
+        vfs::removed(&full, v);
     }
     // Linux と同じ順: 消えたもの (リンクの数が変わった IN_ATTRIB、なくなれば DELETE_SELF と IGNORED)、それから親に DELETE
     if let Some(v) = victim {
@@ -2660,6 +2666,12 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     vfs::forget(&ofull);
     vfs::forget(&nfull);
     vfs::detach_mounts(&mounts);
+    if let Some(r) = &replaced
+        && r.meta().is_dir()
+        && proc::cwd_named(&nname)
+    {
+        vfs::removed(&nfull, r);
+    }
     if known(&moving, !above.is_empty()) {
         vfs::renamed(&[vfs::Moved { from: &ofull, to: &nfull, ino: &moving }]);
     }
@@ -4301,7 +4313,9 @@ pub fn name_to_handle_at(dirfd: i64, pathp: usize, handlep: usize, midp: usize, 
             return Err(-ENOENT);
         }
         if dirfd == AT_FDCWD {
-            vfs::lookup("", &proc::current().files().cwd.clone(), true)?
+            let cwd = proc::current().files().cwd.clone();
+            let i = vfs::cwd_inode(&cwd)?;
+            (cwd, i)
         } else {
             let f = file_of(dirfd as u64)?;
             let b = f.borrow();
@@ -4491,7 +4505,7 @@ pub fn fchdir(fd: u64) -> R {
     if let Some(r) = ino.access(PX) {
         r?;
     }
-    proc::current().files().set_cwd_at(path, Some(ino));
+    proc::current().files().set_cwd_at(vfs::cwd_name(path, &ino), Some(ino));
     Ok(0)
 }
 

@@ -438,6 +438,11 @@ impl Files {
         drop(old_ino);
     }
 
+    /// cwd がこの文字で、消したディレクトリなら、その inode (vfs::removed)
+    pub fn dead_cwd(&self, cwd: &str) -> Option<crate::vfs::InodeRef> {
+        self.cwd_ino.as_ref().filter(|i| self.cwd == cwd && i.meta().nlink == 0).cloned()
+    }
+
     pub fn set_cwd(&mut self, cwd: String) {
         self.set_cwd_at(cwd, None);
     }
@@ -1495,6 +1500,25 @@ pub fn each_path_in_mnt(mnt: u64, mut f: impl FnMut(&str, Option<(usize, u64)>))
                 if let (crate::vm::Backing::File { ino, .. }, Some(n)) = (&v.back, &v.name) {
                     f(n, Some(ino.id()));
                 }
+            }
+        }
+    }
+}
+
+/// 最後の名前が name のディレクトリを cwd か根にしているプロセスがいるか (vfs::removed の前に。ほかの namespace や chroot でも、
+/// 最後の名前は同じ)
+pub fn cwd_named(name: &str) -> bool {
+    let is = |p: &str| p.ends_with(name) && p.rsplit('/').next() == Some(name);
+    live().filter(|p| p.state != State::Zombie).any(|p| p.files.as_ref().is_some_and(|f| is(&f.get().cwd) || is(&f.get().root)))
+}
+
+/// マウントの namespace mnt の、cwd が path (先頭 / なし) で、まだ inode を持っていないプロセスに、ino を持たせる
+pub fn pin_cwd(mnt: u64, path: &str, ino: &crate::vfs::InodeRef) {
+    for p in live().filter(|p| p.state != State::Zombie && p.cred.ns.mnt_id() == mnt) {
+        if let Some(files) = &p.files {
+            let t = files.get();
+            if t.cwd_ino.is_none() && t.cwd.trim_start_matches('/') == path {
+                t.cwd_ino = Some(ino.clone());
             }
         }
     }

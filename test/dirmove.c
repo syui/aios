@@ -3,6 +3,7 @@
 //   上のディレクトリの名前が変わったとき、深いところへ動いたとき、2 つを入れかえた (RENAME_EXCHANGE) とき
 //   dirfd からの openat、fstatat、renameat、fchdir、/proc/self/fd/N の名前、maps の名前、動かしている実行ファイル (/proc/self/exe)
 //   開いているファイルの名前を変えたとき、上書きされて消えたとき (deleted)
+//   cwd が消されたとき (rmdir、rename の上書き): 同じ名前で作りなおしても、中を見たり、そこに書いたりしない
 //   ほかのプロセスが名前を変えつづけるあいだ、その中のスレッドの相対の名前の open、stat、作って消すのと getcwd がしくじらない
 // dirmove [DIR...] (なければいまのディレクトリ) で。Linux と同じ答え。失敗した数を返す
 // gcc -O2 -static -pthread -o dirmove test/dirmove.c
@@ -112,6 +113,59 @@ static void busy(void) {
     if (chdir(top)) _exit(1);
 }
 
+// いまのディレクトリは消したもの (ino)
+static void gone(const char *what, ino_t ino, const char *want) {
+    struct stat st = {0}, up = {0};
+    char b[4096];
+    printf("%s:\n", what);
+    yes("stat .", !stat(".", &st) && st.st_ino == ino && st.st_nlink == 0);
+    yes("stat ..", !stat("..", &up) && !stat(top, &st) && st.st_ino == up.st_ino && !access("../here", F_OK));
+    errno = 0;
+    yes("a name in it", access("inside", F_OK) && errno == ENOENT);
+    errno = 0;
+    yes("open to create", open("made", O_CREAT | O_RDWR, 0644) < 0 && errno == ENOENT);
+    errno = 0;
+    yes("mkdir", mkdir("madedir", 0755) < 0 && errno == ENOENT);
+    errno = 0;
+    yes("getcwd", !getcwd(b, sizeof b) && errno == ENOENT);
+    name("/proc/self/cwd", link_of("/proc/self/cwd"), want);
+    yes("stat /proc/self/cwd", !stat("/proc/self/cwd", &st) && st.st_ino == ino);
+    int fd = open(".", O_RDONLY | O_DIRECTORY);
+    yes("open .", fd >= 0 && !fstat(fd, &st) && st.st_ino == ino);
+    close(fd);
+}
+
+static void removed(void) {
+    struct stat st;
+    char b[4096], x[4200];
+    DO(mkdir("p", 0755) || !make(AT_FDCWD, "here") || stat("p", &st));
+    int fd = open("p", O_RDONLY | O_DIRECTORY);
+    DO(chdir("p"));
+    OTHER(DO(rmdir("p")));
+    gone("the cwd is removed", st.st_ino, "p (deleted)");
+    OTHER(DO(mkdir("p", 0755) || !make(AT_FDCWD, "p/inside")));
+    gone("another one with its name", st.st_ino, "p (deleted)");
+    yes("chdir .", !chdir("."));
+    pid_t c = fork();
+    if (!c) {
+        bad = 0;
+        gone("in a child", st.st_ino, "p (deleted)");
+        _exit(bad);
+    }
+    int s;
+    waitpid(c, &s, 0);
+    bad += s != 0;
+    yes("chdir ..", !chdir("..") && getcwd(b, sizeof b) && !strcmp(b, top));
+    yes("fchdir", !fchdir(fd));
+    gone("after fchdir", st.st_ino, "p (deleted)");
+    yes("chdir to the path", snprintf(x, sizeof x, "%s/p", top) > 0 && !chdir(x) && there("inside"));
+    DO(stat(".", &st));
+    OTHER(DO(unlink("p/inside") || mkdir("q", 0755) || !make(AT_FDCWD, "q/inside") || rename("q", "p")));
+    gone("another directory renamed over it", st.st_ino, "p (deleted)");
+    close(fd);
+    DO(chdir(top));
+}
+
 static void in(const char *where) {
     char b[4096];
     snprintf(top, sizeof top, "%s/dirmoveXXXXXX", where);
@@ -205,6 +259,8 @@ static void in(const char *where) {
     waitpid(c, &s, 0);
     yes("a running program's name", s == 0);
     busy();
+    DO(chdir(top));
+    removed();
     DO(chdir("/"));
     snprintf(b, sizeof b, "rm -rf %s", top);
     (void)!system(b);

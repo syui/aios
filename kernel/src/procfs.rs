@@ -1461,6 +1461,12 @@ impl Inode for ProcInode {
             aa_ptrace(pid, true).ok()?;
             return Some(crate::ns::ns_file(NS_KINDS[k as usize], leader(pid).ok()?));
         }
+        // 消したディレクトリにいる人の cwd も、名前からは引けない
+        if let Node::Cwd(pid) = self.node {
+            aa_ptrace(pid, true).ok()?;
+            let files = leader(pid).ok()?.files();
+            return files.dead_cwd(&files.cwd).map(|i| (files.cwd.clone(), i));
+        }
         let Node::Fd(pid, n) = self.node else { return None };
         // AppArmor で見られなければ、ふつうのリンクとして (readlink が EACCES にする)
         aa_ptrace(pid, true).ok()?;
