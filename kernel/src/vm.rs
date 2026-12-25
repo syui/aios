@@ -3877,9 +3877,8 @@ impl PageTable {
 
     /// 次に mmap に渡せる、hint 以上で len のすき間。上の端 (MAXVA) までになければ、aslr::MMAP からさがしなおす
     /// (mmap と munmap をくりかえすプログラムが、外したところを使えないまま上の端に着いて ENOMEM にならないように。
-    /// Linux はいつも空いているところからさがす)。どこにもなければ MAXVA より先 (map が断る)
+    /// Linux はいつも空いているところからさがす)。どこにもなければ MAXVA より先 (map が断る)。MAP_32BIT は low_area
     // [lockless]
-    /// (MAP_32BIT は low_area)
     pub fn free_area(&self, hint: usize, len: usize) -> usize {
         let va = self.gap_from(hint, len);
         if va.checked_add(len).is_some_and(|e| e <= MAXVA) || hint <= crate::aslr::MMAP {
