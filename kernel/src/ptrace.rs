@@ -429,7 +429,7 @@ fn set_syscall_info(t: &mut Proc, size: usize, data: usize) -> R {
 
 /// GETREGSET / SETREGSET (iovec): ないものと、iov_len が要素の大きさの倍でないものは EINVAL。iov_len は写した長さに
 fn regset(t: &mut Proc, set: bool, note: u64, iov: usize) -> R {
-    if note == NT_ARM_HW_BREAK || note == NT_ARM_HW_WATCH {
+    if hwdebug::REGSETS && (note == NT_ARM_HW_BREAK || note == NT_ARM_HW_WATCH) {
         return hw_regset(t, set, note == NT_ARM_HW_WATCH, iov);
     }
     let mut v = [0u8; 16];
@@ -470,7 +470,7 @@ fn hw_parse(a: &Attr) -> Result<(u64, Ctrl), i64> {
 fn hw_event(t: &mut Proc, watch: bool, idx: usize) -> Result<&mut Ev, i64> {
     let st = t.hwdbg.get_or_insert_with(Default::default);
     let used = st.used(watch);
-    let arr = if watch { &mut st.wch } else { &mut st.brk };
+    let arr = st.pt_mut(watch);
     if arr[idx].is_none() {
         if used >= hwdebug::slots(watch) {
             return Err(-ENOSPC);
@@ -540,7 +540,7 @@ fn hw_regset(t: &mut Proc, set: bool, watch: bool, iov: usize) -> R {
     if !set {
         b[0..4].copy_from_slice(&(hwdebug::arch() << 8 | hwdebug::slots(watch) as u32).to_le_bytes());
         if let Some(st) = t.hwdbg.as_deref() {
-            for (i, e) in (if watch { &st.wch } else { &st.brk }).iter().enumerate() {
+            for (i, e) in st.pt(watch).iter().enumerate() {
                 if let Some(e) = e {
                     b[8 + i * 16..16 + i * 16].copy_from_slice(&e.addr.to_le_bytes());
                     b[16 + i * 16..20 + i * 16].copy_from_slice(&e.ctrl.encode().to_le_bytes());

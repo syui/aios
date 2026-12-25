@@ -249,8 +249,7 @@ fn user(t: &Proc, addr: usize) -> Result<u64, i64> {
     }
     Ok(match addr / 8 {
         i if i < REGS => reg(t, i),
-        // DR6 のいつも 1 のビット。ブレークポイントはまだ置けない (hwdebug.rs) ので、ほかは 0
-        i if i == DEBUGREG / 8 + 6 => 0xffff_0ff0,
+        i if (DEBUGREG / 8..DEBUGREG / 8 + 8).contains(&i) => super::hwdebug::debugreg(t, i - DEBUGREG / 8),
         _ => 0,
     })
 }
@@ -261,8 +260,7 @@ fn set_user(t: &mut Proc, addr: usize, v: u64) -> R {
     }
     match addr / 8 {
         i if i < REGS => set_reg(t, i, v).map(|_| 0),
-        // ブレークポイントを消す (0 にする) ことだけ
-        i if (DEBUGREG / 8..DEBUGREG / 8 + 8).contains(&i) && !(4..6).contains(&(i - DEBUGREG / 8)) && (v == 0 || i == DEBUGREG / 8 + 6) => Ok(0),
+        i if (DEBUGREG / 8..DEBUGREG / 8 + 8).contains(&i) => super::hwdebug::set_debugreg(t, i - DEBUGREG / 8, v).map(|_| 0),
         _ => Err(-EIO),
     }
 }

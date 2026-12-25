@@ -102,7 +102,7 @@
   {"name": "x86-pti", "type": "core", "src": "src/arch/x86_64/pti.rs", "what": "KPTI (x86_64。Meltdown): ユーザーのあいだは、入口と出口のほかのカーネルを写さない。カーネルの表は 1 つ。PCID で、入るたびに TLB を消さない"},
   {"name": "x86-pstate", "type": "core", "src": "src/arch/x86_64/pstate.rs", "what": "CPU の周波数 (x86_64。Linux の intel_pstate の active mode、HWP なし): 10 ms おきに忙しさを見て P-state を頼む。/proc/cpuinfo の cpu MHz (APERF と MPERF)"},
   {"name": "x86-microcode", "type": "core", "src": "src/arch/x86_64/microcode.rs", "what": "CPU のマイクロコード (AMD の Zen からと Intel): UEFI のブートローダーの initrd の AuthenticAMD.bin か GenuineIntel.bin から、この CPU のものを選んで、どの CPU にも書きこむ"},
-  {"name": "x86-hwdebug", "type": "core", "src": "src/arch/x86_64/hwdebug.rs", "what": "1 命令ずつ進める (RFLAGS の TF と #DB。x86_64)。ハードウェアのブレークポイントはまだ 0 こ"},
+  {"name": "x86-hwdebug", "type": "core", "src": "src/arch/x86_64/hwdebug.rs", "what": "x86_64 の 1 命令ずつ (RFLAGS の TF と #DB) と、スレッドごとのハードウェアのブレークポイント (DR0〜DR7。Linux の hw_breakpoint.c と ptrace.c の u_debugreg): ptrace の PEEKUSR と POKEUSR、perf の PERF_TYPE_BREAKPOINT、切りかえで CPU に載せる", "test": "test/hwbp.c"},
   {"name": "x86-vdso", "type": "core", "src": "src/arch/x86_64/vdso.rs", "what": "vDSO (x86_64): clock_gettime、gettimeofday、time、getcpu をカーネルに入らずに (TSC と TSC_AUX)。名前と版は Linux の x86_64 と同じ", "test": "test/vdso.c"},
   {"name": "x86-smpboot", "type": "core", "src": "src/arch/x86_64/smpboot.rs", "what": "2 つめからの CPU を起こすところ (x86_64): INIT と SIPI で、低いページに置いたコードから。ほかの CPU の TLB を割り込みで消すところも"},
   {"name": "x86-power", "type": "core", "src": "src/arch/x86_64/power.rs", "what": "電源を切る (ACPI の _PTS と S5)、固定の電源ボタン (PM1 のできごと、SCI)、起こしなおす (FADT のリセットの口、0xcf9、キーボードコントローラ。x86_64)"},

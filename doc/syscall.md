@@ -592,11 +592,16 @@ tracer のたのみは ptrace.rs (extra)、止まるところは core (signal::p
   立てた印をつけ (TIF_FORCED_TF)、見せず、CONT や DETACH や fork した子では消す
 - ハードウェアのブレークポイントとウォッチポイント: 切りかえで MDSCR_EL1 と有効なものを前から詰めて CPU に載せる。スロットは
   cortex-a72 で 6 と 4。番地と長さのたしかめは Linux 7.4 と同じ (hwdebug::parse: perf のものといっしょ)。当たると SIGTRAP の
-  TRAP_HWBKPT、ウォッチポイントは書く前に止まる。fork した子にはわたさず、exec で消える
+  TRAP_HWBKPT、ウォッチポイントは書く前に止まる。fork した子にはわたさず、exec で消える。x86_64 は PEEKUSR / POKEUSR の
+  u_debugreg (DR0〜DR3 の番地、DR6 の当たったもの、DR7 の種類と長さ): 実行と書きと読み書きが 4 つのスロットを分けあい、実行は命令の
+  前、読み書きは命令のあとに止まる。戻るときは RFLAGS の RF で、同じ命令ではもう止まらない。カーネルが書いたもの (read(2) など) では
+  止まらない (カーネルはユーザーの番地では読み書きしない)。#DB は別のスタック (IST) で受ける: mov ss のすぐあとの syscall や int3 では、
+  #DB がカーネルの入口の 1 命令めで来るので (CVE-2018-8897)
 
 test/ptrace.c (root) は Linux と 18 行、test/ptrace2.c (知らせ) は 10 行、test/ptrace3.c (siginfo、グループの止まり、seccomp)
 は Linux 7.4-rc3 と 7 行、test/ptrace4.c (ハードウェアのもの。手本の Linux に PERF_EVENTS を足した) は 10 行同じ。
-test/ptrace6.c (システムコールを変える、SYSEMU、レジスタ) は、どちらの CPU の Linux でもみな合格。
+test/ptrace6.c (システムコールを変える、SYSEMU、レジスタ) は、どちらの CPU の Linux でもみな合格。test/hwbp.c (x86_64 の
+ブレークポイント) は x86_64 の Linux でみな合格。
 
 ### スレッドごとのレジスタ
 
