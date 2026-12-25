@@ -664,3 +664,8 @@ Linux の新しい netns と同じ: 口は lo だけで、はじめは DOWN (`fl
   できない: EOPNOTSUPP)、/proc/net/arp (IPv4 の近所)
 - aibox の `--no-net` は lo を UP にしてから CMD を動かす
 - 確かめかた: `test/ldiff.sh netnsview` が Linux 7.4 と 111 行まるごと同じ (手本の Linux の sit0 は見ない)
+
+https (`fetch`、`ap`、`ap image pull`。`user/src/lib/tls.rs`) は rustls と ring で、鍵の交換は耐量子のものが先 (`pqkx.rs`):
+X25519MLKEM768、SecP384r1MLKEM1024、なければ P-384、X25519、P-256。どちらも ECDH と ML-KEM を両方して秘密をつなぐので、片方が
+破られても守られる。ML-KEM は RustCrypto の ml-kem (Rust だけ。1 つのプログラムが 80 KB ふえる)。つなぐ時間は変わらない。証明書の
+署名はまだ ECDSA か RSA (耐量子の証明書を出す認証局がない)。たしかめ: `sh test/tlspq.sh` (OpenSSL 3.5 からを相手に、組を 1 つずつ)。
