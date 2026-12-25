@@ -212,6 +212,7 @@ enum Node {
     AiCrashDir,
     AiCrash(u32),
     AiCrashLast,
+    AiCrashKernel,
     /// /proc/sysvipc と、その中の shm (System V の共有メモリの一覧: shm.rs。ipcs が読む)
     SysvipcDir,
     SysvipcShm,
@@ -465,6 +466,7 @@ impl ProcInode {
             Node::AiStack(t) => (t as u64) << 16 | 31,
             Node::AiCrashDir => 64,
             Node::AiCrashLast => 65,
+            Node::AiCrashKernel => 66,
             Node::AiCrash(n) => (n as u64) << 16 | 33,
             Node::SysvipcDir => 56,
             Node::SysvipcShm => 57,
@@ -545,6 +547,11 @@ impl ProcInode {
             Node::AiThreads | Node::AiBkl | Node::AiHeap | Node::AiProf | Node::AiCtl | Node::AiMem | Node::AiFs | Node::AiTrace | Node::AiFail | Node::AiFw | Node::AiFd(_) | Node::AiStack(_) | Node::AiCrashLast if !crate::aiproc::allowed() => return Err(-EACCES),
             Node::AiStack(t) => crate::aiproc::ai_stack(t).ok_or(-ENOENT)?,
             Node::AiCrashLast => format!("{}\n", crate::crash::event().0),
+            // 1 行目は落ちた時刻。あとは記録 (dmesg_restrict のあるもの) なので、root だけ (0400)
+            Node::AiCrashKernel => {
+                let (t, log) = crate::lastwords::kept().ok_or(-ENOENT)?;
+                format!("time {}\n{}", t, String::from_utf8_lossy(log))
+            }
             Node::AiThreads => crate::aiproc::ai_threads(),
             Node::AiBkl => crate::lockstat::json(),
             Node::AiHeap => crate::aiproc::heap_json(),
@@ -1506,7 +1513,7 @@ impl Inode for ProcInode {
             Node::Attr(_, _, k) if ATTRS[k as usize] != "prev" => S_IFREG | 0o666,
             Node::NsLink(..) => S_IFLNK | 0o777,
             Node::SelfLink | Node::ThreadSelf | Node::NetLink | Node::Cwd(_) | Node::RootLink(_) | Node::Exe(_) => S_IFLNK | 0o777,
-            Node::Auxv(_) | Node::Syscall(_) | Node::Mountstats(_) | Node::Pagemap(_) => S_IFREG | 0o400,
+            Node::Auxv(_) | Node::Syscall(_) | Node::Mountstats(_) | Node::Pagemap(_) | Node::AiCrashKernel => S_IFREG | 0o400,
             Node::Mem(_) => S_IFREG | 0o600,
             Node::MapFilesDir(_) => S_IFDIR | 0o500,
             // 写しの開き方しだい: 読めれば r、書ければ w (proc_map_files_instantiate)
@@ -1996,6 +2003,7 @@ impl Inode for ProcInode {
             }
             (Node::AiDir, "crash") => Node::AiCrashDir,
             (Node::AiCrashDir, "last") => Node::AiCrashLast,
+            (Node::AiCrashDir, "kernel") if crate::lastwords::kept().is_some() => Node::AiCrashKernel,
             (Node::AiCrashDir, _) => {
                 let n = num.ok_or(-ENOENT)?;
                 if !crate::crash::list().contains(&n) {
@@ -2176,6 +2184,9 @@ impl Inode for ProcInode {
             Node::AiFdDir | Node::AiStackDir if !crate::aiproc::allowed() => return Err(-EACCES),
             Node::AiCrashDir => {
                 add("last".into(), Node::AiCrashLast);
+                if crate::lastwords::kept().is_some() {
+                    add("kernel".into(), Node::AiCrashKernel);
+                }
                 for n in crate::crash::list() {
                     add(format!("{}", n), Node::AiCrash(n));
                 }

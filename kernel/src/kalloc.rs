@@ -281,6 +281,16 @@ pub fn reserve(pa: usize, len: usize) {
     *n += 1;
 }
 
+/// init の前に: [pa, pa + len) がどのよける範囲にもかからなければ、よけて true
+pub fn reserve_unused(pa: usize, len: usize) -> bool {
+    let (r, n) = RESV.val();
+    let free = pa + len <= phystop() && r[..n].iter().all(|&(a, l)| a + l <= pa || a >= pa + len);
+    if free {
+        reserve(pa, len);
+    }
+    free
+}
+
 /// 起動のとき (heap::init の前に)。early バイトをはじめの空きから (aarch64 ではカーネルのすぐうしろ) 先に切り出して返し (起動のときのヒープの区画:
 /// Linux の memblock のように buddy を作る前に。前のアロケータと同じ場所になる)、残りを buddy に積む
 // 大きな表をスタックで組みたてる: kmain に埋めこませない (net::init と同じ)

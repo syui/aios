@@ -14,8 +14,14 @@ const MEM: u64 = 4 << 30;
 const OUT: u64 = 256 * 1024;
 const WHEEL: u32 = 10;
 
+/// カーネルの記録を残す数
+const KERNELS: usize = 8;
+
 pub fn start() {
     std::thread::spawn(|| {
+        if let Err(e) = keep_kernel() {
+            eprintln!("aiosd: {}: {}", crash::DIR, e);
+        }
         let mut done = crash::kept();
         let Ok(last) = fs::File::open(format!("{}/last", crash::RAW)) else { return };
         loop {
@@ -46,6 +52,37 @@ fn scan(done: &mut u64) {
     }
 }
 
+/// root と wheel だけが読めるファイルを、書きおえてから path に
+fn put(path: &str, data: &[u8]) -> std::io::Result<()> {
+    fs::create_dir_all(crash::DIR)?;
+    let tmp = format!("{}/.new", crash::DIR);
+    let _ = fs::remove_file(&tmp);
+    let mut f = std::os::unix::fs::OpenOptionsExt::mode(fs::OpenOptions::new().write(true).create_new(true), 0o640).open(&tmp)?;
+    std::os::unix::fs::fchown(&f, Some(0), Some(WHEEL))?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    fs::rename(&tmp, path)
+}
+
+/// 前の起動でカーネルが落ちていれば、その記録を残す (カーネルが覚えているのは、この起動のあいだだけ)
+fn keep_kernel() -> std::io::Result<()> {
+    let Ok(text) = fs::read(format!("{}/kernel", crash::RAW)) else { return Ok(()) };
+    let first = text.split(|&b| b == b'\n').next().unwrap_or(&[]);
+    let Some(t) = std::str::from_utf8(first).ok().and_then(|l| l.strip_prefix("time ")?.parse::<u64>().ok()) else { return Ok(()) };
+    let have = crash::kernels();
+    if have.contains(&t) {
+        return Ok(());
+    }
+    put(&format!("{}/kernel-{}.log", crash::DIR, t), &text[first.len() + 1..])?;
+    for old in have.iter().take((have.len() + 1).saturating_sub(KERNELS)) {
+        let _ = fs::remove_file(format!("{}/kernel-{}.log", crash::DIR, old));
+    }
+    if let Some((_, path, why)) = crash::kernel() {
+        println!("aiosd: the kernel died: {}: {}", why, path);
+    }
+    Ok(())
+}
+
 /// 1 つ残す
 fn keep(raw: &Value, text: Vec<u8>) -> std::io::Result<()> {
     let id = |k: &str| raw[k].as_u64().and_then(|v| u32::try_from(v).ok());
@@ -64,7 +101,6 @@ fn keep(raw: &Value, text: Vec<u8>) -> std::io::Result<()> {
     if !ch.is_empty() {
         r["changed"] = json!(ch);
     }
-    fs::create_dir_all(crash::DIR)?;
     // 同じところで同じに落ちたもの (起きてはまた落ちるサービスなど) は、番号はそのままで新しいものに書きかえ、数だけ残す
     let have = crash::saved();
     let old = have.iter().rfind(|o| crash::same(o, &r));
@@ -74,12 +110,7 @@ fn keep(raw: &Value, text: Vec<u8>) -> std::io::Result<()> {
         r["times"] = json!(o["times"].as_u64().unwrap_or(1) + 1);
         r["first"] = if o["first"].is_u64() { o["first"].clone() } else { o["t"].clone() };
     }
-    let (tmp, path) = (format!("{}/.new", crash::DIR), format!("{}/{}.json", crash::DIR, n));
-    let _ = fs::remove_file(&tmp);
-    let mut f = std::os::unix::fs::OpenOptionsExt::mode(fs::OpenOptions::new().write(true).create_new(true), 0o640).open(&tmp)?;
-    std::os::unix::fs::fchown(&f, Some(0), Some(WHEEL))?;
-    f.write_all(r.to_string().as_bytes())?;
-    fs::rename(&tmp, &path)?;
+    put(&format!("{}/{}.json", crash::DIR, n), r.to_string().as_bytes())?;
     if old.is_none() {
         for old in have.iter().take((have.len() + 1).saturating_sub(crash::KEEP)) {
             let _ = fs::remove_file(format!("{}/{}.json", crash::DIR, old["n"]));

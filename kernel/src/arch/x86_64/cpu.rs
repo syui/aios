@@ -127,6 +127,14 @@ pub fn isync() {
 
 // ---- 待つ、起こす ----
 
+/// [va, va + len) を、キャッシュから RAM まで書き出す
+pub fn flush_dcache(va: usize, len: usize) {
+    for a in (va & !63..va + len).step_by(64) {
+        unsafe { asm!("clflush [{}]", in(reg) a, options(nostack, preserves_flags)) };
+    }
+    unsafe { asm!("mfence", options(nostack, preserves_flags)) };
+}
+
 /// ほかの CPU を待って回るあいだの 1 回 (aarch64 の wfe のように眠るものはない)
 #[inline(always)]
 // [lockless]

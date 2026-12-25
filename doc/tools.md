@@ -35,6 +35,7 @@ aios tune、自分のファイルの場所、砂場 (aibox) と MCP のサーバ
 |---|---|
 | `service` | しくじったユニット (crit。起きては倒れるのをくりかえすものも): いつから、どうしくじって、その前に何が変わったか。hint は `aios why NAME`。1 日のうちに ap で何か変わっていれば、hint にその回と戻しかた |
 | `down` | この起動の前に、電源を切る手順なしで止まっていた (カーネルのパニック、停電、リセット。1 日のうち。info) |
+| `panic` | 1 日のうちにカーネルが落ちて起きなおした (warn): いつ、なぜ。hint は、残した記録を見るコマンド |
 | `crash` | 1 日のうちに落ちたプログラム: サービスなら warn、ほかは info。hint は `aios crash N` |
 | `disk` | 9 割で warn、98% で crit |
 | `mem` | 使えるものが 1 割を切る・3% を切る、スワップが半分をこえる |
@@ -190,6 +191,9 @@ AI は `aios get log.crash` (aish の `get`) で読む。`aish --mcp` の `run` 
 - 見えるのは root と wheel。ほかの人は、自分のプロセスの、カーネルがまだ覚えているもの (新しい 8 つ) だけ。秘密を持てるもの (setuid、
   `PR_SET_DUMPABLE` 0) は、スタックもレジスタも残さない。残すものにも、スタックの中身は入れない (並びだけ)
 - INT、TERM、KILL で止めたものと、シグナルを自分で受けたものは入らない。5 秒に 10 をこえて落ちたら、こえたものは残さない
+
+カーネルが落ちたときは、次に起きたあと、aiosd がその記録の終わりを `/var/log/crash/kernel-時刻.log` に残す (新しい 8 つ。root と wheel。
+doc/debug.md の「カーネルが落ちたとき・止まったとき」)。`aios health` の `panic` が、わけを 1 行で言う。
 
 しくみ: カーネル (kernel/src/crash.rs) が、終わるまぎわのレジスタ、スタック (64 KiB まで)、地図を `/proc/ai/crash/N` に覚える。aiosd
 (user/src/lib/crashwatch.rs) がそれを待ち、並びにするのは、落ちたプロセスの人の権利に下げた子 (`aios crash --frames`: 落ちたプログラムの

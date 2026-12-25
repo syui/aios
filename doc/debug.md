@@ -23,7 +23,7 @@ AI が読むので、どれも 1 行 1 つの JSON。読み書きできるのは
 | `/proc/ai/trace` | カーネルの中の出来事の記録 (aish の `trace`)。`ctl` に `trace on [NAME]` で始め (NAME があればその名前で始まるプロセスのシステムコールとフォルトだけ。切りかえ・眠り・起こし・割り込み・ディスクはみな)、`trace off` で止め、`trace clear` で空に。8192 こまでの輪。はじめの行が様子 (`dropped`、`names`: tid → 名前 など)、あとは 1 行 1 つ: `t` (起動からの ns)、`c` (CPU)、`p` (tid)、`k` (`sys` `ret` `switch` `sleep` `wake` `irq` `blk` `blkdone` `fault` `exec` `exit`)。名前の絞りに合うかはスレッドごとに覚え (Proc::trace_mark)、絞りを変えたときと名前が変わったとき (exec、PR_SET_NAME) に版を進める (大きなロックなしの道からプロセスの表をなめないように) |
 | `/proc/ai/why` | しくじったわけ (why.rs (core) が書き、whylog.rs (extra) がためる。aios だけのもの)。システムコールが errno を返したとき、errno もふるまいも変えずに、なぜかを残す: パスのどこで止まったか (`missing`、`not_dir`、`loop`、`name_too_long`、パスの覚えの「ない」は `missing_cached`)、足りなかった許し (`perm`: ほしかった r/w/x、mode と持ち主、呼んだ人の uid と gid、答えを決めた組)、seccomp、landlock (足りなかった権利)、`fail`、切ったところ、aios にないシステムコール、`not_link`、`bad_fd`、EINVAL は断ったソースの場所 (`where`)。パスを知らないところでは、プログラムがたのんだパス (`asked`)。1 行 1 つで新しい順 (`pid` `comm` `syscall` `errno` `path` `why` (人と AI が読む 1 文) など)。さがしもの (`probe`: stat のなかまの ENOENT と ENOTDIR、ioctl の ENOTTY、readlink の EINVAL、fcntl と close の EBADF、getxattr の ENODATA) は別の輪 (256 こずつ)。EAGAIN、EINTR、ETIMEDOUT は入れない。root と wheel でない人には自分のものだけ。aish は対話でコマンドが 0 でなく終わると (シグナルのぞく)、そのわけを 1 行出す。`why` でみな (`why -a` は残っているものみな) |
 | `/proc/ai/prof` | カーネルの中の区間ごとの回数と時間 (ctl の `prof on` から `prof off` まで。doc/perf.md の「/proc/ai/prof」) |
-| `/proc/ai/ctl` | 書くスイッチ (root:wheel の 0664): `kick PID` (futex で眠っているスレッドをみな起こす。起こしが消えたのか、だれも起こしていないのかを見分ける)、`raw TID` (レジスタとスタックを kmsg に)、`pcmiss on\|off`、`strace NAME`、`bkl reset`、`bkl selftest` (doc/kernel.md の「だれが守るか (kernel/src/cell.rs)」)、`heap trace on\|off`、`heap check` / `page check` (ヒープ・物理ページの空きの決まりを確かめて kmsg に)、`heap hog N`、`page cycle` (空きの物理ページをみな取って返す)、`heap poison on\|off`、`heap quarantine SIZE`、`page poison on\|off` (下の「メモリこわれを調べる道具」)、`prof on\|off`、`lockbench` (ロックなどの 1 回の時間を kmsg に)、`lockup` (大きなロックを持ったまま回りつづける。下の「カーネルが落ちたとき」)、`panic TEXT` (わざと落とす)、`stack exhaust` (カーネルのスタックをわざとあふれさせて、ガードで止まって panic するかを見る。doc/kernel.md の「カーネルのスタック (ガードのページ)」)。`trace`、`part`、`fail` は上のそれぞれの行 |
+| `/proc/ai/ctl` | 書くスイッチ (root:wheel の 0664): `kick PID` (futex で眠っているスレッドをみな起こす。起こしが消えたのか、だれも起こしていないのかを見分ける)、`raw TID` (レジスタとスタックを kmsg に)、`pcmiss on\|off`、`strace NAME`、`bkl reset`、`bkl selftest` (doc/kernel.md の「だれが守るか (kernel/src/cell.rs)」)、`heap trace on\|off`、`heap check` / `page check` (ヒープ・物理ページの空きの決まりを確かめて kmsg に)、`heap hog N`、`page cycle` (空きの物理ページをみな取って返す)、`heap poison on\|off`、`heap quarantine SIZE`、`page poison on\|off` (下の「メモリこわれを調べる道具」)、`prof on\|off`、`lockbench` (ロックなどの 1 回の時間を kmsg に)、`lockup` (大きなロックを持ったまま回りつづける。`lockup wait` はほかのロックを待って、`lockup silent` は何も持たずに。下の「カーネルが落ちたとき」)、`panic TEXT` (わざと落とす)、`stack exhaust` (カーネルのスタックをわざとあふれさせて、ガードで止まって panic するかを見る。doc/kernel.md の「カーネルのスタック (ガードのページ)」)。`trace`、`part`、`fail` は上のそれぞれの行 |
 
 Claude は aish-sys の `threads` (絞りこみと fd の中身つき)、`hang` (なぜ止まっているかの見立て: 長く眠っているスレッド
 と待っているもの、残っているデータ、kick して眠りなおすか。pid がなければ、みなを起こさずに見てあやしいものだけ)、
@@ -67,6 +67,11 @@ aish-sys の `stack` の `file` でたどれる)。Claude は aish-sys の `watc
 | `netconsole=@こちらの番地/eth0,@むこうの番地/むこうのMAC` | 落ちたときに、記録 (dmesg) の終わりの 24 KB を UDP の 6666 番に送る (Linux の oops_only。ポートは `@` の前に書ける。MAC を書かなければ、みなに)。ふだんは何も送らない |
 | `softlockup_panic=0` | 止まった CPU を見つけても、`watchdog: BUG: soft lockup` と記録に出すだけ。書かなければ、落ちたことにする |
 
+どの落ちかたでも、起こしなおす前に、記録の終わりの 64 KB を RAM の決まった場所 (頭から 256 MB のところ。RAM が 512 MB より小さければ
+まん中) に書いておく。起こしなおしても RAM は消えないので、次のカーネルが `/proc/ai/crash/kernel` (root だけ。1 行目は `time エポック秒`) に
+出し、aiosd が `/var/log/crash/kernel-時刻.log` に残す (Linux の ramoops と systemd-pstore)。電源を切ると消える。和が合わないもの (起こす
+あいだにファームウェアが使った) は出さない。128 MB より小さい RAM では残さない。
+
 止まった CPU は、大きなロックの番が 20 秒進まないとき (持っている CPU)、ほかのロックやほかの CPU の答えを 20 秒待ったとき (待っている
 CPU)、tick が 30 秒来ないとき (cpu0 と cpu1 がほかを見る) に見つける。x86_64 では、止まった CPU に NMI を送って、どこにいるかを出す。
 
@@ -86,7 +91,7 @@ Linux の softdog と同じ。10:130 で 0600)。開くと数えはじめ、決�
 を止めたまま止まると鳴らない。答えは test/watchdog.c で Linux と同じ。
 
 受ける側は `nc -u -l 6666`。ファイアウォールが閉じている機械なら、AF_PACKET のソケットで読む。出てくる番地は、同じときに建てた
-カーネルの ELF の名前で引く (llvm-nm -n)。たしかめは test/x86-net.py の終わりの 4 つ (`/proc/ai/ctl` に `panic` と `lockup`、`lockup wait`、`lockup silent`)。
+カーネルの ELF の名前で引く (llvm-nm -n)。たしかめは test/x86-net.py の終わりの 5 つ (`/proc/ai/ctl` に `panic` と `lockup`、`lockup wait`、`lockup silent`。`panic` は、次の起動に記録が残ることも)。
 
 ## でたらめと、借りたままの写し (test/fuzz.py、AIOS_YIELD=1)
 

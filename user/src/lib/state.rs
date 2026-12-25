@@ -599,6 +599,11 @@ fn health() -> Value {
         cs.push(check("down", "info", format!("this boot began at {}; {}", pkglog::time(t), what), "aios log --until boot"));
     }
 
+    // カーネルが落ちて、起きなおした (1 日のうち)
+    if let Some((t, path, why)) = crash::kernel().filter(|k| k.0 + 86400 > crash::now()) {
+        cs.push(check("panic", "warn", format!("the kernel died at {} and restarted: {}", pkglog::time(t), why), &format!("sudo tail -60 {}", path)));
+    }
+
     // 落ちたプログラム (1 日のうち): サービスなら warn、ほかは info (試しているものが落ちるのは、よくある)
     let since = crash::now().saturating_sub(86400);
     let recent: Vec<Value> = crash::saved().into_iter().filter(|r| r["t"].as_u64().is_some_and(|t| t >= since)).collect();

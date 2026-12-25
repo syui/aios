@@ -4,7 +4,8 @@
 //   netconsole=[PORT]@[IP]/[eth0],[PORT]@IP/[MAC]
 //                       落ちたときに、記録の終わりを UDP で送る (Linux の oops_only。送るのは net.rs: register)
 //   softlockup_panic=0  止まった CPU を見つけても、知らせるだけ (言わなければ、落ちたことにする)
-// panic と softlockup_panic は、動いているあいだも /proc/sys/kernel の同じ名前で変えられる
+// 記録の終わりは、起こしなおしても消えない RAM の決まった場所にも残し、次の起動で /proc/ai/crash/kernel から読める (Linux の
+// ramoops)。aiosd がそれを /var/log/crash に移す。panic と softlockup_panic は、動いているあいだも /proc/sys/kernel の同じ名前で変えられる
 //
 // 止まった CPU は、3 つの見張りで見つける。カーネルは割り込みを止めて走るので、止まった CPU にはタイマも来ない:
 //   Watch         大きなロックを待つ CPU が、番が進むかを見る
@@ -104,12 +105,13 @@ pub fn run(say: impl Fn()) -> ! {
                     println!("Rebooting in {} seconds..", n);
                 }
             }
-            3 => {
+            3 => save(),
+            4 => {
                 if let Some(send) = SEND.get() {
                     send();
                 }
             }
-            4 => {
+            5 => {
                 if let Some(n) = wait_secs() {
                     spin_ns(n * 1_000_000_000);
                     crate::arch::power::restart();
@@ -333,6 +335,77 @@ impl Watch {
 /// この CPU は、止まっているのではと聞かれたか
 pub fn asked() -> bool {
     ASKED.load(Ordering::SeqCst) == crate::smp::id() + 1
+}
+
+/// 記録の終わりを残すところの大きさ (頭の Head も)
+const KEEP: usize = 64 * 1024;
+const MAGIC: u64 = u64::from_le_bytes(*b"aiosdied");
+
+/// 残したものの頭。RAM は、起こしなおすあいだに (電源を切れば、なおさら) 壊れているかもしれないので、sum が合うものだけ読む
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Head {
+    magic: u64,
+    len: usize,
+    sum: u64,
+    /// 落ちた時刻 (エポック秒)
+    time: u64,
+}
+
+/// 残すところ (物理番地。0 ならない) と、前の起動が残したもの (長さと時刻)
+static KEPT: crate::cell::Early<(usize, Option<(usize, u64)>)> = crate::cell::Early::new((0, None));
+
+/// FNV-1a
+fn sum(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &c| (h ^ c as u64).wrapping_mul(0x100_0000_01b3))
+}
+
+/// 残すところの、頭のうしろ
+fn body(pa: usize) -> *mut [u8] {
+    core::ptr::slice_from_raw_parts_mut((crate::memlayout::p2v(pa) + size_of::<Head>()) as *mut u8, KEEP - size_of::<Head>())
+}
+
+/// 起動のとき (kalloc::init の前) に: 残すところを取っておき、前の起動が残したものがあるかを見る。場所はどの起動でも同じになるように、
+/// RAM の頭から決まったところに (頭と上の端は、ファームウェアとローダが使う)。UEFI の起動のときの RAM の検査は、決まった間 (256 KiB など)
+/// ごとに頭の 4 バイトを書きかえていくので、きりのいい番地をまたがないように、KEEP だけずらす
+pub fn find_kept() {
+    let (base, size) = (crate::memlayout::ram_base(), crate::memlayout::phystop() - crate::memlayout::ram_base());
+    let pa = base + ((size / 2).min(256 << 20) & !((1 << 20) - 1)) + KEEP;
+    if size < 128 << 20 || pa < crate::memlayout::first_free() || !crate::kalloc::reserve_unused(pa, KEEP) {
+        return;
+    }
+    let head = crate::memlayout::p2v(pa) as *mut Head;
+    let h = unsafe { head.read_volatile() };
+    let mut old = None;
+    if h.magic == MAGIC {
+        if h.len <= KEEP - size_of::<Head>() && sum(unsafe { &(&*body(pa))[..h.len] }) == h.sum {
+            old = Some((h.len, h.time));
+        }
+        // 読めるのは、この起動のあいだだけ
+        unsafe { (&raw mut (*head).magic).write_volatile(0) };
+    }
+    KEPT.set((pa, old));
+}
+
+/// 前の起動が落ちたときの記録の終わり: 時刻 (エポック秒) と、その文
+pub fn kept() -> Option<(u64, &'static [u8])> {
+    let (pa, old) = KEPT.val();
+    old.map(|(len, time)| (time, unsafe { &(&*body(pa))[..len] }))
+}
+
+/// 記録の終わりを残す
+fn save() {
+    let (pa, _) = KEPT.val();
+    if pa == 0 {
+        return;
+    }
+    let to = unsafe { &mut *body(pa) };
+    let n = crate::kmsg::copy(crate::kmsg::len().saturating_sub(to.len()), to);
+    let h = Head { magic: MAGIC, len: n, sum: sum(&to[..n]), time: crate::timer::epoch_ns() / 1_000_000_000 };
+    let head = crate::memlayout::p2v(pa) as *mut Head;
+    unsafe { head.write_volatile(h) };
+    // 起こしなおすと、キャッシュにあるだけのものは消える
+    crate::arch::flush_dcache(head as usize, KEEP);
 }
 
 /// 記録の終わりを、n バイトずつ f に (netconsole)

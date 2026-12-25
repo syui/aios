@@ -37,6 +37,14 @@ pub fn isync() {
 
 // ---- 待つ、起こす ----
 
+/// [va, va + len) を、キャッシュから RAM まで書き出す
+pub fn flush_dcache(va: usize, len: usize) {
+    for a in (va & !63..va + len).step_by(64) {
+        unsafe { asm!("dc civac, {}", in(reg) a, options(nostack)) };
+    }
+    unsafe { asm!("dsb sy", options(nostack)) };
+}
+
 /// ほかの CPU が send_event するまで休む (ひとりでに起きることもある: 呼ぶ側が条件を見なおす)
 #[inline(always)]
 // [lockless]

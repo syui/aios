@@ -40,6 +40,30 @@ pub fn raw() -> Vec<Value> {
     numbers(RAW, "").iter().filter_map(|n| serde_json::from_slice(&fs::read(format!("{}/{}", RAW, n)).ok()?).ok()).collect()
 }
 
+/// カーネルが落ちたときの記録 (/proc/ai/crash/kernel を aiosd が DIR/kernel-時刻.log に) の、いちばん新しいもの: 時刻、ファイル、
+/// なぜ落ちたか
+pub fn kernel() -> Option<(u64, String, String)> {
+    let t = kernels().pop()?;
+    let path = format!("{}/kernel-{}.log", DIR, t);
+    let log = fs::read(&path).ok()?;
+    Some((t, path, panic_line(&String::from_utf8_lossy(&log))))
+}
+
+/// 残してある、カーネルの記録の時刻 (古い順)
+pub fn kernels() -> Vec<u64> {
+    let mut v: Vec<u64> = fs::read_dir(DIR).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.strip_prefix("kernel-")?.strip_suffix(".log")?.parse().ok()).collect();
+    v.sort();
+    v
+}
+
+/// 記録の中の、落ちたわけ: 「panic: panicked at 場所:」と、その次の行 (行の頭の [時間] は外して)
+fn panic_line(log: &str) -> String {
+    let mut lines = log.lines().map(|l| l.split_once("] ").map_or(l, |x| x.1));
+    let Some(at) = lines.find_map(|l| l.strip_prefix("panic: panicked at ")) else { return "it left no reason".into() };
+    let what = lines.next().filter(|l| !l.starts_with("backtrace:")).unwrap_or("");
+    format!("{} ({})", what, at.trim_end_matches(':'))
+}
+
 /// 残したもの (いちばん新しく落ちた時の、古い順)
 pub fn saved() -> Vec<Value> {
     let mut v: Vec<Value> = numbers(DIR, ".json").iter().filter_map(|n| load(*n)).collect();
@@ -228,6 +252,13 @@ mod tests {
         let far = rec(11, 1, "0x123456789000", "read", "unmapped");
         assert!(!why(&far).contains("null") && why(&far).contains("0x123456789000"), "{}", why(&far));
         assert!(why(&rec(6, -6, "", "", "")).starts_with("abort()"));
+    }
+
+    #[test]
+    fn says_why_the_kernel_died() {
+        let log = "[    1.0] net: up\n[   12.345678] panic: panicked at kernel/src/aiproc.rs:269:13:\n[   12.345680] /proc/ai/ctl: test\n[   12.345690] backtrace: 0x1\n";
+        assert_eq!(super::panic_line(log), "/proc/ai/ctl: test (kernel/src/aiproc.rs:269:13)");
+        assert_eq!(super::panic_line("[ 1.0] nothing\n"), "it left no reason");
     }
 
     #[test]

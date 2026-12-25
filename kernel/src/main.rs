@@ -212,6 +212,7 @@ pub extern "C" fn kmain() -> ! {
         efi::reserve_runtime();
     }
     fbcon::init(efi::screen());
+    lastwords::find_kept();
     let early = kalloc::init(heap::boot_extra());
     heap::init(early);
     // 大きなロックなしの stat の表の大きさを RAM から (ほかの CPU とユーザーの前に)

@@ -7,6 +7,7 @@
 import concurrent.futures
 import hashlib
 import os
+import re
 import shutil
 import socket
 import struct
@@ -27,6 +28,8 @@ INIT = r"""#!/bin/busybox sh
 export PATH=/bin
 mount -t proc proc /proc; mount -t sysfs sys /sys
 die=$(sed -n 's/.*aios-die=\([a-z_]*\).*/\1/p' /proc/cmdline)
+# 前の起動が落ちていれば、その記録がある (RAM は、起こしなおしても消えない)
+k=/proc/ai/crash/kernel; [ -e $k ] && { echo "kept: $(ls -l $k | cut -c1-10) $(head -1 $k) $(grep -A1 'panic: panicked at' $k | tail -1)"; poweroff -f; }
 i=0; until ifconfig eth0 | grep -q 'inet addr:10.0.9.15'; do i=$((i+1)); [ $i -gt 100 ] && break; sleep 0.2; done
 [ "$die" = panic ] && echo "panic last words" > /proc/ai/ctl
 # 時計を進める cpu0 で: ほかの CPU はみな休んでいて、ロックを待つものがいない
@@ -391,14 +394,14 @@ def make(busybox):
     return img
 
 
-def die(elf, img, how, args):
-    """カーネルをわざと落として、LAN に来た最後の言葉と、起こしなおすまでの秒 (-no-reboot なので QEMU がおわる)"""
+def die(elf, img, how, args, more=[]):
+    """カーネルをわざと落として、LAN に来た最後の言葉と、起こしなおすまでの秒 (-no-reboot なので QEMU がおわる。more で変えられる)"""
     t = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     t.bind(("127.0.0.1", 0))
     to = t.getsockname()
     t.close()
     peer = Peer(to)
-    q = qemu(elf, img, to, peer, os.path.join(out, how + ".log"), "aios-die=%s panic=1 netconsole=@/eth0,@10.0.9.1/ %s" % (how, args), [])
+    q = qemu(elf, img, to, peer, os.path.join(out, how + ".log"), "aios-die=%s panic=1 netconsole=@/eth0,@10.0.9.1/ %s" % (how, args), more)
     t0 = time.time()
     try:
         q.wait(120)
@@ -531,8 +534,13 @@ def main():
     finally:
         q.kill()
     # カーネルが落ちたら、記録の終わりを LAN に流して (netconsole=)、起こしなおす (panic=1)。止まった CPU も見つける
-    w, secs = die(elf, img, "panic", "")
+    # 起こしなおしたカーネルが、前の記録を見せる (init が見つけて、電源を切る)
+    t0 = time.time()
+    w, secs = die(elf, img, "panic", "", ["-action", "reboot=reset"])
     check("a panic sends its last words and restarts", "panic: panicked at" in w and "last words" in w and "backtrace: 0x" in w and secs < 100, (w[-600:], secs))
+    kept = re.findall(r"^kept: (.*)", open(os.path.join(out, "panic.log"), errors="replace").read().replace("\r", ""), re.M)
+    m = re.match(r"-r-------- time (\d+) \[ *[\d.]+\] /proc/ai/ctl: last words$", kept[0]) if len(kept) == 1 else None
+    check("the next boot has the log of the one that died", m and t0 - 5 < int(m[1]) < time.time() + 5, kept)
     # 大きなロックを持ったまま、ほかのロックを待って、何も待たずに。言わなくても、落ちたことにして起こしなおす (3 つ同時に)
     hows = {"lockup": "soft lockup at rip=0x", "lockup_wait": "waited 20s for a lock or another CPU", "lockup_silent": "soft lockup at rip=0x"}
     with concurrent.futures.ThreadPoolExecutor() as ex:

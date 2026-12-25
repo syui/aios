@@ -164,6 +164,11 @@ r=$(alone init=/nope 300)
 check panic "$r" "boot-good | the new kernel did not finish booting"
 check panic-clean "$r" "$clean"
 check panic-log "$(vm log 2000)" "Rebooting in 10 seconds"
+# 落ちたカーネルの記録が、次の起動に残っていて、aiosd がしまい、health が知らせる
+r=$(vm run 'sudo grep -a "cannot exec" /proc/ai/crash/kernel; sudo sh -c "grep -l \"cannot exec /nope\" /var/log/crash/kernel-*.log"; aios health' -t 40)
+check panic-kept "$r" "cannot exec /nope"
+check panic-saved "$r" "/var/log/crash/kernel-"
+check panic-health "$r" "and restarted: user_init: cannot exec /nope"
 vm run "aios install kernel $dir/Image-boot-good" -t 50 >/dev/null
 r=$(alone init=/usr/bin/cat 15)
 check dog "$r" "boot-good | the new kernel did not finish booting"
