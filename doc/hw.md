@@ -235,7 +235,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
 - USB の core と xHCI と HID (kernel/src/usb.rs と xhci.rs と usbhid.rs、Linux の drivers/usb/core/ と host/xhci*.c と
   drivers/hid/): class 0c:03:30 の装置 (UEFI の機械や UTM のキーボードとマウス)。コントローラによらないところ (数える、ハブ、抜き差し、
   HID、転送の口) は usb.rs で、xhci.rs と ehci.rs はその trait Hcd。モジュール usbhid (`sudo modprobe usbhid`)。ファームウェアから預かって
-  リセットし、ルートのポートの装置を数えて、HID の口の report descriptor を Linux と同じ決まりで evdev にあてる
+  (BIOS が持っているときだけ OS の印を書く: Linux 7.4 の quirk_usb_handoff_xhci) リセットし、ルートのポートの装置を
+  数えて、HID の口の report descriptor を Linux と同じ決まりで evdev にあてる
   (/dev/input/eventN。名前は「メーカー 製品」、id は BUS_USB と bcdHID)。キー (MSC_SCAN をつけて)、ボタン、相対と絶対の軸、
   ホイール (縦と横。REL_WHEEL と REL_WHEEL_HI_RES など)、音量や再生のキー (Consumer page)、LED。割り込みは MSI-X か
   INTx。/sys は上の virtio のバスのところ

@@ -7,9 +7,8 @@ Linux よりよくする候補をまとめる。
 ## 手本の Linux
 
 手本は kernel.org の Linux を arm64 で小さな設定で作り、aios と同じ QEMU の virt で起こしたもの (test/linux-vm.sh)。
-いまの手本は 7.4-rc7 (`mainline`)。ldiff の既定は `mainline`、CI の sysdiff の答え (test/sysdiff/。版は linux.sum) も
-7.4-rc7 のもの。aish の sysdiff の既定は最新の安定版 (`latest`)。7.4 の安定版が出たら手本を latest にもどす
-(doc/todo.json の linux-7.4-final)。
+いまの手本は 7.4 (最新の安定版 `latest`)。ldiff と aish の sysdiff の既定も `latest`、CI の sysdiff の答え (test/sysdiff/。
+版は linux.sum) も 7.4 のもの。7.5 で足されるもののうち、いまの答えとぶつからないものは先に合わせた (下の「7.5 から」)。
 
 - `test/linux-vm.sh version|build|run|exec|rootexec [latest|mainline|X.Y.Z|X.Y-rcN] ...`: version は kernel.org の
   latest_stable か mainline の版 (rc の tarball は git.kernel.org から、sha256 なしで HTTPS で取る)。build は版ごとに
@@ -24,7 +23,7 @@ Linux よりよくする候補をまとめる。
 
 1. 前の版からの差分 (git.kernel.org の rawdiff) を、ドライバ、ほかの CPU、KVM、bpf、trace をのぞいて読み、aios に
    かかわるものを合わせる
-2. `test/sysdiff-ci.sh golden mainline` で CI の答えを作りなおす (版の行のほかが同じかを見る)
+2. `test/sysdiff-ci.sh golden VER` で CI の答えを作りなおす (版の行のほかが同じかを見る)
 3. ldiff のテスト (test/*.c のうち、頭に Linux とのくらべかたがあるもの) を前と新しい版の両方 (`--linux VER`) で動かして
    くらべる。ちがったものが、その版で変わったところ
 4. test/chosen.c を新しい Linux で動かし (`SAME` が出たら、えらんだちがいの表を見なおす)、test/fsbugs.c と `sysdiff -r`
@@ -81,7 +80,7 @@ test/ldiff.sh [--root] [--net] [--linux VER] [--fresh] [--kernel .|FILE|COMMIT] 
 aish の `ldiff` も同じ (tests か name と args、root、net、linux、fresh、kernel、linux_only、aios_only)。
 
 1. test/NAME.c を aarch64 の静的なもの (test/bin/NAME) に作る (.c のほうが新しければ)
-2. 手本の Linux (`test/linux-vm.sh exec VER`。既定は mainline) で nobody で動かす。答えは build/linux-answers/ にとっておき、
+2. 手本の Linux (`test/linux-vm.sh exec VER`。既定は latest) で nobody で動かす。答えは build/linux-answers/ にとっておき、
    プログラムと引数と版と test/linux.config が同じなら動かさない (`--fresh` で動かしなおす)
 3. いま動いている aios の VM (`test/vm.py start --www test`) で ai で、Linux と同時に動かす。`--kernel` なら、そのカーネル
    (`.` は作業中のソース) を作って `-snapshot` で起こしなおしてから
