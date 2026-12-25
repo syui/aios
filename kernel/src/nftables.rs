@@ -207,6 +207,10 @@ const USERDATA_MAX: usize = 256;
 const NFT_RULE_MAXEXPRS: usize = 128;
 /// 鎖の深さ (jump / goto をたどる上限: Linux の NFT_JUMP_STACK_SIZE)
 const NFT_JUMP_STACK_SIZE: usize = 16;
+/// 1 つのパケットが 1 つの基の鎖からたどってよい jump と goto の数。aios がえらんだちがい (nft-jumps): 枝わかれが 8 つずつ 14 段なら、
+/// 深さは 16 までに入っていても、たどるのは 8 の 14 乗回で、パケット 1 つで大きなロックを持ったまま戻らない (soft lockup。Linux の
+/// nft_do_chain にも上限はなく、同じに止まる)。こえたら、深すぎるときと同じく捨てる
+const MAX_JUMPS: u32 = 65536;
 
 // 判定 (verdict)
 const NF_DROP: i32 = 0;
@@ -2794,6 +2798,7 @@ fn do_chain(tb: &mut Table, base: usize, p: &mut Pkt, h: u32) -> Verdict {
     };
     let mut r = Regs { d: [0; 80], code: NFT_CONTINUE, chain: None };
     let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut jumps = 0;
     let (mut c, mut ri) = (base, 0usize);
     let mut rj: Option<Reject> = None;
     let l4 = p.valid();
@@ -2849,6 +2854,14 @@ fn do_chain(tb: &mut Table, base: usize, p: &mut Pkt, h: u32) -> Verdict {
                 NFT_JUMP | NFT_GOTO => {
                     let target = r.chain.take().and_then(|n| chains.iter().position(|x| x.name == n));
                     let Some(t) = target else { return Verdict::Drop { reject: None, why: why(chains, c, chains[c].rules[ri].handle) } };
+                    jumps += 1;
+                    if jumps > MAX_JUMPS {
+                        static TOLD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+                        if !TOLD.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                            println!("nftables: {} {} {}: more than {} jumps for one packet, dropped", fam, name, chains[base].name, MAX_JUMPS);
+                        }
+                        return Verdict::Drop { reject: None, why: why(chains, c, chains[c].rules[ri].handle) };
+                    }
                     if r.code == NFT_JUMP {
                         if stack.len() >= NFT_JUMP_STACK_SIZE {
                             return Verdict::Drop { reject: None, why: why(chains, c, chains[c].rules[ri].handle) };

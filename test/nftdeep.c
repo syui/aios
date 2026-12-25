@@ -1,13 +1,18 @@
 // nftables: 枝わかれして何度も同じ鎖に着く決まりでも、たしかめ (nft_chain_validate) はすぐ終わる (Linux の nft_chain_vstate)。前は着く
 // たびにたどりなおし、14 段で 8 つずつなら 8 の 14 乗回で、カーネルが止まった。それから、輪と、短い属性・短い batch の頭は断る。root で
+// パケットが通るときは、着くたびにたどる。aios は 1 つのパケットにつき jump 65536 回までで、こえたら捨てる (aios がえらんだちがい
+// nft-jumps。Linux には上限がなく、14 段ならパケット 1 つで止まるので、Linux では 14 段の表にパケットを通さない)
 #include <arpa/inet.h>
 #include <errno.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter/nf_tables.h>
 #include <linux/netfilter/nfnetlink.h>
 #include <linux/netlink.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -45,10 +50,11 @@ static int commit(void) {
 }
 // 表は眠ったまま (dormant) 作る: たしかめは同じで、パケットは通らない。起きていると、このあいだにだれかのパケットが 1 つでも出たとき、
 // 鎖を本当に 8 の 14 乗回たどって、カーネルが止まる (Linux も、着くたびにたどる)
+static int awake;
 static void table(int type) {
     int o = msg(NFT(type), type == NFT_MSG_NEWTABLE ? NLM_F_CREATE : 0, NFPROTO_IPV4, 0);
     str(NFTA_TABLE_NAME, "deep");
-    if (type == NFT_MSG_NEWTABLE) num(NFTA_TABLE_FLAGS, NFT_TABLE_F_DORMANT);
+    if (type == NFT_MSG_NEWTABLE && !awake) num(NFTA_TABLE_FLAGS, NFT_TABLE_F_DORMANT);
     end(o);
 }
 static void chain(const char *name, int hook) {
@@ -70,19 +76,43 @@ static void jump(const char *from, const char *to, int reg_len) {
     close_(c), close_(v), close_(d), close_(e), close_(l), end(o);
 }
 static void expect(const char *what, int got, int want) { if (got != want) printf("  %s: errno %d, not %d\n", what, got, want), bad++; }
+static char n[15][4];
+// 8 つずつ枝わかれする jump を levels 段
+static void tree(int levels) {
+    begin(), table(NFT_MSG_NEWTABLE);
+    for (int i = 0; i <= levels; i++) sprintf(n[i], "c%d", i), chain(n[i], i ? -1 : NF_INET_LOCAL_OUT);
+    for (int i = 0; i < levels; i++) for (int k = 0; k < 8; k++) jump(n[i], n[i + 1], 4);
+}
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+
+// 起きている表に、パケットを 1 つ通す (自分あての UDP)
+static void packet(int levels, int want) {
+    struct sockaddr_in me = { AF_INET, 0, { htonl(INADDR_LOOPBACK) } };
+    socklen_t l = sizeof me;
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct ifreq lo = { .ifr_name = "lo" };
+    if (!ioctl(u, SIOCGIFFLAGS, &lo) && !(lo.ifr_flags & IFF_UP)) lo.ifr_flags |= IFF_UP, ioctl(u, SIOCSIFFLAGS, &lo);
+    if (bind(u, (void *)&me, l) || getsockname(u, (void *)&me, &l)) printf("  bind: errno %d\n", errno), bad++;
+    char what[60];
+    awake = 1, tree(levels);
+    int e = commit();
+    double t = now();
+    int r = e ? 0 : sendto(u, "x", 1, 0, (void *)&me, sizeof me) < 0 ? errno : 0;
+    t = now() - t;
+    awake = 0, begin(), table(NFT_MSG_DELTABLE);
+    sprintf(what, "an awake tree, %d levels", levels), expect(what, e, 0), expect("it goes away", commit(), 0);
+    sprintf(what, "a packet through %d levels", levels), expect(what, r, want);
+    if (t > 3) printf("  %s took %.1f s\n", what, t), bad++;
+    close(u);
+}
 
 int main(void) {
     s = socket(AF_NETLINK, SOCK_RAW, NETLINK_NETFILTER);
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    begin(), table(NFT_MSG_NEWTABLE);
-    char n[15][4];
-    for (int i = 0; i < 15; i++) sprintf(n[i], "c%d", i), chain(n[i], i ? -1 : NF_INET_LOCAL_OUT);
-    for (int i = 0; i < 14; i++) for (int k = 0; k < 8; k++) jump(n[i], n[i + 1], 4);
+    double t = now();
+    tree(14);
     expect("a wide tree of chains", commit(), 0);
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double took = t1.tv_sec - t0.tv_sec + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-    if (took > 3) printf("  it took %.1f s\n", took), bad++;
+    t = now() - t;
+    if (t > 3) printf("  it took %.1f s\n", t), bad++;
     begin(), jump(n[14], n[3], 4);
     expect("a loop", commit(), EMLINK);
     begin(), jump(n[14], n[13], 2);
@@ -95,6 +125,10 @@ int main(void) {
     while (recv(s, r, sizeof r, MSG_DONTWAIT) > 0);
     begin(), table(NFT_MSG_DELTABLE);
     expect("the table goes away", commit(), 0);
+    int aios = !access("/proc/ai", F_OK);
+    packet(5, 0); // 37448 回
+    packet(6, aios ? EPERM : 0); // 299592 回
+    if (aios) packet(14, EPERM);
     printf("nftdeep: %d bad\n", bad);
     return !!bad;
 }
