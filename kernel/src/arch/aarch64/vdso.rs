@@ -181,6 +181,11 @@ pub fn set_real_off(off: u64) {
     vdsoelf::set_word(1, pack_real(off));
 }
 
+/// robust な futex を放すところ (x86_64 の vdso.rs) は、arm64 の vDSO にはない (Linux 7.4 も)
+pub fn unlocking(_tf: &crate::trap::TrapFrame, _vdso: usize) -> Option<(usize, bool)> {
+    None
+}
+
 /// 起動のときに 1 回 (timer::init のあと)
 pub fn init() {
     let (start, end) = (&raw const vdso_code_start as usize, &raw const vdso_code_end as usize);

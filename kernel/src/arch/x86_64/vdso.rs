@@ -118,6 +118,36 @@ vdso_getcpu:
 9:  mov     eax, 309            // getcpu
     syscall
     ret
+// u32 __vdso_futex_robust_list64_try_unlock(u32 *lock, u32 tid, u64 *pop) (Linux 7.4 から): *lock が tid なら 0 にして
+// (待つものがいない robust な futex を放す) *pop も 0 に。返すのは前の *lock (tid でなければ放していない: FUTEX_ROBUST_UNLOCK の
+// futex で)。cs から end までのあいだに止められたら、カーネルがかわりに *pop を 0 にする (futex::fixup_unlock)
+.balign 16
+.global vdso_unlock64
+vdso_unlock64:
+    mov     eax, esi
+    xor     ecx, ecx
+    lock cmpxchg [rdi], ecx
+.global vdso_unlock64_cs
+vdso_unlock64_cs:
+    jnz     1f
+    mov     [rdx], rcx
+.global vdso_unlock64_end
+vdso_unlock64_end:
+1:  ret
+// 同じものの、*pop が 4 バイトのもの (__vdso_futex_robust_list32_try_unlock)
+.balign 16
+.global vdso_unlock32
+vdso_unlock32:
+    mov     eax, esi
+    xor     ecx, ecx
+    lock cmpxchg [rdi], ecx
+.global vdso_unlock32_cs
+vdso_unlock32_cs:
+    jnz     1f
+    mov     [rdx], ecx
+.global vdso_unlock32_end
+vdso_unlock32_end:
+1:  ret
 .global vdso_code_end
 vdso_code_end:
 "#,
@@ -132,6 +162,12 @@ unsafe extern "C" {
     static vdso_time: u8;
     static vdso_getres: u8;
     static vdso_getcpu: u8;
+    static vdso_unlock64: u8;
+    static vdso_unlock64_cs: u8;
+    static vdso_unlock64_end: u8;
+    static vdso_unlock32: u8;
+    static vdso_unlock32_cs: u8;
+    static vdso_unlock32_end: u8;
 }
 
 /// コードの場所 (ページの中)
@@ -144,15 +180,30 @@ pub fn set_real_off(off: u64) {
     vdsoelf::set_word(1, off);
 }
 
+/// vDSO (vdso の番地に写したもの) の中で、robust な futex の語を放してから印を消すまでの命令にいれば、その印の番地と、4 バイトか。
+/// cmpxchg で放せていれば ZF が立っている
+pub fn unlocking(tf: &crate::trap::TrapFrame, vdso: usize) -> Option<(usize, bool)> {
+    const ZF: u64 = 1 << 6;
+    let at = (tf.pc() as usize).wrapping_sub(vdso + TEXT).wrapping_add(&raw const vdso_code_start as usize);
+    let list32 = if (&raw const vdso_unlock64_cs as usize..&raw const vdso_unlock64_end as usize).contains(&at) {
+        false
+    } else if (&raw const vdso_unlock32_cs as usize..&raw const vdso_unlock32_end as usize).contains(&at) {
+        true
+    } else {
+        return None;
+    };
+    (tf.rflags & ZF != 0).then_some((tf.rdx as usize, list32))
+}
+
 /// 起動のときに 1 回 (timer::init のあと)
 pub fn init() {
     let (start, end) = (&raw const vdso_code_start as usize, &raw const vdso_code_end as usize);
     let code = unsafe { core::slice::from_raw_parts(start as *const u8, end - start) };
-    let at = [&raw const vdso_clock_gettime, &raw const vdso_gettimeofday, &raw const vdso_time, &raw const vdso_getres, &raw const vdso_getcpu, &raw const vdso_code_end].map(|p| p as usize - start);
+    let at = [&raw const vdso_clock_gettime, &raw const vdso_gettimeofday, &raw const vdso_time, &raw const vdso_getres, &raw const vdso_getcpu, &raw const vdso_unlock64, &raw const vdso_unlock32, &raw const vdso_code_end].map(|p| p as usize - start);
     const FUNC: u8 = 0x12;
     const WEAK: u8 = 0x22;
     // (名前、at の何番め、種類)
-    let names: [(&[u8], usize, u8); 10] = [
+    let names: [(&[u8], usize, u8); 12] = [
         (b"clock_gettime", 0, WEAK),
         (b"__vdso_gettimeofday", 1, FUNC),
         (b"clock_getres", 3, WEAK),
@@ -163,6 +214,8 @@ pub fn init() {
         (b"__vdso_clock_gettime", 0, FUNC),
         (b"__vdso_getcpu", 4, FUNC),
         (b"getcpu", 4, WEAK),
+        (b"__vdso_futex_robust_list64_try_unlock", 5, FUNC),
+        (b"__vdso_futex_robust_list32_try_unlock", 6, FUNC),
     ];
     let syms = names.map(|(name, i, info)| Sym { name, off: at[i], size: at[i + 1] - at[i], info });
     let page = vdsoelf::build(62, VERSION, TEXT, code, &syms);

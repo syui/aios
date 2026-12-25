@@ -816,6 +816,19 @@ PI でなく待っているものがあれば 1 つ起こす (共有の key で:
 fork の子は 0 から。get_robust_list は自分のものと ptrace で読めるものだけ。test/robust.c は Linux 7.4-rc1 と 1 バイト
 もちがわない。
 
+取りかけの語 (list_op_pending) は、持ち主がいないか、ほかの人のもので WAITERS の印がなければ、つぎを 1 つ起こす: 起こされた
+ものが、取るか印をつける前に死ぬと、のこりが眠ったままになる (Linux と同じ)。
+
+放すときは、語を放してから list_op_pending を消すまでに殺されると、カーネルが、もうほかのものになったかもしれないメモリを
+書きかえうる。Linux 7.4 からのものは、その 2 つをまとめてする:
+
+- FUTEX_ROBUST_UNLOCK (512。WAKE、WAKE_BITSET、UNLOCK_PI に。ほかは ENOSYS): 語を 0 にして、uaddr2 の番地に 0 を書いてから
+  起こす。FUTEX_ROBUST_LIST32 (1024) なら番地は 4 バイト。書けなければ EFAULT (放したまま、起こさない)
+- vDSO の __vdso_futex_robust_list64_try_unlock と 32 (x86_64 だけ: Linux 7.4 の arm64 にもない): 待つものがいなければ、
+  カーネルに入らずに。語を放してから印を消すまでの 2 命令に割り込みやフォルトが当たれば、カーネルがかわりに消す
+  (futex::fixup_unlock: ユーザーから例外で入ったとき、番地が vDSO の中なら)
+- test/robustunlock.c は Linux 7.4 (arm64) と同じ
+
 ### パイプと AF_UNIX
 
 - パイプの眠らずにすむ read / write は大きなロックなしで (Pipe::fast_rw と PipeCell)。O_NONBLOCK で空のパイプを読むも

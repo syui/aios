@@ -38,6 +38,12 @@ pub const WAIT_REQUEUE_PI: u64 = 11;
 pub const LOCK_PI2: u64 = 13;
 pub const PRIVATE_FLAG: u64 = 128;
 pub const CLOCK_REALTIME: u64 = 256;
+/// Linux 7.4 から。WAKE、WAKE_BITSET、UNLOCK_PI に: 語を放して、uaddr2 の番地 (robust list の list_op_pending) に 0 を
+/// 書いてから起こす。LIST32 ならその番地は 4 バイト (64 ビットのプログラムの中で 32 ビットのものを動かすもの)
+pub const ROBUST_UNLOCK: u64 = 512;
+pub const ROBUST_LIST32: u64 = 1024;
+/// 番号のほかの印 (Linux の ~FUTEX_CMD_MASK)
+const FLAGS: u64 = PRIVATE_FLAG | CLOCK_REALTIME | ROBUST_UNLOCK | ROBUST_LIST32;
 
 const WAITERS: u32 = 0x8000_0000;
 const OWNER_DIED: u32 = 0x4000_0000;
@@ -396,7 +402,7 @@ fn deadline(cmd: u64, op: u64, ts: usize) -> Result<Option<Due>, i64> {
 
 /// futex(2) (Linux の sys_futex と do_futex)。val2 は timeout の場所の数 (REQUEUE、CMP_REQUEUE、WAKE_OP)
 pub fn futex(uaddr: usize, op: u64, val: u32, timeout: usize, uaddr2: usize, val3: u32) -> Result<i64, i64> {
-    let cmd = op & !(PRIVATE_FLAG | CLOCK_REALTIME);
+    let cmd = op & !FLAGS;
     let private = op & PRIVATE_FLAG != 0;
     let has_timeout = matches!(cmd, WAIT | LOCK_PI | LOCK_PI2 | WAIT_BITSET | WAIT_REQUEUE_PI);
     let dl = if has_timeout { deadline(cmd, op, timeout)? } else { None };
@@ -405,17 +411,24 @@ pub fn futex(uaddr: usize, op: u64, val: u32, timeout: usize, uaddr2: usize, val
     if op & CLOCK_REALTIME != 0 && !matches!(cmd, WAIT_BITSET | WAIT_REQUEUE_PI | LOCK_PI2) {
         return Err(-ENOSYS);
     }
+    if op & ROBUST_UNLOCK != 0 && !matches!(cmd, WAKE | WAKE_BITSET | UNLOCK_PI) {
+        return Err(-ENOSYS);
+    }
+    let pop = (op & ROBUST_UNLOCK != 0).then_some((uaddr2, op & ROBUST_LIST32 != 0));
     match cmd {
         WAIT => wait(uaddr, private, val, dl, BITSET_ANY),
         WAIT_BITSET => wait(uaddr, private, val, dl, val3),
-        WAKE => wake(uaddr, private, val as i32, BITSET_ANY),
-        WAKE_BITSET => wake(uaddr, private, val as i32, val3),
+        WAKE => wake(uaddr, private, val as i32, BITSET_ANY, pop),
+        WAKE_BITSET => wake(uaddr, private, val as i32, val3, pop),
         REQUEUE => requeue_op(uaddr, private, uaddr2, val as i32, val2 as i32, None),
         CMP_REQUEUE => requeue_op(uaddr, private, uaddr2, val as i32, val2 as i32, Some(val3)),
         WAKE_OP => wake_op(uaddr, private, uaddr2, val as i32, val2 as i32, val3),
         LOCK_PI | LOCK_PI2 => lock_pi(uaddr, private, dl, false),
         TRYLOCK_PI => lock_pi(uaddr, private, None, true),
-        UNLOCK_PI => unlock_pi(uaddr, private),
+        UNLOCK_PI => {
+            unlock_pi(uaddr, private)?;
+            pop.map_or(Ok(()), clear_pending).map(|_| 0)
+        }
         _ => Err(-ENOSYS),
     }
 }
@@ -450,13 +463,45 @@ fn wait(uaddr: usize, private: bool, val: u32, dl: Option<Due>, bitset: u32) -> 
 }
 
 /// FUTEX_WAKE / WAKE_BITSET (Linux の futex_wake): 来た順に bitset の重なるものを nr まで (nr が 0 以下でも 1 つ)。
-/// PI で待つものに当たれば EINVAL (それまでに起こしたものは起きる)
-fn wake(uaddr: usize, private: bool, nr: i32, bitset: u32) -> Result<i64, i64> {
+/// PI で待つものに当たれば EINVAL (それまでに起こしたものは起きる)。pop があれば (ROBUST_UNLOCK)、先に語を 0 にして
+/// pop を消す
+fn wake(uaddr: usize, private: bool, nr: i32, bitset: u32, pop: Option<(usize, bool)>) -> Result<i64, i64> {
     if bitset == 0 {
         return Err(crate::why::inval());
     }
     let k = key_of(uaddr, private)?;
+    if let Some(pop) = pop {
+        word(uaddr)?.store(0, Ordering::Release);
+        clear_pending(pop)?;
+    }
     wake_key(k, nr, Some(bitset))
+}
+
+/// 放しているところの印 (list_op_pending の番地、4 バイトか) に 0 を書く (Linux の futex_robust_list_clear_pending)。書けず、
+/// それが自分の robust list の頭のものなら、頭を忘れる (終わるときに、もうないかもしれない語を書きかえないように)
+fn clear_pending((pop, list32): (usize, bool)) -> Result<(), i64> {
+    let p = proc::current();
+    let zero = [0u8; 8];
+    if p.pt().copy_out(pop, if list32 { &zero[..4] } else { &zero }).is_some() {
+        return Ok(());
+    }
+    if !list32 && p.robust_list != 0 && pop == p.robust_list.wrapping_add(16) {
+        p.robust_list = 0;
+    }
+    Err(-EFAULT)
+}
+
+/// 割り込みやフォルトが、vDSO の __vdso_futex_robust_listNN_try_unlock の、語を放してから印を消すまでの命令に当たって
+/// いれば、かわりに印を消す (Linux の futex_fixup_robust_unlock: シグナルを届ける前)。放した語はもうほかの人のもので、
+/// そのメモリもないかもしれないので、ここで終わらされて exit_robust_list が見てはいけない
+pub fn fixup_unlock(tf: &crate::trap::TrapFrame) {
+    let p = proc::current();
+    if let Some(vdso) = p.mm.as_ref().map(|_| p.mm().vdso)
+        && tf.pc() as usize & !(crate::memlayout::PGSIZE - 1) == vdso
+        && let Some(pop) = crate::arch::vdso::unlocking(tf, vdso)
+    {
+        let _ = clear_pending(pop);
+    }
 }
 
 fn wake_key(k: Key, nr: i32, bitset: Option<u32>) -> Result<i64, i64> {
@@ -850,7 +895,9 @@ pub fn exit_robust_list() {
 }
 
 /// 終わるスレッドが uaddr の futex を持っていれば OWNER_DIED をつけて、待っているものを 1 つ起こす。
-/// 取りかけ (pending_op) の PI でない futex で持ち主がいなければ (放したあとで起こす前に死んだ)、起こすだけ
+/// 取りかけ (pending_op) の PI でない futex で、持ち主がいないか (放したあとで起こす前に死んだ、起こされて取る前に死んだ)、
+/// ほかの人のもので WAITERS の印がなければ (起こされてから印をつける前に死んだ)、起こすだけ: 起こしたのは 1 つだけで、
+/// それが死んだので、つぎを起こさないと、のこりが眠ったままになる
 fn handle_futex_death(uaddr: usize, pi: bool, pending_op: bool) -> Result<(), ()> {
     if uaddr % 4 != 0 {
         return Err(());
@@ -859,11 +906,10 @@ fn handle_futex_death(uaddr: usize, pi: bool, pending_op: bool) -> Result<(), ()
     loop {
         let uval = get(uaddr).map_err(|_| ())?;
         let owner = uval & FUTEX_TID_MASK;
-        if pending_op && !pi && owner == 0 {
-            wake_exit(uaddr);
-            return Ok(());
-        }
         if owner != me {
+            if pending_op && !pi && (owner == 0 || uval & FUTEX_WAITERS == 0) {
+                wake_exit(uaddr);
+            }
             return Ok(());
         }
         let mval = (uval & FUTEX_WAITERS) | OWNER_DIED;
@@ -940,7 +986,7 @@ pub fn kick(tgid: u32) -> usize {
 /// 答え): LOCK_PI はいつもやり直す (ERESTARTNOINTR)、時間のある WAIT はハンドラが動けば EINTR、動かなければはじめの
 /// 期限のまま (ERESTART_RESTARTBLOCK の futex_wait_restart)、ほかは SA_RESTART なら (ERESTARTSYS)
 pub fn restart_kind(op: u64, timeout: usize) -> (bool, bool, bool) {
-    let cmd = op & !(PRIVATE_FLAG | CLOCK_REALTIME);
+    let cmd = op & !FLAGS;
     match cmd {
         LOCK_PI | LOCK_PI2 => (true, true, true),
         WAIT | WAIT_BITSET if timeout != 0 => (true, false, false),
