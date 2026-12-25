@@ -105,11 +105,15 @@ heapless は 0.8 でなく 0.9.4 から (0.8 には RUSTSEC-2026-0574〜0582)。
   eth0 の TCP の送るときの時刻 (SO_TIMESTAMPING) で、書いたバイトの終わりの TCP の番号を出したフレームとくらべる
   (local_seq_no + send_queue)。test/tcptxtsnet.c
 
-- TCP の受ける箱を広げる (`src/socket/tcp.rs` の `set_rx_max`、`tune_rx`、`rx_want`、`grow_rx_buffer`、`src/storage/ring_buffer.rs` の
+- TCP の箱のメモリを、中に入った分だけに (`src/socket/tcp.rs` の `sized`、`rx_cap` と `tx_cap`、`make_room`、`aios_rest`、
+  `aios_mem` と `aios_set_mem_max`): 足したもの。もとは窓の大きさのメモリをはじめから持つ。窓は `rx_cap` から数え、データが来たときと
+  書いたときに 4 KiB から倍に広げる (穴のあとに来たものも移す)。メモリがないか、みなの合計が上限なら、来たものは捨てる。
+  このファイルのテスト (`test_sized*`)
+- TCP の受ける箱を広げる (`src/socket/tcp.rs` の `set_rx_max`、`tune_rx`、`rx_want`、`grow_rx`、`src/storage/ring_buffer.rs` の
   `copy_to`): 足したもの。届くたびに往復の時間と 1 往復に読まれた量を測り、箱が足りなければ `rx_want` が大きさを言う。広げるのは
   aios の inet.rs (読んだあと。メモリの都合を見る)。窓の倍率は `set_rx_max` の大きさから決める。SYN の窓は倍率をかけずに送るので、
   `remote_last_win` には倍率で割ったものをおぼえ、`window_to_update` は SYN のあいだは言わない (SYN を送りなおしてしまう)。SACK は
-  3 つまで (もとは 1 つ)。このファイルのテスト (`test_rx_tune_*`、`test_grow_rx_buffer_*`) と test/x86-net.py
+  3 つまで (もとは 1 つ)。このファイルのテスト (`test_rx_tune_*`、`test_grow_rx_*`) と test/x86-net.py
 - TCP の輻輳制御 (`src/socket/tcp/congestion.rs`、`congestion/cubic.rs`、`congestion/reno.rs`、`src/socket/tcp.rs` の `cwnd`、
   `cwnd_quota`、`cwnd_validate`、`on_ack_cwnd`): Linux と同じに書きなおしたもの。もとはバイトで数え、はじめの窓が 2048 バイト、
   CUBIC は f64 で、窓を送ってよい残り (`max_send`) とくらべ、セグメントの大きさは窓を見なかった。いまは Linux の snd_cwnd のように
@@ -120,7 +124,7 @@ heapless は 0.8 でなく 0.9.4 から (0.8 には RUSTSEC-2026-0574〜0582)。
   slow start から。RTO より長くデータを送らなかったら、RTO ごとに半分にする (tcp_cwnd_restart)。CUBIC は tcp_cubic.c と同じ
   整数の計算 (cubic_root の表、beta 717/1024、fast convergence、TCP friendliness。HyStart はしない: smoltcp は RTT を 1 往復に
   1 度、ms でしか測らない)、Reno は tcp_reno_cong_avoid と tcp_reno_ssthresh。アルゴリズムを変えても窓はそのまま。`aios_info` の
-  `cwnd` と `ssthresh`。送る箱を広げる `grow_tx_buffer` も足した (広げるのは aios の inet.rs)。このファイルのテスト (`test_cwnd_*`、
+  `cwnd` と `ssthresh`。送る箱を広げる `grow_tx` も足した (広げるのは aios の inet.rs)。このファイルのテスト (`test_cwnd_*`、
   `congestion` の中のもの。`--features socket-tcp-cubic,socket-tcp-reno` で) と test/x86-net.py。もとのテストのうち 2 つは
   輻輳制御なしで (時間切れのあと、窓 1 では 1 つしか送らない)
 

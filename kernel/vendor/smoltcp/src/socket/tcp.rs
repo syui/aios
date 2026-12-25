@@ -5,6 +5,7 @@
 use core::fmt::Display;
 #[cfg(feature = "async")]
 use core::task::Waker;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::{fmt, mem};
 
 #[cfg(feature = "async")]
@@ -519,6 +520,12 @@ pub struct Socket<'a> {
     rx_buffer: SocketBuffer<'a>,
     rx_fin_received: bool,
     tx_buffer: SocketBuffer<'a>,
+    /// aios: how much the buffers may hold. The window we offer is this one: the storage of the buffers is only as large as
+    /// what was in them needed (see [sized](struct.Socket.html#method.sized))
+    rx_cap: usize,
+    tx_cap: usize,
+    /// aios: there was no memory for more than the send buffer has now
+    tx_short: bool,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
     /// Interval at which keep-alive packets will be sent.
@@ -669,6 +676,29 @@ impl RxTune {
 
 const DEFAULT_MSS: usize = 536;
 
+/// aios: the storage of the buffers of all sockets, and the most it may be (Linux's tcp_mem)
+static MEM: AtomicUsize = AtomicUsize::new(0);
+static MEM_MAX: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+#[cfg(test)]
+std::thread_local!(static FULL: core::cell::Cell<bool> = const { core::cell::Cell::new(false) });
+
+/// aios: the storage of the buffers of all sockets
+pub fn aios_mem() -> usize {
+    MEM.load(Ordering::Relaxed)
+}
+
+/// aios: from now on, no buffer grows past its first page if all of them together would have more than `max`
+pub fn aios_set_mem_max(max: usize) {
+    MEM_MAX.store(max, Ordering::Relaxed);
+}
+
+impl Drop for Socket<'_> {
+    fn drop(&mut self) {
+        MEM.fetch_sub(self.aios_storage(), Ordering::Relaxed);
+    }
+}
+
 impl<'a> Socket<'a> {
     #[allow(unused_comparisons)] // small usize platforms always pass rx_capacity check
     /// Create a socket using the given buffers.
@@ -688,11 +718,15 @@ impl<'a> Socket<'a> {
             panic!("receiving buffer too large, cannot exceed 1 GiB")
         }
 
+        MEM.fetch_add(rx_capacity + tx_buffer.capacity(), Ordering::Relaxed);
         Socket {
             state: State::Closed,
             timer: Timer::new(),
             rtte: RttEstimator::default(),
             assembler: Assembler::new(),
+            tx_cap: tx_buffer.capacity(),
+            rx_cap: rx_capacity,
+            tx_short: false,
             tx_buffer,
             rx_buffer,
             rx_fin_received: false,
@@ -742,6 +776,88 @@ impl<'a> Socket<'a> {
             #[cfg(feature = "async")]
             tx_waker: WakerRegistration::new(),
         }
+    }
+
+    /// aios: a socket whose buffers hold up to `rx` and `tx` octets, but have no storage until something is in them (a
+    /// connection that is half open or silent costs only this struct, as in Linux, where the memory belongs to what
+    /// arrived and what is to be sent)
+    pub fn sized(rx: usize, tx: usize) -> Socket<'a> {
+        let mut s = Self::new(Self::storage(0).unwrap(), Self::storage(0).unwrap());
+        s.tx_cap = tx;
+        s.rx_cap = rx;
+        s.set_rx_max(rx);
+        s
+    }
+
+    /// aios: empty storage of `n` octets (None: no memory)
+    fn storage(n: usize) -> Option<SocketBuffer<'a>> {
+        let mut v = alloc::vec::Vec::new();
+        v.try_reserve_exact(n).ok()?;
+        v.resize(n, 0u8);
+        Some(SocketBuffer::new(v))
+    }
+
+    /// aios: `b` with room for `need` octets (at most `cap`), the first `held` of them moved. false: no memory, or all
+    /// sockets together have the most they may have, and this is not the first page of it (Linux's tcp_mem and tcp_rmem[0])
+    fn make_room(b: &mut SocketBuffer<'a>, need: usize, held: usize, cap: usize) -> bool {
+        let need = need.min(cap);
+        if need <= b.capacity() {
+            return true;
+        }
+        let size = need.next_power_of_two().max(4096).min(cap);
+        let more = size - b.capacity();
+        let full = MEM.load(Ordering::Relaxed).saturating_add(more) > MEM_MAX.load(Ordering::Relaxed);
+        #[cfg(test)]
+        let full = full || FULL.get();
+        if size > 4096 && full {
+            return false;
+        }
+        let Some(mut new) = Self::storage(size) else {
+            return false;
+        };
+        MEM.fetch_add(more, Ordering::Relaxed);
+        let len = b.len();
+        b.copy_to(&mut new, held);
+        new.enqueue_unallocated(len);
+        *b = new;
+        true
+    }
+
+    /// aios: how much more fits in the receive buffer: the window
+    fn rx_window(&self) -> usize {
+        self.rx_cap - self.rx_buffer.len()
+    }
+
+    /// aios: storage for the receive buffer to hold `need` octets. What has arrived (also after a hole) is moved.
+    fn rx_room(&mut self, need: usize) -> bool {
+        let held = self.rx_buffer.len() + self.assembler.iter_data(0).last().map_or(0, |(_, right)| right);
+        Self::make_room(&mut self.rx_buffer, need, held, self.rx_cap)
+    }
+
+    /// aios: storage for the send buffer to hold `more` octets more, or a page if there is no memory for that
+    fn tx_room(&mut self, more: usize) {
+        let (len, cap) = (self.tx_buffer.len(), self.tx_cap);
+        self.tx_short = !Self::make_room(&mut self.tx_buffer, len.saturating_add(more), len, cap);
+        if self.tx_short {
+            Self::make_room(&mut self.tx_buffer, 4096, len, cap);
+        }
+    }
+
+    /// aios: the storage the buffers have now
+    pub fn aios_storage(&self) -> usize {
+        self.rx_buffer.capacity() + self.tx_buffer.capacity()
+    }
+
+    /// aios: give back the storage of buffers with nothing in them
+    pub fn aios_rest(&mut self) {
+        let before = self.aios_storage();
+        if self.rx_buffer.capacity() > 0 && self.rx_buffer.is_empty() && self.assembler.is_empty() {
+            self.rx_buffer = SocketBuffer::new(alloc::vec::Vec::new());
+        }
+        if self.tx_buffer.capacity() > 0 && self.tx_buffer.is_empty() {
+            self.tx_buffer = SocketBuffer::new(alloc::vec::Vec::new());
+        }
+        MEM.fetch_sub(before - self.aios_storage(), Ordering::Relaxed);
     }
 
     /// Enable or disable TCP Timestamp.
@@ -861,7 +977,7 @@ impl<'a> Socket<'a> {
     /// Used in internal calculations as well as packet generation.
     #[inline]
     fn scaled_window(&self) -> u16 {
-        u16::try_from(self.rx_buffer.window() >> self.remote_win_shift).unwrap_or(u16::MAX)
+        u16::try_from(self.rx_window() >> self.remote_win_shift).unwrap_or(u16::MAX)
     }
 
     /// Return the last window field value, including scaling according to RFC 1323.
@@ -1015,12 +1131,12 @@ impl<'a> Socket<'a> {
     /// settled in the handshake, so this has to be called before `connect` or `listen`.
     pub fn set_rx_max(&mut self, max: usize) {
         debug_assert!(matches!(self.state, State::Closed));
-        self.rx_max = max.min(1 << 30).max(self.rx_buffer.capacity());
+        self.rx_max = max.min(1 << 30).max(self.rx_cap);
         self.remote_win_shift = Self::win_shift_for(self.rx_max);
     }
 
     /// aios: the size the receive buffer should have, if it is too small for how fast the application reads what
-    /// the peer sends in one round trip. Hand the new storage to [grow_rx_buffer](#method.grow_rx_buffer).
+    /// the peer sends in one round trip. Tell [grow_rx](#method.grow_rx).
     /// aios: the state of the connection and what it counted, for TCP_INFO (Linux's tcp_get_info)
     pub fn aios_info(&self) -> AiosInfo {
         let sent = (self.remote_last_seq - self.local_seq_no) as usize;
@@ -1054,39 +1170,18 @@ impl<'a> Socket<'a> {
     }
 
     pub fn rx_want(&self) -> Option<usize> {
-        (self.rx_tune.want > self.rx_buffer.capacity()).then_some(self.rx_tune.want)
+        (self.rx_tune.want > self.rx_cap).then_some(self.rx_tune.want)
     }
 
-    /// aios: go on with a larger receive buffer. What has arrived (also after a hole) is moved.
-    pub fn grow_rx_buffer<T>(&mut self, storage: T)
-    where
-        T: Into<SocketBuffer<'a>>,
-    {
-        let mut new: SocketBuffer<'a> = storage.into();
-        if new.capacity() <= self.rx_buffer.capacity() {
-            return;
-        }
-        let len = self.rx_buffer.len();
-        let held = len + self.assembler.iter_data(0).last().map_or(0, |(_, right)| right);
-        self.rx_buffer.copy_to(&mut new, held);
-        new.enqueue_unallocated(len);
-        self.rx_buffer = new;
+    /// aios: from now on the receive buffer holds up to `cap` octets (never less than before)
+    pub fn grow_rx(&mut self, cap: usize) {
+        self.rx_cap = self.rx_cap.max(cap);
     }
 
     /// aios: go on with a larger send buffer (Linux's tcp_sndbuf_expand: the application wants to send more than one
-    /// round trip takes). What is queued, sent or not, is moved.
-    pub fn grow_tx_buffer<T>(&mut self, storage: T)
-    where
-        T: Into<SocketBuffer<'a>>,
-    {
-        let mut new: SocketBuffer<'a> = storage.into();
-        if new.capacity() <= self.tx_buffer.capacity() {
-            return;
-        }
-        let len = self.tx_buffer.len();
-        self.tx_buffer.copy_to(&mut new, len);
-        new.enqueue_unallocated(len);
-        self.tx_buffer = new;
+    /// round trip takes)
+    pub fn grow_tx(&mut self, cap: usize) {
+        self.tx_cap = self.tx_cap.max(cap);
     }
 
     /// aios: the segment size the congestion window is counted in: the peer's MSS, and what fits in the MTU
@@ -1153,7 +1248,7 @@ impl<'a> Socket<'a> {
 
     /// aios: measure the round trip and how much the application reads in one (called when data has arrived).
     fn tune_rx(&mut self, now: Instant) {
-        let capacity = self.rx_buffer.capacity();
+        let capacity = self.rx_cap;
         // No window scaling: more than 64 KiB cannot be offered.
         let max = self.rx_max.min((u16::MAX as usize) << self.remote_win_shift);
         if capacity >= max {
@@ -1288,7 +1383,7 @@ impl<'a> Socket<'a> {
         if h.window_scale.is_none() {
             self.remote_win_shift = 0;
         }
-        self.remote_last_win = u16::try_from(self.rx_buffer.window()).unwrap_or(u16::MAX) >> self.remote_win_shift;
+        self.remote_last_win = u16::try_from(self.rx_window()).unwrap_or(u16::MAX) >> self.remote_win_shift;
         self.set_state(State::SynReceived);
     }
 
@@ -1606,19 +1701,19 @@ impl<'a> Socket<'a> {
             return false;
         }
 
-        !self.tx_buffer.is_full()
+        self.tx_buffer.len() < self.tx_cap && !(self.tx_short && self.tx_buffer.is_full())
     }
 
     /// Return the maximum number of bytes inside the recv buffer.
     #[inline]
     pub fn recv_capacity(&self) -> usize {
-        self.rx_buffer.capacity()
+        self.rx_cap
     }
 
     /// Return the maximum number of bytes inside the transmit buffer.
     #[inline]
     pub fn send_capacity(&self) -> usize {
-        self.tx_buffer.capacity()
+        self.tx_cap
     }
 
     /// Check whether the receive half of the full-duplex connection buffer is open
@@ -1669,6 +1764,9 @@ impl<'a> Socket<'a> {
     where
         F: FnOnce(&'b mut [u8]) -> (usize, R),
     {
+        if self.may_send() {
+            self.tx_room(self.tx_cap);
+        }
         self.send_impl(|tx_buffer| tx_buffer.enqueue_many_with(f))
     }
 
@@ -1679,6 +1777,10 @@ impl<'a> Socket<'a> {
     ///
     /// See also [send](#method.send).
     pub fn send_slice(&mut self, data: &[u8]) -> Result<usize, SendError> {
+        // aios: without memory, what fits (0 if nothing does)
+        if self.may_send() {
+            self.tx_room(data.len());
+        }
         self.send_impl(|tx_buffer| {
             let size = tx_buffer.enqueue_slice(data);
             (size, size)
@@ -2120,7 +2222,7 @@ impl<'a> Socket<'a> {
         }
 
         let window_start = self.remote_seq_no + self.rx_buffer.len();
-        let window_end = self.remote_seq_no + self.rx_buffer.capacity();
+        let window_end = self.remote_seq_no + self.rx_cap;
         let segment_start = repr.seq_number;
         let segment_end = repr.seq_number + repr.payload.len();
 
@@ -2215,6 +2317,12 @@ impl<'a> Socket<'a> {
                 }
             }
         };
+
+        // aios: storage for the payload. Without memory the segment is lost, and the peer sends it again (Linux's
+        // tcp_try_rmem_schedule)
+        if !payload.is_empty() && !self.rx_room(self.rx_buffer.len() + payload_offset + payload.len()) {
+            return None;
+        }
 
         // Compute the amount of acknowledged octets, removing the SYN and FIN bits
         // from the sequence space.
@@ -3057,7 +3165,7 @@ impl<'a> Socket<'a> {
                 repr.control = TcpControl::Syn;
                 repr.seq_number = self.local_seq_no;
                 // window len must NOT be scaled in SYNs.
-                repr.window_len = u16::try_from(self.rx_buffer.window()).unwrap_or(u16::MAX);
+                repr.window_len = u16::try_from(self.rx_window()).unwrap_or(u16::MAX);
                 if self.state == State::SynSent {
                     repr.ack_number = None;
                     repr.window_scale = Some(self.remote_win_shift);
@@ -4971,6 +5079,7 @@ mod test {
         // Update our scaling parameters for a TCP with a scaled buffer.
         assert_eq!(s.rx_buffer.len(), 0);
         s.rx_buffer = SocketBuffer::new(vec![0; 262143]);
+        s.rx_cap = 262143;
         s.assembler = Assembler::new();
         s.remote_win_scale = Some(0);
         s.remote_last_win = 65535;
@@ -7444,6 +7553,7 @@ mod test {
     fn test_maximum_segment_size() {
         let mut s = socket_listen();
         s.tx_buffer = SocketBuffer::new(vec![0; 32767]);
+        s.tx_cap = 32767;
         send!(
             s,
             TcpRepr {
@@ -7605,6 +7715,7 @@ mod test {
     fn test_zero_window_ack() {
         let mut s = socket_established();
         s.rx_buffer = SocketBuffer::new(vec![0; 6]);
+        s.rx_cap = 6;
         s.assembler = Assembler::new();
         send!(
             s,
@@ -7645,6 +7756,7 @@ mod test {
     fn test_zero_window_fin() {
         let mut s = socket_established();
         s.rx_buffer = SocketBuffer::new(vec![0; 6]);
+        s.rx_cap = 6;
         s.assembler = Assembler::new();
         s.ack_delay = None;
 
@@ -7696,6 +7808,7 @@ mod test {
     fn test_zero_window_ack_on_window_growth() {
         let mut s = socket_established();
         s.rx_buffer = SocketBuffer::new(vec![0; 6]);
+        s.rx_cap = 6;
         s.assembler = Assembler::new();
         send!(
             s,
@@ -7832,6 +7945,7 @@ mod test {
     fn test_announce_window_after_read() {
         let mut s = socket_established();
         s.rx_buffer = SocketBuffer::new(vec![0; 6]);
+        s.rx_cap = 6;
         s.assembler = Assembler::new();
         send!(
             s,
@@ -8245,6 +8359,7 @@ mod test {
     fn test_buffer_wraparound_rx() {
         let mut s = socket_established();
         s.rx_buffer = SocketBuffer::new(vec![0; 6]);
+        s.rx_cap = 6;
         s.assembler = Assembler::new();
         send!(
             s,
@@ -8280,6 +8395,7 @@ mod test {
         s.set_nagle_enabled(false);
 
         s.tx_buffer = SocketBuffer::new(vec![b'.'; 9]);
+        s.tx_cap = 9;
         assert_eq!(s.send_slice(b"xxxyyy"), Ok(6));
         assert_eq!(s.tx_buffer.dequeue_many(3), &b"xxx"[..]);
         assert_eq!(s.tx_buffer.len(), 3);
@@ -8795,6 +8911,7 @@ mod test {
     fn test_doesnt_accept_wrong_port() {
         let mut s = socket_established();
         s.rx_buffer = SocketBuffer::new(vec![0; 6]);
+        s.rx_cap = 6;
         s.assembler = Assembler::new();
 
         let tcp_repr = TcpRepr {
@@ -9023,12 +9140,12 @@ mod test {
 
     #[test]
     #[cfg(feature = "socket-tcp-cubic")]
-    fn test_cwnd_grow_tx_buffer() {
+    fn test_cwnd_grow_tx() {
         let mut s = socket_established_with_buffer_sizes(12, 64);
         s.remote_mss = 6;
         s.send_slice(b"aaaaaabbbbbb").unwrap();
         recv!(s, time 0, Ok(TcpRepr { payload: &b"aaaaaa"[..], ..seg(0) }));
-        s.grow_tx_buffer(SocketBuffer::new(vec![0; 24]));
+        s.grow_tx(24);
         assert_eq!(s.send_capacity(), 24);
         s.send_slice(b"cccccc").unwrap();
         recv!(s, time 0, Ok(TcpRepr { payload: &b"bbbbbb"[..], ..seg(1) }));
@@ -9273,6 +9390,72 @@ mod test {
     }
 
     // =========================================================================================//
+    // aios: buffers without storage until something is in them.
+    // =========================================================================================//
+
+    #[test]
+    fn test_sized() {
+        let mut s = socket_established();
+        s.socket.rx_buffer = SocketBuffer::new(vec![]);
+        s.socket.tx_buffer = SocketBuffer::new(vec![]);
+        (s.socket.rx_cap, s.socket.tx_cap) = (20000, 10000);
+        s.remote_win_len = 65535;
+        assert_eq!((s.recv_capacity(), s.send_capacity(), s.aios_storage()), (20000, 10000, 0));
+        assert_eq!(s.scaled_window(), 20000);
+        assert!(s.can_send() && !s.can_recv());
+        // After a hole: storage up to its end, and what arrived there stays when it grows
+        let seg = |at: usize, payload: &'static [u8]| TcpRepr { seq_number: REMOTE_SEQ + 1 + at, ack_number: Some(LOCAL_SEQ + 1), payload, ..SEND_TEMPL };
+        send(&mut s, Instant::from_millis(0), &seg(3, b"def"));
+        assert_eq!(s.aios_storage(), 4096);
+        s.aios_rest();
+        assert_eq!(s.aios_storage(), 4096);
+        send(&mut s, Instant::from_millis(0), &seg(9000, b"z"));
+        assert_eq!(s.aios_storage(), 16384);
+        send(&mut s, Instant::from_millis(0), &seg(0, b"abc"));
+        assert_eq!(s.recv_queue(), 6);
+        assert_eq!(s.scaled_window(), 19994);
+        send(&mut s, Instant::from_millis(0), &seg(19999, b"y"));
+        assert_eq!(s.aios_storage(), 20000);
+        let mut b = [0; 8];
+        assert_eq!(s.recv_slice(&mut b), Ok(6));
+        assert_eq!(&b[..6], b"abcdef");
+        // Sending: only up to the capacity
+        assert_eq!(s.send_slice(&[1; 5000]), Ok(5000));
+        assert_eq!(s.aios_storage(), 20000 + 8192);
+        assert_eq!(s.send_slice(&[2; 9000]), Ok(5000));
+        assert!(!s.can_send());
+        assert_eq!(s.send_slice(&[3; 1]), Ok(0));
+        assert_eq!(s.aios_storage(), 30000);
+        // What is held stays, what is empty goes
+        s.aios_rest();
+        assert_eq!(s.aios_storage(), 30000);
+        s.assembler = Assembler::new();
+        s.aios_rest();
+        assert_eq!((s.aios_storage(), s.send_queue()), (10000, 10000));
+        assert_eq!(s.scaled_window(), 20000);
+    }
+
+    #[test]
+    fn test_sized_without_memory() {
+        let mut s = socket_established();
+        s.socket.rx_buffer = SocketBuffer::new(vec![]);
+        s.socket.tx_buffer = SocketBuffer::new(vec![]);
+        (s.socket.rx_cap, s.socket.tx_cap) = (65536, 32768);
+        let seg = |at: usize, payload: &'static [u8]| TcpRepr { seq_number: REMOTE_SEQ + 1 + at, ack_number: Some(LOCAL_SEQ + 1), payload, ..SEND_TEMPL };
+        FULL.set(true);
+        // The first page is always there; what does not fit is lost, and comes again
+        send(&mut s, Instant::from_millis(0), &seg(0, &[1; 1000]));
+        send(&mut s, Instant::from_millis(0), &seg(1000, &[2; 4000]));
+        assert_eq!((s.recv_queue(), s.recv_capacity()), (1000, 65536));
+        assert_eq!(s.send_slice(&[3; 5000]), Ok(4096));
+        assert!(!s.can_send());
+        assert_eq!(s.aios_storage(), 8192);
+        FULL.set(false);
+        send(&mut s, Instant::from_millis(0), &seg(1000, &[2; 4000]));
+        assert_eq!(s.recv_queue(), 5000);
+    }
+
+    // =========================================================================================//
     // aios: receive buffer auto-tuning.
     // =========================================================================================//
 
@@ -9282,7 +9465,7 @@ mod test {
         let shift = s.remote_win_shift;
         let data = [7u8; 1460];
         let (mut sent, mut now) = (0usize, 1000);
-        let mut edge = s.rx_buffer.window().min(65535);
+        let mut edge = s.rx_window().min(65535);
         for _ in 0..rounds {
             let (start, mut room, mut next) = (now, 0, edge);
             while sent + 1460 <= edge {
@@ -9302,7 +9485,7 @@ mod test {
                 sent += 1460;
                 assert_eq!(s.recv_slice(&mut [0; 1460]), Ok(1460));
                 if let Some(want) = s.rx_want() {
-                    s.grow_rx_buffer(SocketBuffer::new(vec![0; want]));
+                    s.grow_rx(want);
                     assert_eq!(s.recv_capacity(), want);
                 }
                 let cx = &mut s.cx;
@@ -9352,9 +9535,9 @@ mod test {
     }
 
     #[test]
-    fn test_grow_rx_buffer_keeps_what_came_after_a_hole() {
+    fn test_grow_rx_keeps_what_came_after_a_hole() {
         let mut s = tuned(1 << 20);
-        let bytes: Vec<u8> = (0..60_000u32).map(|i| (i * 7 / 3) as u8).collect();
+        let bytes: Vec<u8> = (0..110_000u32).map(|i| (i * 7 / 3) as u8).collect();
         let seg = |s: &mut TestSocket, a: usize, b: usize| {
             let r = TcpRepr {
                 seq_number: REMOTE_SEQ + 1 + a,
@@ -9373,12 +9556,16 @@ mod test {
         assert_eq!(got[..], bytes[..39_000]);
         seg(&mut s, 42_000, 45_000);
         seg(&mut s, 50_000, 60_000);
-        s.grow_rx_buffer(SocketBuffer::new(vec![0xff; 1 << 20]));
+        s.grow_rx(1 << 20);
         assert_eq!((s.recv_capacity(), s.recv_queue()), (1 << 20, 1000));
+        // Past the end of the storage: the storage grows, and what is in it moves
+        let before = s.aios_storage();
+        seg(&mut s, 105_000, 110_000);
+        assert!(s.aios_storage() > before);
         seg(&mut s, 45_000, 50_000);
         seg(&mut s, 40_000, 42_000);
         let mut got = vec![0; 30_000];
         assert_eq!(s.recv_slice(&mut got), Ok(21_000));
-        assert_eq!(got[..21_000], bytes[39_000..]);
+        assert_eq!(got[..21_000], bytes[39_000..60_000]);
     }
 }

@@ -1463,6 +1463,18 @@ pub fn chan() -> usize {
     &NET as *const _ as usize
 }
 
+/// poll がさいごに終わったとき (起動からの ns)
+static POLLED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// ソケットのようすを見る前の poll。着いたものは割り込みが運ぶので、いま済んだばかり (0.2 ms) ならしない: poll(2) で見張る
+/// fd の 1 つごとに、ソケットをみなひと回りしないように (前は、つながりが 500 あると、パケットが 1 つ来るたびに 20 ms かかり、
+/// そのあいだ大きなロックを持っていた)
+pub fn glance() {
+    if crate::timer::uptime_ns() - POLLED.load(Ordering::Relaxed) > 200_000 {
+        poll();
+    }
+}
+
 /// パケットを出し入れし、待っている人を起こす。タイマ、割り込み、システムコールから呼ぶ
 pub fn poll() {
     let Some(n) = get() else { return };
@@ -1556,6 +1568,7 @@ pub fn poll() {
         // poll で見張っているもののうち、ソケット (印は chan()) か何でも (印なし) を見ているものだけ
         proc::poll_wake(chan());
     }
+    POLLED.store(crate::timer::uptime_ns(), Ordering::Relaxed);
 }
 
 /// smoltcp の poll のあいだにたまったもの (ICMP のエラー、組あての UDP、送った時刻) を、受けるソケットに (smoltcp の poll の

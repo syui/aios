@@ -826,7 +826,7 @@ impl Socket {
 
     /// FIONREAD: 次のデータグラムの大きさ
     pub fn available(&self) -> usize {
-        net::poll();
+        net::glance();
         let Some(h) = self.handle else { return 0 };
         match self.proto {
             Proto::Icmp | Proto::Icmp6 => usize::from(icmp_sock(h).can_recv()),
@@ -837,7 +837,7 @@ impl Socket {
 
     /// (読める, 書ける, 閉じた)
     pub fn readiness(&self) -> (bool, bool, bool) {
-        net::poll();
+        net::glance();
         let Some(h) = self.handle else { return (false, true, false) };
         match self.proto {
             Proto::Icmp | Proto::Icmp6 => (icmp_sock(h).can_recv(), true, false),
@@ -3034,12 +3034,13 @@ pub fn proc_sockstat() -> alloc::string::String {
     let (frags, frag_mem) = crate::defrag::in_use(false);
     // sockets: used は Linux の sock_inuse_get: どの family のソケットも (AF_UNIX も。TIME_WAIT の tw はのぞく)
     alloc::format!(
-        "sockets: used {}\nTCP: inuse {} orphan {} tw {} alloc {} mem 0\nUDP: inuse {} mem 0\nUDPLITE: inuse 0\nRAW: inuse {}\nFRAG: inuse {} memory {}\n",
+        "sockets: used {}\nTCP: inuse {} orphan {} tw {} alloc {} mem {}\nUDP: inuse {} mem 0\nUDPLITE: inuse 0\nRAW: inuse {}\nFRAG: inuse {} memory {}\n",
         c.alloc + c.udp_all + smol + crate::unix::live(),
         c.inuse,
         c.orphan,
         c.tw,
         c.alloc,
+        smoltcp::socket::tcp::aios_mem().div_ceil(crate::memlayout::PGSIZE),
         c.udp,
         raw_inuse(false),
         frags,

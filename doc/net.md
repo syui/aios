@@ -11,6 +11,13 @@ accept の行列 (backlog + 1) いっぱいなら SYN は捨て (相手が 1 秒
 (下)。だれも listen していないポートだけに RST を返す。accept に渡すのは 3 つ目の ACK が届いてから。SYN-ACK に
 答えのないものは 63 秒でやめる (Linux の tcp_synack_retries の 5 回)。
 
+箱 (受ける、送る) は、相手に約束する窓やいちどに書ける大きさで、メモリは中に入った分だけ (4 KiB から倍に。smoltcp の `sized`)。
+1 秒だまっていれば、からの箱のメモリは返す。つながりかけも、つながってだまっているものも、1 つ 2.6 KiB (2026-12-25 まで 96 KiB で、
+3000 本で 280 MB だった)。みなの箱をあわせて RAM の 16 分の 1 の 1.5 倍をこえたら、どの箱も 4 KiB まで、入らないものは捨てる
+(相手が送りなおす。Linux の tcp_mem[2] と tcp_rmem[0])。いまの合計は /proc/net/sockstat の TCP の mem (ページ)。
+つながりが多くても、ほかの通信はおそくならない: 3000 本がつながったままで、ping は 2.0 ms (なければ 1.8 ms)。readiness を見るたびに
+みなのソケットをひと回りしないこと (net.rs の `glance`。前は poll(2) が fd の 1 つごとにして、500 本で 20 ms かかった)。
+
 受ける箱 (窓) は 64 KiB で始めて、読む速さに合わせて広げる (smoltcp の `rx_want`。Linux の tcp_rcv_space_adjust と同じ考え)。
 相手は 1 往復に箱 1 つ分しか送れないので、64 KiB のままだと、往復 0.27 秒の相手からは 1 本 0.24 MB/s で頭打ちになる。窓 1 つ分が
 届くのにかかったいちばん短い時間を往復の時間と見て、そのあいだに読んだ量の 2 倍より小さければ倍にする。上限は RAM の 256 分の 1 で
@@ -54,8 +61,8 @@ SYN cookies (`kernel/src/syncookie.rs`、Linux の syncookies.c と同じ形): l
 いくつ送られてもメモリは使わず、本物の相手はそのあいだもつながる。窓の倍率と SACK は、相手が timestamp を使うときだけ
 (その下 6 ビットに入れる)。だから cookie でつないだものだけ timestamp を使う。`net.ipv4.tcp_syncookies` は 1 (いっぱいのとき)、
 2 (いつも)、0 (使わない)。数は /proc/net/netstat の TcpExt (SyncookiesSent、Recv、Failed、ListenOverflows、ListenDrops)。はじめて
-使ったとき、カーネルのメッセージに `Possible SYN flooding on port` が出る。つながりかけの箱 (1 つ 96 KiB) は SYN が来たときに
-作るので、待っているだけの listen はメモリを使わない。たしかめ: `test/netdoor.py` (SYN を送りつづけるあいだにつなぐ)。
+使ったとき、カーネルのメッセージに `Possible SYN flooding on port` が出る。つながりかけは SYN が来たときに
+作り、箱のメモリはまだないので、待っているだけの listen も、SYN を送りつけられている listen も、メモリをほとんど使わない。たしかめ: `test/netdoor.py` (SYN を送りつづけるあいだにつなぐ)。
 
 外から断片で来た IPv4 と IPv6 (MTU より大きい UDP や ping) は `kernel/src/defrag.rs` が組みたてる (Linux の ip_fragment.c、
 inet_fragment.c、reassembly.c)。30 秒 (IPv6 は 60 秒) でそろわなければ捨てて ICMP の時間切れを返し、少しでも重なるものが来た組は
