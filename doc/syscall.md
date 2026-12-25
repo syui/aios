@@ -116,6 +116,11 @@ prctl の知らないもの (手本の設定にないものも) は EINVAL。
   shmat は書けて実行もできる写しを、mprotect はそれと、実行できなかったところを実行できるようにするのを断る (EACCES。前の領域までは
   変わる: vm.rs の mdwe_in)。一度つけたら変えられず (EPERM)、fork と exec で受けつぐ (NO_INHERIT なら受けつがない)。書けて実行も
   できるセグメントのあるプログラムは、exec すると SIGSEGV (Linux の elf_load と同じ)。大きなロックなしの mmap は通らない。test/mdwe.c
+- SYSCALL_USER_DISPATCH (x86_64 だけ。ほかは Linux と同じく EINVAL): スレッドのシステムコールを動かさずに SIGSYS で返す (sud.rs)。Wine が
+  Windows のプログラムのじかのシステムコールに答える口。呼んだ番地が決めた範囲の中か、selector の 1 バイトが 0 なら、ふつうに動かす
+  (大きなロックなしの道のまま)。ptrace、seccomp、監査より先で、横取りしたものはどれにも見えない。fork と exec ではずれる。ptrace の
+  GET / SET_SYSCALL_USER_DISPATCH_CONFIG と、つまみの kernel.syscall_user_dispatch (0 なら、あたらしくはかけられない)。
+  test/sud.c は x86_64 の Linux と同じ
 - THP_DISABLE (fork と exec で受けつぐ。EXCEPT_ADVISED の印も覚える)、TIMING、TSC、MCE_KILL (覚えるだけ)、IO_FLUSHER と SET_MM (CAP_SYS_RESOURCE)、
   GET_TID_ADDRESS、TIMERSLACK (/proc/PID/timerslack_ns も。はじめ 50000 ns。aios のタイマーは使わない)
 - KEEPCAPS、SECUREBITS、CAPBSET_*、CAP_AMBIENT は doc/security.md の「capability」、DUMPABLE は「dumpable と /proc/PID の

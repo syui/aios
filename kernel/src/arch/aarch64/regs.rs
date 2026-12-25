@@ -13,6 +13,9 @@ const NT_ARM_TLS: u64 = 0x401;
 /// いまのシステムコールの番号
 const NT_ARM_SYSTEM_CALL: u64 = 0x404;
 
+/// Syscall User Dispatch (sud.rs) があるか (Linux の CONFIG_ARCH_SUPPORTS_SYSCALL_USER_DISPATCH)
+pub const USER_DISPATCH: bool = false;
+
 /// x0〜x30、sp、pc、pstate
 const REGS: usize = 34;
 /// v0〜v31、fpsr、fpcr、と 8 バイトの空き

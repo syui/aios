@@ -107,6 +107,7 @@ mod sysrq;
 mod rand;
 mod reloc;
 mod rseq;
+mod sud;
 mod aslr;
 mod signal;
 mod sockdiag;

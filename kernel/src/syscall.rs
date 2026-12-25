@@ -636,7 +636,8 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
     // seccomp のフィルタが引数によらずいつも許す番号でなければ、フィルタを通すためにふつうの道へ (番号は呼んだままのもの)。
     // LSM のラベルのついたもの (AppArmor のプロファイル) も (決まりを見るのはふつうの道だけ)
     // 監査のシステムコールのルールがあれば、入れもののあるスレッドも (入口と出口でルールを見る)
-    if p.has_cred_work(proc::CRED_PTRACE) || !p.seccomp_allows(tf.sysno()) || p.cred.label.is_some() || (p.audit.is_some() && crate::security::AUDIT_N_RULES.load(core::sync::atomic::Ordering::Relaxed) != 0) {
+    // PR_SET_SYSCALL_USER_DISPATCH で横取りするもの (か、するかもしれないもの) も
+    if (p.has_cred_work(proc::CRED_PTRACE | proc::CRED_SUD) && (p.has_cred_work(proc::CRED_PTRACE) || !crate::sud::allows(p, tf))) || !p.seccomp_allows(tf.sysno()) || p.cred.label.is_some() || (p.audit.is_some() && crate::security::AUDIT_N_RULES.load(core::sync::atomic::Ordering::Relaxed) != 0) {
         return false;
     }
     let r = match nr {
@@ -3367,6 +3368,7 @@ fn sys_prctl(op: u64, arg: usize, arg3: usize, arg4: u64, arg5: u64) -> R {
     const PR_CAP_AMBIENT: u64 = 47;
     const PR_SET_IO_FLUSHER: u64 = 57;
     const PR_GET_IO_FLUSHER: u64 = 58;
+    const PR_SET_SYSCALL_USER_DISPATCH: u64 = 59;
     const PR_SET_MDWE: u64 = 65;
     const PR_GET_MDWE: u64 = 66;
     /// CAP_LAST_CAP (40: CAP_CHECKPOINT_RESTORE)
@@ -3603,6 +3605,7 @@ fn sys_prctl(op: u64, arg: usize, arg3: usize, arg4: u64, arg5: u64) -> R {
             let ssb = p.spec_ssb;
             crate::cpuvuln::task_spsr(p.tf(), ssb);
         }
+        PR_SET_SYSCALL_USER_DISPATCH => return crate::sud::prctl(arg as u64, arg3, arg4 as usize, arg5 as usize),
         // rseq で時間を少しのばす頼み (CONFIG_RSEQ_SLICE_EXTENSION なしの Linux は ENOTSUPP)
         PR_RSEQ_SLICE_EXTENSION if arg4 == 0 && arg5 == 0 => return Err(-524),
         // 知らないもの (手本の Linux の設定にないもの: SET_MM の中身、TID_ADDRESS、SET_VMA、MEMORY_MERGE、SVE など) は EINVAL

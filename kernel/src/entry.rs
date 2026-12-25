@@ -186,6 +186,12 @@ fn system_call(tf: &mut TrapFrame) {
     // -1 なら呼ばずに (戻り値はそのまま)。PTRACE_SYSEMU: 入口で止まり、呼ばない (User-mode Linux や gVisor が、かわりに答える)
     let p = proc::current();
     p.orig_x0 = tf.arg(0);
+    // PR_SET_SYSCALL_USER_DISPATCH: ほかのどれよりも先に (番号も引数も、Linux のものとはかぎらない)。横取りしたら、出口でも見せない
+    if p.has_cred_work(proc::CRED_SUD) && crate::sud::dispatch(p, tf) {
+        proc::check_killed();
+        signal::deliver(tf, None);
+        return;
+    }
     let (traced, emu) = (p.pt_syscall, p.pt_sysemu);
     if traced || emu {
         signal::ptrace_syscall(tf, true);

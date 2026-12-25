@@ -548,6 +548,8 @@ pub const CRED_SECCOMP: u8 = 1;
 pub const CRED_SANDBOX: u8 = 2;
 /// ptrace されている (システムコールの入口と出口、シグナルで止まる: 大きなロックなしの道 (syscall::fast) を通らない)
 pub const CRED_PTRACE: u8 = 4;
+/// システムコールを SIGSYS で横取りする (sud.rs)
+pub const CRED_SUD: u8 = 8;
 
 /// 読み書きの数 (Linux の struct task_io_accounting: /proc/PID/io の 7 つ)。rchar と wchar は read と write の
 /// システムコールが運んだバイト、syscr と syscw はその回数 (しくじったものも: Linux の vfs_read が中身の read を呼んだあと
@@ -936,6 +938,8 @@ pub struct Proc {
     pub robust_list: usize,
     /// rseq(2) で置いたところ (rseq.rs)
     pub rseq: crate::rseq::Rseq,
+    /// PR_SET_SYSCALL_USER_DISPATCH の決まり (sud.rs。変えたら sync_cred_work)
+    pub sud: crate::sud::Sud,
     /// システムコールの監査の入れもの (audit.rs の Ctx: audit を一度でも on にしたあとに作ったスレッドだけ)
     pub audit: Option<alloc::boxed::Box<dyn core::any::Any>>,
     /// はじめて走るとき (forkret)、大きなロックを放してから自分の tid を書く場所 (CLONE_CHILD_SETTID。Linux の
@@ -1207,6 +1211,7 @@ impl Proc {
         clear_tid: 0,
         robust_list: 0,
         rseq: crate::rseq::Rseq::NONE,
+        sud: crate::sud::Sud::NONE,
         audit: None,
         set_child_tid: 0,
         vfork_parent: 0,
@@ -1394,7 +1399,7 @@ impl Proc {
                 a.store(v, core::sync::atomic::Ordering::Relaxed);
             }
         }
-        let w = if self.cred.seccomp.is_some() { CRED_SECCOMP } else { 0 } | if self.cred.sandbox.is_some() { CRED_SANDBOX } else { 0 } | if self.ptracer != 0 { CRED_PTRACE } else { 0 };
+        let w = if self.cred.seccomp.is_some() { CRED_SECCOMP } else { 0 } | if self.cred.sandbox.is_some() { CRED_SANDBOX } else { 0 } | if self.ptracer != 0 { CRED_PTRACE } else { 0 } | if self.sud.on { CRED_SUD } else { 0 };
         self.cred_work.store(w, core::sync::atomic::Ordering::Release);
     }
 
@@ -4168,6 +4173,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     }
     // 親が 1 命令ずつ進められていても、子はちがう (Linux の copy_process の user_disable_single_step。前は x86 で、進められている
     // プロセスの fork した子が SIGTRAP で死んだ)
+    child.sud = parent.sud.forked();
     child.rseq = if flags & CLONE_VM != 0 { crate::rseq::Rseq::NONE } else { parent.rseq.forked() };
     child.pt_forced = parent.pt_forced;
     child.stop_step();
@@ -4376,6 +4382,10 @@ fn finish_exec(p: &mut Proc, mut img: Image, comm: &str) {
     // 前のプログラムの robust futex (Linux の futex_exec_release: 前のアドレス空間で、外す前に)
     crate::futex::exit_robust_list();
     crate::rseq::reset(p);
+    // PR_SET_SYSCALL_USER_DISPATCH ははずれる
+    if core::mem::take(&mut p.sud.on) {
+        p.sync_cred_work();
+    }
     let old = p.mm.take();
     let scripts = core::mem::take(&mut img.scripts);
     // 前のアドレス空間のいちばん多かったときは、プロセスの maxrss に (Linux の exec_mmap)

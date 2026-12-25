@@ -292,6 +292,12 @@ pub static TABLE: &[Entry] = &[
     Entry { path: "kernel/sched_wakeup_preempt", get: || format!("{}", SCHED_WAKEUP_PREEMPT.load(Ordering::Relaxed)), set: Some(|s| Ok(SCHED_WAKEUP_PREEMPT.store(num(s, 0, 1)?, Ordering::Relaxed))) },
     // 0 から 2 (2 より大きい数も Linux は受けて、2 と同じにする)
     Entry { path: "kernel/randomize_va_space", get: || format!("{}", RANDOMIZE.load(Ordering::Relaxed)), set: Some(|s| Ok(RANDOMIZE.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
+    // PR_SET_SYSCALL_USER_DISPATCH をかけてよいか (sud.rs。それのある CPU だけ: absent)。0 のほかは 1 (Linux の proc_dobool)
+    Entry {
+        path: USER_DISPATCH,
+        get: || format!("{}", crate::sud::ALLOWED.load(Ordering::Relaxed) as u8),
+        set: Some(|s| Ok(crate::sud::ALLOWED.store(s.trim().parse::<i32>().map_err(|_| crate::why::inval())? != 0, Ordering::Relaxed))),
+    },
     Entry { path: "kernel/random/entropy_avail", get: || format!("{}", crate::rand::entropy()), set: None },
     Entry { path: "kernel/random/poolsize", get: || "256".to_string(), set: None },
     Entry { path: "kernel/random/boot_id", get: boot_id, set: None },
@@ -447,9 +453,16 @@ fn prefix(path: &str, d: usize) -> impl Iterator<Item = &str> {
     path.split('/').take(d)
 }
 
+const USER_DISPATCH: &str = "kernel/syscall_user_dispatch";
+
+/// この CPU にはないもの
+fn absent(j: usize) -> bool {
+    !crate::arch::regs::USER_DISPATCH && TABLE[j].path == USER_DISPATCH
+}
+
 /// 表の i 番のパスの、はじめの d 個が、j 番のものと同じか
 pub fn same_dir(i: usize, j: usize, d: usize) -> bool {
-    TABLE[j].path.split('/').count() > d && prefix(TABLE[i].path, d).eq(prefix(TABLE[j].path, d))
+    !absent(j) && TABLE[j].path.split('/').count() > d && prefix(TABLE[i].path, d).eq(prefix(TABLE[j].path, d))
 }
 
 /// ディレクトリ (i 番のはじめの d 個) の中の name。(表の番号, ファイルか)。番号はそこを通るものの最初

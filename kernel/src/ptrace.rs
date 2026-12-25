@@ -31,6 +31,8 @@ const PTRACE_GETEVENTMSG: u64 = 0x4201;
 const PTRACE_GET_SYSCALL_INFO: u64 = 0x420e;
 const PTRACE_SET_SYSCALL_INFO: u64 = 0x4212;
 const PTRACE_GET_RSEQ_CONFIGURATION: u64 = 0x420f;
+const PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG: u64 = 0x4210;
+const PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG: u64 = 0x4211;
 const PTRACE_GETSIGMASK: u64 = 0x420a;
 const PTRACE_SETSIGMASK: u64 = 0x420b;
 const PTRACE_GETSIGINFO: u64 = 0x4202;
@@ -254,6 +256,17 @@ pub fn ptrace(req: u64, pid: i32, addr: usize, data: usize) -> R {
             b[12..16].copy_from_slice(&sig.to_le_bytes());
             proc::put_user(data, &b[..b.len().min(addr)])?;
             Ok(b.len() as i64)
+        }
+        // PR_SET_SYSCALL_USER_DISPATCH の決まり (addr は struct ptrace_sud_config の大きさ)
+        PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG => {
+            proc::put_user(data, &crate::sud::config(t, addr)?)?;
+            Ok(0)
+        }
+        PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG => {
+            crate::sud::config(t, addr)?;
+            let mut b = [0u8; crate::sud::CONFIG_SIZE];
+            copy_from_tracer(t, data, &mut b)?;
+            crate::sud::set_config(t, &b)
         }
         // シグナルのマスク (addr は sigset_t の大きさ)。ppoll などで一時的に変えているなら、もとのほう
         PTRACE_GETSIGMASK => {

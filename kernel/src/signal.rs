@@ -821,6 +821,14 @@ pub fn force(sig: i32, info: SigInfo) {
     p.sig_info[sig as usize] = info;
 }
 
+/// ハンドラを呼ばずに sig で終わらせる (Linux の force_exit_sig)
+pub fn force_exit(sig: i32) {
+    if let Some(t) = proc::current().sigacts.as_ref() {
+        t.get()[sig as usize].handler = SIG_DFL;
+    }
+    force(sig, SigInfo::from(SI_KERNEL));
+}
+
 /// プロセスグループ全体に送る
 pub fn send_pgrp(pgid: u32, sig: i32, info: SigInfo) -> usize {
     let mut n = 0;

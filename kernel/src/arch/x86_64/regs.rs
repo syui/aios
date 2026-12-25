@@ -10,6 +10,9 @@ use core::sync::atomic::Ordering;
 type R = Result<i64, i64>;
 const EIO: i64 = 5;
 const EFAULT: i64 = 14;
+/// Syscall User Dispatch (sud.rs) があるか (Linux の CONFIG_ARCH_SUPPORTS_SYSCALL_USER_DISPATCH)
+pub const USER_DISPATCH: bool = true;
+
 const EINVAL: i64 = 22;
 
 const NT_PRSTATUS: u64 = 1;
