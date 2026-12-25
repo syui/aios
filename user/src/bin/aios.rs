@@ -354,14 +354,14 @@ fn tune(args: &[String]) {
     }
     if apply {
         // /etc/aios.json の sysctl に書いて、aios apply (aiosd がそろえる)
-        let mut cfg = config::load(config::PATH).unwrap_or_else(|_| serde_json::json!({}));
+        let mut cfg = config::load_to_change(config::PATH).unwrap_or_else(|e| die(e));
         let val = best_v.parse::<i64>().map_or(serde_json::json!(best_v), |x| serde_json::json!(x));
         if !cfg["sysctl"].is_object() {
             cfg["sysctl"] = serde_json::json!({});
         }
         cfg["sysctl"][name] = val;
-        if let Err(e) = std::fs::write(config::PATH, serde_json::to_string_pretty(&cfg).unwrap_or_default() + "\n") {
-            die(format!("{}: {} (root で)", config::PATH, e));
+        if let Err(e) = config::save(&cfg) {
+            die(format!("{} (root で)", e));
         }
         println!("{}: sysctl.{} = {}", config::PATH, name, best_v);
         send(serde_json::json!({ "op": "apply" }), false);

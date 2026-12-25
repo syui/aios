@@ -1,5 +1,8 @@
 // /etc/passwd, /etc/group, /etc/shadow を読み書きし、ユーザーになる
 #![allow(dead_code)]
+#[path = "file.rs"]
+mod file;
+
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -71,10 +74,41 @@ pub fn shadow_hash(name: &str) -> Option<String> {
     })
 }
 
-/// shadow の name の行のハッシュを書きかえる (一時ファイルに書いて rename)
+/// ユーザーのファイルを変えるあいだの錠 (glibc の lckpwdf と同じ /etc/.pwd.lock。shadow-utils も取る): passwd と useradd と
+/// chsh が同時に動いても、読んだあとの相手の書きこみを消さないように、読むより先に。15 秒まで待つ。返したものを
+/// 持っているあいだ (O_CLOEXEC)
+pub fn lock_files() -> io::Result<fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW).open("/etc/.pwd.lock")?;
+    let l = libc::flock { l_type: libc::F_WRLCK as _, l_whence: libc::SEEK_SET as _, l_start: 0, l_len: 0, l_pid: 0 };
+    for _ in 0..150 {
+        if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLK, &l) } == 0 {
+            return Ok(f);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Err(io::Error::new(io::ErrorKind::TimedOut, "/etc/.pwd.lock: somebody else is changing it"))
+}
+
+/// 書きかえるために読む: まだなければ空。読めなければ Err (空だと思って書くと、ほかの人の行がみな消える)
+pub fn read_file(path: &str) -> io::Result<String> {
+    match fs::read_to_string(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        r => r,
+    }
+}
+
+/// ユーザーのファイルを書きかえる (root のものに。umask によらず)。lock_files の中で
+pub fn write_file(path: &str, text: &str, mode: u32) -> io::Result<()> {
+    file::put(path, text, Some((mode, 0, 0)))
+}
+
+/// shadow の name の行のハッシュを書きかえる
 pub fn set_shadow_hash(name: &str, hash: &str) -> io::Result<()> {
     let days = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86400);
-    let text = fs::read_to_string("/etc/shadow").unwrap_or_default();
+    let _lock = lock_files()?;
+    let text = read_file("/etc/shadow")?;
     let mut found = false;
     let mut out = String::new();
     for l in text.lines() {
@@ -91,21 +125,7 @@ pub fn set_shadow_hash(name: &str, hash: &str) -> io::Result<()> {
     if !found {
         out.push_str(&format!("{}:{}:{}::::::\n", name, hash, days));
     }
-    // はじめから root だけが読めるように作る (書いてから chmod すると、そのあいだ、だれでもハッシュを読める)
-    let tmp = "/etc/shadow.new";
-    let _ = fs::remove_file(tmp);
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(tmp)?;
-        f.write_all(out.as_bytes())?;
-        f.sync_all()?;
-    }
-    let c = CString::new(tmp).unwrap();
-    unsafe {
-        libc::chmod(c.as_ptr(), 0o600);
-        libc::chown(c.as_ptr(), 0, 0);
-    }
-    fs::rename(tmp, "/etc/shadow")
+    write_file("/etc/shadow", &out, 0o600)
 }
 
 /// 端末の echo を止めてパスワードを読む
@@ -128,12 +148,17 @@ pub fn read_password(prompt: &str) -> Option<String> {
     (n > 0).then(|| line.trim_end_matches(['\n', '\r']).to_string())
 }
 
-/// ホームがなければ作り、/etc/skel のファイル (.profile など) を写す (pam_mkhomedir と同じ)
+/// ホームがなければ作り、/etc/skel のファイル (.profile など) を写す (pam_mkhomedir と同じ)。中身ができてから、さいごに
+/// その人のものにする (先にわたすと、もう動いているその人のプロセスが、写す先をリンクにすりかえられる)
 pub fn make_home(u: &User) {
     if u.home.is_empty() || u.home == "/" || fs::metadata(&u.home).is_ok() {
         return;
     }
-    if fs::create_dir_all(&u.home).is_err() {
+    let made = std::path::Path::new(&u.home).parent().map_or(Ok(()), fs::create_dir_all).and_then(|_| {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&u.home)
+    });
+    if made.is_err() {
         return;
     }
     let own = |path: &str, mode: libc::mode_t| {
@@ -143,7 +168,6 @@ pub fn make_home(u: &User) {
             libc::chmod(c.as_ptr(), mode);
         }
     };
-    own(&u.home, 0o700);
     for e in fs::read_dir("/etc/skel").into_iter().flatten().flatten() {
         if e.file_type().is_ok_and(|t| t.is_file()) {
             let dst = format!("{}/{}", u.home, e.file_name().to_string_lossy());
@@ -152,6 +176,7 @@ pub fn make_home(u: &User) {
             }
         }
     }
+    own(&u.home, 0o700);
 }
 
 /// u になる: グループ、gid、uid の順に変える (root でなければ失敗する)
