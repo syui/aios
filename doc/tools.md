@@ -423,8 +423,8 @@ llama.cpp) で文脈ごとたしかめて変換する。変換のサーバー、
 
 ```sh
 aios src                       # /usr/src/aios に aios のソース (なければ git clone、あれば git pull)。wheel の人が書ける
-aios build kernel              # AIOS_INITRD=none でビルドし、target/Image (起動できる形) を作る
-aios install kernel [IMAGE]    # 新しいカーネル (なければ /usr/src/aios/target/Image) を試す (aiosd)
+aios build kernel              # AIOS_INITRD=none でビルドし、target/Image (起動できる形) を作る (aarch64 だけ)
+aios install kernel [IMAGE|PACKAGE]   # 新しいカーネル (なければ /usr/src/aios/target/Image) を試す (aiosd)
 aios install kernel --revert   # 試すのをやめる (試していなければ /boot/Image と /boot/Image.prev を入れかえる)
 aios build pkg NAME|DIR [-o DIR]   # PKGBUILD からパッケージを作る (NAME は /usr/src/aios/pkg/*/NAME)
 aios install pkg FILE...       # 作ったパッケージを入れる (aiosd が aipkg -U で)
@@ -433,6 +433,10 @@ aios install pkg FILE...       # 作ったパッケージを入れる (aiosd が
 - `aios src` には git が要る (`sudo ap -S git`。aiosd が /etc/gitconfig の safe.directory に足す)
 - 前のカーネルは起動の一覧に「aios (previous kernel)」(`/boot/loader/entries/prev-aios.conf`) として出る (一覧が出るように、
   loader.conf の `timeout 0` は 3 秒にする)。aikernel のパッケージを上げると /boot/Image はパッケージのものになる
+- PACKAGE は aikernel のパッケージ (`aikernel-*.pkg.tar.zst`)。中の boot/Image を試す。`ap -Syu` の前に、だめなら戻れる形で試すとき。
+  ほかの CPU のカーネルは受けとらない (user/src/lib/image.rs)
+- x86_64 のカーネルは NVIDIA の部品とあわせて建てる。それに要る clang がまだ aios のパッケージにないので、開発のマシン (Linux か Mac) で
+  `CARCH=x86_64 bin/mkpkg.sh pkg/rust/aikernel` で作り、そのパッケージを aios に運んで試す
 
 ### 新しいカーネルを試す (boot counting)
 
@@ -456,7 +460,8 @@ aios install pkg FILE...       # 作ったパッケージを入れる (aiosd が
 たしかめるのは `test/vm-boot.sh [--new] [--sdboot]` (開発のマシン): aios.img の VM (-snapshot) に、起動するもの、読めない
 もの、止まるもの (`AIOS_TEST_HANG=1` でビルドしたカーネル) を入れて再起動し、/boot/Image がもとのままか、わけ (why) を
 見る。`--new` はこのソースの aiboot、aiosd、aios を入れてから。`--sdboot` はローダーを本物の systemd-boot (Debian 13 の
-systemd-boot-efi 257) にする。
+systemd-boot-efi 257) にする。x86_64 (UEFI の PC) では `test/mkusb.py --install [--new]`: 公開しているパッケージの USB のイメージで
+起こし、パッケージからの good、load、hang と `--revert`、受けとらないもの (ほかの CPU のカーネル、カーネルでないもの) を見る。
 
 ### パッケージを作る (aios build pkg)
 
