@@ -180,8 +180,8 @@ int main(int c, char **v) {
     return mb(GET, 0) == 0 && mb(PRIV, 0) == -EPERM ? 7 : 1;
   setvbuf(stdout, 0, _IOLBF, 0);
   self = v[0];
-  // RSEQ の 2 つは、カーネルの CONFIG_RSEQ による
-  check("query", (mb(QUERY, 0) & ~(RSEQ | REG_RSEQ)) == (GLOBAL | GLOBAL_EXP | REG_GLOBAL | PRIV | REG_PRIV | SYNC | REG_SYNC | GET));
+  // RSEQ の 2 つは test/rseq.c で
+  check("query", mb(QUERY, 0) == (RSEQ | REG_RSEQ | GLOBAL | GLOBAL_EXP | REG_GLOBAL | PRIV | REG_PRIV | SYNC | REG_SYNC | GET));
   check("unknown", mb(-1, 0) == -EINVAL && mb(3, 0) == -EINVAL && mb(1024, 0) == -EINVAL);
   check("flags", mb(QUERY, 1) == -EINVAL && mb(PRIV, 1) == -EINVAL && mb(REG_PRIV, 2) == -EINVAL);
   check("not registered", mb(GET, 0) == 0 && mb(PRIV, 0) == -EPERM && mb(SYNC, 0) == -EPERM);

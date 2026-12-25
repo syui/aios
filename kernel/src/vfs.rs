@@ -62,8 +62,8 @@ impl Meta {
 }
 
 /// ソケットの拡張属性 (Linux の sockfs の inode の sockfs_xattr_handlers): user.* を持ち (simple_xattr)、
-/// system.sockprotoname はプロトコルの名前を読むだけ。user.* は 128 こと値の和 128 KiB まで (Linux 7.4 の
-/// simple_xattr_set_limited: 先に数と大きさを足してみるので、128 こあれば書きかえも ENOSPC)。並びは書いた順
+/// system.sockprotoname はプロトコルの名前を読むだけ。user.* は、書いたあとで 128 こと値の和 128 KiB まで (Linux 7.5 の
+/// simple_xattr_set_limited。7.4 までは先に足してみるので、128 こあれば書きかえも ENOSPC だった)。並びは書いた順
 /// (書きかえは同じところ)
 #[derive(Default)]
 pub struct SockXattrs {
@@ -109,15 +109,14 @@ impl SockXattrs {
             let lsm = name.starts_with("security.") && value.is_none();
             return Err(if lsm { -Self::EAGAIN } else { -EOPNOTSUPP });
         }
-        if let Some(v) = value
-            && (self.list.len() + 1 > Self::MAX_NR || self.size + v.len() > Self::MAX_SIZE)
-        {
-            return Err(-ENOSPC);
-        }
         let at = self.list.iter().position(|(n, _)| n == name);
+        // 書きかえは、増えるぶんだけを数える
+        let (count, was) = at.map_or((self.list.len() + 1, 0), |i| (self.list.len(), self.list[i].1.len()));
+        let full = value.is_some_and(|v| count > Self::MAX_NR || self.size + v.len().saturating_sub(was) > Self::MAX_SIZE);
         match (at, value) {
             (Some(_), _) if flags & 1 != 0 => Err(-EEXIST),
             (None, _) if flags & 2 != 0 => Err(-Self::ENODATA),
+            _ if full => Err(-ENOSPC),
             (Some(i), Some(v)) => {
                 self.size = self.size - self.list[i].1.len() + v.len();
                 self.list[i].1 = v.to_vec();
@@ -607,6 +606,10 @@ pub trait Inode {
     fn poll_wakes(&self) -> Option<(usize, u64)> {
         None
     }
+    /// pwrite できない (Linux の seq_open は FMODE_PWRITE を消す: ESPIPE)
+    fn no_pwrite(&self) -> bool {
+        false
+    }
     /// open で開いた口ごとの inode を作る (Linux の f_op->open: FUSE の OPEN と fh)。None はそのまま
     fn open_file(&self, _flags: u32) -> Option<Result<InodeRef, i64>> {
         None
@@ -1083,11 +1086,11 @@ pub fn may_open_dev(path: &str, ino: &InodeRef) -> bool {
 
 /// path (たどったあと) のプログラム ino の setuid / setgid のビットとファイルの capability を見てよいか (Linux の
 /// mnt_may_suid): nosuid のマウントのものと、特権のない人が作ったファイルシステムのもの (作った人のユーザーの namespace の
-/// 中でなら、よい) はだめ
+/// 中と、その内でなら、よい) はだめ
 pub fn may_suid(path: &str, ino: &InodeRef) -> bool {
     mount_flags(path) & ATTR_NOSUID == 0
         && match FS_OWNER.get().get(&ino.id().0) {
-            Some(&(user, _, true)) => user != crate::ns::INIT_USER && crate::cred::current().ns.user_id() == user,
+            Some(&(user, _, true)) => user != crate::ns::INIT_USER && crate::ns::in_userns(crate::cred::current(), user),
             _ => true,
         }
 }
@@ -1098,7 +1101,7 @@ pub fn may_suid(path: &str, ino: &InodeRef) -> bool {
 pub fn may_change_sb(fs: usize) -> bool {
     let c = crate::cred::current();
     let (user, mnt, _) = FS_OWNER.get().get(&fs).copied().unwrap_or((crate::ns::INIT_USER, crate::ns::INIT_MNT, false));
-    (c.no_new_privs && mnt != crate::ns::INIT_MNT && mnt == c.ns.mnt_id()) || crate::ns::ns_capable(c, user, crate::cred::CAP_SYS_ADMIN)
+    c.ns.mnt.as_ref().is_some_and(|m| m.id == mnt && m.own.lent(c)) || crate::ns::ns_capable(c, user, crate::cred::CAP_SYS_ADMIN)
 }
 
 /// ファイルシステムが読むだけか (Linux の sb_rdonly)
@@ -1108,8 +1111,8 @@ pub fn sb_ro(fs: usize) -> bool {
 
 pub struct MountNs {
     pub id: u64,
-    /// 作ったときのユーザーの namespace (その中の root がマウントしてよい)
-    pub owner: u64,
+    /// 持ち主 (その中の root がマウントしてよい)
+    pub own: crate::ns::Own,
     /// ルート (/) のマウントの番号
     root_id: core::cell::Cell<u32>,
     /// pivot_root でルートにしたマウント (根、もと、種類。at と target は使わない)。None ははじめからのルート (ROOT)
@@ -1148,7 +1151,7 @@ fn init_mnt() -> Rc<MountNs> {
         .get_or_insert_with(|| {
             Rc::new(MountNs {
                 id: crate::ns::INIT_MNT,
-                owner: crate::ns::INIT_USER,
+                own: crate::ns::Own::INIT,
                 root_id: core::cell::Cell::new(new_mnt_id()),
                 top: crate::cell::RefCell::new(None),
                 list: crate::cell::RefCell::new(Vec::new()),
@@ -1227,13 +1230,18 @@ pub fn sb_readonly(fs: usize) -> bool {
 
 /// いまの表を写した新しい namespace (unshare / clone の CLONE_NEWNS)。写したマウントは新しい番号 (Linux の copy_tree)。
 /// 持ち主のユーザーの namespace がもとの表とちがうか、特権のない人 (no_new_privs) が作るなら、受けついだマウントの nodev、
-/// nosuid、noexec、読むだけ、atime は、中では外せない (Linux の copy_mnt_ns の lock_mnt_tree)
-pub fn new_mnt_ns(id: u64, owner: u64) -> Rc<MountNs> {
+/// nosuid、noexec、読むだけ、atime は、中では外せない (Linux の copy_mnt_ns の lock_mnt_tree)。empty なら根のマウントだけ
+/// (UNSHARE_EMPTY_MNTNS)。その根は、いつも nullfs: Linux の起動のときの namespace の根は nullfs で、見えているルートはその上に
+/// かぶさったもの
+pub fn new_mnt_ns(id: u64, own: crate::ns::Own, empty: bool) -> Rc<MountNs> {
     let from = current_mnt();
-    let lock = owner != from.owner || !global_admin();
+    let lock = own.id() != from.own.id() || !global_admin();
     // 根のマウントから番号をつける (Linux の copy_tree: 根がいちばん小さい。listmount は番号の順)
     let root_id = new_mnt_id();
     let mut list = from.list.borrow().clone();
+    if empty {
+        list.clear();
+    }
     let old: Vec<u32> = list.iter().map(|m| m.id).collect();
     for m in list.iter_mut() {
         m.id = new_mnt_id();
@@ -1244,7 +1252,9 @@ pub fn new_mnt_ns(id: u64, owner: u64) -> Rc<MountNs> {
     for i in 0..list.len() {
         list[i].below = old.iter().position(|&o| o == list[i].below).map_or(0, |k| list[k].id);
     }
-    let top = from.top.borrow().clone().map(|mut m| {
+    // 起動のときの中のマウント (vfs_kern_mount) なので、relatime の印もない
+    let null = || Mount { id: root_id, at: (0, 0), on: None, root: crate::nullfs::root(), root_path: "/".into(), source: "nullfs".into(), target: String::new(), fstype: "nullfs".into(), ro: false, attrs: ATTR_STRICTATIME, locked: 0, below: 0 };
+    let top = if empty { Some(null()) } else { from.top.borrow().clone() }.map(|mut m| {
         m.id = root_id;
         if lock {
             m.lock_attrs();
@@ -1253,7 +1263,7 @@ pub fn new_mnt_ns(id: u64, owner: u64) -> Rc<MountNs> {
     });
     let view = alloc::boxed::Box::new(View::new());
     view.refresh(&list);
-    let n = Rc::new(MountNs { id, owner, root_id: core::cell::Cell::new(root_id), top: crate::cell::RefCell::new(top), list: crate::cell::RefCell::new(list), view: Some(view) });
+    let n = Rc::new(MountNs { id, own, root_id: core::cell::Cell::new(root_id), top: crate::cell::RefCell::new(top), list: crate::cell::RefCell::new(list), view: Some(view) });
     let all = ALL_MNT.get();
     all.retain(|w| w.strong_count() > 0);
     all.push(Rc::downgrade(&n));
@@ -1761,6 +1771,21 @@ pub fn file_accessed(ino: &InodeRef, path: &str, flags: u32) {
     }
 }
 
+/// ファイルシステム fs の path (たどったあと) のあるマウントの (読むだけか, ATTR_*)。access(2) で見る。path のところにあるのが
+/// ほかのファイルシステム (たどったリンクが名前のないもの (memfd など) をさしていた) なら、どちらもない
+pub fn mount_says(path: &str, fs: usize) -> (bool, u32) {
+    let says = |m: Option<&Mount>| m.filter(|m| m.root.id().0 == fs).map_or((false, 0), |m| (m.ro, m.attrs));
+    if let Some(id) = detached_id(path) {
+        return says(DETACHED.get().get(&id).and_then(|d| d.mounts.first()));
+    }
+    let ns = current_mnt();
+    let l = ns.list.borrow();
+    match containing(&l, path, l.len()) {
+        Some(i) => says(Some(&l[i])),
+        None => says(ns.top.borrow().as_ref()),
+    }
+}
+
 /// path (たどったあと) のあるマウントの印 (ATTR_NOEXEC など: exec、mmap、デバイスを開くときに見る)
 pub fn mount_flags(path: &str) -> u32 {
     if let Some(id) = detached_id(path) {
@@ -2140,7 +2165,8 @@ pub fn pivot_root(root: &str, new: &str, old: &str, old_dir: &InodeRef) -> Resul
         return Err(-EBUSY);
     }
     let root_of = |m: Option<usize>| m.map_or(String::new(), |i| l[i].target.clone());
-    if root_of(root_m) != root || (root_m.is_none() && is_init_mnt(&ns)) {
+    // namespace の根そのもの (下にマウントのないもの) は入れかえられない: からっぽの namespace の nullfs も
+    if root_of(root_m) != root || (root_m.is_none() && (is_init_mnt(&ns) || crate::nullfs::is(&self::root()))) {
         return Err(crate::why::inval());
     }
     let Some(ni) = new_m.filter(|&i| l[i].target == new) else { return Err(crate::why::inval()) };
@@ -2230,6 +2256,8 @@ pub fn pivot_root(root: &str, new: &str, old: &str, old_dir: &InodeRef) -> Resul
 /// はなれたマウントの木 (fsmount と open_tree の OPEN_TREE_CLONE: Linux の無名のマウントの namespace)。根のマウントと、
 /// いっしょに写した下のもの (target は根からの相対。根は "")。口 (O_PATH の fd) が閉じたら捨てる
 struct Detached {
+    /// 無名の namespace の番号 (Linux の alloc_mnt_ns の MNT_NS_ANON も番号を 1 つ使う)
+    ns: u64,
     mounts: Vec<Mount>,
     file: Option<alloc::rc::Weak<crate::cell::RefCell<crate::file::OpenFile>>>,
 }
@@ -2257,7 +2285,7 @@ pub fn detached_new(root: InodeRef, source: &str, fstype: &str, ro: bool, attrs:
     note_attrs(attrs, &root);
     let id = new_mnt_id();
     let m = Mount { id, at: (0, 0), on: None, root, root_path: "/".into(), source: source.into(), target: String::new(), fstype: fstype.into(), ro, attrs, locked: 0, below: 0 };
-    DETACHED.get().insert(id, Detached { mounts: alloc::vec![m], file: None });
+    DETACHED.get().insert(id, Detached { ns: crate::ns::next_id(), mounts: alloc::vec![m], file: None });
     id
 }
 
@@ -2287,8 +2315,16 @@ pub fn detached_clone(path: &str, ino: InodeRef, recursive: bool) -> Result<u32,
             mounts.push(c);
         }
     }
-    DETACHED.get().insert(id, Detached { mounts, file: None });
+    DETACHED.get().insert(id, Detached { ns: crate::ns::next_id(), mounts, file: None });
     Ok(id)
+}
+
+/// はなれたマウント id の木 (statmount の STATMOUNT_BY_FD で見る。target は根からの相対。根が先) と、無名の namespace の番号
+pub fn detached_views(id: u32) -> (Vec<MountView>, u64) {
+    let d = DETACHED.get();
+    let Some(Detached { ns, mounts: ms, .. }) = d.get(&id) else { return (Vec::new(), 0) };
+    let parent = |i: usize| containing(ms, &ms[i].target, i).map_or(id, |j| ms[j].id);
+    (ms.iter().enumerate().map(|(i, m)| MountView { id: m.id, parent: parent(i), root: m.root.clone(), root_path: m.root_path.clone(), target: m.target.clone(), source: m.source.clone(), fstype: m.fstype.clone(), ro: m.ro, attrs: m.attrs }).collect(), *ns)
 }
 
 /// はなれたマウント id を to (たどったあと) に置く (move_mount)。根と to のディレクトリかどうかがちがえば EINVAL
@@ -2496,6 +2532,13 @@ pub fn mount_of(path: &str) -> (u64, bool) {
 }
 
 fn mount_of_in(ns: &MountNs, path: &str) -> (u64, bool) {
+    // はなれたマウントの中なら、その木のもの (前は、いまの namespace の根の番号だった)
+    if let Some(id) = detached_id(path) {
+        let d = DETACHED.get();
+        let rel = below(path, &detached_path(id));
+        let m = d.get(&id).map(|d| &d.mounts).and_then(|ms| containing(ms, rel, ms.len()).map(|i| (ms[i].id as u64, rel == ms[i].target)));
+        return m.unwrap_or((id as u64, rel.is_empty()));
+    }
     let l = ns.list.borrow();
     match containing(&l, path, l.len()) {
         Some(i) => (l[i].id as u64, path == l[i].target),
@@ -2537,7 +2580,7 @@ pub fn mountinfo_text_of(ns: Option<Rc<MountNs>>, root: &str) -> String {
     };
     let mut s = String::new();
     let rid = ns.root_id.get();
-    if let Some(p) = shown("") {
+    if let Some(p) = shown("").filter(|_| !null_covered(&ns)) {
         match &*ns.top.borrow() {
             Some(t) => s.push_str(&line(rid, rid, fs_dev(t.root.id().0), &t.root_path, &p, t.ro, t.attrs, t.root.id().0, &t.fstype, &t.source)),
             None => {
@@ -2553,6 +2596,12 @@ pub fn mountinfo_text_of(ns: Option<Rc<MountNs>>, root: &str) -> String {
         s.push_str(&line(m.id, parent, fs_dev(m.root.id().0), &m.root_path, &p, m.ro, m.attrs, m.root.id().0, &m.fstype, &m.source));
     }
     s
+}
+
+/// からっぽの namespace の根 (nullfs) に、ほかのものをかぶせたか: 中のプロセスは、かぶせたものに chroot していて、下の
+/// nullfs は見えない (aios の / は、いつもいちばん上のもの)
+fn null_covered(ns: &MountNs) -> bool {
+    ns.top.borrow().as_ref().is_some_and(|t| crate::nullfs::is(&t.root)) && ns.list.borrow().iter().any(|m| m.target.is_empty())
 }
 
 /// /proc/mounts (いまの表)
@@ -2572,7 +2621,7 @@ pub fn mounts_text_of(ns: Option<Rc<MountNs>>) -> String {
             (s, t, opts(false, 0, ROOT.get().as_ref().map_or(0, |r| r.id().0)))
         }
     };
-    let mut s = alloc::format!("{} / {} {} 0 0\n", mangle(&src, true), mangle(&ty, true), o);
+    let mut s = if null_covered(&ns) { String::new() } else { alloc::format!("{} / {} {} 0 0\n", mangle(&src, true), mangle(&ty, true), o) };
     for m in ns.list.borrow().iter() {
         let o = opts(m.ro, m.attrs, m.root.id().0);
         s.push_str(&alloc::format!("{} /{} {} {} 0 0\n", mangle(&m.source, true), mangle(&m.target, false), mangle(&m.fstype, true), o));

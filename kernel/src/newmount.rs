@@ -580,7 +580,7 @@ fn req_ns(r: &IdReq) -> Result<Rc<vfs::MountNs>, i64> {
 
 /// ns の持ち主のユーザーの namespace で CAP_SYS_ADMIN (Linux の ns_capable_noaudit(ns->user_ns, ...))
 fn ns_admin(ns: &vfs::MountNs) -> bool {
-    crate::ns::ns_capable(&crate::proc::current().cred, ns.owner, crate::cred::CAP_SYS_ADMIN)
+    crate::ns::ns_capable(&crate::proc::current().cred, ns.own.id(), crate::cred::CAP_SYS_ADMIN)
 }
 
 /// path が t の下か (先頭 / なし。t が "" ならいつも)
@@ -631,7 +631,7 @@ fn sm_string(strs: &mut alloc::vec::Vec<u8>, s: &[u8], bufsize: usize) -> Result
 
 /// statmount(req, buf, bufsize, flags) (Linux の順: flags EINVAL、mnt_id_req (read_req)、BY_FD なら口 (EBADF)、でなければ
 /// namespace (req_ns。ほかの namespace の番号は CAP_SYS_ADMIN でなければ EPERM)、入れ物 (EFAULT。文字を頼むのに決まった
-/// ところしか入らなければ EOVERFLOW)、マウントをさがす (ない・はなれたマウントは ENOENT、根から見えないものは
+/// ところしか入らなければ EOVERFLOW)、マウントをさがす (番号では、ない・はなれたマウントは ENOENT、根から見えないものは
 /// CAP_SYS_ADMIN でなければ EPERM)。それから Linux の do_statmount の順に入れる。マウントの伝わり方はいつも MS_PRIVATE、
 /// セキュリティのオプション、subtype、idmap はない (印をつけない)
 fn statmount(reqp: usize, bufp: usize, bufsize: usize, flags: u64) -> Result<i64, i64> {
@@ -664,13 +664,20 @@ fn statmount(reqp: usize, bufp: usize, bufsize: usize, flags: u64) -> Result<i64
     if mask & SM_STRING_REQ != 0 && bufsize <= SM_SIZE {
         return Err(-EOVERFLOW);
     }
-    let views = vfs::mount_views(&ns);
-    let root = view_root(&ns);
+    // はなれたマウント (fsmount、open_tree の OPEN_TREE_CLONE) の口なら、その木を見る (Linux の無名の namespace)。前は木に 1 つしか
+    // なければ ENOENT だった (Linux は 7.5 から答える)
+    let loose = file_path.as_deref().and_then(vfs::detached_id);
+    let (views, root, ns_id) = match loose {
+        Some(id) => {
+            let (v, ns) = vfs::detached_views(id);
+            // 根のすぐ下のはじめのもの (なければ根) から見る (grab_requested_root)
+            let at = v.iter().skip(1).filter(|m| m.parent == id).min_by_key(|m| m.id).map_or(String::new(), |m| m.target.clone());
+            (v, at, ns)
+        }
+        None => (vfs::mount_views(&ns), view_root(&ns), ns.id),
+    };
     let i = match &file_path {
         Some(p) => {
-            if vfs::detached_id(p).is_some() {
-                return Err(-ENOENT);
-            }
             let (id, _) = vfs::mount_of(p);
             views.iter().position(|m| m.id as u64 == id).ok_or(-ENOENT)?
         }
@@ -746,7 +753,7 @@ fn statmount(reqp: usize, bufp: usize, bufsize: usize, flags: u64) -> Result<i64
     }
     if mask & SM_MNT_NS_ID != 0 {
         got |= SM_MNT_NS_ID;
-        put64(&mut sm, 112, crate::ns::ns_id(ns.id));
+        put64(&mut sm, 112, crate::ns::ns_id(ns_id));
     }
     if mask & SM_SUPPORTED_MASK != 0 {
         got |= SM_SUPPORTED_MASK;

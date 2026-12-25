@@ -187,6 +187,14 @@ impl<T> Once<T> {
     }
 }
 
+impl<T> Drop for Once<T> {
+    fn drop(&mut self) {
+        if *self.state.get_mut() == 2 {
+            unsafe { self.v.get_mut().assume_init_drop() };
+        }
+    }
+}
+
 /// BKL を持たずに触った場所 (はじめの SITES こ) と、その回数
 const SITES: usize = 32;
 pub static SITE: [AtomicPtr<Location<'static>>; SITES] = [const { AtomicPtr::new(core::ptr::null_mut()) }; SITES];

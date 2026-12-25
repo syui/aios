@@ -109,6 +109,16 @@ pub fn copy_table(t: &Shared<SigTable>) -> Shared<SigTable> {
     Shared::new(*t.get())
 }
 
+/// 無視しているもののほかは既定にした写し (Linux の flush_signal_handlers: exec と CLONE_CLEAR_SIGHAND。sa_flags と sa_mask は
+/// みな消える)
+pub fn flushed_table(t: &Shared<SigTable>) -> Shared<SigTable> {
+    let mut table = *t.get();
+    for a in table.iter_mut() {
+        *a = SigAction { handler: if a.handler == SIG_IGN { SIG_IGN } else { SIG_DFL }, ..SigAction::DFL };
+    }
+    Shared::new(table)
+}
+
 /// ためておくシグナルの付帯情報 (siginfo のうち使うもの)
 #[derive(Clone, Copy)]
 pub struct SigInfo {
@@ -228,7 +238,7 @@ const fn bit(sig: i32) -> u64 {
     1 << (sig - 1)
 }
 
-const UNBLOCKABLE: u64 = bit(SIGKILL) | bit(SIGSTOP);
+pub const UNBLOCKABLE: u64 = bit(SIGKILL) | bit(SIGSTOP);
 
 enum Default {
     Ignore,
@@ -260,7 +270,7 @@ fn ignored(p: &Proc, sig: i32) -> bool {
 /// PID の namespace の 1 番に届かないシグナルか (Linux の SIGNAL_UNKILLABLE): 受けると言っていないもの。KILL と STOP は、中から送られた
 /// ものだけ (外からと、カーネルからのものは届く)。中のものが、入れものの 1 番を止めて、みなを終わらせることのないように
 fn shielded(t: &Proc, sig: i32, info: &SigInfo) -> bool {
-    if !t.ns_init || action(t, sig).handler != SIG_DFL {
+    if !crate::ns::unkillable(t) || action(t, sig).handler != SIG_DFL {
         return false;
     }
     if bit(sig) & UNBLOCKABLE == 0 {
@@ -272,9 +282,9 @@ fn shielded(t: &Proc, sig: i32, info: &SigInfo) -> bool {
 }
 
 /// かならず受けさせるもの (フォールトなど) で終わる 1 番は、もう守らない (Linux の force_sig_info_to_task)
-fn unshield(t: &mut Proc, sig: i32) {
-    if t.ns_init && t.ptracer == 0 && action(t, sig).handler == SIG_DFL {
-        t.ns_init = false;
+fn unshield(t: &Proc, sig: i32) {
+    if t.ptracer == 0 && action(t, sig).handler == SIG_DFL {
+        crate::ns::make_killable(t);
     }
 }
 
@@ -290,7 +300,7 @@ pub fn fatal_pending(p: &Proc) -> bool {
     if p.ptracer != 0 {
         return pend & bit(SIGKILL) != 0;
     }
-    (1..NSIG as i32).any(|s| pend & bit(s) != 0 && action(p, s).handler == SIG_DFL && matches!(default_action(s), Default::Terminate) && (!p.ns_init || s == SIGKILL))
+    (1..NSIG as i32).any(|s| pend & bit(s) != 0 && action(p, s).handler == SIG_DFL && matches!(default_action(s), Default::Terminate) && (s == SIGKILL || !crate::ns::unkillable(p)))
 }
 
 /// いま受け取れるシグナルがあるか (sleep を中断する)。cgroup.freeze で凍らせるように言われたものも (Linux の
@@ -769,14 +779,14 @@ pub fn send_group(tgid: u32, sig: i32, info: SigInfo) -> Result<(), i64> {
     Ok(())
 }
 
-/// 終わった子のことを親 (代表スレッド) に SIGCHLD で知らせる。代表がブロックしていない無視されるシグナル (ハンドラの
+/// 終わった子のことを親 (代表スレッド) に sig (ふつうは SIGCHLD) で知らせる。代表がブロックしていない無視されるシグナル (ハンドラの
 /// ない SIGCHLD はふつうこれ) なら、send_group も代表を選んで捨てるので、スレッドを集めずに捨てる (子が終わるたびに)
-pub fn send_chld(parent: &Proc, info: SigInfo) {
-    let b = bit(SIGCHLD);
-    if parent.state != proc::State::Zombie && parent.sig_mask & b == 0 && ignored(parent, SIGCHLD) && parent.ptracer == 0 {
+pub fn send_chld(parent: &Proc, sig: i32, info: SigInfo) {
+    let b = bit(sig);
+    if parent.state != proc::State::Zombie && parent.sig_mask & b == 0 && ignored(parent, sig) && parent.ptracer == 0 {
         return;
     }
-    let _ = send_group(parent.tgid, SIGCHLD, info);
+    let _ = send_group(parent.tgid, sig, info);
 }
 
 /// 送り主が送ってよいか (Linux の check_kill_permission: uid が合うか CAP_KILL、でなければ EPERM。それから
@@ -809,6 +819,14 @@ pub fn force(sig: i32, info: SigInfo) {
     unshield(p, sig);
     p.sig_pending |= b;
     p.sig_info[sig as usize] = info;
+}
+
+/// ハンドラを呼ばずに sig で終わらせる (Linux の force_exit_sig)
+pub fn force_exit(sig: i32) {
+    if let Some(t) = proc::current().sigacts.as_ref() {
+        t.get()[sig as usize].handler = SIG_DFL;
+    }
+    force(sig, SigInfo::from(SI_KERNEL));
 }
 
 /// プロセスグループ全体に送る
@@ -874,6 +892,13 @@ fn continue_group(tgid: u32) {
     l.cont_report = true;
     proc::wakeup(proc::stop_chan(l));
     notify_parent(tgid, CLD_CONTINUED, SIGCONT);
+}
+
+/// SIGCHLD を無視することに (PID の namespace の 1 番が終わるところ: 中のものがひとりでに片づくように)
+pub fn ignore_chld(p: &Proc) {
+    if let Some(t) = p.sigacts.as_ref() {
+        t.get()[SIGCHLD as usize].handler = SIG_IGN;
+    }
 }
 
 /// SIGCHLD を無視していれば、子はゾンビにならずに消える
@@ -1023,13 +1048,13 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
         // ptrace されていれば、受けとる前に止まって tracer に見せる (シグナルの知らせの止まり: Linux の ptrace_signal)。
         // tracer が続けさせたときのシグナルにする (0 なら捨てる、ちがう番号なら tracer が送ったものとして)
         let (sig, info) = if p.ptracer != 0 && sig != SIGKILL {
-            let ns = ptrace_stop(tf, sig << 8 | 0x7f, sig, info);
+            let ns = ptrace_stop(tf, sig << 8 | 0x7f, Some((sig, info)), 0, false);
             proc::check_killed();
             if ns == 0 {
                 continue;
             }
             // PTRACE_SETSIGINFO で書きかえたかもしれない (番号も)
-            let (sig, info) = proc::current().pt_info;
+            let (sig, info) = proc::current().pt_info.unwrap_or((sig, info));
             if ns != sig {
                 let info = SigInfo { code: SI_USER, pid: crate::ns::local_or_0(p.ptracer), uid: proc::find_leader(p.ptracer).map_or(0, |t| crate::ns::show_uid(t.cred.uid)), ..SigInfo::ZERO };
                 if p.sig_mask & bit(ns) != 0 {
@@ -1047,7 +1072,7 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
         match a.handler {
             SIG_IGN => continue,
             // ブロックしているあいだに来たものと、tracer の入れたもの
-            SIG_DFL if p.ns_init && bit(sig) & UNBLOCKABLE == 0 => continue,
+            SIG_DFL if bit(sig) & UNBLOCKABLE == 0 && crate::ns::unkillable(p) => continue,
             SIG_DFL => match default_action(sig) {
                 Default::Ignore => continue,
                 Default::Terminate => {
@@ -1130,7 +1155,9 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
                         restart(p, tf);
                     }
                 }
-                if setup_frame(p, tf, sig, &info, &a).is_err() {
+                let step = p.pt_step;
+                crate::arch::regs::before_handler(p);
+                if crate::rseq::signal(p, tf).is_err() || setup_frame(p, tf, sig, &info, &a).is_err() {
                     // ハンドラのわくを置けない (スタックのあふれなど): これも知らせる
                     if report_allowed() {
                         if let Some(f) = ON_FATAL.get() {
@@ -1145,9 +1172,9 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
                 interrupted = None;
                 // 1 命令ずつ進めているなら、ハンドラの 1 命令目で止まる (Linux の signal_setup_done の ptrace_notify(SIGTRAP):
                 // si_code は SIGTRAP)
-                if p.pt_step && p.ptracer != 0 {
+                if step && p.ptracer != 0 {
                     let info = SigInfo { code: SIGTRAP, pid: p.pid, uid: crate::ns::show_uid(p.cred.uid), ..SigInfo::ZERO };
-                    ptrace_stop(tf, SIGTRAP << 8 | 0x7f, SIGTRAP, info);
+                    ptrace_stop(tf, SIGTRAP << 8 | 0x7f, Some((SIGTRAP, info)), 0, false);
                     proc::check_killed();
                 }
                 // ユーザーに戻る前に、ハンドラのマスクでまだ受けられるものがあれば続けて受ける (Linux の
@@ -1183,23 +1210,19 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
 
 // ---- ptrace の止まり (Linux の kernel/signal.c の ptrace_stop、ptrace_signal、kernel/ptrace.c の ptrace_report_syscall) ----
 
-/// ptrace で止まる: status (wait に知らせるもの) と siginfo を置き、tracer を起こして SIGCHLD (CLD_TRAPPED) を送り、
-/// 続けさせられるまで眠る (proc::ptrace_sleep)。続けさせたときに入れるシグナル (0 はなし)。SIGKILL なら 0
-pub fn ptrace_stop(tf: &mut TrapFrame, status: i32, sig: i32, info: SigInfo) -> i32 {
-    ptrace_stop_kind(tf, status, sig, info, 0, false)
-}
-
-/// ptrace_stop の中身。kind は PTRACE_GET_SYSCALL_INFO の op (0 ほか、1 入口、2 出口)、group はグループの止まり
-fn ptrace_stop_kind(tf: &mut TrapFrame, status: i32, sig: i32, info: SigInfo, kind: u8, group: bool) -> i32 {
+/// ptrace で止まる: status (wait に知らせるもの)、siginfo (番号と中身)、GETEVENTMSG の値 msg を置き、tracer を起こして SIGCHLD
+/// (CLD_TRAPPED。グループの止まり (group) は CLD_STOPPED) を送り、続けさせられるまで眠る (proc::ptrace_sleep)。続けさせたときに
+/// 入れるシグナル (0 はなし)。SIGKILL なら 0
+fn ptrace_stop(tf: &mut TrapFrame, status: i32, info: Option<(i32, SigInfo)>, msg: u64, group: bool) -> i32 {
     let p = proc::current();
     let tracer = p.ptracer;
     if tracer == 0 || p.killed {
         return 0;
     }
-    p.pt_kind = kind;
     p.pt_status = status;
     p.pt_reported = false;
-    p.pt_info = (sig, info);
+    p.pt_info = info;
+    p.pt_msg = msg;
     p.pt_resume = None;
     p.pt_tf = tf as *mut TrapFrame;
     // tracer への SIGCHLD (Linux の do_notify_parent_cldstop: 番号はスレッドの。SA_NOCLDSTOP なら送らない)。グループの
@@ -1239,7 +1262,9 @@ fn traced_stop(tf: &mut TrapFrame, sig: i32) {
         let code = if p.pt_seized { s | PTRACE_EVENT_STOP << 8 } else { s };
         let info = SigInfo { code, pid: p.pid, uid: crate::ns::show_uid(p.cred.uid), ..SigInfo::ZERO };
         p.pt_listen = false;
-        ptrace_stop_kind(tf, code << 8 | 0x7f, s, info, 0, true);
+        // SEIZE していなければ、siginfo はない (GETSIGINFO が EINVAL: tracer はこれでシグナルの止まりと見わける。ptrace(2))
+        let info = p.pt_seized.then_some((s, info));
+        ptrace_stop(tf, code << 8 | 0x7f, info, 0, true);
         proc::check_killed();
         if !core::mem::take(&mut proc::current().pt_retrap) {
             return;
@@ -1285,17 +1310,23 @@ pub fn siginfo_from(b: &[u8; 128]) -> (i32, SigInfo) {
     (sig, i)
 }
 
-/// PTRACE_SYSCALL の止まり (システムコールの入口と出口: trap.rs)。SIGTRAP (TRACESYSGOOD なら | 0x80)。続けさせたときの
+/// システムコールの入口と出口の止まりの GETEVENTMSG の値 (PTRACE_EVENTMSG_SYSCALL_ENTRY、EXIT)
+pub const EVENTMSG_ENTRY: u64 = 1;
+pub const EVENTMSG_EXIT: u64 = 2;
+
+/// PTRACE_SYSCALL と SYSEMU の止まり (システムコールの入口と出口: entry.rs)。SIGTRAP (TRACESYSGOOD なら | 0x80)。続けさせたときの
 /// シグナルは送る (Linux の ptrace_report_syscall)
 pub fn ptrace_syscall(tf: &mut TrapFrame, entry: bool) {
     let p = proc::current();
     if p.ptracer == 0 {
-        p.pt_syscall = false;
+        (p.pt_syscall, p.pt_sysemu) = (false, false);
         return;
     }
+    let saved = crate::arch::regs::syscall_stop(tf, entry);
     let sig = SIGTRAP | if p.pt_opts & PTRACE_O_TRACESYSGOOD != 0 { 0x80 } else { 0 };
     let info = SigInfo { code: sig, pid: p.pid, uid: crate::ns::show_uid(p.cred.uid), ..SigInfo::ZERO };
-    let ns = ptrace_stop_kind(tf, sig << 8 | 0x7f, SIGTRAP, info, if entry { 1 } else { 2 }, false);
+    let ns = ptrace_stop(tf, sig << 8 | 0x7f, Some((SIGTRAP, info)), if entry { EVENTMSG_ENTRY } else { EVENTMSG_EXIT }, false);
+    crate::arch::regs::syscall_resume(tf, saved);
     proc::check_killed();
     if ns != 0 {
         let p = proc::current();
@@ -1310,12 +1341,11 @@ pub fn ptrace_event(event: i32, msg: u64) {
     if p.ptracer == 0 {
         return;
     }
-    p.pt_msg = msg;
     let code = event << 8 | SIGTRAP;
     let tf = p.tf() as *mut TrapFrame;
     // si_pid と si_uid は止まったスレッドの (Linux の ptrace_do_notify)
     let info = SigInfo { code, pid: p.pid, uid: crate::ns::show_uid(p.cred.uid), ..SigInfo::ZERO };
-    ptrace_stop(unsafe { &mut *tf }, code << 8 | 0x7f, SIGTRAP, info);
+    ptrace_stop(unsafe { &mut *tf }, code << 8 | 0x7f, Some((SIGTRAP, info)), msg, false);
 }
 
 /// siginfo_t (128 バイト) を、ptrace の PTRACE_GETSIGINFO に
@@ -1530,8 +1560,9 @@ pub fn kill(pid: i64, sig: i32) -> R {
     } else if pid == 0 {
         proc::leaders_in_pgrp_any(proc::current().pgid)
     } else if pid == -1 {
-        // PID の namespace の中からは、中のものだけ
-        proc::all_leaders().into_iter().filter(|&t| t != 1 && t != proc::current().tgid && crate::ns::to_local(t).is_some()).collect()
+        // 自分から見えるもの (PID の namespace の中からは、中のものだけ) のうち、自分と 1 番のほかみな
+        let me = proc::current();
+        proc::live().filter(|t| t.is_leader() && t.tgid != me.tgid && crate::ns::nr_in(t, &me.pid_ns).is_some_and(|n| n > 1)).map(|t| t.tgid).collect()
     } else {
         proc::leaders_in_pgrp_any((-pid) as u32)
     };
@@ -1551,7 +1582,8 @@ pub fn kill(pid: i64, sig: i32) -> R {
         }
         sent += 1;
     }
-    if sent > 0 {
+    // -1 は、だれかいれば、みな許しがなくても 0 (Linux の kill_something_info)
+    if sent > 0 || (pid == -1 && denied.is_some()) {
         Ok(0)
     } else if let Some(e) = denied {
         Err(e)

@@ -117,6 +117,8 @@ pub fn enter(tf: &mut TrapFrame, sp: u64, sig: i32, handler: u64, _restorer: Opt
     tf.rip = handler;
     // DF、RF、TF
     tf.rflags &= !(1 << 10 | 1 << 16 | 1 << 8);
+    // ハンドラは、はじめの形の FP のレジスタから (Linux の fpu__clear_user_states。もとのものは枠にあり、sigreturn でもどる)
+    proc::fp_restore(&FpState::ZERO);
 }
 
 /// rt_sigreturn のときの枠の場所 (戻り先は ret で降ろしてある)

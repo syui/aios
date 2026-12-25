@@ -184,17 +184,28 @@ pub fn set_boot_cpu_id() {
     unsafe { asm!("msr tpidr_el1, xzr") };
 }
 
-/// ユーザーの TLS (TPIDR_EL0)
-#[inline(always)]
-pub fn user_tls() -> u64 {
-    let v: u64;
-    unsafe { asm!("mrs {}, tpidr_el0", out(reg) v) };
-    v
+/// ユーザーの TLS のレジスタ (スレッドごと: 切りかえで持ち、fork でわたし、exec で 0 に): TPIDR_EL0
+#[derive(Clone, Copy, Default)]
+pub struct Tls {
+    pub tls: u64,
 }
 
-#[inline(always)]
-pub fn set_user_tls(v: u64) {
-    unsafe { asm!("msr tpidr_el0, {}", in(reg) v) };
+impl Tls {
+    pub const ZERO: Self = Self { tls: 0 };
+
+    /// この CPU から
+    #[inline(always)]
+    pub fn read() -> Self {
+        let tls: u64;
+        unsafe { asm!("mrs {}, tpidr_el0", out(reg) tls) };
+        Self { tls }
+    }
+
+    /// この CPU に
+    #[inline(always)]
+    pub fn load(&self) {
+        unsafe { asm!("msr tpidr_el0, {}", in(reg) self.tls) };
+    }
 }
 
 /// 呼んだ関数のフレームポインタ (x29)。バックトレースのはじまり

@@ -172,6 +172,10 @@ pub fn add_watch(fd: u64, path: &str, mask: u32) -> Result<i64, i64> {
     }
     // 見張るには読めること
     crate::cred::current().check(&ino.meta(), crate::cred::R)?;
+    // 見はらせないファイルシステム (Linux の FS_DISALLOW_NOTIFY)
+    if crate::nullfs::is(&ino) {
+        return Err(crate::why::inval());
+    }
     let id = ino.id();
     let keep = mask & (IN_ALL_EVENTS | IN_ONESHOT | IN_EXCL_UNLINK);
     // 同じ inode の見張りがあれば、その印をかえる (IN_MASK_ADD なら足す)

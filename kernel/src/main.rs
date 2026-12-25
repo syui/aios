@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+mod ipc;
 mod aiproc;
 mod cgroup;
 mod cgroup1;
@@ -99,12 +100,15 @@ mod procvm;
 mod smp;
 mod procfs;
 mod ns;
+mod nullfs;
 mod seccomp;
 mod sysfs;
 mod sysusb;
 mod sysrq;
 mod rand;
 mod reloc;
+mod rseq;
+mod sud;
 mod aslr;
 mod signal;
 mod sockdiag;

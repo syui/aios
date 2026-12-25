@@ -201,8 +201,14 @@ CAP_SYS_CHROOT、CAP_SYS_BOOT、CAP_SYS_MODULE、CAP_NET_ADMIN、CAP_NET_RAW、C
   (capable_wrt_inode_uidgid)。setgroups は中の CAP_SETGID と、gid_map を書いて setgroups が deny でないとき
   (userns_may_setgroups)。番号は中の番号で、並べなおして持つ
 - exec の setuid / setgid のビットは、持ち主と組がどちらもその namespace に写っているときだけ (bprm_fill_uid)。exec と
-  set*uid の「root」は、その namespace の 0 を写した外の uid (写していなければ root はいない)。入れ子のユーザーの
-  namespace は aios ではつくれない
+  set*uid の「root」は、その namespace の 0 を写した外の uid (写していなければ root はいない)
+- 入れ子にできる (コンテナの中のコンテナ、bwrap の中の Chromium のサンドボックス。33 段まで。ns.rs)。uid_map の外の番号はひとつ外の
+  namespace のもので、そこに写っていなければ EPERM。見せるときは、見る人の namespace の番号で。340 行まで。setgroups の deny は内にも
+- 内の namespace のものに力を持つのは、ひとつ外でそれを作った人と、外の namespace でその capability を持つ人 (cap_capable)。内からは、
+  外のものにはない。aios は、no_new_privs の人が力なしに namespace を作れて、その中の no_new_privs の人も力を持つ (ns::Own)
+- /proc/sys/user/max_{user,pid,uts,ipc,net,mnt,cgroup}_namespaces: ユーザーの namespace ごとの、作れる数の限り (Linux の
+  kernel/ucount.c)。作った人ごとに、はじめの namespace まで数え、こえれば ENOSPC。書けるのは、そこに CAP_SYS_RESOURCE を持つ人
+  (bwrap --disable-userns は 1 にして、もう 1 度入る)。test/nestns.c は Linux 7.4 と同じ
 
 たしかめ: `test/ldiff.sh --root caps @home` (root で ext4。status、capget、capset、DAC、setuid と KEEPCAPS、bounding、ambient、
 securebits、ファイルの capability) は Linux 7.4-rc4 と 142 行同じ。`test/ldiff.sh capsns @home` (root でない人で) は

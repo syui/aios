@@ -667,6 +667,10 @@ pub fn mark(fd: i32, flags: u32, mask64: u64, dfd: i32, pathp: usize) -> Result<
     }
     match cmd {
         FAN_MARK_ADD => {
+            // 見はらせないファイルシステム (Linux の FS_DISALLOW_NOTIFY)。マウントの namespace の印は別
+            if !matches!(obj, Obj::MntNs(_)) && target.as_ref().is_some_and(|(i, _)| crate::nullfs::is(i)) {
+                return Err(crate::why::inval());
+            }
             // 書く口で開いているものには、書くと消える無視の印は置かない (Linux もだまって 0)
             if ignore != 0
                 && flags & FAN_MARK_IGNORED_SURV_MODIFY == 0

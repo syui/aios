@@ -41,6 +41,10 @@ Linux よりよくする候補をまとめる。
 - timerfd_create の CLOCK_TAI (doc/syscall.md の「時計を合わせる」。`test/clockset.c`)
 - SO_PASSCRED_THREAD と SCM_CREDENTIALS_THREAD (doc/syscall.md の「相手を pidfd で見る」。`test/credthread.c`)
 - setxattrat などは、名前が空なら O_PATH の fd でも (f*xattr は EBADF のまま)
+- 小さい直し (`test/linux75.c`): listns の spare2、mremap で伸ばすときのファイルの位置の上限、まだつけていないマウントの
+  statmount、からっぽの namespace をほかから見る statmount と listmount
+- OOM killer と vfork の子 (doc/syscall.md の「oom_score_adj」。`test/oomshare.c`)
+- NVMe の物理ブロックの大きさは、2 のべきでなければ、それより小さい 2 のべきに (前の aios は論理ブロックまで下げていた)
 
 7.4 とぶつかるもの (答えが変わる) は 7.5-rc1 を手本にするときに (doc/todo.json の linux-7.5-rc1)。
 
@@ -79,6 +83,8 @@ Linux よりよくする候補をまとめる。
 - epoll_ctl (do_epoll_ctl): EPOLLEXCLUSIVE の MOD と、EPOLLEXCLUSIVE で入れたものの MOD は EINVAL。epoll の fd を
   EPOLLEXCLUSIVE で入れるのと、EPOLLEXCLUSIVE に EPOLLIN / OUT / ERR / HUP / WAKEUP / ET のほかの印をつけるのも EINVAL。
   自分を入れるのは EINVAL。入れ子の輪 (ep_loop_check) と、深さが EP_MAX_NESTS (4) をこえるものは ELOOP。`test/epollctl.c`
+- PID の namespace を Linux と同じ形に: 入れ子、1 番の守りと終わりかた、番号 (doc/syscall.md の「PID の namespace」。
+  `test/pidnslife.c`)。nsfs の口の NS_GET_PARENT、NS_GET_USERNS と、番号を読みかえる 4 つの ioctl (`test/nsget.c`)
 
 aios にないもの、作りがちがってそのままのもの: 7.4 の OPEN_TREE_DROP_MNTNS_MOUNTS、ctnetlink の CTA_FILTER_ZONE、
 RTM_GETMULTICAST (PF_PACKET) と IFA_F_GLOBAL、IFLA_PACING_OFFLOAD (aios のリンクの答えは一部の属性だけ)。TCP_DEFER_ACCEPT は
@@ -358,6 +364,9 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
   test/pidnswait.c)
 - 代表でないスレッドの execve は、代表の番号で動きつづける。そのスレッドの cred、ファイル、マスク、スレッドに来たシグナル、
   nice や CPU の決まり、personality、ptrace は、呼んだスレッドのものを受けつぐ (proc::Takeover)
+- clone の下の 8 ビットのシグナル (exit_signal) で親に知らせる: SIGCHLD でない子は、__WCLONE か __WALL の wait でだけ待てる。0 なら
+  知らせない。CLONE_PARENT は自分の兄弟を作る (init と PID の namespace の 1 番は EINVAL)。exec すると SIGCHLD にもどる
+- /proc/thread-self と、ゾンビの /proc/PID のファイル (stat と status はあり、mm のいるものは空か ESRCH) も Linux と同じ
 - setpgid: 負の pgid は先に EINVAL、ちがうセッションの子は EPERM、exec したあとの子は EACCES、ほかのセッションの
   グループへは EPERM
 - wait4 / waitid の知らない options は EINVAL (waitid の負の P_PGID も)。WSTOPPED / WCONTINUED だけで待つときはゾンビを相手
@@ -376,7 +385,7 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
   送られたものだけ届かない (外からと、カーネルからのものは届く)。フォールトでは終わる (force_sig_info_to_task)。
   pause と rt_sigsuspend は、ハンドラを呼ばなければやり直す (ERESTARTNOHAND)。test/pidnsinit.c
 - PID の namespace の 1 番が終わったら、その中で fork と clone は ENOMEM。1 番がゾンビになるのは、中のほかのものがみな終わって
-  から (zap_pid_ns_processes。ns::wait_gone)。Linux は中のものが回収されるまで待つが、aios は終わるまで: 外から入ったもの
+  から (zap_pid_ns_processes。proc::zap_pid_ns)。Linux は中のものが回収されるまで待つが、aios は終わるまで: 外から入ったもの
   (setns) の親がいつまでも wait しなくても、1 番の終わりは止まらない。test/deadns.c
 - ユーザーに戻る前に、受けられるシグナルをみな受ける (exit_to_user_mode_loop が do_signal をくり返す): ハンドラの
   わくを重ね (番号の大きいものが先に動く)、ふつうなら終わらせるもの (SIGTERM) があればハンドラを動かさずに終わる。

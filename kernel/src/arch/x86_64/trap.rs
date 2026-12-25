@@ -10,8 +10,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// セグメントのセレクタ (Linux と同じ番号: ユーザーの CS と SS は見える)
 const KERNEL_CS: u64 = 0x10;
-const USER_DS: u64 = 0x2b;
-const USER_CS: u64 = 0x33;
+pub const USER_DS: u64 = 0x2b;
+pub const USER_CS: u64 = 0x33;
 const TSS_SEL: u16 = 0x40;
 
 /// ユーザーが変えてよい RFLAGS: CF PF AF ZF SF TF DF OF RF AC (Linux の FIX_EFLAGS)
@@ -81,10 +81,13 @@ impl TrapFrame {
         }
     }
 
-    /// exec のあと: entry からユーザーで走る
+    /// exec のあと: ほかのレジスタは 0 で、entry からユーザーで走る。システムコールの番号はのこす (tracer が PTRACE_EVENT_EXEC と
+    /// 出口の止まりで、execve だと見わける: Linux の start_thread も orig_ax はそのまま)
     pub fn start_user(&mut self, entry: u64, sp: u64) {
+        let (vec, orig) = (self.vec, self.orig);
+        *self = Self::zeroed();
+        (self.vec, self.orig) = (vec, orig);
         (self.rip, self.rsp) = (entry, sp);
-        (self.cs, self.ss, self.rflags) = (USER_CS, USER_DS, FLAGS_FIXED);
     }
 
     /// システムコールの番号 (入ったときの rax)
@@ -94,9 +97,9 @@ impl TrapFrame {
         self.orig
     }
 
-    /// 番号だけ (tracer が変えたもの)
-    pub fn set_sysno(&mut self, nr: u64) {
-        self.orig = nr;
+    /// システムコールで入ったか (orig は番号。でなければエラーコード)
+    pub fn from_syscall(&self) -> bool {
+        self.vec == VEC_SYSCALL
     }
 
     /// システムコールの i 番めの引数 (rdi、rsi、rdx、r10、r8、r9)
@@ -110,6 +113,11 @@ impl TrapFrame {
     // [lockless]
     pub fn args(&self) -> [u64; 6] {
         [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9]
+    }
+
+    /// 引数を変える (ptrace の SET_SYSCALL_INFO)
+    pub fn set_args(&mut self, a: [u64; 6]) {
+        [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9] = a;
     }
 
     /// システムコールの戻り値 (rax)
@@ -139,8 +147,15 @@ impl TrapFrame {
 
     /// ユーザーの pc
     #[inline(always)]
+    // [lockless]
     pub fn pc(&self) -> u64 {
         self.rip
+    }
+
+    #[inline(always)]
+    // [lockless]
+    pub fn set_pc(&mut self, v: u64) {
+        self.rip = v;
     }
 
     /// ユーザーの sp
@@ -226,6 +241,8 @@ trap_stubs:
     push    vec
     .if vec == 2 || vec == 8 || vec == 18
     jmp     trap_ist
+    .elseif vec == 1
+    jmp     trap_db
     .else
     jmp     trap_common
     .endif
@@ -342,6 +359,60 @@ trap_ist:
     call    trap_fatal
 2:  hlt
     jmp     2b
+
+// #DB も別のスタック (IST) で来る。カーネルの中で来るのは、ユーザーが mov ss で見張っている番地を読んだすぐあとに syscall や int3 を
+// したとき (#DB は次の命令のあとまで待つので、入口の 1 命令めで来る。GS も rsp もまだユーザーのもの: CVE-2018-8897)。そのとき
+// は GS もメモリも使わず、DR6 をはじめの値に、TF を落として、なかったことにして戻る。ユーザーからなら、プロセスのスタックへ写して
+// ほかの例外と同じに。#DB の入口の 1 命令めでまた #DB が来たら (QEMU の TCG は、1 命令ずつと見張りの番地がいっしょに当たるとこう
+// なる)、同じスタックの天辺に上書きされて、ユーザーの rip と rsp はもうない: 戻ると永遠にくりかえすので、そのプロセスを終わらせる
+// (エラーコードを 1 に: exception)
+trap_db:
+    test    byte ptr [rsp + 24], 3
+    jnz     1f
+    push    rax
+    mov     eax, 0xffff0ff0
+    mov     dr6, rax
+    lea     rax, [rip + trap_stubs + 16]
+    neg     rax
+    add     rax, [rsp + 24]
+    cmp     rax, 16
+    pop     rax
+    jb      2f
+    and     qword ptr [rsp + 32], -0x101
+    add     rsp, 16
+    iretq
+2:  mov     qword ptr [rsp + 8], 1
+    mov     qword ptr [rsp + 16], 0
+    mov     qword ptr [rsp + 24], {user_cs}
+    mov     qword ptr [rsp + 32], 0x202
+    mov     qword ptr [rsp + 40], 0
+    mov     qword ptr [rsp + 48], {user_ds}
+1:  cld
+    swapgs
+    FENCE_SWAPGS
+    mov     qword ptr gs:[{user}], 0
+    mov     gs:[{scratch}], rdi
+    PTI_ONLY
+    mov     rdi, gs:[{kcr3}]
+    mov     cr3, rdi
+    PTI_END
+    mov     rdi, rsp
+    mov     rsp, gs:[{kstack}]
+    push    [rdi + 48]
+    push    [rdi + 40]
+    push    [rdi + 32]
+    push    [rdi + 24]
+    push    [rdi + 16]
+    push    [rdi + 8]
+    push    [rdi]
+    mov     rdi, gs:[{scratch}]
+    PUSH_REGS
+    CLEAR_REGS
+    xor     ebp, ebp
+    UNTRAIN_RET
+    mov     rdi, rsp
+    call    trap_handler
+    jmp     trap_ret
 
 // システムコール: rcx = 戻り先、r11 = RFLAGS。割り込みは FMASK が止めている
 .balign 16
@@ -541,11 +612,12 @@ static PERCPU: crate::cell::Raw<[PerCpu; MAXCPU]> = crate::cell::Raw::new(
     [const { PerCpu { id: 0, kstack: 0, scratch: 0, vec: 0, tlb: Tlb { user: AtomicU64::new(0), need: AtomicU64::new(0), done: AtomicU64::new(0) }, tss: Tss { _r0: 0, rsp: [0; 3], _r1: 0, ist: [0; 7], _r2: 0, _r3: 0, iomap: 104 }, gdt: [0; 10], kcr3: AtomicU64::new(0), ucr3: AtomicU64::new(0), next: AtomicU64::new(0), estack: 0, stack: EntryStack([0; 16]) } }; MAXCPU],
 );
 
-/// 別のスタック (IST): CPU ごとに、ダブルフォルト (カーネルのスタックのあふれ)、NMI、マシンチェック
+/// 別のスタック (IST): CPU ごとに、ダブルフォルト (カーネルのスタックのあふれ)、NMI、マシンチェック、#DB
 const IST_SIZE: usize = 8 * 1024;
+const ISTS: usize = 4;
 #[repr(C, align(8192))]
-struct IstStacks([[[u8; IST_SIZE]; 3]; MAXCPU]);
-static IST_STACKS: crate::cell::Raw<IstStacks> = crate::cell::Raw::new(IstStacks([[[0; IST_SIZE]; 3]; MAXCPU]));
+struct IstStacks([[[u8; IST_SIZE]; ISTS]; MAXCPU]);
+static IST_STACKS: crate::cell::Raw<IstStacks> = crate::cell::Raw::new(IstStacks([[[0; IST_SIZE]; ISTS]; MAXCPU]));
 
 #[repr(C, align(4096))]
 struct Idt([[u64; 2]; 256]);
@@ -604,8 +676,8 @@ pub fn init_cpu(cpu: usize) {
     let cr3: u64;
     unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
     p.kcr3.store(cr3, Ordering::Relaxed);
-    let stacks = IST_STACKS.ptr() as u64 + (cpu * 3 * IST_SIZE) as u64;
-    for k in 0..3 {
+    let stacks = IST_STACKS.ptr() as u64 + (cpu * ISTS * IST_SIZE) as u64;
+    for k in 0..ISTS {
         let top = stacks + ((k + 1) * IST_SIZE) as u64;
         unsafe { *((top - 16) as *mut u64) = at };
         p.tss.ist[k as usize] = top - 16;
@@ -627,12 +699,13 @@ pub fn init_cpu(cpu: usize) {
         let idt = unsafe { &mut (*IDT.ptr()).0 };
         for (v, e) in idt.iter_mut().enumerate() {
             let h = &raw const trap_stubs as u64 + v as u64 * 16;
-            // int3 と into はユーザーからも。別のスタックは ダブルフォルト 1、NMI 2、マシンチェック 3
+            // int3 と into はユーザーからも。別のスタックは ダブルフォルト 1、NMI 2、マシンチェック 3、#DB 4
             let dpl = if v == 3 || v == 4 { 3 } else { 0 };
             let ist = match v {
                 8 => 1,
                 2 => 2,
                 18 => 3,
+                1 => 4,
                 _ => 0,
             };
             *e = [h & 0xffff | KERNEL_CS << 16 | ist << 32 | (0x8e | dpl << 5) << 40 | (h >> 16 & 0xffff) << 48, h >> 32];
@@ -673,6 +746,7 @@ pub fn init_cpu(cpu: usize) {
     wrmsr(MSR_LSTAR, entry_asm as *const () as u64);
     wrmsr(MSR_CSTAR, 0);
     wrmsr(MSR_FMASK, 0x25_7fd5);
+    super::hwdebug::init_cpu();
     if has_leaf(7) && cpuid(7, 0)[1] & 1 << 20 != 0 {
         SMAP.store(true, Ordering::Relaxed);
     }
@@ -708,9 +782,10 @@ const PF: u64 = 14;
 const PF_WRITE: u64 = 1 << 1;
 const PF_EXEC: u64 = 1 << 4;
 
-/// ユーザーの例外の info (entry.rs にわたして、exception と note_exception にもどってくる): ベクタとエラーコード
+/// ユーザーの例外の info (entry.rs にわたして、exception と note_exception にもどってくる): ベクタとエラーコード (#DB は DR6 の
+/// 来たもの。ほかの #DB が来る前に読む)
 fn info(tf: &TrapFrame) -> u64 {
-    tf.vec << 32 | tf.orig & 0xffff_ffff
+    tf.vec << 32 | if tf.vec == 1 { super::hwdebug::take_dr6() } else { tf.orig } & 0xffff_ffff
 }
 
 /// 例外と割り込み。カーネルの中の割り込みはスケジューラが割り込みを待っているとき (ロックを放している) だけ来る
@@ -814,7 +889,13 @@ pub fn exception(tf: &mut TrapFrame, info: u64) -> Option<(i32, i32, u64)> {
         // 0 で割った、あふれた: FPE_INTDIV
         0 => (signal::SIGFPE, 1, tf.rip),
         1 => {
-            if let Some((code, addr)) = crate::hwdebug::exception(tf) {
+            if tf.orig == 1 {
+                // 記録が上書きされた (trap_db)
+                println!("trap: nested #DB: the registers of pid {} ({}) are lost", proc::current().pid, proc::current().comm());
+                proc::kill_group(proc::current().tgid, signal::SIGKILL);
+                return None;
+            }
+            if let Some((code, addr)) = crate::hwdebug::exception(tf, info & 0xffff_ffff) {
                 signal::force(signal::SIGTRAP, signal::SigInfo { code, addr, ..signal::SigInfo::ZERO });
             }
             return None;

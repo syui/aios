@@ -1,0 +1,210 @@
+// Linux 7.5 で変わる、小さな答え (7.4 までの Linux では、前の答えのまま "old" と出す):
+//   listns の spare2 が 0 でなければ EINVAL、mremap で伸ばした先がファイルにありえない位置なら EINVAL、
+//   まだどこにもつけていないマウント (fsmount、open_tree の OPEN_TREE_CLONE) の口の statmount (STATMOUNT_BY_FD)、
+//   からっぽのマウントの namespace をほかの namespace から見る statmount と listmount、
+//   ソケットの拡張属性が 128 こか 128 KiB のときの書きかえ (ENOSPC だった)
+// それと、はなれたマウントの中のもののマウントの番号 (statx)、もとの名前へのリンク (EXDEV: これは前からおなじ)。root でだけ
+// test/ldiff.sh --root linux75 で Linux とくらべる。CI (vm-ctests) では、want とちがえば 1
+// gcc -O2 -static -o linux75 test/linux75.c
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/utsname.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+
+static int bad, old;
+__attribute__((format(printf, 4, 5))) static void T(const char *at, const char *want, const char *was, const char *f, ...) {
+  char g[400];
+  va_list a;
+  va_start(a, f);
+  vsnprintf(g, sizeof g, f, a);
+  va_end(a);
+  if (!strcmp(g, want)) printf("%s: %s\n", at, g);
+  else if (old && was && !strcmp(g, was)) printf("%s: old (%s)\n", at, g);
+  else printf("%s: %s  <- want %s\n", at, g, want), bad++;
+  fflush(stdout);
+}
+static const char *E(long r) {
+  static char b[4][24];
+  static int k;
+  char *p = b[k = (k + 1) % 4];
+  if (r >= 0) return snprintf(p, 24, "%ld", r), p;
+  return snprintf(p, 24, "%s", strerrorname_np(errno)), p;
+}
+
+struct nsreq {
+  uint32_t size, spare;
+  uint64_t last;
+  uint32_t type, spare2;
+  uint64_t user;
+};
+struct req {
+  uint32_t size, fd;
+  uint64_t id, param, ns;
+};
+static union {
+  struct {
+    uint32_t size, mnt_opts;
+    uint64_t mask;
+    uint32_t major, minor;
+    uint64_t magic;
+    uint32_t sb_flags, fs_type;
+    uint64_t id, parent;
+    uint32_t id_old, parent_old;
+    uint64_t attr, propagation, peer, master, from;
+    uint32_t root, point;
+    uint64_t ns;
+  };
+  char b[4096];
+} s;
+#define STR(at) (s.b + 512 + (at))
+// もとの名前 (種類、もとの中の根、マウント先、namespace、親は自分か)
+#define MASK (0x2 | 0x8 | 0x10 | 0x20 | 0x40)
+static const char *show(long r) {
+  static char o[2][200];
+  static int k;
+  char *p = o[k ^= 1];
+  if (r) return E(r);
+  snprintf(p, 200, "%s root %s, point %s, ns %d, top %d", s.mask & 0x20 ? STR(s.fs_type) : "-", s.mask & 0x8 ? STR(s.root) : "-", s.mask & 0x10 ? STR(s.point) : "-", s.mask & 0x40 ? s.ns != 0 : -1, s.id == s.parent);
+  return p;
+}
+static long byfd(int fd) {
+  memset(&s, 0, sizeof s);
+  return syscall(457, &(struct req){32, fd, 0, MASK, 0}, &s, sizeof s, 1);
+}
+static uint64_t mid(int fd, const char *n, int *root) {
+  struct statx x;
+  if (statx(fd, n, AT_EMPTY_PATH, 0x4000, &x)) return 0;
+  if (root) *root = !!(x.stx_attributes & 0x2000);
+  return x.stx_mnt_id;
+}
+
+int main(void) {
+  if (geteuid()) return puts("skip: not root"), 0;
+  setvbuf(stdout, 0, _IOLBF, 0);
+  struct utsname u;
+  uname(&u);
+  int a = 0, b = 0;
+  sscanf(u.release, "%d.%d", &a, &b);
+  old = a < 7 || (a == 7 && b < 5);
+  uint64_t ids[64];
+
+  long r = syscall(470, &(struct nsreq){32, 0, 0, 0x08000000, 0, 0}, ids, 8, 0);
+  T("listns", "1", 0, "%d", r > 0);
+  T("listns spare2", "EINVAL", "1", "%s", E((r = syscall(470, &(struct nsreq){32, 0, 0, 0x08000000, 1, 0}, ids, 8, 0)) > 0 ? 1 : r));
+
+  // ファイルの、いちばん後ろの位置
+  char f[] = "/tmp/linux75XXXXXX";
+  int fd = mkstemp(f);
+  off_t last = 0x7fffffffffff0000;  // MAX_LFS_FILESIZE の手前の 64 KiB
+  void *p = mmap(0, 4096, PROT_READ, MAP_SHARED, fd, last);
+  T("map near the end", "ok", 0, "%s", p == MAP_FAILED ? E(-1) : "ok");
+  void *big = mmap(0, 0x20000, PROT_READ, MAP_SHARED, fd, last);
+  T("map over the end", "EOVERFLOW", 0, "%s", big == MAP_FAILED ? E(-1) : "ok");
+  void *q = mremap(p, 4096, 0x8000, MREMAP_MAYMOVE);
+  T("grow", "ok", 0, "%s", q == MAP_FAILED ? E(-1) : "ok");
+  void *v = mremap(q, 0x8000, 0x20000, MREMAP_MAYMOVE);
+  T("grow over the end", "EINVAL", "ok", "%s", v == MAP_FAILED ? E(-1) : "ok");
+  close(fd);
+
+  // ソケットの拡張属性: 限りは、書いたあとの数と大きさで
+  int so = socket(AF_UNIX, SOCK_STREAM, 0), n = 0;
+  char name[24];
+  static char val[1 << 17];
+  while (n < 200 && (snprintf(name, sizeof name, "user.n%d", n), fsetxattr(so, name, "v", 1, 0) == 0)) n++;
+  T("socket xattrs", "128 ENOSPC", 0, "%d %s", n, E(-1));
+  const char *x1 = E(fsetxattr(so, "user.n5", "w", 1, 0)), *x2 = E(fsetxattr(so, "user.n5", "ww", 2, XATTR_REPLACE)), *x3;
+  T("replace at 128", "0 0", "ENOSPC ENOSPC", "%s %s", x1, x2);
+  x1 = E(fsetxattr(so, "user.n5", "w", 1, XATTR_CREATE)), x2 = E(fsetxattr(so, "user.new", "w", 1, XATTR_REPLACE));
+  T("create and replace at 128", "EEXIST ENODATA", "ENOSPC ENOSPC", "%s %s", x1, x2);
+  close(so);
+  so = socket(AF_UNIX, SOCK_STREAM, 0);
+  x1 = E(fsetxattr(so, "user.a", val, 1 << 16, 0)), x2 = E(fsetxattr(so, "user.b", val, 1 << 16, 0)), x3 = E(fsetxattr(so, "user.c", "v", 1, 0));
+  T("two of 64 KiB", "0 0 ENOSPC", 0, "%s %s %s", x1, x2, x3);
+  x1 = E(fsetxattr(so, "user.a", val, 1 << 16, 0)), x2 = E(fsetxattr(so, "user.a", "v", 1, 0));
+  T("replace at 128 KiB", "0 0", "ENOSPC ENOSPC", "%s %s", x1, x2);
+  close(so);
+
+  // まだつけていないマウント
+  if (unshare(CLONE_NEWNS) || mount(0, "/", 0, MS_REC | MS_PRIVATE, 0)) return perror("unshare"), 1;
+  int fs = syscall(SYS_fsopen, "tmpfs", 0);
+  syscall(SYS_fsconfig, fs, 6 /* CREATE */, 0, 0, 0);
+  int m = syscall(SYS_fsmount, fs, 0, 0);
+  T("fsmount", "tmpfs root /, point /, ns 1, top 1", "ENOENT", "%s", show(byfd(m)));
+  mkdirat(m, "d", 0755);
+  close(openat(m, "f", O_CREAT | O_WRONLY, 0644));
+  int root = -1, sub = -1;
+  uint64_t in = mid(m, "", &root), deep = mid(m, "d", &sub);
+  T("its mount id", "own 1, same below 1, mount root 1 0", 0, "own %d, same below %d, mount root %d %d", in > 0x80000000 && in != mid(AT_FDCWD, "/", 0), in == deep, root, sub);
+  T("by id", "ENOENT", 0, "%s", E(syscall(457, &(struct req){32, 0, in, MASK, 0}, &s, sizeof s, 0)));
+  // つけると、ふつうのマウントに
+  mkdir("/tmp/linux75", 0755);
+  if (mount("tmpfs", "/tmp/linux75", "tmpfs", 0, "")) perror("mount");
+  mkdir("/tmp/linux75/m", 0755);
+  mkdir("/tmp/linux75/e", 0755);
+  close(open("/tmp/linux75/f", O_CREAT | O_WRONLY, 0644));
+  T("move_mount", "0", 0, "%s", E(syscall(SYS_move_mount, m, "", AT_FDCWD, "/tmp/linux75/m", 4)));
+  T("attached", "tmpfs root /, point /tmp/linux75/m, ns 1, top 0", 0, "%s", show(byfd(m)));
+  // 写したもの: ひとつだけ、下のものといっしょに (根のすぐ下のものから見るので、根のマウント先は見えない)
+  int c1 = syscall(SYS_open_tree, AT_FDCWD, "/tmp/linux75", 1), c2 = syscall(SYS_open_tree, AT_FDCWD, "/tmp/linux75", 1 | AT_RECURSIVE);
+  T("clone", "tmpfs root /, point /, ns 1, top 1", "ENOENT", "%s", show(byfd(c1)));
+  T("clone tree", "tmpfs root /, point -, ns 1, top 1", 0, "%s", show(byfd(c2)));
+  int m2 = openat(c2, "m", O_PATH);
+  T(" below", "tmpfs root /, point /, ns 1, top 0", 0, "%s", show(byfd(m2)));
+  T(" parent", "1", 0, "%d", s.parent == mid(c2, "", 0));
+  int c3 = syscall(SYS_open_tree, AT_FDCWD, "/tmp/linux75/e", 1);
+  T("clone of a directory", "tmpfs root /e, point /, ns 1, top 1", "ENOENT", "%s", show(byfd(c3)));
+  // ちがうマウントなので、もとの名前とのあいだではリンクも名前を変えるのもできない
+  T("link out", "EXDEV", 0, "%s", E(linkat(c1, "f", AT_FDCWD, "/tmp/linux75/g", 0)));
+  T("rename in", "EXDEV", 0, "%s", E(renameat(AT_FDCWD, "/tmp/linux75/f", c1, "g")));
+  T("link inside", "0", 0, "%s", E(linkat(c1, "f", c1, "g", 0)));
+
+  // からっぽの namespace を外から
+  int go[2], done[2];
+  if (pipe(go) || pipe(done)) return perror("pipe"), 1;
+  pid_t k = fork();
+  if (!k) {
+    int e = syscall(SYS_unshare, 0x00100000 /* UNSHARE_EMPTY_MNTNS */) ? errno : 0;
+    if (write(done[1], &e, 4) != 4) _exit(1);
+    char x;
+    if (read(go[0], &x, 1) != 1) _exit(1);
+    _exit(0);
+  }
+  int e = -1;
+  if (read(done[0], &e, 4) != 4) perror("read");
+  char path[40];
+  snprintf(path, sizeof path, "/proc/%d/ns/mnt", k);
+  int nfd = open(path, O_RDONLY);
+  uint64_t nsid = 0;
+  long ge = ioctl(nfd, _IOR(0xb7, 0x5, uint64_t), &nsid);
+  T("empty ns", "0 0 1", 0, "%d %s %d", e, E(ge), nsid != 0);
+  r = syscall(458, &(struct req){32, 0, ~0ull, 0, nsid}, ids, 64, 0);
+  T("listmount", "1", "ENOENT", "%s", E(r));
+  if (r == 1) {
+    memset(&s, 0, sizeof s);
+    T("statmount", "nullfs root /, point /, ns 1, top 1", "ENOENT", "%s", show(syscall(457, &(struct req){32, 0, ids[0], MASK, nsid}, &s, sizeof s, 0)));
+  }
+  if (write(go[1], "x", 1) != 1) perror("write");
+  waitpid(k, 0, 0);
+  close(c1), close(c2), close(c3), close(m), close(m2);
+  umount2("/tmp/linux75", MNT_DETACH);
+  rmdir("/tmp/linux75");
+  unlink(f);
+  printf("%d failed\n", bad);
+  return bad != 0;
+}

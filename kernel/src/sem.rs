@@ -5,18 +5,17 @@
 // SEM_UNDO の戻し (semadj) はプロセス (スレッドグループ) ごとに持ち、終わるとき (proc の exit のフック) に足す。SETVAL と
 // SETALL はその値の戻しを消す。fork した子は持たない。/proc/sysvipc/sem は ipcs が読む
 use crate::cell::Bkl;
+use crate::ipc::Perm;
 use crate::proc;
 use alloc::collections::BTreeMap;
 use alloc::rc::Weak;
 use alloc::vec::Vec;
 
-const EPERM: i64 = 1;
 const ENOENT: i64 = 2;
 const EINTR: i64 = 4;
 const E2BIG: i64 = 7;
 const EAGAIN: i64 = 11;
 const EFAULT: i64 = 14;
-const EACCES: i64 = 13;
 const EEXIST: i64 = 17;
 const EFBIG: i64 = 27;
 const ENOSPC: i64 = 28;
@@ -44,7 +43,6 @@ const SEM_INFO: i64 = 19;
 const SEM_STAT_ANY: i64 = 20;
 const IPC_64: i64 = 0x100;
 
-const CAP_IPC_OWNER: u32 = 15;
 
 /// Linux の既定 (sem_ctls: SEMMSL、SEMMNS、SEMOPM、SEMMNI と SEMVMX、SEMAEM、SEMUME、SEMMNU、SEMMAP、SEMUSZ)
 const SEMMSL: i64 = 32000;
@@ -64,13 +62,7 @@ struct Sem {
 }
 
 struct Set {
-    key: i32,
-    seq: u16,
-    uid: u32,
-    gid: u32,
-    cuid: u32,
-    cgid: u32,
-    mode: u32,
+    perm: Perm,
     sems: Vec<Sem>,
     otime: i64,
     ctime: i64,
@@ -82,7 +74,7 @@ struct Set {
 
 impl Set {
     fn id(&self, idx: usize) -> i32 {
-        ((self.seq as i32) << SEQ_SHIFT) + idx as i32
+        ((self.perm.seq as i32) << SEQ_SHIFT) + idx as i32
     }
 }
 
@@ -128,23 +120,6 @@ fn find(t: &Table, id: i64) -> Result<usize, i64> {
     }
 }
 
-fn perms(s: &Set, flag: u32) -> bool {
-    let c = crate::cred::current();
-    let want = ((flag >> 6) | (flag >> 3) | flag) & 7;
-    let mut have = s.mode;
-    if c.euid == s.cuid || c.euid == s.uid {
-        have >>= 6;
-    } else if c.in_group(s.cgid) || c.in_group(s.gid) {
-        have >>= 3;
-    }
-    want & !have & 7 == 0 || c.capable(CAP_IPC_OWNER)
-}
-
-fn owner(s: &Set) -> bool {
-    let c = crate::cred::current();
-    c.euid == s.cuid || c.euid == s.uid || c.capable(crate::cred::CAP_SYS_ADMIN)
-}
-
 fn now() -> i64 {
     (crate::timer::stamp_ns() / 1_000_000_000) as i64
 }
@@ -174,22 +149,21 @@ fn semget(key: i32, nsems: i64, flags: u64) -> Result<i64, i64> {
     }
     let t = table();
     if key != IPC_PRIVATE {
-        if let Some((&idx, s)) = t.sets.iter().find(|(_, s)| s.key == key) {
+        if let Some((&idx, s)) = t.sets.iter().find(|(_, s)| s.perm.key == key) {
             if flags & IPC_CREAT != 0 && flags & IPC_EXCL != 0 {
                 return Err(-EEXIST);
             }
             if nsems as usize > s.sems.len() {
                 return Err(crate::why::inval());
             }
-            if !perms(s, (flags & 0o777) as u32) {
-                return Err(-EACCES);
-            }
+            s.perm.check((flags & 0o777) as u32)?;
             return Ok(s.id(idx) as i64);
         }
         if flags & IPC_CREAT == 0 {
             return Err(-ENOENT);
         }
     }
+    Perm::may_create()?;
     if nsems == 0 {
         return Err(crate::why::inval());
     }
@@ -204,17 +178,10 @@ fn semget(key: i32, nsems: i64, flags: u64) -> Result<i64, i64> {
         t.seq = if (t.seq as u32 + 1) >= (1 << (31 - SEQ_SHIFT)) { 0 } else { t.seq + 1 };
     }
     t.last_idx = idx as i64;
-    let c = crate::cred::current();
     let n = NEXT_CHAN.get();
     *n += 1;
     t.sets.insert(idx, Set {
-        key,
-        seq: t.seq,
-        uid: c.euid,
-        gid: c.egid,
-        cuid: c.euid,
-        cgid: c.egid,
-        mode: (flags & 0o777) as u32,
+        perm: Perm::new(key, t.seq, flags),
         sems: alloc::vec![Sem::default(); nsems as usize],
         otime: 0,
         ctime: now(),
@@ -227,14 +194,8 @@ fn semget(key: i32, nsems: i64, flags: u64) -> Result<i64, i64> {
 /// struct semid64_ds (88 バイト: ipc64_perm 48、otime、ctime、nsems)
 fn stat_bytes(s: &Set) -> [u8; 88] {
     let mut b = [0u8; 88];
+    s.perm.put(&mut b);
     let mut put = |o: usize, v: &[u8]| b[o..o + v.len()].copy_from_slice(v);
-    put(0, &s.key.to_le_bytes());
-    put(4, &s.uid.to_le_bytes());
-    put(8, &s.gid.to_le_bytes());
-    put(12, &s.cuid.to_le_bytes());
-    put(16, &s.cgid.to_le_bytes());
-    put(20, &s.mode.to_le_bytes());
-    put(24, &s.seq.to_le_bytes());
     put(48, &s.otime.to_le_bytes());
     put(56, &s.ctime.to_le_bytes());
     put(64, &(s.sems.len() as u64).to_le_bytes());
@@ -269,8 +230,8 @@ fn semctl(id: i64, num: i64, cmd: i64, arg: u64) -> Result<i64, i64> {
         }
         SEM_STAT | SEM_STAT_ANY => {
             let s = t.sets.get(&(id as usize)).ok_or_else(crate::why::inval)?;
-            if cmd == SEM_STAT && !perms(s, 0o444) {
-                return Err(-EACCES);
+            if cmd == SEM_STAT {
+                s.perm.check(0o444)?;
             }
             let at = s.id(id as usize) as i64;
             proc::put_user(buf, &stat_bytes(s))?;
@@ -279,9 +240,7 @@ fn semctl(id: i64, num: i64, cmd: i64, arg: u64) -> Result<i64, i64> {
         IPC_STAT => {
             let idx = find(t, id)?;
             let s = &t.sets[&idx];
-            if !perms(s, 0o444) {
-                return Err(-EACCES);
-            }
+            s.perm.check(0o444)?;
             proc::put_user(buf, &stat_bytes(s))?;
             Ok(0)
         }
@@ -295,9 +254,7 @@ fn semctl(id: i64, num: i64, cmd: i64, arg: u64) -> Result<i64, i64> {
             if num < 0 || num as usize >= s.sems.len() {
                 return Err(crate::why::inval());
             }
-            if !perms(s, 0o222) {
-                return Err(-EACCES);
-            }
+            s.perm.check(0o222)?;
             clear_undo(s.chan, Some(num as usize));
             s.sems[num as usize] = Sem { val: v, pid: me };
             s.ctime = now();
@@ -308,9 +265,7 @@ fn semctl(id: i64, num: i64, cmd: i64, arg: u64) -> Result<i64, i64> {
             let idx = find(t, id)?;
             let s = t.sets.get_mut(&idx).unwrap();
             let n = s.sems.len();
-            if !perms(s, if cmd == SETALL { 0o222 } else { 0o444 }) {
-                return Err(-EACCES);
-            }
+            s.perm.check(if cmd == SETALL { 0o222 } else { 0o444 })?;
             match cmd {
                 GETALL => {
                     let b: Vec<u8> = s.sems.iter().flat_map(|x| (x.val as u16).to_le_bytes()).collect();
@@ -354,24 +309,14 @@ fn semctl(id: i64, num: i64, cmd: i64, arg: u64) -> Result<i64, i64> {
             let t = table();
             let idx = find(t, id)?;
             let s = t.sets.get_mut(&idx).unwrap();
-            if !owner(s) {
-                return Err(-EPERM);
-            }
-            let w = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
-            if w(4) == u32::MAX || w(8) == u32::MAX {
-                return Err(crate::why::inval());
-            }
-            s.uid = w(4);
-            s.gid = w(8);
-            s.mode = (s.mode & !0o777) | (w(20) & 0o777);
+            s.perm.control()?;
+            s.perm.update(&b)?;
             s.ctime = now();
             Ok(0)
         }
         IPC_RMID => {
             let idx = find(t, id)?;
-            if !owner(&t.sets[&idx]) {
-                return Err(-EPERM);
-            }
+            t.sets[&idx].perm.control()?;
             let s = t.sets.remove(&idx).unwrap();
             clear_undo(s.chan, None);
             proc::wakeup(chan_of(s.chan));
@@ -455,9 +400,7 @@ fn semtimedop(id: i64, sops: usize, nsops: i64, timeout: usize) -> Result<i64, i
     if max as usize >= s.sems.len() {
         return Err(-EFBIG);
     }
-    if !perms(s, if alter { 0o222 } else { 0o444 }) {
-        return Err(-EACCES);
-    }
+    s.perm.check(if alter { 0o222 } else { 0o444 })?;
     let ch = s.chan;
     let n = s.sems.len();
     let key = (crate::ns::ipc().0, proc::current().tgid);
@@ -531,7 +474,8 @@ pub fn proc_text() -> alloc::string::String {
     let t = table();
     let mut s = alloc::string::String::from("       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n");
     for (&idx, g) in &t.sets {
-        let _ = writeln!(s, "{:>10} {:>10}  {:>4o} {:>10} {:>5} {:>5} {:>5} {:>5} {:>10} {:>10}", g.key, g.id(idx), g.mode, g.sems.len(), g.uid, g.gid, g.cuid, g.cgid, g.otime, g.ctime);
+        let [uid, gid, cuid, cgid] = g.perm.ids();
+        let _ = writeln!(s, "{:>10} {:>10}  {:>4o} {:>10} {:>5} {:>5} {:>5} {:>5} {:>10} {:>10}", g.perm.key, g.id(idx), g.perm.mode, g.sems.len(), uid, gid, cuid, cgid, g.otime, g.ctime);
     }
     s
 }

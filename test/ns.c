@@ -155,8 +155,11 @@ static int pid_first(void) {
     DIR *d = opendir("/proc"); struct dirent *e; int n = 0, other = 0;
     while ((e = readdir(d))) { if (e->d_name[0] >= '0' && e->d_name[0] <= '9') { n++; if (strcmp(e->d_name, "1")) other++; } }
     if (n != 1 || other) _exit(5);
-    /* 入れ子は作れない */
-    if (unshare(CLONE_NEWPID) != -1 || errno != EINVAL) _exit(6);
+    /* 入れ子も作れる (32 段まで: test/pidnslife.c)。子を作る前にもう 1 度は EINVAL (Linux の copy_pid_ns) */
+    if (unshare(CLONE_NEWPID)) _exit(6);
+    if (unshare(CLONE_NEWPID) != -1 || errno != EINVAL) _exit(7);
+    g = fork(); if (g == 0) _exit(getpid() == 1 && getppid() == 0 ? 0 : 1);
+    if (g != 3 || waitpid(g, &st, 0) != g || st) _exit(8);
     _exit(0);
   }
   if (p <= 1) return 4;                        /* 外からは本当の番号 */

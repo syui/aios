@@ -29,7 +29,8 @@ SigQ、SigPnd、ShdPnd、SigBlk、SigIgn、SigCgt。test/sigstatus.c は Linux �
 ### signalfd と sigqueue
 
 signalfd.rs (extra)。signalfd4 で、ブロックしたシグナルを fd から struct signalfd_siginfo (128 バイト) として読む (欄は
-signalfd_copyinfo と同じく si_code で決める。POSIX タイマーは ssi_overrun も)。read はまとめて読み、なければ待つ (O_NONBLOCK
+signalfd_copyinfo と同じく si_code で決める。POSIX タイマーは ssi_overrun も)。読むのは、読むスレッドに来たものと、プロセスに
+来たもの (どのスレッドに預けたものでも)。read はまとめて読み、なければ待つ (O_NONBLOCK
 なら EAGAIN)。poll と epoll は、待つスレッドに mask のシグナルが来ていれば読める (ブロックしたまま来たシグナルは send_thread が
 poll_wake で起こす)。signalfd の fd をわたすと mask を変える。fdinfo は sigmask。PostgreSQL 17 / 18 はラッチ (epoll) で SIGURG
 をこれで待つ。rt_sigqueueinfo と rt_tgsigqueueinfo (値つきのシグナル。カーネルの si_code を名のれるのは自分へだけ) も。
@@ -111,7 +112,16 @@ prctl の知らないもの (手本の設定にないものも) は EINVAL。
 - PDEATHSIG: 親のプロセスが終わり、みなし子をわたすときに送る (aios がえらんだちがい pdeathsig-thread: Linux は子を作った
   スレッドが終わったとき)
 - CHILD_SUBREAPER: 終わったプロセスの子は、いちばん近い生きている SUBREAPER の先祖へ、なければ init へ (find_new_reaper)
-- THP_DISABLE (fork と exec で受けつぐ)、TIMING、TSC、MCE_KILL (覚えるだけ)、IO_FLUSHER と SET_MM (CAP_SYS_RESOURCE)、
+- MDWE (Memory-Deny-Write-Execute。systemd の MemoryDenyWriteExecute): つけると、書けて実行もできるメモリを作らせない。mmap と
+  shmat は書けて実行もできる写しを、mprotect はそれと、実行できなかったところを実行できるようにするのを断る (EACCES。前の領域までは
+  変わる: vm.rs の mdwe_in)。一度つけたら変えられず (EPERM)、fork と exec で受けつぐ (NO_INHERIT なら受けつがない)。書けて実行も
+  できるセグメントのあるプログラムは、exec すると SIGSEGV (Linux の elf_load と同じ)。大きなロックなしの mmap は通らない。test/mdwe.c
+- SYSCALL_USER_DISPATCH (x86_64 だけ。ほかは Linux と同じく EINVAL): スレッドのシステムコールを動かさずに SIGSYS で返す (sud.rs)。Wine が
+  Windows のプログラムのじかのシステムコールに答える口。呼んだ番地が決めた範囲の中か、selector の 1 バイトが 0 なら、ふつうに動かす
+  (大きなロックなしの道のまま)。ptrace、seccomp、監査より先で、横取りしたものはどれにも見えない。fork と exec ではずれる。ptrace の
+  GET / SET_SYSCALL_USER_DISPATCH_CONFIG と、つまみの kernel.syscall_user_dispatch (0 なら、あたらしくはかけられない)。
+  test/sud.c は x86_64 の Linux と同じ
+- THP_DISABLE (fork と exec で受けつぐ。EXCEPT_ADVISED の印も覚える)、TIMING、TSC、MCE_KILL (覚えるだけ)、IO_FLUSHER と SET_MM (CAP_SYS_RESOURCE)、
   GET_TID_ADDRESS、TIMERSLACK (/proc/PID/timerslack_ns も。はじめ 50000 ns。aios のタイマーは使わない)
 - KEEPCAPS、SECUREBITS、CAPBSET_*、CAP_AMBIENT は doc/security.md の「capability」、DUMPABLE は「dumpable と /proc/PID の
   持ち主」、TASK_PERF_EVENTS_* は「perf_event_open」
@@ -136,6 +146,22 @@ Proc::affinity (Linux の cpus_mask。fork とスレッドで受けつぎ、exec
 (smp::wake_idle_in)。ほかの CPU で走っているスレッドを外したら、その CPU に EL0 へ戻るときにゆずる印 (migration_cpu_stop の
 かわり)。/proc/PID/status の Cpus_allowed と Cpus_allowed_list。getcpu は CPU の番号と節 0。test/affinity.c は 4 CPU の
 Linux 7.4-rc3 と 10 行同じ。
+
+### rseq (いまの CPU の番号と、やりなおせるひと続きの命令)
+
+rseq.rs。スレッドが置いた struct rseq (glibc は起動とスレッドを作るたびに置く) に、ユーザーへ戻る前に書く。
+
+- cpu_id: いまの CPU。glibc の sched_getcpu は、システムコールも vDSO もなしで読む
+- mm_cid: 同じアドレス空間で同時に走っているスレッドどうしで重ならない、小さな番号 (0 から)。スケジューラが選んだときに、いちばん
+  小さい空いた番号を取り、離れるときに返す (Mm::cids)。走っているスレッドの数より大きくならない。node_id はいつも 0
+- rseq_cs: ひと続きの命令 (CPU ごとの表を atomic なしでさわる: tcmalloc、jemalloc、librseq) の途中で、切りかわるか、シグナルか、
+  membarrier の PRIVATE_EXPEDITED_RSEQ が来たら、abort_ip へ飛ばす。そのすぐ前の 4 バイトが登録したときの印とちがえば SIGSEGV
+- 長さ 32 の古い形は切りかえのたびに番号を書き、長い新しい形 (auxv の AT_RSEQ_FEATURE_SIZE は 33、AT_RSEQ_ALIGN は 64) は変わったとき
+  だけ書く。新しい形で、読むだけのところ (cpu_id など) を書きかえていれば SIGSEGV
+- fork は受けつぎ、CLONE_VM と exec では消える。PTRACE_GET_RSEQ_CONFIGURATION で見える
+- 時間を少しのばす頼み (CONFIG_RSEQ_SLICE_EXTENSION) はない: prctl の PR_RSEQ_SLICE_EXTENSION は ENOTSUPP (524)
+
+書くのは大きなロックを放してから (rseq::leave)、切りかわったときだけ。test/rseq.c は Linux 7.4 でもみな合格。
 
 ### dumpable と /proc/PID の持ち主
 
@@ -183,6 +209,13 @@ pidfd.rs (core)。aios の pid は使いまわさない (NEXT_PID がふえる�
 - pidfd_getfd: 相手の fd を写して close-on-exec で受けとる。ptrace で ATTACH できる相手だけ (「dumpable と /proc/PID の持ち主」)
 - CLONE_PIDFD (clone、clone3): pidfd は子を作る前に取って書く (proc::clone)。fd がいっぱい (EMFILE) か書けない場所 (EFAULT)
   なら子を作らない。vfork でも、子が走る前に親から見える
+- clone3 だけの印 (Linux 7.1 から。`test/clone3flags.c`): CLONE_AUTOREAP の子は、終わるとひとりでに片づき、親には SIGCHLD も wait も
+  来ない (終わりは pidfd で待つ)。CLONE_NNP は子だけ no_new_privs に。CLONE_PIDFD_AUTOKILL は、作ったときの pidfd (dup や fork で
+  ふえたものも) がみな閉じると、その子を SIGKILL する (親が落ちても残らない。CLONE_AUTOREAP といっしょに。CLONE_NNP でなければ
+  CAP_SYS_ADMIN)。CLONE_EMPTY_MNTNS と unshare の UNSHARE_EMPTY_MNTNS は、根のマウントだけのマウントの namespace に (cwd と根も /)。
+  その根は nullfs (doc/fs.md)。
+  CLONE_CLEAR_SIGHAND はハンドラを既定に。知らない印は EINVAL (前は受けて何もしなかったので、使えるかを試すプログラムが
+  まちがえた)。set_tid はない (EINVAL: aios の pid は使いまわさない)
 - waitid の P_PIDFD: O_NONBLOCK (PIDFD_NONBLOCK) の pidfd は、まだなら EAGAIN (WNOHANG をつけていれば 0)。si_uid は子の実 uid
 - PIDFD_GET_INFO (大きさは 64、72、80、88 の版): 番号 (pid、tgid、ppid)、資格情報、CGROUPID、頼まれれば COREDUMP と
   SUPPORTED_MASK。片づけられたあとは EXIT だけ (exit_code は wait の status で、それまでに pidfd を開いていたものにだけ覚える)。
@@ -298,8 +331,10 @@ F_GETFL は、64 ビットの Linux がいつも足す O_LARGEFILE を見せる�
 ### oom_score_adj
 
 /proc/PID/oom_score_adj (-1000..1000) と下限 (signal->oom_score_adj_min)、oom_adj (-17..15、kmsg に deprecated)、oom_score。
-下限より下げるのは CAP_SYS_RESOURCE。OOM のとき (oom.rs) も Linux と同じく badness (持っているページ + oom_score_adj × 全部の
-ページ / 1000) のいちばん大きいものを選び、-1000 は選ばない (Linux はスワップに出したページとページ表も足す)。
+下限より下げるのは CAP_SYS_RESOURCE。変えると、アドレス空間を分けあうほかのプロセス (CLONE_VM の子) も同じになる。OOM のとき (oom.rs) も Linux と同じく badness (持っているページ + oom_score_adj × 全部の
+ページ / 1000) のいちばん大きいものを選び、-1000 は選ばない (Linux はスワップに出したページとページ表も足す)。殺すときは、アドレス空間を分けあうプロセスもいっしょに。
+親のメモリを借りているだけの vfork の子 (Proc::vfork_child。exec するまで) は、選ばず (oom_score は 0)、oom_score_adj も自分の
+もの。持ち主がみな終わっていれば、ふつうに数える。memory.oom.group で入れものごと殺すときも、その子だけ (Linux 7.5)。test/oomshare.c。
 test/procknobs.c は Linux 7.4 と 15 行同じ。
 
 ### ほかのファイル
@@ -358,7 +393,8 @@ MAP_SHARED、SHM_RDONLY の shmat は、あとから mprotect で書けるよう
 - mremap (sys_mremap): たしかめる順は Linux 6.18 の do_mremap と同じ。動かすのは vm.rs の move_area: 行き先の表を先に作り、
   もうあるページは PTE ごと移すので写さない (スワップへ出したものも)。ファイルと位置、共有か、mlock はそのまま。
   MREMAP_DONTUNMAP は古い場所を空の領域のまま残し、大きさ 0 の古い場所は共有の写しをもう 1 つ作る。大きさを変えない
-  MREMAP_FIXED は、いくつもの領域を並びのまま動かせる (Linux 6.17)。test/mremapmove.c は Linux と 41 のたしかめが同じ
+  MREMAP_FIXED は、いくつもの領域を並びのまま動かせる (Linux 6.17)。伸ばした先がファイルにありえない位置なら EINVAL (7.5。mmap は
+  EOVERFLOW)。test/mremapmove.c は Linux と 41 のたしかめが同じ
 - MADV_POPULATE_READ / WRITE: SIGBUS になるところ (ファイルの終わりより先) は EFAULT、写していないところは ENOMEM。そこまでは写す
 
 ## 時計とタイマー
@@ -467,6 +503,12 @@ x86_64 は版が `LINUX_2.6` で、`__vdso_clock_gettime` (時計は 0、1、4�
 
 ## IPC
 
+### System V の IPC の持ち主と許し
+
+ipc.rs (shm.rs、msg.rs、sem.rs がみな使う。Linux の ipc/util.c)。番号は見る人のユーザーの namespace のもの、CAP_IPC_OWNER と
+CAP_SYS_ADMIN は、その IPC の namespace を作ったユーザーの namespace のもの (コンテナの root は、中のみなのものを使えて、外のものには
+使えない)。その namespace に写っていない人が作るのと、IPC_SET で持ち主にするのは EOVERFLOW (Linux 7.5 から)。test/ipcuser.c は Linux と同じ
+
 ### System V の共有メモリ
 
 shm.rs (extra)。shmget、shmat、shmdt、shmctl と /proc/sysvipc/shm (ipcs が読む)。Linux の ipc/shm.c と同じ答えと順 (番号は
@@ -501,9 +543,33 @@ pid、net の順)。入るには持ち主のユーザーの namespace の CAP_SY
 CAP_SYS_CHROOT も要り、入ると cwd と root はその /。pid はいまのものか、その下のものだけ。みな入れられたときだけ変える
 (nsset)。まだないもの: ipc に入るときの SEM_UNDO の後始末 (exit_sem)。test/setns.c は Linux と 16 行、root では 19 行同じ。
 
+### PID の namespace
+
+ns.rs の Pid (Linux の struct pid_namespace)。入れ子にでき (32 段まで。こえれば ENOSPC)、プロセスは、いる namespace とその外のそれぞれの
+段に番号を持つ (いちばん内が Proc の vpid、途中が vpids、はじめのところが pid)。どの番号も、見る人の namespace の番号にする
+(ns::nr_in: Linux の task_pid_nr_ns)。/proc/PID/status の NSpid と NStgid と NSpgid と NSsid、pidfd の fdinfo は、見る人の段からの
+番号をみな並べる。/proc に出るのは、読む人の namespace から見えるもの (todo の proc-pidns)。
+
+- 1 番 (child reaper): はじめに作った子。みなし子は、同じ namespace の中のいちばん近い PR_SET_CHILD_SUBREAPER の先祖か、1 番が
+  ひきとる (外の subreaper へは行かない: find_new_reaper)
+- 1 番は、ハンドラのないシグナルでは終わらず、止まらない (SIGNAL_UNKILLABLE)。中からは SIGKILL も届かない。外側の namespace の人と
+  カーネルからの SIGKILL と SIGSTOP は届く。逃げられないもの (フォールト、seccomp の TRAP) が来れば、守りは外れて終わる
+  (force_sig_info_to_task)。はじめのところの init (1) も同じで、SIGKILL と SIGSTOP はだれからも届かない
+- 1 番が終わると (zap_pid_ns): もう中にはプロセスを作れず (fork は ENOMEM)、中のものをみな SIGKILL し、みないなくなってから、親に
+  終わりを知らせる (wait が返ったら、中にはだれもいない)。前はシグナルを送るだけで、待たなかった
+- unshare と clone の CLONE_NEWPID、setns は、これから作る子から。もう変えていて自分のものとちがえば、もう 1 度の unshare とスレッドは
+  EINVAL。setns で入れるのは自分のところか、その内だけ (外へは EINVAL)
+- 中の reboot(2) は、その namespace の持ち主の CAP_SYS_BOOT で、1 番を終わらせる: 親には RESTART なら SIGHUP、POWER_OFF と HALT なら
+  SIGINT で終わったように見える (reboot_pid_ns)
+- kill(-1) は、見えるもののうち自分と 1 番のほかみなに。だれも許されなくても、だれかいれば 0
+- 外から setns で入った人の子は、その人が wait するまで片づかないが、1 番の終わりは、それが終わる (ゾンビになる) まで待つだけ (Linux は
+  片づくまで待つ。doc/linux.md)。待っている 1 番は、もうメモリとファイルを手放している (OOM は選ばない)
+
+test/pidnslife.c は Linux と同じ。
+
 ### listns と nsfs の ioctl
 
-listns (Linux 6.19、7.4 の形)。namespace の番号 (ns::ns_id) は、はじめのものが Linux と同じ 1〜8 (ipc 1、uts 2、user 3、pid 4、
+listns (Linux 6.19、7.4 の形。spare2 も 0 でなければ EINVAL なのは 7.5 から)。namespace の番号 (ns::ns_id) は、はじめのものが Linux と同じ 1〜8 (ipc 1、uts 2、user 3、pid 4、
 cgroup 5、net 7、mnt 8)、新しいものは作った順に 10 から (unshare の作る順も Linux の create_new_namespaces と同じ)。listns は
 使われている namespace (はじめのもの、プロセスが入っているもの、nsfs の口が開いているもの、その持ち主) を番号の順に。見える
 のは自分のいまのものか、はじめの pid の namespace の CAP_SYS_ADMIN ならみな。nsfs の口の ioctl は NS_GET_NSTYPE、NS_GET_ID、
@@ -527,19 +593,42 @@ tracer のたのみは ptrace.rs (extra)、止まるところは core (signal::p
   代表の終わりも知らせない)。代表でないスレッドの execve は、代表の番号で PTRACE_EVENT_EXEC (GETEVENTMSG は前の番号)。
   tracer が受けとらずに終わっても、離して片づける (test/ptrace5.c)
 - 知らせ: TRACEFORK / VFORK / CLONE (新しい子も同じ tracer に)、TRACEVFORKDONE、TRACEEXEC、TRACEEXIT、TRACESECCOMP
-  (SECCOMP_RET_TRACE で止まり、tracer が番号を -1 にしたら呼ばない。tracer がいなければ ENOSYS)。PTRACE_O_SUSPEND_SECCOMP は
-  EINVAL (CHECKPOINT_RESTORE のない Linux と同じ)
+  (SECCOMP_RET_TRACE で止まり、tracer が番号を -1 にしたら呼ばない。tracer がいなければ ENOSYS)
 - 止まっているものに: PEEK / POKE (/proc/PID/mem と同じ道。書けない写しにも書く: FOLL_FORCE)、GETREGSET / SETREGSET の
-  NT_PRSTATUS、NT_PRFPREG、NT_ARM_SYSTEM_CALL、NT_ARM_HW_BREAK、NT_ARM_HW_WATCH、GETSIGINFO / SETSIGINFO、PEEKSIGINFO、
-  PTRACE_GET_SYSCALL_INFO、SETOPTIONS、DETACH。PEEKUSR ほか知らないものは EIO
-- 1 命令ずつ (PTRACE_SINGLESTEP): SPSR.SS で 1 命令ごとに SIGTRAP の TRAP_TRACE。svc を進めるとシステムコールの出口で疑似の
-  ステップ (user_single_step_report)。シグナルをつけるとハンドラの 1 命令目で止まる
+  NT_PRSTATUS、NT_PRFPREG と、arm64 の NT_ARM_TLS、NT_ARM_SYSTEM_CALL、NT_ARM_HW_BREAK、NT_ARM_HW_WATCH、x86_64 の
+  NT_X86_XSTATE (形は arch の regs.rs)、GETSIGINFO / SETSIGINFO (SEIZE していないもののグループの止まりには siginfo がなく
+  EINVAL)、PEEKSIGINFO、GETSIGMASK / SETSIGMASK、SETOPTIONS、DETACH。知らないものは EIO。x86_64 には PEEKUSR / POKEUSR
+  (struct user のレジスタとデバッグレジスタ)、GETREGS / SETREGS、GETFPREGS / SETFPREGS、ARCH_PRCTL も (セグメントの番号は
+  覚えない: cs と ss のほかはいつも 0)
+- システムコールを見て変える: 入口の止まりで番号 (Proc の sysno: Linux の regs->syscallno と orig_ax) と引数を変えれば、それを呼び、
+  番号を -1 にすれば呼ばない。CPU の種類によらない形は PTRACE_GET_SYSCALL_INFO と SET_SYSCALL_INFO (strace の --inject。まちがいの
+  印と errno でない戻り値は、Linux 7.5 と同じく ERANGE)。GETEVENTMSG は入口 1、出口 2。x86_64 の入口では rax が -ENOSYS、arm64 では
+  止まりのあいだ x7 が 0 (入口) か 1 (出口)。PTRACE_SYSEMU と SYSEMU_SINGLESTEP は、入口で止まって呼ばない (gVisor や User-mode
+  Linux の道)
+- 1 命令ずつ (PTRACE_SINGLESTEP): arm64 は SPSR.SS、x86_64 は RFLAGS の TF で、1 命令ごとに SIGTRAP の TRAP_TRACE。システムコールの
+  命令を進めると出口で疑似のステップ (user_single_step_report)。シグナルをつけるとハンドラの 1 命令目で止まる。TF は tracer が
+  立てた印をつけ (TIF_FORCED_TF)、見せず、CONT や DETACH や fork した子では消す
 - ハードウェアのブレークポイントとウォッチポイント: 切りかえで MDSCR_EL1 と有効なものを前から詰めて CPU に載せる。スロットは
   cortex-a72 で 6 と 4。番地と長さのたしかめは Linux 7.4 と同じ (hwdebug::parse: perf のものといっしょ)。当たると SIGTRAP の
-  TRAP_HWBKPT、ウォッチポイントは書く前に止まる。fork した子にはわたさず、exec で消える
+  TRAP_HWBKPT、ウォッチポイントは書く前に止まる。fork した子にはわたさず、exec で消える。x86_64 は PEEKUSR / POKEUSR の
+  u_debugreg (DR0〜DR3 の番地、DR6 の当たったもの、DR7 の種類と長さ): 実行と書きと読み書きが 4 つのスロットを分けあい、実行は命令の
+  前、読み書きは命令のあとに止まる。戻るときは RFLAGS の RF で、同じ命令ではもう止まらない。カーネルが書いたもの (read(2) など) では
+  止まらない (カーネルはユーザーの番地では読み書きしない)。#DB は別のスタック (IST) で受ける: mov ss のすぐあとの syscall や int3 では、
+  #DB がカーネルの入口の 1 命令めで来るので (CVE-2018-8897)
 
 test/ptrace.c (root) は Linux と 18 行、test/ptrace2.c (知らせ) は 10 行、test/ptrace3.c (siginfo、グループの止まり、seccomp)
 は Linux 7.4-rc3 と 7 行、test/ptrace4.c (ハードウェアのもの。手本の Linux に PERF_EVENTS を足した) は 10 行同じ。
+test/ptrace6.c (システムコールを変える、SYSEMU、レジスタ) は、どちらの CPU の Linux でもみな合格。test/hwbp.c (x86_64 の
+ブレークポイント) は x86_64 の Linux でみな合格。
+
+### スレッドごとのレジスタ
+
+- TLS (arm64 の TPIDR_EL0、x86_64 の FS と GS の土台: arch の cpu.rs の Tls) は切りかえで持ち、fork で受けつぎ、exec で 0 に。x86_64 の
+  GS は arch_prctl の ARCH_SET_GS / ARCH_GET_GS か、wrgsbase で (前は CPU に 1 つで、プロセスのあいだで混ざった)
+- 浮動小数のレジスタと設定 (丸めかた) は、exec ではじめの形に (flush_thread)。x86_64 ではシグナルのハンドラも、はじめの形から
+  (fpu__clear_user_states。もとのものは sigreturn でもどる)
+
+test/execregs.c は、どちらの CPU の Linux でもみな合格。
 
 ### perf_event_open
 

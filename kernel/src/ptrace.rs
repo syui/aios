@@ -1,11 +1,10 @@
-// ptrace (Linux の kernel/ptrace.c と arch/arm64/kernel/ptrace.c)。止まるところ (シグナルの知らせ、PTRACE_SYSCALL の入口と
-// 出口、PTRACE_INTERRUPT) と tracee が眠るところは core (signal::ptrace_stop、proc::ptrace_sleep) にあり、ここは tracer の
-// たのみ (つなぐ・離す・続けさせる・メモリとレジスタを読み書き) だけ。main.rs が syscall::register でつなぐ
+// ptrace (Linux の kernel/ptrace.c)。止まるところ (シグナルの知らせ、PTRACE_SYSCALL の入口と出口、PTRACE_INTERRUPT) と tracee が
+// 眠るところは core (signal::ptrace_stop、proc::ptrace_sleep) にあり、ここは tracer のたのみ (つなぐ・離す・続けさせる・
+// メモリを読み書き) だけ。レジスタの形 (regset) と CPU ごとのたのみは arch の regs.rs。main.rs が syscall::register でつなぐ
 use crate::cred;
 use crate::hwdebug::{self, Attr, Ctrl, Ev};
 use crate::proc::{self, Proc};
 use crate::signal::{self, SigInfo, SIGKILL, SIGSTOP};
-use crate::trap::TrapFrame;
 
 type R = Result<i64, i64>;
 const EPERM: i64 = 1;
@@ -25,9 +24,17 @@ const PTRACE_SINGLESTEP: u64 = 9;
 const PTRACE_ATTACH: u64 = 16;
 const PTRACE_DETACH: u64 = 17;
 const PTRACE_SYSCALL: u64 = 24;
+const PTRACE_SYSEMU: u64 = 31;
+const PTRACE_SYSEMU_SINGLESTEP: u64 = 32;
 const PTRACE_SETOPTIONS: u64 = 0x4200;
 const PTRACE_GETEVENTMSG: u64 = 0x4201;
 const PTRACE_GET_SYSCALL_INFO: u64 = 0x420e;
+const PTRACE_SET_SYSCALL_INFO: u64 = 0x4212;
+const PTRACE_GET_RSEQ_CONFIGURATION: u64 = 0x420f;
+const PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG: u64 = 0x4210;
+const PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG: u64 = 0x4211;
+const PTRACE_GETSIGMASK: u64 = 0x420a;
+const PTRACE_SETSIGMASK: u64 = 0x420b;
 const PTRACE_GETSIGINFO: u64 = 0x4202;
 const PTRACE_GETREGSET: u64 = 0x4204;
 const PTRACE_SETREGSET: u64 = 0x4205;
@@ -42,12 +49,7 @@ const PTRACE_PEEKSIGINFO_SHARED: u32 = 1;
 const PTRACE_O_SUSPEND_SECCOMP: u64 = proc::PT_SUSPEND_SECCOMP as u64;
 /// 知っている PTRACE_O_* (Linux の PTRACE_O_MASK)
 const PTRACE_O_MASK: u64 = 0x0030_00ff;
-/// GETREGSET の NT_PRSTATUS (struct user_pt_regs) と NT_PRFPREG (struct user_fpsimd_state): 形は arch の regs.rs
-const NT_PRSTATUS: u64 = 1;
-const NT_PRFPREG: u64 = 2;
-use crate::arch::regs::{self, FPREG_SIZE, PRSTATUS_SIZE};
-/// NT_ARM_SYSTEM_CALL (いまのシステムコールの番号: 4 バイト)
-const NT_ARM_SYSTEM_CALL: u64 = 0x404;
+use crate::arch::regs;
 /// NT_ARM_HW_BREAK と NT_ARM_HW_WATCH (struct user_hwdebug_state: dbg_info、pad、16 の (addr、ctrl、pad): 264 バイト)
 const NT_ARM_HW_BREAK: u64 = 0x402;
 const NT_ARM_HW_WATCH: u64 = 0x403;
@@ -100,17 +102,20 @@ fn still(t: &mut Proc, tid: u32) -> Result<(), i64> {
     Ok(())
 }
 
-/// 続けさせる (CONT、SYSCALL、SINGLESTEP、DETACH): シグナルは 0〜64 (でなければ EIO)。SINGLESTEP は 1 命令ずつに
-/// (はじめてなら SPSR.SS を 1 に: Linux の user_enable_single_step。もう 1 命令ずつなら SS はそのまま)、ほかはやめる
-fn resume(t: &mut Proc, sig: usize, syscall: bool, step: bool) -> R {
+/// 続けさせる (Linux の ptrace_resume: CONT、SYSCALL、SYSEMU、SINGLESTEP、SYSEMU_SINGLESTEP と、DETACH): シグナルは 0〜64
+/// (でなければ EIO)
+fn resume(t: &mut Proc, sig: usize, req: u64) -> R {
     if sig > 64 {
         return Err(-EIO);
     }
-    if step && !t.pt_step {
-        crate::arch::regs::single_step(t.tf());
+    t.pt_syscall = req == PTRACE_SYSCALL;
+    t.pt_sysemu = matches!(req, PTRACE_SYSEMU | PTRACE_SYSEMU_SINGLESTEP);
+    if matches!(req, PTRACE_SINGLESTEP | PTRACE_SYSEMU_SINGLESTEP) {
+        regs::step_on(t);
+        t.pt_step = true;
+    } else {
+        t.stop_step();
     }
-    t.pt_step = step;
-    t.pt_syscall = syscall;
     t.pt_resume = Some(sig as i32);
     proc::wakeup(proc::pt_chan(t));
     Ok(0)
@@ -140,8 +145,8 @@ fn attach(t: &'static mut Proc, seize: bool, addr: usize, data: usize) -> R {
     if seize {
         check_options(data as u64)?;
     }
-    // カーネルのスレッド、自分のスレッドグループ、もうつながっているものは EPERM
-    if t.kthread || t.tgid == me.tgid || t.ptracer != 0 || !cred::ptrace_may_access(t, true, false) {
+    // カーネルのスレッド、自分のスレッドグループ、もうつながっているもの、先に終わった代表は EPERM
+    if t.kthread || t.tgid == me.tgid || t.ptracer != 0 || proc::parked(t) || !cred::ptrace_may_access(t, true, false) {
         return Err(-EPERM);
     }
     t.ptracer = me.tgid;
@@ -171,7 +176,6 @@ pub fn ptrace(req: u64, pid: i32, addr: usize, data: usize) -> R {
     }
     let tid = if pid > 0 { crate::ns::to_global(pid as u32) } else { None };
     let t = tid.and_then(proc::find_thread).ok_or(-ESRCH)?;
-    let tid = t.pid;
     match req {
         PTRACE_ATTACH | PTRACE_SEIZE => return attach(t, req == PTRACE_SEIZE, addr, data),
         // KILL と INTERRUPT は止まっていなくても
@@ -192,10 +196,23 @@ pub fn ptrace(req: u64, pid: i32, addr: usize, data: usize) -> R {
         _ => {}
     }
     let t = traced(t, true)?;
+    if let Some((set, note)) = regs::whole(req) {
+        let mut b = regs::regset(t, note);
+        if set {
+            copy_from_tracer(t, data, &mut b)?;
+            regs::set_regset(t, note, &b)?;
+        } else {
+            proc::put_user(data, &b)?;
+        }
+        return Ok(0);
+    }
+    if let Some(r) = regs::ptrace(t, req, addr, data) {
+        return r;
+    }
     match req {
         PTRACE_PEEKTEXT | PTRACE_PEEKDATA => {
             let mut b = [0u8; 8];
-            if remote(t, addr, &mut b, false) != 8 {
+            if t.read_mem(addr, &mut b) != 8 {
                 return Err(-EIO);
             }
             proc::put_user(data, &b)?;
@@ -208,9 +225,7 @@ pub fn ptrace(req: u64, pid: i32, addr: usize, data: usize) -> R {
             }
             Ok(0)
         }
-        PTRACE_CONT => resume(t, data, false, false),
-        PTRACE_SYSCALL => resume(t, data, true, false),
-        PTRACE_SINGLESTEP => resume(t, data, false, true),
+        PTRACE_CONT | PTRACE_SYSCALL | PTRACE_SINGLESTEP | PTRACE_SYSEMU | PTRACE_SYSEMU_SINGLESTEP => resume(t, data, req),
         PTRACE_DETACH => {
             if data > 64 {
                 return Err(-EIO);
@@ -219,7 +234,7 @@ pub fn ptrace(req: u64, pid: i32, addr: usize, data: usize) -> R {
             t.pt_seized = false;
             t.pt_opts = 0;
             t.sync_cred_work();
-            resume(t, data, false, false)
+            resume(t, data, req)
         }
         PTRACE_SETOPTIONS => {
             check_options(data as u64)?;
@@ -231,23 +246,63 @@ pub fn ptrace(req: u64, pid: i32, addr: usize, data: usize) -> R {
             Ok(0)
         }
         PTRACE_GET_SYSCALL_INFO => syscall_info(t, addr, data),
+        PTRACE_SET_SYSCALL_INFO => set_syscall_info(t, addr, data),
+        // rseq(2) で置いたところ (struct ptrace_rseq_configuration: 番地、長さ、印、flags): CRIU が使う
+        PTRACE_GET_RSEQ_CONFIGURATION => {
+            let (ptr, len, sig) = t.rseq.config();
+            let mut b = [0u8; 24];
+            b[..8].copy_from_slice(&ptr.to_le_bytes());
+            b[8..12].copy_from_slice(&len.to_le_bytes());
+            b[12..16].copy_from_slice(&sig.to_le_bytes());
+            proc::put_user(data, &b[..b.len().min(addr)])?;
+            Ok(b.len() as i64)
+        }
+        // PR_SET_SYSCALL_USER_DISPATCH の決まり (addr は struct ptrace_sud_config の大きさ)
+        PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG => {
+            proc::put_user(data, &crate::sud::config(t, addr)?)?;
+            Ok(0)
+        }
+        PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG => {
+            crate::sud::config(t, addr)?;
+            let mut b = [0u8; crate::sud::CONFIG_SIZE];
+            copy_from_tracer(t, data, &mut b)?;
+            crate::sud::set_config(t, &b)
+        }
+        // シグナルのマスク (addr は sigset_t の大きさ)。ppoll などで一時的に変えているなら、もとのほう
+        PTRACE_GETSIGMASK => {
+            if addr != 8 {
+                return Err(-EINVAL);
+            }
+            proc::put_user(data, &t.saved_mask.unwrap_or(t.sig_mask).to_le_bytes())?;
+            Ok(0)
+        }
+        PTRACE_SETSIGMASK => {
+            if addr != 8 {
+                return Err(-EINVAL);
+            }
+            let mut b = [0u8; 8];
+            copy_from_tracer(t, data, &mut b)?;
+            t.sig_mask = u64::from_le_bytes(b) & !signal::UNBLOCKABLE;
+            t.saved_mask = None;
+            Ok(0)
+        }
         PTRACE_GETSIGINFO => {
-            let (sig, info) = t.pt_info;
+            // SEIZE していないもののグループの止まりには、siginfo がない
+            let (sig, info) = t.pt_info.ok_or(-EINVAL)?;
             proc::put_user(data, &signal::siginfo_of(sig, &info))?;
             Ok(0)
         }
         // 止まりの siginfo を書きかえる (シグナルの知らせなら、続けたときにそれが届く: signal.rs の deliver_now)
         PTRACE_SETSIGINFO => {
             let mut b = [0u8; 128];
-            proc::get_user(data, &mut b)?;
-            still(t, tid)?;
-            t.pt_info = signal::siginfo_from(&b);
+            copy_from_tracer(t, data, &mut b)?;
+            *t.pt_info.as_mut().ok_or(-EINVAL)? = signal::siginfo_from(&b);
             Ok(0)
         }
         PTRACE_PEEKSIGINFO => peek_siginfo(t, addr, data),
         // SEIZE したものの グループの止まり (PTRACE_EVENT_STOP) のときだけ: 止まったまま SIGCONT を待ち、来たらまた知らせる
         PTRACE_LISTEN => {
-            if !t.pt_seized || t.pt_info.1.code >> 8 != signal::PTRACE_EVENT_STOP {
+            if !t.pt_seized || t.pt_info.is_none_or(|(_, i)| i.code >> 8 != signal::PTRACE_EVENT_STOP) {
                 return Err(-EIO);
             }
             t.pt_listen = true;
@@ -285,14 +340,6 @@ fn peek_siginfo(t: &Proc, args: usize, out: usize) -> R {
     Ok(n as i64)
 }
 
-/// tracee のメモリを読む (Linux の ptrace_access_vm: /proc/PID/mem と同じ道)。読めたバイト数
-fn remote(t: &Proc, addr: usize, buf: &mut [u8], _write: bool) -> usize {
-    let Some(mm) = t.mm_get() else { return 0 };
-    let pt = &mut mm.get().pt;
-    let _h = pt.hold();
-    pt.read_remote(addr, buf)
-}
-
 /// tracee のメモリに書く (FOLL_FORCE: コードにも。vm::PageTable::poke_remote)。書けたバイト数
 fn poke(t: &Proc, addr: usize, buf: &[u8]) -> usize {
     let Some(mm) = t.mm_get() else { return 0 };
@@ -301,24 +348,49 @@ fn poke(t: &Proc, addr: usize, buf: &[u8]) -> usize {
     pt.poke_remote(addr, buf)
 }
 
+/// tracer のメモリから写す。写すあいだに t が終わっていれば ESRCH (still)
+fn copy_from_tracer(t: &mut Proc, at: usize, b: &mut [u8]) -> Result<(), i64> {
+    let tid = t.pid;
+    proc::get_user(at, b)?;
+    still(t, tid)
+}
+
+/// 止まりの種類 (PTRACE_SYSCALL_INFO_*: 0 ほか、1 システムコールの入口、2 出口、3 seccomp の TRACE)。Linux と同じく、止まりの
+/// siginfo から: TRACESYSGOOD がなければ、ただの SIGTRAP と見わけがつかないので 0
+fn info_op(t: &Proc) -> u8 {
+    const SYSCALL: i32 = signal::SIGTRAP | 0x80;
+    const SECCOMP: i32 = signal::SIGTRAP | signal::PTRACE_EVENT_SECCOMP << 8;
+    match (t.pt_info.map_or(0, |(_, i)| i.code), t.pt_msg) {
+        (SYSCALL, signal::EVENTMSG_ENTRY) => 1,
+        (SYSCALL, signal::EVENTMSG_EXIT) => 2,
+        (SECCOMP, _) => 3,
+        _ => 0,
+    }
+}
+
+/// struct ptrace_syscall_info の大きさ
+const INFO_SIZE: usize = 88;
+
 /// PTRACE_GET_SYSCALL_INFO (Linux の ptrace_get_syscall_info): struct ptrace_syscall_info を size まで写し、まるごとの
-/// 大きさを返す。op はシステムコールの入口 (番号と引数 6 つ: 80)、出口 (戻り値と、まちがいか: 33)、ほか (24)
+/// 大きさを返す。システムコールの入口 (番号と引数 6 つ: 80)、出口 (戻り値と、まちがいか: 33)、seccomp (入口と、フィルタの
+/// 値: 84)、ほか (24)
 fn syscall_info(t: &mut Proc, size: usize, data: usize) -> R {
-    let tf: &TrapFrame = unsafe { &*t.pt_tf };
-    let mut b = [0u8; 80];
-    b[0] = t.pt_kind;
+    let tf = t.tf_ref();
+    let mut b = [0u8; INFO_SIZE];
+    b[0] = info_op(t);
     b[4..8].copy_from_slice(&AUDIT_ARCH.to_le_bytes());
     b[8..16].copy_from_slice(&tf.pc().to_le_bytes());
     b[16..24].copy_from_slice(&tf.sp().to_le_bytes());
-    let n = match t.pt_kind {
-        1 => {
-            b[24..32].copy_from_slice(&t.pt_scno.unwrap_or(tf.sysno()).to_le_bytes());
+    let n = match b[0] {
+        op @ (1 | 3) => {
+            b[24..32].copy_from_slice(&t.sysno.to_le_bytes());
             // 引数の 1 つめは入口の x0 (orig_x0)
             b[32..40].copy_from_slice(&t.orig_x0.to_le_bytes());
             for i in 1..6 {
                 b[32 + i * 8..40 + i * 8].copy_from_slice(&tf.arg(i).to_le_bytes());
             }
-            80
+            b[80..84].copy_from_slice(&if op == 3 { t.pt_msg as u32 } else { 0 }.to_le_bytes());
+            if op == 3 { 84 } else { 80 }
         }
         2 => {
             let rval = tf.ret() as i64;
@@ -332,53 +404,60 @@ fn syscall_info(t: &mut Proc, size: usize, data: usize) -> R {
     Ok(n as i64)
 }
 
-/// GETREGSET / SETREGSET (iovec): NT_PRSTATUS だけ (ほかは EINVAL)。iov_len は写した長さに
+/// PTRACE_SET_SYSCALL_INFO (Linux の ptrace_set_syscall_info): 入口と seccomp の止まりの番号と引数、出口の戻り値を、CPU の種類に
+/// よらない形で変える (strace の --inject)。op はいまの止まりと同じでなければ EINVAL
+fn set_syscall_info(t: &mut Proc, size: usize, data: usize) -> R {
+    const ERANGE: i64 = 34;
+    if size < INFO_SIZE {
+        return Err(-EINVAL);
+    }
+    let mut b = [0u8; INFO_SIZE];
+    copy_from_tracer(t, data, &mut b)?;
+    // reserved と flags は 0
+    if b[1..4] != [0; 3] || b[0] != info_op(t) {
+        return Err(-EINVAL);
+    }
+    let w = |i: usize| i64::from_le_bytes(b[24 + i * 8..32 + i * 8].try_into().unwrap());
+    match b[0] {
+        1 | 3 => {
+            let nr = i32::try_from(w(0)).map_err(|_| -ERANGE)?;
+            regs::set_sysno(t, nr);
+            // とばすなら、引数は書かない (aarch64 では、戻り値と同じレジスタ)
+            if nr != -1 {
+                t.tf().set_args([w(1), w(2), w(3), w(4), w(5), w(6)].map(|v| v as u64));
+                t.orig_x0 = w(1) as u64;
+            }
+        }
+        2 => {
+            // まちがいなら errno (-4095〜-1)。Linux 7.5 から、ちがえば ERANGE
+            if b[32] != 0 && !(-4095..0).contains(&w(0)) {
+                return Err(-ERANGE);
+            }
+            t.tf().set_ret(w(0) as u64);
+        }
+        _ => return Err(-EINVAL),
+    }
+    Ok(0)
+}
+
+/// GETREGSET / SETREGSET (iovec): ないものと、iov_len が要素の大きさの倍でないものは EINVAL。iov_len は写した長さに
 fn regset(t: &mut Proc, set: bool, note: u64, iov: usize) -> R {
-    if note == NT_ARM_HW_BREAK || note == NT_ARM_HW_WATCH {
+    if hwdebug::REGSETS && (note == NT_ARM_HW_BREAK || note == NT_ARM_HW_WATCH) {
         return hw_regset(t, set, note == NT_ARM_HW_WATCH, iov);
     }
-    let size = match note {
-        NT_PRSTATUS => PRSTATUS_SIZE,
-        NT_PRFPREG => FPREG_SIZE,
-        NT_ARM_SYSTEM_CALL => 4,
-        _ => return Err(-EINVAL),
-    };
-    let tid = t.pid;
     let mut v = [0u8; 16];
-    proc::current().pt().copy_in(&mut v, iov).ok_or(-EFAULT)?;
-    still(t, tid)?;
+    copy_from_tracer(t, iov, &mut v)?;
+    let (unit, size) = regs::regset_size(note).ok_or(-EINVAL)?;
     let base = u64::from_le_bytes(v[..8].try_into().unwrap()) as usize;
-    let len = (u64::from_le_bytes(v[8..].try_into().unwrap()) as usize).min(size);
-    if note == NT_PRFPREG {
-        // 止まっている tracee の浮動小数のレジスタは、切りかえたときに p.fp へ (proc の sched)
-        let mut b = regs::fpregs(&t.fp);
-        if set {
-            proc::current().pt().copy_in(&mut b[..len], base).ok_or(-EFAULT)?;
-            still(t, tid)?;
-            regs::set_fpregs(&mut t.fp, &b);
-        } else {
-            proc::put_user(base, &b[..len])?;
-        }
-        return iov_len_set(iov, len);
+    let len = u64::from_le_bytes(v[8..].try_into().unwrap()) as usize;
+    if len % unit != 0 {
+        return Err(-EINVAL);
     }
-    if note == NT_ARM_SYSTEM_CALL {
-        let tf: &TrapFrame = unsafe { &*t.pt_tf };
-        let mut b = (t.pt_scno.unwrap_or(tf.sysno()) as i32).to_le_bytes();
-        if set {
-            proc::current().pt().copy_in(&mut b[..len], base).ok_or(-EFAULT)?;
-            still(t, tid)?;
-            t.pt_scno = Some(i32::from_le_bytes(b) as i64 as u64);
-        } else {
-            proc::put_user(base, &b[..len])?;
-        }
-        return iov_len_set(iov, len);
-    }
-    // 止まっているあいだだけ (traced で確かめた)。tracee のカーネルのスタックの上のレジスタ
-    let mut b = regs::prstatus(unsafe { &*t.pt_tf });
+    let len = len.min(size);
+    let mut b = regs::regset(t, note);
     if set {
-        proc::current().pt().copy_in(&mut b[..len], base).ok_or(-EFAULT)?;
-        still(t, tid)?;
-        regs::set_prstatus(unsafe { &mut *t.pt_tf }, &b, t.pt_step);
+        copy_from_tracer(t, base, &mut b[..len])?;
+        regs::set_regset(t, note, &b[..len])?;
     } else {
         proc::put_user(base, &b[..len])?;
     }
@@ -404,7 +483,7 @@ fn hw_parse(a: &Attr) -> Result<(u64, Ctrl), i64> {
 fn hw_event(t: &mut Proc, watch: bool, idx: usize) -> Result<&mut Ev, i64> {
     let st = t.hwdbg.get_or_insert_with(Default::default);
     let used = st.used(watch);
-    let arr = if watch { &mut st.wch } else { &mut st.brk };
+    let arr = st.pt_mut(watch);
     if arr[idx].is_none() {
         if used >= hwdebug::slots(watch) {
             return Err(-ENOSPC);
@@ -474,7 +553,7 @@ fn hw_regset(t: &mut Proc, set: bool, watch: bool, iov: usize) -> R {
     if !set {
         b[0..4].copy_from_slice(&(hwdebug::arch() << 8 | hwdebug::slots(watch) as u32).to_le_bytes());
         if let Some(st) = t.hwdbg.as_deref() {
-            for (i, e) in (if watch { &st.wch } else { &st.brk }).iter().enumerate() {
+            for (i, e) in st.pt(watch).iter().enumerate() {
                 if let Some(e) = e {
                     b[8 + i * 16..16 + i * 16].copy_from_slice(&e.addr.to_le_bytes());
                     b[16 + i * 16..20 + i * 16].copy_from_slice(&e.ctrl.encode().to_le_bytes());

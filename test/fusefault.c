@@ -307,9 +307,21 @@ int main(void) {
         for (int r = 0; r < 8; r++) {
             char *p = mmap(hole(), 2 * MB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
             forget();
+            // 相手は、ファイルと /dev/fuse を先に閉じておく (持ったまま終わると、FLUSH の答えを、READ を待たせているサーバーに待つ)
+            int up[2];
+            if (pipe(up)) return 2;
             pid_t c = fork();
-            if (!c)
+            if (!c) {
+                close(fd);
+                close(dev);
+                close(up[0]);
+                close(up[1]);
                 for (;;) pause();
+            }
+            char ready;
+            close(up[1]);
+            wrong += read(up[0], &ready, 1) != 0;
+            close(up[0]);
             char mem[40];
             snprintf(mem, sizeof mem, "/proc/%d/mem", c);
             arm();

@@ -135,7 +135,7 @@ pub fn may_dip() -> bool {
 /// フォルトしたものが、小さなもの (シェル) まで殺していた
 fn dying() -> Option<u32> {
     let v = VICTIM.load(Relaxed);
-    (v != 0 && (crate::proc::find_where(|p| p.tgid == v).is_some() || crate::vm::releasing())).then_some(v)
+    (v != 0 && (crate::proc::find_where(|p| p.tgid == v && !p.zapping).is_some() || crate::vm::releasing())).then_some(v)
 }
 
 /// 全部のページ (Linux の totalram_pages + total_swap_pages)
@@ -143,14 +143,24 @@ fn total_pages() -> i64 {
     (crate::memlayout::ram_size() / crate::memlayout::PGSIZE + crate::vm::swap_totals().0) as i64
 }
 
+/// メモリを借りているだけの vfork の子で、その持ち主がまだいるか (Linux 7.5 の in_vfork)
+fn in_vfork(p: &crate::proc::Proc) -> bool {
+    let Some(id) = p.mm.as_ref().filter(|_| p.vfork_child).map(|m| m.get().id) else { return false };
+    crate::proc::find_where(|q| q.is_leader() && !q.vfork_child && !q.kthread && q.has_mm(id)).is_some()
+}
+
 /// Linux の oom_badness: 持っているページに oom_score_adj × 全部のページ / 1000 を足す。init とカーネルのスレッド、
-/// -1000 のものは選ばない (None)。(Linux はスワップに出したページとページ表の分も足す: aios は持っているページだけ)
+/// -1000 のもの、もうメモリを手放したもの (PID の namespace の 1 番の終わり)、親のメモリを借りているだけの vfork の子 (殺すなら、その
+/// メモリの持ち主。持ち主がみな終わっていれば、ふつうに数える: Linux 7.5) は選ばない (None)。(Linux はスワップに出したページとページ表の分も足す: aios は持っているページだけ)
 fn badness(p: &crate::proc::Proc, total: i64) -> Option<(i64, usize)> {
     let adj = crate::proc::oom_adj(p).0;
-    if p.tgid == 1 || p.kthread || adj == -1000 {
+    if p.tgid == 1 || p.kthread || p.zapping || adj == -1000 {
         return None;
     }
     let mm = p.mm.as_ref()?;
+    if in_vfork(p) {
+        return None;
+    }
     let pt = &mm.get().pt;
     let _h = pt.hold();
     let rss = pt.rss();
@@ -193,24 +203,42 @@ pub fn pick(inside: impl Fn(&crate::proc::Proc) -> bool, total: i64) -> Option<(
     best.map(|(t, r, c, _)| (t, r, c))
 }
 
+/// tgid と、同じアドレス空間のほかのプロセス (CLONE_VM の子、vfork の子。init のほか) を殺す: ひとつでものこるとメモリは空かない
+/// (Linux の __oom_kill_process)
+fn kill_all(tgid: u32) {
+    let id = crate::proc::find_leader(tgid).and_then(|p| p.mm.as_ref().map(|m| m.get().id));
+    crate::proc::kill_group(tgid, crate::signal::SIGKILL);
+    let Some(id) = id else { return };
+    crate::proc::each_leader(|q| {
+        if q.tgid != tgid && q.tgid != 1 && !q.kthread && q.has_mm(id) {
+            crate::proc::kill_group(q.tgid, crate::signal::SIGKILL);
+        }
+    });
+}
+
 /// cgroup の memory の OOM で殺す (Linux の oom_kill_process の "Memory cgroup out of memory")
 pub fn kill_memcg((tgid, rss, comm): (u32, usize, [u8; 16]), path: &str) {
     let name = core::str::from_utf8(&comm).unwrap_or("?").trim_end_matches('\0');
     crate::println!("Memory cgroup out of memory: Killed process {} ({}) holding {} pages, in {}", tgid, name, rss, path);
-    crate::proc::kill_group(tgid, crate::signal::SIGKILL);
+    kill_all(tgid);
     KILLS.fetch_add(1, Relaxed);
 }
 
-/// memory.oom.group で、入れものの中のプロセスをみな殺す (Linux の oom_kill_memcg_member)
+/// memory.oom.group で、入れものの中のプロセスをみな殺す (Linux の oom_kill_memcg_member)。メモリを借りているだけの vfork の子は、
+/// それだけを: 持ち主は、入れものの外か、殺さないもの (-1000) かもしれない (Linux 7.5)
 pub fn kill_member(tgid: u32) {
-    crate::proc::kill_group(tgid, crate::signal::SIGKILL);
+    if crate::proc::find_leader(tgid).is_some_and(|p| in_vfork(p)) {
+        crate::proc::kill_group(tgid, crate::signal::SIGKILL);
+    } else {
+        kill_all(tgid);
+    }
     KILLS.fetch_add(1, Relaxed);
 }
 
 fn kill((tgid, rss, comm): (u32, usize, [u8; 16]), why: core::fmt::Arguments) {
     let name = core::str::from_utf8(&comm).unwrap_or("?").trim_end_matches('\0');
     crate::println!("oom: killed pid {} ({}) holding {} pages, to free memory: {}", tgid, name, rss, why);
-    crate::proc::kill_group(tgid, crate::signal::SIGKILL);
+    kill_all(tgid);
     VICTIM.store(tgid, Relaxed);
     KILLS.fetch_add(1, Relaxed);
 }

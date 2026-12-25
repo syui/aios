@@ -11,6 +11,8 @@ use crate::trap::TrapFrame;
 
 /// ptrace から見えるスロットの数 (Linux の ARM_MAX_BRP と ARM_MAX_WRP)
 pub const MAX: usize = 16;
+/// NT_ARM_HW_BREAK と NT_ARM_HW_WATCH がある
+pub const REGSETS: bool = true;
 /// MDSCR_EL1 の SS (1 命令ずつ) と MDE (ブレークポイントとウォッチポイントの例外)
 const MDSCR_SS: u64 = 1;
 const MDSCR_MDE: u64 = 1 << 15;
@@ -74,8 +76,8 @@ pub struct PerfBp {
 /// suspended_step と、越えるための 1 命令ずつ)
 #[derive(Clone, Default)]
 pub struct State {
-    pub brk: [Option<Ev>; MAX],
-    pub wch: [Option<Ev>; MAX],
+    brk: [Option<Ev>; MAX],
+    wch: [Option<Ev>; MAX],
     pub perf: alloc::vec::Vec<PerfBp>,
     bps_off: bool,
     wps_off: bool,
@@ -91,10 +93,19 @@ enum Who {
 }
 
 impl State {
+    /// ptrace のスロット
+    pub fn pt(&self, watch: bool) -> &[Option<Ev>; MAX] {
+        if watch { &self.wch } else { &self.brk }
+    }
+
+    pub fn pt_mut(&mut self, watch: bool) -> &mut [Option<Ev>; MAX] {
+        if watch { &mut self.wch } else { &mut self.brk }
+    }
+
     /// 有効なもの (ptrace のものから、それから perf のもの) の (番地、ctrl、種類、だれの)
     fn on(&self, watch: bool) -> alloc::vec::Vec<(u64, Ctrl, u8, Who)> {
         let mut v: alloc::vec::Vec<(u64, Ctrl, u8, Who)> =
-            (if watch { &self.wch } else { &self.brk }).iter().flatten().filter(|e| e.ctrl.enabled).map(|e| (e.addr, e.ctrl, e.attr.ty, Who::Ptrace)).collect();
+            self.pt(watch).iter().flatten().filter(|e| e.ctrl.enabled).map(|e| (e.addr, e.ctrl, e.attr.ty, Who::Ptrace)).collect();
         v.extend(self.perf.iter().enumerate().filter(|(_, b)| b.watch == watch && b.ctrl.enabled).map(|(i, b)| (b.addr, b.ctrl, b.ty, Who::Perf(i))));
         v.truncate(slots(watch));
         v
@@ -102,7 +113,7 @@ impl State {
 
     /// 使っているスロットの数 (無効なものも: Linux の reserve_bp_slot はスレッドごとに ptrace と perf を合わせて数える)
     pub fn used(&self, watch: bool) -> usize {
-        (if watch { &self.wch } else { &self.brk }).iter().flatten().count() + self.perf.iter().filter(|b| b.watch == watch).count()
+        self.pt(watch).iter().flatten().count() + self.perf.iter().filter(|b| b.watch == watch).count()
     }
 
     /// 1 命令越えはじめる (Linux の do_breakpoint / do_watchpoint の step: もう 1 命令ずつ (ptrace) なら suspended_step)
@@ -171,6 +182,8 @@ pub fn flush_ptrace(p: &mut Proc) {
         if st.perf.is_empty() {
             p.hwdbg = None;
         }
+        // いま走っているものなので、CPU からも (前は次の切りかえまで残っていた)
+        switch_in(p);
     }
 }
 

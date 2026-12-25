@@ -20,7 +20,7 @@ ROOT = os.environ.get("LOCKLESS_SRC") or os.path.join(os.path.dirname(os.path.ab
 # 関数のポインタや dyn の向こう (名前ではたどれない) で BKL なしに呼ばれるものも、ここに
 ROOTS = [
     ("syscall.rs", "fast"), ("vm.rs", "fast_fault"), ("uart.rs", "intr_fast"), ("smp.rs", "fs_check_released"), ("smp.rs", "wake_deferred"),
-    ("proc.rs", "kernel_enter"), ("proc.rs", "kernel_leave"), ("vm.rs", "free_deferred"),
+    ("proc.rs", "kernel_enter"), ("proc.rs", "kernel_leave"), ("vm.rs", "free_deferred"), ("rseq.rs", "leave"),
     # syscall::register_fast_splice、file::register_fast_rw_sock、fastdir::FastFs (dyn)、debug::Tracer (dyn) の向こう
     ("splice.rs", "fast"), ("unix.rs", "fast_rw"),
     # trap.rs が fast_fault のあと、BKL を取らずに数える (memory.stat の pgfault)

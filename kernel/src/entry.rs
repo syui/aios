@@ -22,7 +22,7 @@ pub fn enter(tf: &mut TrapFrame, ev: Event, info: u64) {
     let from_user = !matches!(ev, Event::Irq { user: false });
     // いま入っているシステムコールの番号 (ほかの入り方は -1: Linux の regs->syscallno。/proc/PID/syscall)
     if from_user {
-        proc::current().sysno = if let Event::Syscall = ev { tf.sysno() as i64 } else { -1 };
+        proc::current().sysno = if let Event::Syscall = ev { tf.sysno() as i32 as i64 } else { -1 };
     }
     // 自分のことを読むだけのシステムコールと、自分だけの無名の領域のページフォルトはロックなしで (smp.rs)。
     // コンソールの送信の割り込み (輪から次の文字を出すだけ) も
@@ -44,6 +44,8 @@ pub fn enter(tf: &mut TrapFrame, ev: Event, info: u64) {
             if done {
                 crate::smp::fs_check_released();
                 events_due_fast(|| crate::smp::Cause::sys(nr, a0));
+                // 読むのを待つあいだに切りかわった
+                crate::rseq::leave(proc::current(), tf);
                 return;
             }
         }
@@ -71,6 +73,10 @@ pub fn enter(tf: &mut TrapFrame, ev: Event, info: u64) {
             crate::membarrier::serve();
             if irq::id(raw) == crate::uart::irq() && crate::uart::intr_fast() {
                 irq::complete(raw);
+                // membarrier の頼みも来ていた
+                if from_user {
+                    crate::rseq::leave(proc::current(), tf);
+                }
                 return;
             }
             claimed = raw;
@@ -130,6 +136,7 @@ pub fn enter(tf: &mut TrapFrame, ev: Event, info: u64) {
     crate::smp::unlock_at(t1);
     crate::vm::free_deferred();
     if from_user {
+        crate::rseq::leave(proc::current(), tf);
         proc::kernel_leave();
     }
 }
@@ -175,36 +182,33 @@ fn events_due_fast(cause: impl FnOnce() -> crate::smp::Cause) {
 
 /// 大きなロックの道のシステムコール
 fn system_call(tf: &mut TrapFrame) {
-    // PTRACE_SYSCALL: 入口と出口で止まる。入口で tracer が番号を変えたら (NT_ARM_SYSTEM_CALL) それを、-1 なら
-    // 呼ばずに (戻り値はそのまま)。ユーザーの番号のレジスタは変えない (Linux は regs->syscallno に持つ)
-    let mut scno = None;
-    if proc::current().pt_syscall {
+    // PTRACE_SYSCALL: 入口と出口で止まる。入口で tracer が番号を変えたら (Proc の sysno: Linux の regs->syscallno と orig_ax) それを、
+    // -1 なら呼ばずに (戻り値はそのまま)。PTRACE_SYSEMU: 入口で止まり、呼ばない (User-mode Linux や gVisor が、かわりに答える)
+    let p = proc::current();
+    p.orig_x0 = tf.arg(0);
+    // PR_SET_SYSCALL_USER_DISPATCH: ほかのどれよりも先に (番号も引数も、Linux のものとはかぎらない)。横取りしたら、出口でも見せない
+    if p.has_cred_work(proc::CRED_SUD) && crate::sud::dispatch(p, tf) {
+        proc::check_killed();
+        signal::deliver(tf, None);
+        return;
+    }
+    let (traced, emu) = (p.pt_syscall, p.pt_sysemu);
+    if traced || emu {
         signal::ptrace_syscall(tf, true);
-        scno = proc::current().pt_scno.take().map(|n| (n, tf.sysno()));
     }
-    let intr = match scno {
-        Some((n, _)) if n as i32 == -1 => None,
-        Some((n, _)) => {
-            tf.set_sysno(n);
-            syscall::dispatch(tf)
-        }
-        None => syscall::dispatch(tf),
-    };
-    if let Some((n, user)) = scno
-        && tf.sysno() == n
-    {
-        tf.set_sysno(user);
-    }
+    let intr = if emu || traced && proc::current().sysno == -1 { None } else { syscall::dispatch(tf) };
     // fork と exec の知らせ (PTRACE_O_TRACEFORK ほか)
     if let Some((ev, msg)) = proc::current().pt_event.take() {
         signal::ptrace_event(ev, msg);
     }
-    // 1 命令ずつのときは、出口の止まりのかわりに疑似のステップ (Linux の report_syscall の
-    // user_single_step_report: SI_USER の SIGTRAP。システムコールの命令で 1 命令の印は消えるので、次の SINGLESTEP は
-    // 走る前に止まる)
-    if proc::current().pt_step {
-        signal::force(signal::SIGTRAP, signal::SigInfo::ZERO);
-    } else if proc::current().pt_syscall {
+    // 1 命令ずつのときは、出口の止まりのかわりに疑似のステップ (Linux の report_single_step と
+    // user_single_step_report: システムコールの命令で 1 命令の印は消えるので、次の SINGLESTEP は走る前に止まる)。
+    // SYSEMU_SINGLESTEP なら知らせない (次の命令で止まる)
+    let p = proc::current();
+    if p.pt_step && !p.pt_sysemu {
+        let (code, addr) = crate::arch::regs::step_report(tf);
+        signal::force(signal::SIGTRAP, signal::SigInfo { code, addr, ..signal::SigInfo::ZERO });
+    } else if p.pt_syscall {
         signal::ptrace_syscall(tf, false);
     }
     // 書き出しが追いつかないほど書いた: 書き出しのスレッドを待つ

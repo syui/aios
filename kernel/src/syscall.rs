@@ -128,11 +128,11 @@ fn pos_guard(nr: u64, a: &[u64; 6]) -> [Option<crate::file::PosSlow>; 2] {
 pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
     use nr::*;
     // 引数は 6 つ (x0〜x5)。TrapFrame をぜんぶ写すと、それだけでシステムコールごとに 248 バイト
+    // 番号は Proc の sysno (tracer が入口で変えたかもしれない: ユーザーの番号のレジスタとはかぎらない)
     let mut a = tf.args();
-    let mut nr = tf.sysno();
-    crate::debug::trace_sys_enter(nr, a[0]);
     let p = proc::current();
-    p.orig_x0 = a[0];
+    let mut nr = p.sysno as u64;
+    crate::debug::trace_sys_enter(nr, a[0]);
     p.last_sys = (nr, a[0], a[1]);
     p.why.clear();
     // ハンドラを呼ばずにやりなおすものなら、はじめの期限で待つ (proc::timeout_at)
@@ -159,12 +159,10 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
             if p.ptracer == 0 || p.pt_opts & signal::PTRACE_O_TRACESECCOMP == 0 {
                 permit = crate::security::Permit::Errno(-ENOSYS);
             } else {
-                p.pt_scno = None;
+                crate::arch::regs::seccomp_stop(tf);
                 signal::ptrace_event(signal::PTRACE_EVENT_SECCOMP, data as u64);
                 proc::check_killed();
-                if let Some(n) = proc::current().pt_scno.take() {
-                    nr = n;
-                }
+                nr = proc::current().sysno as u64;
                 if nr as i32 == -1 {
                     crate::debug::trace_sys_exit(nr, tf.ret() as i64);
                     return None;
@@ -257,10 +255,8 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
         crate::security::audit_syscall_exit(r.unwrap_or_else(|e| e));
     }
     crate::debug::strace(nr, &a, r);
-    // しくじったわけ (whylog.rs)。rseq は glibc が起動のたびに呼んで ENOSYS を見るだけなので入れない
-    if let Err(e) = r
-        && nr != RSEQ
-    {
+    // しくじったわけ (whylog.rs)
+    if let Err(e) = r {
         crate::why::done(nr, e, &a);
     }
     // ソケットを閉じたなら、送られている途中の輪を片づける (unix.rs の gc)
@@ -470,9 +466,9 @@ fn call(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> R {
         // ふつうは fast で済む (seccomp やラベルのあるものと、しくじりだけがここへ)
         MEMBARRIER => {
             let m = proc::current().mm();
-            crate::membarrier::sys(&m.membarrier, m.pt.root_pa(), a[0] as i32, a[1] as u32)
+            crate::membarrier::sys(&m.membarrier, m.pt.root_pa(), a[0] as i32, a[1] as u32, a[2] as i32)
         }
-        RSEQ => Err(-ENOSYS),
+        RSEQ => crate::rseq::sys(a[0] as usize, a[1] as u32, a[2] as i32, a[3] as u32),
         SIGALTSTACK => signal::sigaltstack(a[0] as usize, a[1] as usize),
         RT_SIGPROCMASK => signal::rt_sigprocmask(a[0], a[1] as usize, a[2] as usize),
         RT_SIGACTION => signal::rt_sigaction(a[0] as usize, a[1] as usize, a[2] as usize),
@@ -640,7 +636,8 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
     // seccomp のフィルタが引数によらずいつも許す番号でなければ、フィルタを通すためにふつうの道へ (番号は呼んだままのもの)。
     // LSM のラベルのついたもの (AppArmor のプロファイル) も (決まりを見るのはふつうの道だけ)
     // 監査のシステムコールのルールがあれば、入れもののあるスレッドも (入口と出口でルールを見る)
-    if p.has_cred_work(proc::CRED_PTRACE) || !p.seccomp_allows(tf.sysno()) || p.cred.label.is_some() || (p.audit.is_some() && crate::security::AUDIT_N_RULES.load(core::sync::atomic::Ordering::Relaxed) != 0) {
+    // PR_SET_SYSCALL_USER_DISPATCH で横取りするもの (か、するかもしれないもの) も
+    if (p.has_cred_work(proc::CRED_PTRACE | proc::CRED_SUD) && (p.has_cred_work(proc::CRED_PTRACE) || !crate::sud::allows(p, tf))) || !p.seccomp_allows(tf.sysno()) || p.cred.label.is_some() || (p.audit.is_some() && crate::security::AUDIT_N_RULES.load(core::sync::atomic::Ordering::Relaxed) != 0) {
         return false;
     }
     let r = match nr {
@@ -651,7 +648,7 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
         GETTID => if p.pid_ns.is_none() { p.pid as i64 } else { p.vpid as i64 },
         GETPPID | GETPGID | GETSID if p.pid_ns.is_some() => return false,
         GETPPID => p.ppid as i64,
-        MEMBARRIER => match crate::membarrier::sys(&p.mm().membarrier, p.pt().root_pa(), a[0] as i32, a[1] as u32) {
+        MEMBARRIER => match crate::membarrier::sys(&p.mm().membarrier, p.pt().root_pa(), a[0] as i32, a[1] as u32, a[2] as i32) {
             Ok(v) => v,
             Err(_) => return false,
         },
@@ -763,8 +760,8 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
         {
             let Some(mm) = p.mm.as_ref() else { return false };
             let m = mm.get();
-            // mlockall の MCL_FUTURE はふつうの道で (かけて写す)。RLIMIT_AS / RLIMIT_DATA があるときも (may_map)
-            if m.def_lock != 0 || p.mem_limited {
+            // mlockall の MCL_FUTURE はふつうの道で (かけて写す)。RLIMIT_AS / RLIMIT_DATA があるとき (may_map) と、PR_SET_MDWE も
+            if m.def_lock != 0 || p.mem_limited || m.mdwe != 0 {
                 return false;
             }
             let len = pg_up(a[1] as usize);
@@ -792,7 +789,7 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
             && (a[4] as i32) >= 0
             && file_fits(a[5] as usize, pg_up(a[1] as usize)) =>
         {
-            if p.mem_limited || p.mm.as_ref().is_some_and(|m| m.get().def_lock != 0) {
+            if p.mem_limited || p.mm.as_ref().is_some_and(|m| m.get().def_lock != 0 || m.get().mdwe != 0) {
                 return false;
             }
             match crate::vm::fast_mmap_file(p, a[4] as i32 as u64, a[1] as usize, a[2], a[5] as usize, a[3] & MAP_NORESERVE != 0) {
@@ -2029,14 +2026,18 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
         if flags & MAP_FIXED_NOREPLACE != 0 && m.pt.overlaps(addr, addr.saturating_add(len)) {
             return Err(-EEXIST);
         }
-        // 封じた領域の上には写せない
-        if m.pt.sealed_in(addr, addr.saturating_add(len)) {
-            return Err(-EPERM);
-        }
         addr
     } else {
         pick_area(m, addr, len, flags & crate::arch::abi::MAP_32BIT != 0)?
     };
+    // PR_SET_MDWE: 書けて実行もできる写しは作らせない (Linux の mmap_region のはじめ)
+    if m.mdwe_denies(prot_bits(prot)) {
+        return Err(-EACCES);
+    }
+    // 封じた領域の上には写せない
+    if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 && m.pt.sealed_in(addr, addr.saturating_add(len)) {
+        return Err(-EPERM);
+    }
     let back = match back {
         // ファイルの終わりの va (その先は 0)
         Backing::File { ino, off, fend, ver } => Backing::File { ino, off, fend: va.saturating_add(fend), ver },
@@ -2317,7 +2318,7 @@ fn sys_mremap(old: usize, old_size: usize, new_size: usize, flags: u64, new_addr
 }
 
 /// mremap で伸ばすか動かす前のたしかめ (Linux の check_prep_vma): 封じた領域は EPERM、[old, old + len) は 1 つの領域の中
-/// (でなければ EFAULT)、カーネルか装置のページの写し (VM_DONTEXPAND) は伸ばすのが EFAULT で DONTUNMAP が EINVAL、伸びた分の
+/// (でなければ EFAULT)、伸ばした先もファイルの位置に収まる (mmap と同じ。Linux 7.5 から。でなければ EINVAL)、カーネルか装置のページの写し (VM_DONTEXPAND) は伸ばすのが EFAULT で DONTUNMAP が EINVAL、伸びた分の
 /// RLIMIT_MEMLOCK (EAGAIN) と RLIMIT_AS と RLIMIT_DATA (ENOMEM)
 fn remap_check(m: &mut proc::Mm, old: usize, len: usize, new_len: usize, keep: bool) -> Result<(), i64> {
     const EFAULT: i64 = 14;
@@ -2337,7 +2338,7 @@ fn remap_check(m: &mut proc::Mm, old: usize, len: usize, new_len: usize, keep: b
     }
     let (locked, data) = (v.locked, v.prot & crate::vm::PROT_WRITE != 0 && !v.shared);
     if let Backing::File { off, .. } = &v.back
-        && (off + (old - start)).checked_add(new_len).is_none()
+        && !file_fits(off + (old - start), new_len)
     {
         return Err(crate::why::inval());
     }
@@ -2422,6 +2423,9 @@ fn sys_mprotect(addr: usize, len: usize, prot: u64) -> R {
     }
     // 書けるようにできない領域 (読むだけで開いたファイルの共有の写しなど) は EACCES。その前の領域は変わる (Linux の mprotect_fixup)
     let nowrite = if prot & PROT_WRITE != 0 { proc::current().pt().nowrite_in(addr, addr.saturating_add(pg_up(len))) } else { None };
+    // PR_SET_MDWE なら、実行できるようにするところも
+    let wx = if proc::current().mm().mdwe & proc::MDWE_REFUSE != 0 { proc::current().pt().mdwe_in(addr, addr.saturating_add(pg_up(len)), prot_bits(prot)) } else { None };
+    let nowrite = nowrite.into_iter().chain(wx).min();
     const EACCES: i64 = 13;
     let end = nowrite.unwrap_or(addr + pg_up(len));
     if end > addr {
@@ -2902,6 +2906,8 @@ const CLONE_DETACHED: u64 = 0x40_0000;
 /// kernel_clone: 同じ場所に書く CLONE_PARENT_SETTID と、CLONE_DETACHED とはいっしょにできない: EINVAL)。
 /// Go の os/exec はこれで子を作って waitid(P_PIDFD) で待つ (前は pidfd を書かず、Go は pidfd を使わない道にしていた)
 fn sys_clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize) -> Result<u32, i64> {
+    // flags は 32 ビット (上は clone3 だけ)
+    let flags = flags as u32 as u64;
     if flags & CLONE_PIDFD == 0 {
         return proc::clone(flags, stack, ptid, tls, ctid, None, None);
     }
@@ -2921,6 +2927,8 @@ fn sys_clone3(uargs: usize, size: usize) -> Result<u32, i64> {
     const E2BIG: i64 = 7;
     const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
     const CLONE_THREAD: u64 = 0x1_0000;
+    const CLONE_PARENT: u64 = 0x8000;
+    const CLONE_SIGHAND: u64 = 0x800;
     // 版 0 は 64 バイト (tls まで)。知らない後ろのものは 0 でなければならない (Linux と同じ)
     if size < 64 {
         return Err(crate::why::inval());
@@ -2940,13 +2948,21 @@ fn sys_clone3(uargs: usize, size: usize) -> Result<u32, i64> {
         return Err(crate::why::inval());
     }
     let (flags, exit_signal, stack, stack_size, tls) = (f(0), f(4), f(5) as usize, f(6) as usize, f(7));
-    if flags & 0xff != 0 || exit_signal > 64 {
+    // 知らない印 (Linux の clone3_args_valid)。使えないものを EINVAL で知らせる (前は受けて、何もしなかった)
+    const NEW: u64 = proc::CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP | proc::CLONE_AUTOREAP | proc::CLONE_NNP | proc::CLONE_PIDFD_AUTOKILL | proc::CLONE_EMPTY_MNTNS;
+    if flags & !(0xffff_ffff | NEW) != 0 || flags & (0xff | CLONE_DETACHED) != 0 || exit_signal > 64 {
+        return Err(crate::why::inval());
+    }
+    if flags & CLONE_SIGHAND != 0 && flags & proc::CLONE_CLEAR_SIGHAND != 0 {
+        return Err(crate::why::inval());
+    }
+    if flags & (CLONE_THREAD | CLONE_PARENT) != 0 && exit_signal != 0 {
         return Err(crate::why::inval());
     }
     if flags & CLONE_INTO_CGROUP != 0 && (f(10) > i32::MAX as u64 || size < 88) {
         return Err(crate::why::inval());
     }
-    if flags & CLONE_PIDFD != 0 && (flags & CLONE_DETACHED != 0 || (flags & CLONE_PARENT_SETTID != 0 && f(1) == f(3))) {
+    if flags & CLONE_PIDFD != 0 && flags & CLONE_PARENT_SETTID != 0 && f(1) == f(3) {
         return Err(crate::why::inval());
     }
     if (stack == 0) != (stack_size == 0) {
@@ -3047,12 +3063,14 @@ fn sys_execveat(dirfd: i64, path: usize, argv: usize, envp: usize, flags: u64) -
 }
 
 fn sys_wait4(pid: i64, status: usize, options: u64, rusage: usize) -> R {
+    // options は int (__WCLONE は上のビットなので、64 ビットに符号をのばして来る)
+    let options = options as u32 as u64;
     // Linux の kernel_wait4: 知らない options は EINVAL (WNOHANG、WUNTRACED、WCONTINUED、__WNOTHREAD、__WCLONE、__WALL だけ)
     const ALLOWED: u64 = 1 | 2 | 8 | 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
     if options & !ALLOWED != 0 {
         return Err(crate::why::inval());
     }
-    let (pid, xstatus) = proc::wait(pid, (options & (1 | 2 | 8)) | proc::WEXITED)?;
+    let (pid, xstatus) = proc::wait(pid, (options & (1 | 2 | 8 | proc::WCLONE | proc::WALL)) | proc::WEXITED)?;
     if status != 0 && pid != 0 {
         out(status, &xstatus.to_le_bytes())?;
     }
@@ -3172,6 +3190,7 @@ fn sys_waitid(idtype: u64, id: i64, info: usize, options: u64, rusage: usize) ->
     const WSTOPPED: u64 = 2;
     const WEXITED: u64 = 4;
     const WCONTINUED: u64 = 8;
+    let options = options as u32 as u64;
     // Linux の kernel_waitid の順: 知らない options、WEXITED / WSTOPPED / WCONTINUED のどれもない、idtype と id
     const ALLOWED: u64 = WNOHANG | WSTOPPED | WEXITED | WCONTINUED | proc::WNOWAIT | 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
     if options & !ALLOWED != 0 {
@@ -3195,7 +3214,7 @@ fn sys_waitid(idtype: u64, id: i64, info: usize, options: u64, rusage: usize) ->
     };
     // wait4 の WUNTRACED は WSTOPPED と同じ値
     let hang = if nonblock { WNOHANG } else { 0 };
-    let (cpid, st) = proc::wait(pid, options & (WNOHANG | WSTOPPED | WEXITED | WCONTINUED | proc::WNOWAIT) | hang)?;
+    let (cpid, st) = proc::wait(pid, options & (WNOHANG | WSTOPPED | WEXITED | WCONTINUED | proc::WNOWAIT | proc::WCLONE | proc::WALL) | hang)?;
     // 待たない pidfd で、まだなら EAGAIN (WNOHANG をつけていれば 0)
     if cpid == 0 && nonblock && options & WNOHANG == 0 {
         return Err(-11);
@@ -3248,7 +3267,10 @@ pub fn before_reboot(f: fn()) {
 
 /// 電源を切る / 再起動する (PSCI)
 fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
-    if !proc::current().cred.capable(cred::CAP_SYS_BOOT) {
+    // PID の namespace の中なら、その持ち主のユーザーの namespace の CAP_SYS_BOOT で、そこの 1 番だけを終わらせる
+    let ns = proc::current().pid_ns.clone();
+    let c = &proc::current().cred;
+    if !ns.as_ref().map_or_else(|| c.capable(cred::CAP_SYS_BOOT), |v| crate::ns::ns_capable(c, v.own.id(), cred::CAP_SYS_BOOT)) {
         return Err(-(cred::EPERM));
     }
     const MAGIC1: u32 = 0xfee1_dead;
@@ -3264,6 +3286,11 @@ fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
         CMD_RESTART => false,
         _ => return Err(crate::why::inval()),
     };
+    if let Some(v) = ns {
+        crate::ns::reboot(&v, if off { signal::SIGINT } else { crate::tty::SIGHUP });
+        drop(v);
+        return proc::exit(0);
+    }
     for h in &BEFORE_REBOOT {
         let f = h.load(Ordering::Acquire);
         if f != 0 {
@@ -3306,6 +3333,7 @@ fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
 fn sys_prctl(op: u64, arg: usize, arg3: usize, arg4: u64, arg5: u64) -> R {
     const PR_GET_SPECULATION_CTRL: u64 = 52;
     const PR_SET_SPECULATION_CTRL: u64 = 53;
+    const PR_RSEQ_SLICE_EXTENSION: u64 = 79;
     const PR_GET_SECCOMP: u64 = 21;
     const PR_TASK_PERF_EVENTS_DISABLE: u64 = 31;
     const PR_TASK_PERF_EVENTS_ENABLE: u64 = 32;
@@ -3341,6 +3369,9 @@ fn sys_prctl(op: u64, arg: usize, arg3: usize, arg4: u64, arg5: u64) -> R {
     const PR_CAP_AMBIENT: u64 = 47;
     const PR_SET_IO_FLUSHER: u64 = 57;
     const PR_GET_IO_FLUSHER: u64 = 58;
+    const PR_SET_SYSCALL_USER_DISPATCH: u64 = 59;
+    const PR_SET_MDWE: u64 = 65;
+    const PR_GET_MDWE: u64 = 66;
     /// CAP_LAST_CAP (40: CAP_CHECKPOINT_RESTORE)
     const CAP_LAST: u64 = 40;
     const EPERM: i64 = 1;
@@ -3451,10 +3482,30 @@ fn sys_prctl(op: u64, arg: usize, arg3: usize, arg4: u64, arg5: u64) -> R {
         }
         // 大きなページは aios にないが、印は持ちものごとに覚える (fork と exec で受けつぐ)
         PR_SET_THP_DISABLE => {
-            if arg3 != 0 || arg4 != 0 || arg5 != 0 {
+            // PR_THP_DISABLE_EXCEPT_ADVISED (Linux 6.18 から): MADV_HUGEPAGE したところのほかだけ
+            const EXCEPT_ADVISED: usize = 1 << 1;
+            if arg3 & !EXCEPT_ADVISED != 0 || (arg == 0 && arg3 != 0) || arg4 != 0 || arg5 != 0 {
                 return Err(crate::why::inval());
             }
-            p.mm().thp_disable = arg != 0;
+            p.mm().thp_disable = (arg != 0) as u8 | arg3 as u8;
+        }
+        // 書けて実行もできるメモリを作らせない約束 (Linux の Memory-Deny-Write-Execute。systemd の MemoryDenyWriteExecute)。
+        // 一度つけたら変えられない。mmap、mprotect、shmat が見る
+        PR_SET_MDWE => {
+            if arg3 != 0 || arg4 != 0 || arg5 != 0 || arg & !((proc::MDWE_REFUSE | proc::MDWE_NO_INHERIT) as usize) != 0 || arg == proc::MDWE_NO_INHERIT as usize {
+                return Err(crate::why::inval());
+            }
+            let m = p.mm();
+            if m.mdwe != 0 && m.mdwe != arg as u8 {
+                return Err(-EPERM);
+            }
+            m.mdwe = arg as u8;
+        }
+        PR_GET_MDWE => {
+            if arg != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
+                return Err(crate::why::inval());
+            }
+            return Ok(p.mm().mdwe as i64);
         }
         PR_GET_THP_DISABLE => {
             if arg != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
@@ -3555,6 +3606,9 @@ fn sys_prctl(op: u64, arg: usize, arg3: usize, arg4: u64, arg5: u64) -> R {
             let ssb = p.spec_ssb;
             crate::cpuvuln::task_spsr(p.tf(), ssb);
         }
+        PR_SET_SYSCALL_USER_DISPATCH => return crate::sud::prctl(arg as u64, arg3, arg4 as usize, arg5 as usize),
+        // rseq で時間を少しのばす頼み (CONFIG_RSEQ_SLICE_EXTENSION なしの Linux は ENOTSUPP)
+        PR_RSEQ_SLICE_EXTENSION if arg4 == 0 && arg5 == 0 => return Err(-524),
         // 知らないもの (手本の Linux の設定にないもの: SET_MM の中身、TID_ADDRESS、SET_VMA、MEMORY_MERGE、SVE など) は EINVAL
         _ => return Err(crate::why::inval()),
     }

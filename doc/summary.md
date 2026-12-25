@@ -133,7 +133,7 @@ CI が通るのを待ってから git.syui.ai にミラーして、base、aikern
 
 - システムコールは約 290 個（`syscall.rs` の表で確認）
 - シグナル、namespace（time 以外）、ptrace、perf、vDSO、cgroup v1 / v2、seccomp、Landlock、AppArmor、audit、epoll、inotify / fanotify、FUSE、SysV IPC
-- まだのもの（コードで確認）: `rseq` と `io_uring` は ENOSYS
+- まだのもの（コードで確認）: `io_uring` は ENOSYS
 
 ### ファイルシステム
 

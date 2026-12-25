@@ -1,6 +1,7 @@
 // 古いシステムコール: x86_64 の表には、あとで *at や 1、2、3、4 のついたものに置きかわったものも残っている。引数を並べかえる
 // だけで同じになるものは canon が新しい番号にし、のこりは sys がする (Linux の fs/open.c、kernel/fork.c などの、新しいほうを
 // 呼ぶだけの SYSCALL_DEFINE と同じ)
+use super::cpu::Tls;
 use super::sysno::nr::*;
 use crate::{posix_timers, proc, signal, sysfile, timer};
 
@@ -155,15 +156,25 @@ fn getdents(fd: u64, buf: usize, len: usize) -> R {
 }
 
 fn arch_prctl(code: u32, addr: u64) -> R {
+    let mut t = Tls::read();
+    let r = tls_prctl(&mut t, code, addr)?;
+    t.load();
+    Ok(r)
+}
+
+/// FS と GS の土台を読み書きする (Linux の do_arch_prctl_64: arch_prctl(2) と PTRACE_ARCH_PRCTL)。ユーザーの番地でなければ EPERM
+pub fn tls_prctl(t: &mut Tls, code: u32, addr: u64) -> R {
+    const ARCH_SET_GS: u32 = 0x1001;
     const ARCH_SET_FS: u32 = 0x1002;
     const ARCH_GET_FS: u32 = 0x1003;
+    const ARCH_GET_GS: u32 = 0x1004;
     match code {
-        ARCH_SET_FS if addr >= super::paging::MAXVA as u64 => Err(-1),
-        ARCH_SET_FS => {
-            super::cpu::set_user_tls(addr);
-            Ok(0)
-        }
-        ARCH_GET_FS => proc::current().pt().copy_out(addr as usize, &super::cpu::user_tls().to_le_bytes()).map(|_| 0).ok_or(-EFAULT),
-        _ => Err(-EINVAL),
+        ARCH_SET_GS | ARCH_SET_FS if addr >= super::paging::MAXVA as u64 => return Err(-1),
+        ARCH_SET_GS => t.gs = addr,
+        ARCH_SET_FS => t.tls = addr,
+        ARCH_GET_FS => proc::put_user(addr as usize, &t.tls.to_le_bytes())?,
+        ARCH_GET_GS => proc::put_user(addr as usize, &t.gs.to_le_bytes())?,
+        _ => return Err(-EINVAL),
     }
+    Ok(0)
 }

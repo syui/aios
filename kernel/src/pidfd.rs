@@ -164,17 +164,9 @@ pub fn fdinfo(pid: u32, thread: bool) -> String {
         return "Pid:\t-1\nNSpid:\t-1\n".into();
     }
     let nr = crate::ns::to_local(pid).unwrap_or(0);
-    let mut s = alloc::format!("Pid:\t{}\nNSpid:\t{}", nr, nr);
     // 読む人より内の PID の namespace にいれば、そこでの番号も
-    if nr > 0
-        && crate::proc::current().pid_ns.is_none()
-        && let Some(t) = task(pid)
-        && t.pid_ns.is_some()
-    {
-        s.push_str(&alloc::format!("\t{}", t.vpid));
-    }
-    s.push('\n');
-    s
+    let all = task(pid).filter(|_| nr > 0).map_or("0".into(), |t| crate::ns::numbers(pid, t));
+    alloc::format!("Pid:\t{}\nNSpid:\t{}\n", nr, all)
 }
 
 /// 持ちもの (mm) の dumpable (PR_GET_DUMPABLE: 0 作らない、1 作る、2 root の権利で)

@@ -6,7 +6,7 @@
 //        TCP と UDP は中どうしでだけ。外へはどこへも送れない (ENETUNREACH)。抽象名前空間の unix ソケット (@...) も分かれる
 //   PID  プロセスの番号: 中では 1 から数え、中のプロセスだけが見える (getpid、kill、wait、/proc ...)。
 //        unshare(CLONE_NEWPID) はそのあとに作る子から (Linux と同じ)。中の 1 番が終わると中のみなが終わる。
-//        入れ子 (中でさらに作る) はできない (EINVAL)。外 (はじめの namespace) からは、みな本当の番号で見える
+//        入れ子にでき、外のどの段からも、その段の番号で見える (はじめの namespace からは本当の番号)
 //   CGROUP  cgroup の根: 作ったときにいた cgroup (Proc の cgroup の番号) を根に見せる (/proc/PID/cgroup のパスと、中で
 //        かぶせた cgroup2 の根: cgroup.rs)。中身 (cgroup の木) は分けない
 // clone(CLONE_NEW*) か unshare(CLONE_NEW*) で新しいものを作る。fork と exec で引き継ぐ (cred の中に持つ)
@@ -18,6 +18,7 @@
 use crate::cell::{Bkl, Once, RefCell};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 pub const CLONE_NEWUTS: u64 = 0x0400_0000;
 pub const CLONE_NEWNET: u64 = 0x4000_0000;
@@ -28,6 +29,7 @@ pub const CLONE_NEWIPC: u64 = 0x0800_0000;
 pub const CLONE_NEWCGROUP: u64 = 0x0200_0000;
 
 const EPERM: i64 = 1;
+const EACCES: i64 = 13;
 
 /// はじめからある namespace の番号 (Linux と同じ)
 pub const INIT_UTS: u64 = 4026531838;
@@ -40,7 +42,7 @@ pub const INIT_CGROUP: u64 = 4026531835;
 
 static NEXT_ID: Bkl<u64> = Bkl::new(4026532000);
 
-fn next_id() -> u64 {
+pub fn next_id() -> u64 {
     *NEXT_ID.get() += 1;
     *NEXT_ID.get()
 }
@@ -48,8 +50,7 @@ fn next_id() -> u64 {
 /// UTS: ホスト名と、uname の形 (Uname: aios か linux)
 pub struct Uts {
     pub id: u64,
-    /// 持ち主のユーザーの namespace の番号 (作ったときのもの。はじめのものは INIT_USER: Linux の ns->user_ns)
-    pub owner: u64,
+    pub own: Own,
     pub name: RefCell<([u8; 64], usize)>,
     /// NIS のドメイン名 (uname の domainname、setdomainname)
     pub domain: RefCell<([u8; 64], usize)>,
@@ -59,13 +60,13 @@ pub struct Uts {
 /// IPC: 番号だけ (System V の共有メモリ (shm.rs) の表は番号ごと。なくなったら、そこのかたまりも消える)
 pub struct Ipc {
     pub id: u64,
-    pub owner: u64,
+    pub own: Own,
 }
 
 /// NET: 番号 (中のソケットは番号で分ける) と lo の様子 (lo_state)
 pub struct Net {
     pub id: u64,
-    pub owner: u64,
+    pub own: Own,
 }
 
 impl Drop for Net {
@@ -111,14 +112,12 @@ pub fn net_lo() -> Option<Lo> {
     net().map(lo_state)
 }
 
-/// 分けた NET の中の口を変えてよいか (Linux の ns_capable(net->user_ns, CAP_NET_ADMIN)。aios は、その NET を作れた人:
-/// ユーザーの namespace の中か no_new_privs。LSM は聞く)。はじめの NET は root (CAP_NET_ADMIN)
+/// 分けた NET の中の口を変えてよいか (Linux の ns_capable(net->user_ns, CAP_NET_ADMIN)。Own::may)。はじめの NET は root
+/// (CAP_NET_ADMIN)
 pub fn net_admin() -> bool {
     let c = &crate::proc::current().cred;
     match &c.ns.net {
-        // はじめのユーザーの namespace の root は、だれが作った NET でも (unshare -n、ip netns exec)
-        Some(_) if c.ns.user.is_none() && c.has_cap(crate::cred::CAP_NET_ADMIN) => c.capable(crate::cred::CAP_NET_ADMIN),
-        Some(_) => ((c.ns.user.is_some() && c.has_cap_own(crate::cred::CAP_NET_ADMIN)) || c.no_new_privs) && crate::security::capable(c, crate::cred::CAP_NET_ADMIN, true),
+        Some(n) => n.own.may(c, crate::cred::CAP_NET_ADMIN),
         None => c.capable(crate::cred::CAP_NET_ADMIN),
     }
 }
@@ -143,25 +142,67 @@ pub fn set_lo(up: bool) -> Result<(), i64> {
 /// CGROUP: 根の cgroup の番号 (cgroup のディレクトリの ino。はじめのものは 1: cgroup の木の根)
 pub struct Cgroup {
     pub id: u64,
-    pub owner: u64,
+    pub own: Own,
     pub root: u64,
 }
 
 /// はじめの cgroup の namespace の根 (cgroup の木の根の番号)
 pub const CGROUP_ROOT: u64 = 1;
 
+/// PID の namespace (Linux の struct pid_namespace)。入れ子にでき、中のプロセスは外のどの段からも、その段の番号で見える
+/// (Proc の vpid がいちばん内の番号、vpids が外の段のもの。はじめからあるものの番号は pid)
 pub struct Pid {
     pub id: u64,
-    pub owner: u64,
-    next: core::cell::Cell<u32>,
-    /// 1 番が終わった: もうだれも生まれない (Linux の PIDNS_ADDING を外したもの)
-    dead: core::cell::Cell<bool>,
+    pub own: Own,
+    /// ひとつ外のもの (None は、はじめからあるもの)
+    parent: Option<Rc<Pid>>,
+    /// 深さ (はじめからあるもののすぐ内が 1)
+    level: u32,
+    next: Cell<u32>,
+    /// 1 番のプロセス (child reaper) の大もとの番号。まだいなければ 0
+    init: Cell<u32>,
+    /// 1 番が終わった (終わるところ): もうプロセスを作れない (fork は ENOMEM)
+    dead: Cell<bool>,
+    /// 1 番は、中からは既定の動作のシグナルで終わらない (Linux の SIGNAL_UNKILLABLE)。フォールトなどの逃げられないもの
+    /// (signal::force) が来たら外れる
+    unkillable: Cell<bool>,
+    /// 中からの reboot(2): 1 番の終わりの status にするシグナル
+    reboot: Cell<i32>,
     /// 終わって回収されたが、そのグループかセッションにまだ人がいるもの (本当の番号, 中の番号)。Linux の struct pid は、
     /// PGID や SID として使われているあいだ残るので (a | b の a が先に終わっても、fg や kill(-a) がその番号でできる)
-    gone: crate::cell::RefCell<alloc::vec::Vec<(u32, u32)>>,
+    gone: RefCell<Vec<(u32, u32)>>,
 }
 
+/// PID の namespace の深さの上限 (Linux の MAX_PID_NS_LEVEL)
+const MAX_PID_NS_LEVEL: u32 = 32;
+
 impl Pid {
+    fn new(c: &crate::cred::Cred, parent: Option<Rc<Pid>>) -> Result<Rc<Pid>, i64> {
+        const ENOSPC: i64 = 28;
+        let level = parent.as_ref().map_or(0, |p| p.level) + 1;
+        // 外の PID の namespace の持ち主が、いまのユーザーの namespace の外側 (か同じ) でなければだめ (create_pid_namespace の
+        // in_userns)
+        if parent.as_ref().is_some_and(|p| !inside_of(p.own.id(), &c.ns.user)) {
+            return Err(crate::why::inval());
+        }
+        if level > MAX_PID_NS_LEVEL {
+            return Err(-ENOSPC);
+        }
+        let own = Own::new(c, PID)?;
+        Ok(Rc::new(Pid {
+            id: next_id(),
+            own,
+            parent,
+            level,
+            next: Cell::new(0),
+            init: Cell::new(0),
+            dead: Cell::new(false),
+            unkillable: Cell::new(true),
+            reboot: Cell::new(0),
+            gone: Default::default(),
+        }))
+    }
+
     fn gone(&self, f: impl Fn(&(u32, u32)) -> bool) -> Option<(u32, u32)> {
         self.gone.borrow().iter().copied().find(f)
     }
@@ -176,15 +217,116 @@ impl Pid {
         self.next.set(self.next.get().max(v));
     }
 
-    /// これから生まれるものの番号。1 番が終わっていれば None
-    pub fn alloc(&self) -> Option<u32> {
-        if self.dead.get() {
-            return None;
-        }
+    fn alloc(&self) -> u32 {
         let n = self.next.get() + 1;
         self.next.set(n);
-        Some(n)
+        n
     }
+
+    /// 1 番のプロセスの大もとの番号 (まだいなければ 0)
+    pub fn init(&self) -> u32 {
+        self.init.get()
+    }
+
+    /// 1 番が終わるところ: もうプロセスを作れなくする
+    pub fn close(&self) {
+        self.dead.set(true);
+    }
+
+    /// 中からの reboot(2) で決まった、1 番の終わりのシグナル (なければ 0)
+    pub fn reboot(&self) -> i32 {
+        self.reboot.get()
+    }
+}
+
+/// これから子を作れるか (fork のはじめに)。1 番が終わったところには作れず (ENOMEM)、まだだれもいないところのはじめの人は
+/// 1 番でなければならない (ns_last_pid を先に書いていれば EINVAL: Linux の alloc_pid)
+pub fn may_fork(v: &Option<Rc<Pid>>) -> Result<(), i64> {
+    const ENOMEM: i64 = 12;
+    let Some(v) = v else { return Ok(()) };
+    if v.dead.get() {
+        return Err(-ENOMEM);
+    }
+    if v.init.get() == 0 && v.next.get() != 0 {
+        return Err(crate::why::inval());
+    }
+    Ok(())
+}
+
+/// 作った子に、v とその外のそれぞれの段の番号をつける (Linux の alloc_pid)。はじめの人は 1 番 (child reaper) に
+pub fn number(child: &mut crate::proc::Proc, v: Option<Rc<Pid>>) {
+    if let Some(v) = &v {
+        child.vpid = v.alloc();
+        let mut up = v.parent.as_ref();
+        while let Some(u) = up {
+            child.vpids.push(u.alloc());
+            up = u.parent.as_ref();
+        }
+        child.vpids.reverse();
+        if v.init.get() == 0 && child.is_leader() {
+            v.init.set(child.pid);
+        }
+    }
+    child.pid_ns = v;
+}
+
+/// 2 つが同じ PID の namespace か
+pub fn same_pid_ns(a: &Option<Rc<Pid>>, b: &Option<Rc<Pid>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+/// p の番号を、PID の namespace v で (見えなければ None: Linux の task_pid_nr_ns)
+pub fn nr_in(p: &crate::proc::Proc, v: &Option<Rc<Pid>>) -> Option<u32> {
+    let Some(v) = v else { return Some(p.pid) };
+    let mut t = p.pid_ns.as_ref()?;
+    if Rc::ptr_eq(t, v) {
+        return Some(p.vpid);
+    }
+    while t.level > v.level {
+        t = t.parent.as_ref()?;
+    }
+    if Rc::ptr_eq(t, v) { p.vpids.get(v.level as usize - 1).copied() } else { None }
+}
+
+/// p は PID の namespace の 1 番 (中のプロセスの child reaper) か。なら、その namespace
+pub fn init_of(p: &crate::proc::Proc) -> Option<&Rc<Pid>> {
+    p.pid_ns.as_ref().filter(|v| v.init.get() == p.tgid)
+}
+
+/// 大もとの init (PID 1) も、逃げられないシグナルが来るまでは終わらせられない
+static INIT_KILLABLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// 既定の動作のシグナルで終わらない人か (init と、PID の namespace の 1 番: Linux の SIGNAL_UNKILLABLE)
+pub fn unkillable(p: &crate::proc::Proc) -> bool {
+    if p.tgid == 1 {
+        return !INIT_KILLABLE.load(core::sync::atomic::Ordering::Relaxed);
+    }
+    init_of(p).is_some_and(|v| v.unkillable.get())
+}
+
+/// 逃げられないシグナル (フォールトなど) が来た: もう守らない (Linux の force_sig_info_to_task)
+pub fn make_killable(p: &crate::proc::Proc) {
+    if p.tgid == 1 {
+        INIT_KILLABLE.store(true, core::sync::atomic::Ordering::Relaxed);
+    } else if let Some(v) = init_of(p) {
+        v.unkillable.set(false);
+    }
+}
+
+/// いまのプロセス (シグナルを送る人) が、t の PID の namespace から見えるか (外側にいれば見えない)
+pub fn sees(t: &crate::proc::Proc) -> bool {
+    nr_in(crate::proc::current(), &t.pid_ns).is_some()
+}
+
+/// PID の namespace の中からの reboot(2) (Linux の reboot_pid_ns): 1 番を SIGKILL で終わらせ、その親には RESTART なら
+/// SIGHUP、POWER_OFF と HALT なら SIGINT で終わったように見せる。ほかの cmd は EINVAL
+pub fn reboot(v: &Pid, sig: i32) {
+    v.reboot.set(sig);
+    crate::proc::kill_group(v.init.get(), crate::signal::SIGKILL);
 }
 
 /// プロセスの namespace (None ははじめからあるもの)。pid はこれから作る子の PID (自分のは Proc の pid_ns)
@@ -241,6 +383,17 @@ pub fn ipc() -> (u64, Option<alloc::rc::Weak<Ipc>>) {
     (n.ipc_id(), n.ipc.as_ref().map(Rc::downgrade))
 }
 
+/// いまのプロセスが、いる IPC の namespace に cap の力を持つか
+pub fn ipc_may(cap: u32) -> bool {
+    let c = &crate::proc::current().cred;
+    c.ns.ipc.as_ref().map_or_else(|| c.capable(cap), |n| n.own.may(c, cap))
+}
+
+/// 外の uid と gid が、いまの IPC の namespace の持ち主のユーザーの namespace に写っているか
+pub fn ipc_maps(uid: u32, gid: u32) -> bool {
+    crate::proc::current().cred.ns.ipc.as_ref().and_then(|n| n.own.by.user.as_ref()).is_none_or(|u| u.has(uid, gid))
+}
+
 /// いまのプロセスが分けた NET の中なら、その番号
 pub fn net() -> Option<u64> {
     crate::proc::current().cred.ns.net.as_ref().map(|n| n.id)
@@ -258,18 +411,25 @@ pub fn renew(c: &mut crate::cred::Cred, flags: u64) -> Result<(), i64> {
     if crate::parts::off(crate::parts::Part::Ns) {
         return Err(crate::why::inval());
     }
-    // ユーザーの namespace はだれでも作れる (先に作る。中ではほかの namespace も作れる)。chroot の中と入れ子はだめ
-    // (chroot が先: Linux の create_user_ns は入れ子を許すので、chroot の中なら EPERM)
+    // ユーザーの namespace はだれでも作れる (先に作る。中ではほかの namespace も、もうひとつ内のユーザーの namespace も作れる)。
+    // Linux の create_user_ns の順: 深さと数の限り (ENOSPC)、chroot の中と、いまのところに写っていない人 (EPERM)
     if flags & CLONE_NEWUSER != 0 {
-        if !crate::proc::current_root().is_empty() {
-            return Err(-EPERM);
+        const ENOSPC: i64 = 28;
+        let level = c.ns.user.as_ref().map_or(0, |u| u.level) + 1;
+        if level > MAX_USER_NS_LEVEL {
+            return Err(-ENOSPC);
         }
-        if c.ns.user.is_some() {
-            return Err(crate::why::inval());
+        let by = Count::new(c, USER)?;
+        if !crate::proc::current_root().is_empty() || !inode_mapped(c, c.euid, c.egid) {
+            return Err(-EPERM);
         }
         // LSM (landlock の NAMESPACE_USE: Linux の security_namespace_init)
         crate::security::namespace_init(c, CLONE_NEWUSER)?;
-        let u = Rc::new(User { id: next_id(), owner: c.euid, owner_gid: c.egid, maps: Maps::new() });
+        // setgroups を禁じたところの内では、はじめから禁じる
+        let deny = c.ns.user.as_ref().is_some_and(|u| u.maps.deny());
+        let setfcap = c.cap_eff >> crate::cred::CAP_SETFCAP & 1 != 0;
+        let max = core::array::from_fn(|_| Cell::new(i32::MAX as u32));
+        let u = Rc::new(User { id: next_id(), by, level, setfcap, max, maps: Maps::new(deny) });
         USERS.get().insert(u.id, Rc::downgrade(&u));
         c.ns.user = Some(u);
         c.enter_user_ns();
@@ -291,32 +451,37 @@ pub fn renew(c: &mut crate::cred::Cred, flags: u64) -> Result<(), i64> {
         crate::security::namespace_init(c, flags & !CLONE_NEWUSER)?;
     }
     // 持ち主は、いっしょに作ったユーザーの namespace (あれば)。作る順 (番号の順: listns の並び) は Linux の
-    // create_new_namespaces と同じ mnt、uts、ipc、pid、cgroup、net
-    let owner = c.ns.user_id();
+    // create_new_namespaces と同じ mnt、uts、ipc、pid、cgroup、net。数の限りをこえれば ENOSPC (Own::new)
     if flags & CLONE_NEWNS != 0 {
-        c.ns.mnt = Some(crate::vfs::new_mnt_ns(next_id(), c.ns.user_id()));
+        // 根のマウントだけのもの: 根と cwd も / になり chroot から出るので、chroot の中では CAP_SYS_CHROOT も (setns と同じ)
+        let empty = flags & crate::proc::CLONE_EMPTY_MNTNS != 0;
+        if empty && crate::proc::chrooted() && !ns_capable(c, c.ns.user_id(), crate::cred::CAP_SYS_CHROOT) {
+            return Err(-EPERM);
+        }
+        c.ns.mnt = Some(crate::vfs::new_mnt_ns(next_id(), Own::new(c, MNT)?, empty));
     }
     if flags & CLONE_NEWUTS != 0 {
         let name = current_name(c);
         let domain = current_domain(c);
-        c.ns.uts = Some(Rc::new(Uts { id: next_id(), owner, name: RefCell::new(name), domain: RefCell::new(domain), uname: core::cell::Cell::new(current_uname(c)) }));
+        c.ns.uts = Some(Rc::new(Uts { id: next_id(), own: Own::new(c, UTS)?, name: RefCell::new(name), domain: RefCell::new(domain), uname: core::cell::Cell::new(current_uname(c)) }));
     }
     if flags & CLONE_NEWIPC != 0 {
-        c.ns.ipc = Some(Rc::new(Ipc { id: next_id(), owner }));
+        c.ns.ipc = Some(Rc::new(Ipc { id: next_id(), own: Own::new(c, IPC)? }));
     }
     if flags & CLONE_NEWPID != 0 {
-        // 入れ子はできない
-        if c.ns.pid.is_some() || crate::proc::current().pid_ns.is_some() {
+        // これから作る子のところを、もう分けたか setns で変えていればだめ (Linux の copy_pid_ns)
+        let active = &crate::proc::current().pid_ns;
+        if !same_pid_ns(&c.ns.pid, active) {
             return Err(crate::why::inval());
         }
-        c.ns.pid = Some(Rc::new(Pid { id: next_id(), owner, next: core::cell::Cell::new(0), dead: core::cell::Cell::new(false), gone: Default::default() }));
+        c.ns.pid = Some(Pid::new(c, active.clone())?);
     }
     // 根は、いま (作るとき) いる cgroup (clone なら親のもの: Linux の copy_cgroup_ns は current の css_set)
     if flags & CLONE_NEWCGROUP != 0 {
-        c.ns.cgroup = Some(Rc::new(Cgroup { id: next_id(), owner, root: crate::proc::current().cgroup }));
+        c.ns.cgroup = Some(Rc::new(Cgroup { id: next_id(), own: Own::new(c, CGROUP)?, root: crate::proc::current().cgroup }));
     }
     if flags & CLONE_NEWNET != 0 {
-        c.ns.net = Some(Rc::new(Net { id: next_id(), owner }));
+        c.ns.net = Some(Rc::new(Net { id: next_id(), own: Own::new(c, NET)? }));
     }
     Ok(())
 }
@@ -369,11 +534,11 @@ pub fn domainname() -> ([u8; 64], usize) {
 }
 
 /// sethostname と setdomainname がしてよいか (Linux の ns_capable(uts_ns->user_ns, CAP_SYS_ADMIN))。はじめの UTS は
-/// root だけ、新しく作った UTS の中ならだれでも。自分の UTS でも LSM はみな聞く (landlock の CAPABILITY_USE、AppArmor)
+/// root だけ、新しく作った UTS では Own::may
 pub fn uts_may_set() -> bool {
     let c = &crate::proc::current().cred;
     match &c.ns.uts {
-        Some(_) => crate::security::capable(c, crate::cred::CAP_SYS_ADMIN, true),
+        Some(u) => u.own.may(c, crate::cred::CAP_SYS_ADMIN),
         None => c.capable(crate::cred::CAP_SYS_ADMIN),
     }
 }
@@ -447,7 +612,7 @@ pub fn set_uname(u: Uname) {
 /// 持つものとして、LSM に聞く)
 pub fn uts_admin() -> bool {
     let c = &crate::proc::current().cred;
-    c.ns.uts.is_some() && crate::security::capable(c, crate::cred::CAP_SYS_ADMIN, true)
+    c.ns.uts.as_ref().is_some_and(|u| u.own.may(c, crate::cred::CAP_SYS_ADMIN))
 }
 
 /// UTS の namespace ごとの /proc/sys の値 (kernel/uname) の持ち主に見せるもの: 自分の UTS の中なら、いまのユーザーの
@@ -488,38 +653,43 @@ pub fn version() -> &'static str {
 
 // ---- PID の番号の読みかえ ----
 
-fn same(a: &Option<Rc<Pid>>, b: &Rc<Pid>) -> bool {
-    a.as_ref().is_some_and(|x| Rc::ptr_eq(x, b))
-}
-
-/// 同じ PID の namespace か
-pub fn same_pid_ns(a: &Option<Rc<Pid>>, b: &Option<Rc<Pid>>) -> bool {
-    match b {
-        Some(b) => same(a, b),
-        None => a.is_none(),
+/// 本当の番号 g のプロセス (スレッド) は、PID の namespace v から見ると何番か (見えなければ None)
+fn global_in(g: u32, v: &Option<Rc<Pid>>) -> Option<u32> {
+    let Some(n) = v else { return Some(g) };
+    match crate::proc::find_any(g) {
+        Some(t) => nr_in(t, v),
+        None => n.gone(|x| x.0 == g).map(|x| x.1),
     }
 }
 
 /// 本当の番号 g のプロセス (スレッド) は、いまのプロセスから見ると何番か (見えなければ None)
 pub fn to_local(g: u32) -> Option<u32> {
-    let Some(v) = crate::proc::current().pid_ns.clone() else { return Some(g) };
-    match crate::proc::find_any(g) {
-        Some(t) => same(&t.pid_ns, &v).then_some(t.vpid),
-        None => v.gone(|x| x.0 == g).map(|x| x.1),
+    global_in(g, &crate::proc::current().pid_ns)
+}
+
+/// 本当の番号 g の、いまのプロセスの PID の namespace から p のいる namespace までの、それぞれの段の番号 (タブで区切る。
+/// 見えなければ 0。/proc/PID/status の NSpid や NSpgid、pidfd の fdinfo: Linux の task_state)
+pub fn numbers(g: u32, p: &crate::proc::Proc) -> alloc::string::String {
+    let me = &crate::proc::current().pid_ns;
+    let mut s = alloc::format!("{}", global_in(g, me).unwrap_or(0));
+    let mut inner = Vec::new();
+    let mut v = p.pid_ns.as_ref();
+    while let Some(n) = v {
+        if me.as_ref().is_some_and(|m| n.level <= m.level) {
+            break;
+        }
+        inner.push(Some(n.clone()));
+        v = n.parent.as_ref();
     }
+    for n in inner.iter().rev() {
+        s += &alloc::format!("\t{}", global_in(g, n).unwrap_or(0));
+    }
+    s
 }
 
 /// 親 (いまのプロセス) から見た、作ったばかりの子の番号 (まだ走らせていないので to_local では見つからない)
 pub fn child_seen(child: &crate::proc::Proc) -> u32 {
-    match crate::proc::current().pid_ns.clone() {
-        Some(v) if same(&child.pid_ns, &v) => child.vpid,
-        _ => child.pid,
-    }
-}
-
-/// いまのプロセスは、t と同じ PID の namespace にいるか
-pub fn sees(t: &crate::proc::Proc) -> bool {
-    t.pid_ns.as_ref().is_some_and(|v| same(&crate::proc::current().pid_ns, v))
+    nr_in(child, &crate::proc::current().pid_ns).unwrap_or(child.pid)
 }
 
 /// 見えなければ 0 (getppid など)
@@ -532,21 +702,38 @@ pub fn local_or_0(g: u32) -> u32 {
 /// 前はゾンビを見ず、Go の os/exec (pidfd がないとき: waitid(P_PID, WNOWAIT) → wait4(pid)) が PID の namespace の中で
 /// ECHILD になった (aibox --image の gitea が git を待てなかった)。中の番号は使いまわさないので、同じ番号はひとつだけ
 pub fn to_global(l: u32) -> Option<u32> {
-    let Some(v) = crate::proc::current().pid_ns.clone() else { return Some(l) };
-    crate::proc::live().find(|p| p.state != crate::proc::State::Unused && same(&p.pid_ns, &v) && p.vpid == l).map(|p| p.pid).or_else(|| v.gone(|x| x.1 == l).map(|x| x.0))
+    global_of(l, &crate::proc::current().pid_ns)
+}
+
+/// PID の namespace v の番号 l の、本当の番号 (なければ None)
+fn global_of(l: u32, v: &Option<Rc<Pid>>) -> Option<u32> {
+    let Some(n) = v else { return Some(l) };
+    crate::proc::live().find(|p| nr_in(p, v) == Some(l)).map(|p| p.pid).or_else(|| n.gone(|x| x.1 == l).map(|x| x.0))
 }
 
 /// p を回収する (proc.rs の free_slot): グループかセッションの先頭で、まだ人がいれば、番号を覚えておく
 pub fn reaped(p: &crate::proc::Proc) {
-    let Some(v) = &p.pid_ns else { return };
-    if !p.is_leader() || (p.pgid != p.pid && p.sid != p.pid) {
+    if p.pid_ns.is_none() {
         return;
     }
-    let used = |g: u32| crate::proc::live().any(|q| q.state != crate::proc::State::Unused && q.is_leader() && q.pid != g && (q.pgid == g || q.sid == g));
-    let mut l = v.gone.borrow_mut();
-    l.retain(|x| used(x.0));
-    if used(p.pid) {
-        l.push((p.pid, p.vpid));
+    let first = p.is_leader() && (p.pgid == p.pid || p.sid == p.pid);
+    let used = |g: u32| crate::proc::live().any(|q| q.is_leader() && q.pid != g && (q.pgid == g || q.sid == g));
+    let keep = first && used(p.pid);
+    let mut v = p.pid_ns.as_ref();
+    while let Some(n) = v {
+        if first {
+            let nr = if n.level as usize > p.vpids.len() { p.vpid } else { p.vpids[n.level as usize - 1] };
+            let mut l = n.gone.borrow_mut();
+            l.retain(|x| used(x.0));
+            if keep {
+                l.push((p.pid, nr));
+            }
+        }
+        // 終わるところで、中のみながいなくなるのを待っている 1 番を起こす (proc::zap_pid_ns)
+        if n.dead.get() && n.init.get() != p.tgid {
+            crate::proc::wake_parent(n.init.get());
+        }
+        v = n.parent.as_ref();
     }
 }
 
@@ -560,43 +747,6 @@ pub fn arg_pid(pid: i64) -> Result<i64, i64> {
     }
 }
 
-/// 中の 1 番がゾンビになる前に、中のほかのプロセスがみな終わるのを待つ (Linux の zap_pid_ns_processes): 1 番を wait できたら、中の
-/// ものはもうだれもいない (開いていたファイルもマウントも)。aios がえらんだちがい: 外の親 (setns で入れた人) がまだ回収して
-/// いないゾンビは待たない (Linux は待つので、その親が wait しないと、1 番も終われない)
-pub fn wait_gone(p: &crate::proc::Proc) {
-    let Some(v) = p.pid_ns.clone() else { return };
-    if p.vpid != 1 || p.pid != p.tgid {
-        return;
-    }
-    let tgid = p.tgid;
-    while crate::proc::find_where(|q| q.tgid != tgid && same(&q.pid_ns, &v)).is_some() {
-        crate::proc::sleep_nointr(Rc::as_ptr(&v) as usize);
-    }
-}
-
-/// 1 つ終わった (ゾンビになった): 待っている 1 番を起こす
-pub fn one_gone(p: &crate::proc::Proc) {
-    if let Some(v) = &p.pid_ns
-        && v.dead.get()
-    {
-        crate::proc::wakeup(Rc::as_ptr(v) as usize);
-    }
-}
-
-/// 中の 1 番が終わる: 中のほかのプロセスを終わらせる
-pub fn init_exited(p: &crate::proc::Proc) {
-    let Some(v) = p.pid_ns.clone() else { return };
-    if p.vpid != 1 || p.pid != p.tgid {
-        return;
-    }
-    v.dead.set(true);
-    for tgid in crate::proc::all_leaders() {
-        if tgid != p.tgid && crate::proc::find_leader(tgid).is_some_and(|q| same(&q.pid_ns, &v)) {
-            crate::proc::kill_group(tgid, 9);
-        }
-    }
-}
-
 // ---- ユーザーの namespace ----
 // 中では、外の uid / gid を地図 (uid_map / gid_map) で読みかえて見せる (地図にない番号は 65534)。
 // カーネルの中の資格情報 (cred) はいつも外の本当の番号のままなので、ファイルのパーミッションは外の番号で
@@ -604,17 +754,34 @@ pub fn init_exited(p: &crate::proc::Proc) {
 // その中だけのこと: ほかの namespace を作る (no_new_privs なしで)、その中で作ったマウントの namespace でのマウント。
 // setuid / setgid のプログラムは、中では効かない (no_new_privs と同じ)。
 // 地図は /proc/PID/uid_map と gid_map に一度だけ書く。root でない人は、作った人の uid (gid) 1 つだけを、
-// gid_map は先に /proc/PID/setgroups に deny を書いてから (Linux と同じ)。入れ子はない
+// gid_map は先に /proc/PID/setgroups に deny を書いてから (Linux と同じ)。入れ子にでき (コンテナの中のコンテナ)、地図の外の番号は
+// ひとつ外の namespace のもの。中では、はじめの namespace の番号に直して持つ (Linux の uid_gid_map と同じ)
 
 /// 地図にない番号 (Linux の overflowuid)
 pub const OVERFLOW: u32 = 65534;
 
+/// 入れ子の深さの限り (Linux の create_user_ns: はじめのものが 0 で、33 まで)
+const MAX_USER_NS_LEVEL: u32 = 33;
+
 pub struct User {
     pub id: u64,
-    /// 作った人 (外の euid / egid)
-    pub owner: u32,
-    pub owner_gid: u32,
+    /// ひとつ外のユーザーの namespace と、そこで作った人 (euid。はじめの namespace の番号)
+    by: Count,
+    level: u32,
+    /// 作った人が CAP_SETFCAP を持っていた (外の 0 を、自分で地図に書ける: Linux の parent_could_setfcap)
+    setfcap: bool,
+    /// ここと、この内で作れる namespace の数 (user.max_*_namespaces)
+    max: [Cell<u32>; KINDS],
     pub maps: Maps,
+}
+
+impl User {
+    /// 外の uid と gid がどちらも写っているか (Linux の kuid_has_mapping と kgid_has_mapping)。show_uid の答えではわからない:
+    /// 65536 個写した中 (コンテナ) では、写っている 65534 (nobody) も、写っていない番号と同じ OVERFLOW に見える
+    // [lockless]
+    fn has(&self, uid: u32, gid: u32) -> bool {
+        up(&self.maps.uid, uid).is_some() && up(&self.maps.gid, gid).is_some()
+    }
 }
 
 /// ユーザーの namespace を番号から (ns_capable が、持ち主の namespace を作った人を見る)
@@ -623,6 +790,145 @@ static USERS: Bkl<alloc::collections::BTreeMap<u64, alloc::rc::Weak<User>>> = Bk
 impl Drop for User {
     fn drop(&mut self) {
         USERS.get().remove(&self.id);
+    }
+}
+
+fn id_of(u: &Option<Rc<User>>) -> u64 {
+    u.as_ref().map_or(INIT_USER, |u| u.id)
+}
+
+/// ユーザーの namespace u が、番号 out のものか、その内のものか (Linux の in_userns)
+fn inside_of(out: u64, u: &Option<Rc<User>>) -> bool {
+    let mut at = u;
+    while id_of(at) != out {
+        let Some(n) = at else { return false };
+        at = &n.by.user;
+    }
+    true
+}
+
+/// c のいるユーザーの namespace が、番号 out のものか、その内のものか (Linux の current_in_userns)
+pub fn in_userns(c: &crate::cred::Cred, out: u64) -> bool {
+    inside_of(out, &c.ns.user)
+}
+
+// ---- 数の限り (Linux の kernel/ucount.c) ----
+// namespace を 1 つ作ると、作った人 (いまのユーザーの namespace の euid) の数と、そのユーザーの namespace を作った人の (ひとつ
+// 外での) 数、と、はじめのものまで足す。どこかで限り (user.max_*_namespaces) をこえれば ENOSPC。中の root が限りを下げれば、
+// 中のみなが作れなくなる (bwrap --disable-userns は max_user_namespaces を 1 にして、もう 1 度入る)
+
+const USER: usize = 0;
+const PID: usize = 1;
+const UTS: usize = 2;
+const IPC: usize = 3;
+const NET: usize = 4;
+const MNT: usize = 5;
+const CGROUP: usize = 6;
+pub const KINDS: usize = 7;
+
+/// はじめのユーザーの namespace の限り (Linux の fork_init: max_threads / 2)
+static INIT_MAX: Bkl<[Option<u32>; KINDS]> = Bkl::new([None; KINDS]);
+/// (ユーザーの namespace, uid) の、いまある数
+static COUNTS: Bkl<alloc::collections::BTreeMap<(u64, u32), [u32; KINDS]>> = Bkl::new(alloc::collections::BTreeMap::new());
+
+fn limit(u: &Option<Rc<User>>, kind: usize) -> u32 {
+    match u {
+        Some(u) => u.max[kind].get(),
+        None => INIT_MAX.get()[kind].unwrap_or_else(|| (crate::proc::max_threads() / 2) as u32),
+    }
+}
+
+/// いまのプロセスのユーザーの namespace の限り (/proc/sys/user/max_*_namespaces)
+pub fn max(kind: usize) -> u32 {
+    limit(&crate::proc::current_cred_ref().ns.user, kind)
+}
+
+pub fn set_max(kind: usize, v: u32) {
+    match &crate::proc::current_cred_ref().ns.user {
+        Some(u) => u.max[kind].set(v),
+        None => INIT_MAX.get()[kind] = Some(v),
+    }
+}
+
+/// namespace 1 つぶんの数: なくなると返す。user は作った人のいたユーザーの namespace (これがあるあいだ、なくならない)
+struct Count {
+    user: Option<Rc<User>>,
+    uid: u32,
+    kind: usize,
+}
+
+impl Count {
+    /// はじめからあるもの (数えない)
+    const INIT: Count = Count { user: None, uid: 0, kind: KINDS };
+
+    fn new(c: &crate::cred::Cred, kind: usize) -> Result<Count, i64> {
+        const ENOSPC: i64 = 28;
+        let n = Count { user: c.ns.user.clone(), uid: c.euid, kind };
+        let full = n.chain().any(|(u, uid)| COUNTS.get().get(&(id_of(u), uid)).map_or(0, |a| a[kind]) >= limit(u, kind));
+        if full {
+            // まだ足していないので、返さずに捨てる
+            let mut n = n;
+            n.kind = KINDS;
+            return Err(-ENOSPC);
+        }
+        for (u, uid) in n.chain() {
+            COUNTS.get().entry((id_of(u), uid)).or_default()[kind] += 1;
+        }
+        Ok(n)
+    }
+
+    /// (ユーザーの namespace, そこでの作った人) を、はじめのものまで
+    fn chain(&self) -> impl Iterator<Item = (&Option<Rc<User>>, u32)> {
+        core::iter::successors(Some(self), |c| c.user.as_ref().map(|u| &u.by)).map(|c| (&c.user, c.uid))
+    }
+}
+
+impl Drop for Count {
+    fn drop(&mut self) {
+        if self.kind == KINDS {
+            return;
+        }
+        for (u, uid) in self.chain() {
+            let key = (id_of(u), uid);
+            if let Some(a) = COUNTS.get().get_mut(&key) {
+                a[self.kind] = a[self.kind].saturating_sub(1);
+                if a.iter().all(|&n| n == 0) {
+                    COUNTS.get().remove(&key);
+                }
+            }
+        }
+    }
+}
+
+/// namespace (ユーザーのもののほか) の持ち主 (Linux の ns->user_ns)
+pub struct Own {
+    by: Count,
+    /// 作った人は no_new_privs だった (aios は、力がなくても作らせる: renew)
+    nnp: bool,
+}
+
+impl Own {
+    /// はじめからあるもの
+    pub const INIT: Own = Own { by: Count::INIT, nnp: false };
+
+    fn new(c: &crate::cred::Cred, kind: usize) -> Result<Own, i64> {
+        Ok(Own { by: Count::new(c, kind)?, nnp: c.no_new_privs })
+    }
+
+    /// 持ち主のユーザーの namespace の番号
+    pub fn id(&self) -> u64 {
+        id_of(&self.by.user)
+    }
+
+    /// c が、この namespace のものに cap の力を持つか (Linux の ns_capable(ns->user_ns, cap))。no_new_privs の人が力なしに
+    /// 作ったものでは、その中の no_new_privs の人も (外には見えないし、setuid のプログラムをだませない)。LSM は聞く
+    pub fn may(&self, c: &crate::cred::Cred, cap: u32) -> bool {
+        self.lent(c) && crate::security::capable(c, cap, true) || capable_in(c, &self.by.user, cap)
+    }
+
+    /// no_new_privs の人が力なしに作ったものの、no_new_privs の人か
+    pub fn lent(&self, c: &crate::cred::Cred) -> bool {
+        self.nnp && c.no_new_privs
     }
 }
 
@@ -637,8 +943,16 @@ pub struct Maps {
 }
 
 impl Maps {
-    fn new() -> Maps {
-        Maps { uid: Once::new(), gid: Once::new(), projid: Once::new(), setgroups_deny: core::sync::atomic::AtomicBool::new(false) }
+    fn of(&self, f: IdFile) -> &Once<Map> {
+        match f {
+            IdFile::Uid => &self.uid,
+            IdFile::Gid => &self.gid,
+            _ => &self.projid,
+        }
+    }
+
+    fn new(deny: bool) -> Maps {
+        Maps { uid: Once::new(), gid: Once::new(), projid: Once::new(), setgroups_deny: core::sync::atomic::AtomicBool::new(deny) }
     }
 
     fn deny(&self) -> bool {
@@ -646,45 +960,87 @@ impl Maps {
     }
 }
 
-/// 地図 1 つ: はじめの n こ (Linux の UID_GID_MAP_MAX_BASE_EXTENTS と同じ 5 つまで。ヒープを使わないので、Once に入れたまま
-/// User といっしょに消える)
-#[derive(Clone, Copy)]
+/// 地図の 1 行: (中の番号, 外の番号, いくつ)
+type Line = (u32, u32, u32);
+
+/// 地図 1 つ (Linux の uid_gid_map)。5 行 (UID_GID_MAP_MAX_BASE_EXTENTS) までは、ここに。それより多ければ (340 行まで)、中の番号の
+/// 順と外の番号の順の 2 つの表に
 pub struct Map {
     n: usize,
-    e: [(u32, u32, u32); 5],
+    e: [Line; 5],
+    more: Option<alloc::boxed::Box<[Vec<Line>; 2]>>,
 }
 
 impl Map {
-    /// /proc/PID/uid_map などに書いたもの (1 行に 1 つ: 中、外、いくつ)
-    fn parse(text: &[u8]) -> Result<Map, i64> {
-        let text = core::str::from_utf8(text).map_err(|_| crate::why::inval())?;
-        let mut m = Map { n: 0, e: [(0, 0, 0); 5] };
-        for l in text.lines().filter(|l| !l.trim().is_empty()) {
-            let f: Vec<u32> = l.split_whitespace().map(|x| x.parse().map_err(|_| crate::why::inval())).collect::<Result<_, i64>>()?;
-            if f.len() != 3 || f[2] == 0 || f[0].checked_add(f[2]).is_none() || f[1].checked_add(f[2]).is_none() || m.n == m.e.len() {
-                return Err(crate::why::inval());
-            }
-            m.e[m.n] = (f[0], f[1], f[2]);
-            m.n += 1;
+    fn new(mut v: Vec<Line>) -> Map {
+        let mut m = Map { n: v.len(), e: [(0, 0, 0); 5], more: None };
+        if let Some(e) = m.e.get_mut(..v.len()) {
+            e.copy_from_slice(&v);
+        } else {
+            v.sort_unstable_by_key(|e| e.0);
+            let mut out = v.clone();
+            out.sort_unstable_by_key(|e| e.1);
+            m.more = Some(alloc::boxed::Box::new([v, out]));
         }
-        if m.n == 0 { Err(crate::why::inval()) } else { Ok(m) }
+        m
+    }
+
+    fn lines(&self) -> &[Line] {
+        self.more.as_ref().map_or_else(|| &self.e[..self.n], |m| &m[0])
+    }
+
+    /// 番号 x (out なら外の、でなければ中の) の行
+    // [lockless]
+    fn find(&self, out: bool, x: u32) -> Option<&Line> {
+        let key = |e: &Line| if out { e.1 } else { e.0 };
+        let hit = |e: &&Line| x >= key(e) && x - key(e) < e.2;
+        match &self.more {
+            None => self.e[..self.n].iter().find(hit),
+            Some(m) => {
+                let v = &m[out as usize];
+                v[..v.partition_point(|e| key(e) <= x)].last().filter(hit)
+            }
+        }
     }
 }
 
-/// 地図の中身 (まだなら空)
+/// /proc/PID/uid_map などに書いたもの (1 行に 1 つ: 中、外、いくつ)。1 ページより短く、340 行 (UID_GID_MAP_MAX_EXTENTS) まで
+fn parse_map(text: &[u8]) -> Result<Vec<Line>, i64> {
+    let text = core::str::from_utf8(text).ok().filter(|t| t.len() < 4096).ok_or_else(crate::why::inval)?;
+    let mut v: Vec<Line> = Vec::new();
+    for l in text.strip_suffix('\n').unwrap_or(text).split('\n') {
+        let f: Option<Vec<u32>> = l.split_ascii_whitespace().map(|x| x.parse().ok()).collect();
+        let Some(&[i, o, n]) = f.as_deref() else { return Err(crate::why::inval()) };
+        // 中の番号も外の番号も、重なってはいけない (mappings_overlap)
+        let over = |a: u32, b: u32, m: u32| a < b + m && b < a + n;
+        if n == 0 || i.checked_add(n).is_none() || o.checked_add(n).is_none() || v.len() == 340 || v.iter().any(|&(a, b, m)| over(i, a, m) || over(o, b, m)) {
+            return Err(crate::why::inval());
+        }
+        v.push((i, o, n));
+    }
+    Ok(v)
+}
+
+/// 中の番号の続き (ins から n こ) を外の番号に (Linux の map_id_range_down: まるごと 1 つの行に入っていなければ、ない)
 // [lockless]
-fn entries(m: &Once<Map>) -> &[(u32, u32, u32)] {
-    m.get().map_or(&[], |m| &m.e[..m.n])
+fn down(map: &Once<Map>, ins: u32, n: u32) -> Option<u32> {
+    map.get()?.find(false, ins).filter(|e| n <= e.2 - (ins - e.0)).map(|e| e.1 + (ins - e.0))
+}
+
+/// 外の番号を中の番号に
+// [lockless]
+fn up(map: &Once<Map>, out: u32) -> Option<u32> {
+    map.get()?.find(true, out).map(|e| e.0 + (out - e.1))
 }
 
 // [lockless]
 fn inside(map: &Once<Map>, out: u32) -> u32 {
-    entries(map).iter().find(|&&(_, o, n)| out >= o && out - o < n).map_or(OVERFLOW, |&(i, o, _)| i + (out - o))
+    up(map, out).unwrap_or(OVERFLOW)
 }
 
 // [lockless]
 fn outside(map: &Once<Map>, ins: u32) -> Option<u32> {
-    entries(map).iter().find(|&&(i, _, n)| ins >= i && ins - i < n).map(|&(i, o, _)| o + (ins - i))
+    down(map, ins, 1)
 }
 
 /// いまのプロセスから見た uid (外の番号 u を中の番号に)
@@ -699,7 +1055,7 @@ pub fn show_uid(u: u32) -> u32 {
 /// show_uid と同じだが、地図にないものは -1 (from_kuid: /proc/PID/loginuid)
 pub fn show_uid_raw(u: u32) -> u32 {
     match &crate::proc::current_cred_ref().ns.user {
-        Some(n) if u != u32::MAX => entries(&n.maps.uid).iter().find(|&&(_, o, c)| u >= o && u - o < c).map_or(u32::MAX, |&(i, o, _)| i + (u - o)),
+        Some(n) => up(&n.maps.uid, u).unwrap_or(u32::MAX),
         _ => u,
     }
 }
@@ -707,7 +1063,7 @@ pub fn show_uid_raw(u: u32) -> u32 {
 /// show_uid_raw の gid
 pub fn show_gid_raw(g: u32) -> u32 {
     match &crate::proc::current_cred_ref().ns.user {
-        Some(n) if g != u32::MAX => entries(&n.maps.gid).iter().find(|&&(_, o, c)| g >= o && g - o < c).map_or(u32::MAX, |&(i, o, _)| i + (g - o)),
+        Some(n) => up(&n.maps.gid, g).unwrap_or(u32::MAX),
         _ => g,
     }
 }
@@ -741,10 +1097,17 @@ pub fn may_setgroups(c: &crate::cred::Cred) -> bool {
     }
 }
 
-/// 外の uid u が、c のユーザーの namespace かその上の namespace の root か (Linux の rootid_owns_currentns: ファイルの
-/// capability の rootid)。aios のユーザーの namespace は入れ子にならないので、上ははじめの namespace (0) だけ
+/// 外の uid u が、c のユーザーの namespace かその外の namespace の root か (Linux の rootid_owns_currentns: ファイルの
+/// capability の rootid)
 pub fn rootid_owns(c: &crate::cred::Cred, u: u32) -> bool {
-    u == 0 || is_root_kuid(c, u)
+    let mut at = &c.ns.user;
+    while let Some(n) = at {
+        if outside(&n.maps.uid, 0) == Some(u) {
+            return true;
+        }
+        at = &n.by.user;
+    }
+    u == 0
 }
 
 /// 持ち主 uid と組 gid の inode が、c のユーザーの namespace に写っているか (Linux の privileged_wrt_inode_uidgid)。
@@ -752,9 +1115,7 @@ pub fn rootid_owns(c: &crate::cred::Cred, u: u32) -> bool {
 // [lockless]
 pub fn inode_mapped(c: &crate::cred::Cred, uid: u32, gid: u32) -> bool {
     match &c.ns.user {
-        Some(n) => {
-            inside(&n.maps.uid, uid) != OVERFLOW && inside(&n.maps.gid, gid) != OVERFLOW
-        }
+        Some(n) => n.has(uid, gid),
         None => true,
     }
 }
@@ -777,77 +1138,109 @@ pub fn take_gid(g: u32) -> Result<u32, i64> {
     }
 }
 
-/// /proc/PID/uid_map と gid_map の中身 (はじめの namespace は 0 0 4294967295)
-pub fn map_text(u: &Option<Rc<User>>, gid: bool) -> alloc::string::String {
-    let Some(u) = u else { return "         0          0 4294967295\n".into() };
-    entries(if gid { &u.maps.gid } else { &u.maps.uid }).iter().map(|(i, o, n)| alloc::format!("{:>10} {:>10} {:>10}\n", i, o, n)).collect()
+/// /proc/PID の uid_map、gid_map、setgroups、projid_map
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IdFile {
+    Uid,
+    Gid,
+    Setgroups,
+    Projid,
 }
 
-/// /proc/PID/uid_map (gid_map) に書く。u は書かれるプロセスの namespace
-pub fn write_map(u: &Option<Rc<User>>, gid: bool, text: &[u8]) -> Result<(), i64> {
-    let u = u.as_ref().ok_or(-EPERM)?;
-    let me = crate::proc::current_cred_ref();
-    // 書けるのは、作った人 (外にいるか、同じ namespace の中) か、外で CAP_SETUID (gid_map は CAP_SETGID) を持つ人
-    let own = me.euid == u.owner && !me.ns.user.as_ref().is_some_and(|n| !Rc::ptr_eq(n, u));
-    let root = || me.ns.user.is_none() && me.capable(if gid { crate::cred::CAP_SETGID } else { crate::cred::CAP_SETUID });
-    if !own && !root() {
-        return Err(-EPERM);
-    }
-    let map = Map::parse(text)?;
-    let m = &u.maps;
-    // 自分の番号 1 つだけなら、作った人はケーパビリティなしで (Linux の new_idmap_permitted)
-    let id = if gid { u.owner_gid } else { u.owner };
-    let simple = own && map.n == 1 && map.e[0].1 == id && map.e[0].2 == 1 && (!gid || m.deny());
-    if !simple && !root() {
-        return Err(-EPERM);
-    }
-    // もう書いてあれば EPERM
-    if if gid { &m.gid } else { &m.uid }.set(map) { Ok(()) } else { Err(-EPERM) }
+/// それを開いた口: 開いたときの、そのプロセスのユーザーの namespace と、開いた人 (Linux の seq->private と file->f_cred)。力は
+/// 書く人でなく、開いた人のものでも見る: 開いた口を setuid のプログラムにわたして、書かせられない
+pub struct MapFile {
+    ns: Option<Rc<User>>,
+    by: crate::cred::Cred,
 }
 
-/// /proc/PID/projid_map: init のものは 0 0 4294967295、作った namespace のものは書くまで空
-pub fn projid_text(u: &Option<Rc<User>>) -> alloc::string::String {
-    let Some(u) = u else { return "         0          0 4294967295\n".into() };
-    entries(&u.maps.projid).iter().map(|(i, o, n)| alloc::format!("{:>10} {:>10} {:>10}\n", i, o, n)).collect()
-}
+impl MapFile {
+    /// c の uid_map などを、いまのプロセスが開く。setgroups を書くためなら、そのユーザーの namespace に CAP_SYS_ADMIN が要る
+    /// (proc_setgroups_open: EACCES)
+    pub fn open(c: &crate::cred::Cred, f: IdFile, write: bool) -> Result<Rc<MapFile>, i64> {
+        let by = crate::proc::current_cred_ref().clone();
+        if f == IdFile::Setgroups && write && !capable_in(&by, &c.ns.user, crate::cred::CAP_SYS_ADMIN) {
+            return Err(-EACCES);
+        }
+        Ok(Rc::new(MapFile { ns: c.ns.user.clone(), by }))
+    }
 
-/// projid_map を書く (Linux の proc_projid_map_write と map_write: ケーパビリティは要らない。書く人はその namespace か
-/// 親の中。1 度だけ (init のものはもうあるので EPERM))
-pub fn write_projid(u: &Option<Rc<User>>, text: &[u8]) -> Result<(), i64> {
-    let u = u.as_ref().ok_or(-EPERM)?;
-    let me = crate::proc::current_cred_ref();
-    if !me.ns.user.as_ref().is_none_or(|n| Rc::ptr_eq(n, u)) {
-        return Err(-EPERM);
+    /// 中身 (はじめの namespace は 0 0 4294967295)。外の番号は、開いた人の namespace のもの (同じ namespace から見るなら、ひとつ
+    /// 外のもの)。写っていなければ -1 (Linux の uid_m_show)
+    pub fn text(&self, f: IdFile) -> alloc::string::String {
+        if f == IdFile::Setgroups {
+            return if self.ns.as_ref().is_some_and(|u| u.maps.deny()) { "deny\n" } else { "allow\n" }.into();
+        }
+        let Some(u) = &self.ns else { return "         0          0 4294967295\n".into() };
+        let low = if id_of(&self.by.ns.user) == u.id { &u.by.user } else { &self.by.ns.user };
+        let show = |o: u32| match low {
+            Some(l) => up(l.maps.of(f), o).unwrap_or(u32::MAX),
+            None => o,
+        };
+        u.maps.of(f).get().map_or(&[][..], Map::lines).iter().map(|&(i, o, n)| alloc::format!("{:>10} {:>10} {:>10}\n", i, show(o), n)).collect()
     }
-    let map = Map::parse(text)?;
-    let m = &u.maps;
-    if m.projid.set(map) { Ok(()) } else { Err(-EPERM) }
-}
 
-/// /proc/PID/setgroups: "allow" か "deny" (gid_map を書く前だけ変えられる)
-pub fn setgroups_text(u: &Option<Rc<User>>) -> &'static str {
-    match u {
-        Some(u) if u.maps.deny() => "deny\n",
-        _ => "allow\n",
+    /// 書く (Linux の map_write と proc_setgroups_write)
+    pub fn write(&self, f: IdFile, off: usize, text: &[u8]) -> Result<(), i64> {
+        if off != 0 {
+            return Err(crate::why::inval());
+        }
+        if f == IdFile::Setgroups { self.write_setgroups(text) } else { self.write_map(f, text) }
     }
-}
 
-pub fn write_setgroups(u: &Option<Rc<User>>, text: &[u8]) -> Result<(), i64> {
-    let u = u.as_ref().ok_or(-EPERM)?;
-    let me = crate::proc::current_cred_ref();
-    if me.euid != u.owner && !(me.ns.user.is_none() && me.capable(crate::cred::CAP_SYS_ADMIN)) {
-        return Err(-EPERM);
+    /// 地図は 1 度だけ。開いた人は、その namespace かひとつ外にいて、その namespace に力 (CAP_SYS_ADMIN) を持つ人。写してよいのは
+    /// (new_idmap_permitted)、作った人なら自分の番号 1 つだけ (gid は setgroups を禁じてから)、ほかは開いた人も書く人も外に
+    /// CAP_SETUID (CAP_SETGID) を持つときだけ。projid には、ケーパビリティは要らない
+    fn write_map(&self, f: IdFile, text: &[u8]) -> Result<(), i64> {
+        use crate::cred::{CAP_SETFCAP, CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN};
+        let u = self.ns.as_ref().ok_or(-EPERM)?;
+        let (by, out) = (&self.by, &u.by.user);
+        let inside = by.ns.user_id() == u.id;
+        let m = u.maps.of(f);
+        if !inside && by.ns.user_id() != id_of(out) || m.get().is_some() || f != IdFile::Projid && !capable_in(by, &self.ns, CAP_SYS_ADMIN) {
+            return Err(-EPERM);
+        }
+        let mut map = parse_map(text)?;
+        let low = |id: u32, n: u32| out.as_ref().map_or(Some(id), |o| down(o.maps.of(f), id, n));
+        // 外の 0 を写せるのは、外に CAP_SETFCAP を持つ (持っていた) 人だけ (verify_root_map: 中で作ったファイルの capability が、
+        // 外の root のものとして効くので)
+        let zero = f == IdFile::Uid && map.iter().any(|e| e.1 == 0);
+        if zero && !if inside { u.setfcap } else { capable_in(by, out, CAP_SETFCAP) } {
+            return Err(-EPERM);
+        }
+        let own = |id: u32| u.by.uid == by.euid && matches!(map[..], [(_, o, 1)] if low(o, 1) == Some(id));
+        let both = |cap: u32| capable_in(crate::proc::current_cred_ref(), out, cap) && capable_in(by, out, cap);
+        let ok = match f {
+            IdFile::Uid => own(by.euid) || both(CAP_SETUID),
+            IdFile::Gid => own(by.egid) && u.maps.deny() || both(CAP_SETGID),
+            _ => true,
+        };
+        if !ok {
+            return Err(-EPERM);
+        }
+        for e in &mut map {
+            e.1 = low(e.1, e.2).ok_or(-EPERM)?;
+        }
+        // もう書いてあれば EPERM
+        if m.set(Map::new(map)) { Ok(()) } else { Err(-EPERM) }
     }
-    let m = &u.maps;
-    if m.gid.get().is_some() {
-        return Err(-EPERM);
+
+    /// "allow" か "deny"。禁じられるのは gid_map を書く前だけで、禁じたものは、もう許せない
+    fn write_setgroups(&self, text: &[u8]) -> Result<(), i64> {
+        // はじめの namespace は、gid_map がもうあって、禁じていない
+        let (set, deny) = self.ns.as_ref().map_or((true, false), |u| (u.maps.gid.get().is_some(), u.maps.deny()));
+        match core::str::from_utf8(text).map(|t| t.trim_end()) {
+            Ok("allow") if !deny => {}
+            Ok("deny") if !set => {
+                if let Some(u) = &self.ns {
+                    u.maps.setgroups_deny.store(true, core::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Ok("deny" | "allow") => return Err(-EPERM),
+            _ => return Err(crate::why::inval()),
+        }
+        Ok(())
     }
-    match core::str::from_utf8(text).map(|t| t.trim()) {
-        Ok("deny") => m.setgroups_deny.store(true, core::sync::atomic::Ordering::Relaxed),
-        Ok("allow") if !m.deny() => {}
-        _ => return Err(crate::why::inval()),
-    }
-    Ok(())
 }
 
 // ---- setns と nsfs (Linux の kernel/nsproxy.c と fs/nsfs.c) ----
@@ -903,32 +1296,49 @@ impl Which {
         }
     }
 
-    /// 持ち主のユーザーの namespace の番号 (ユーザーの namespace はそれ自身: 入るには、その中の CAP_SYS_ADMIN)
-    fn owner(&self) -> u64 {
-        match self {
-            Which::Uts(u) => u.as_ref().map_or(INIT_USER, |u| u.owner),
-            Which::Ipc(i) => i.as_ref().map_or(INIT_USER, |i| i.owner),
-            Which::Net(n) => n.as_ref().map_or(INIT_USER, |n| n.owner),
-            Which::Mnt(m) => m.as_ref().map_or(INIT_USER, |m| m.owner),
-            Which::Pid(p) => p.as_ref().map_or(INIT_USER, |p| p.owner),
-            Which::Cgroup(c) => c.as_ref().map_or(INIT_USER, |c| c.owner),
-            Which::User(_) => self.id(),
-        }
+    /// 持ち主のユーザーの namespace (ユーザーの namespace はそれ自身: 入るには、その中の CAP_SYS_ADMIN)
+    fn owner(&self) -> &Option<Rc<User>> {
+        let own = match self {
+            Which::Uts(u) => u.as_ref().map(|u| &u.own),
+            Which::Ipc(i) => i.as_ref().map(|i| &i.own),
+            Which::Net(n) => n.as_ref().map(|n| &n.own),
+            Which::Mnt(m) => m.as_ref().map(|m| &m.own),
+            Which::Pid(p) => p.as_ref().map(|p| &p.own),
+            Which::Cgroup(c) => c.as_ref().map(|c| &c.own),
+            Which::User(u) => return u,
+        };
+        own.map_or(&None, |o| &o.by.user)
     }
 }
 
-/// c が、番号 owner のユーザーの namespace の持ち物に cap の力を持つか (Linux の ns_capable と cap_capable)。ユーザーの
-/// namespace の中からは、その namespace のものだけ (aios に入れ子はない。中ではみな持つ)。はじめのところからは、はじめの
-/// ものは capability で、ユーザーの namespace のものは、それを作った人 (euid が同じ) か capability。LSM は聞く
+/// c が、番号 owner のユーザーの namespace の持ち物に cap の力を持つか (Linux の ns_capable)。もうない namespace のものは、はじめの
+/// namespace の人だけ
 pub fn ns_capable(c: &crate::cred::Cred, owner: u64, cap: u32) -> bool {
-    match &c.ns.user {
-        Some(u) => u.id == owner && c.ns_cap(cap),
-        None if owner == INIT_USER => c.capable(cap),
-        None => {
-            let made = USERS.get().get(&owner).and_then(|w| w.upgrade()).is_some_and(|u| u.owner == c.euid);
-            (made && crate::security::capable(c, cap, true)) || c.capable(cap)
-        }
+    if owner == INIT_USER {
+        return c.capable(cap);
     }
+    capable_in(c, &USERS.get().get(&owner).and_then(|w| w.upgrade()), cap)
+}
+
+/// c が、ユーザーの namespace u の持ち物に cap の力を持つか (Linux の cap_capable)。自分のところのものは capability で。内のものは、
+/// ひとつ外でそれを作った人 (euid が同じ) ならみな、でなければ自分のところまで外へたどって capability で。外のものと、となりの
+/// ものにはない。LSM は聞く
+fn capable_in(c: &crate::cred::Cred, u: &Option<Rc<User>>, cap: u32) -> bool {
+    let (mine, level) = (c.ns.user_id(), c.ns.user.as_ref().map_or(0, |u| u.level));
+    let mut at = u;
+    while let Some(n) = at {
+        if n.id == mine {
+            return c.ns_cap(cap);
+        }
+        if n.level <= level {
+            return false;
+        }
+        if id_of(&n.by.user) == mine && n.by.uid == c.euid {
+            return crate::security::capable(c, cap, true);
+        }
+        at = &n.by.user;
+    }
+    c.capable(cap)
 }
 
 /// nsfs の口 (/proc/PID/ns/X を開いたもの): namespace を持っておく (閉じるまでなくならない)。0444 のふつうのファイルで、
@@ -1060,7 +1470,7 @@ fn install(c: &mut crate::cred::Cred, w: &Which) -> Result<bool, i64> {
         if w.id() == mine || crate::proc::threads_of(me.tgid).len() > 1 || !fs_private {
             return Err(crate::why::inval());
         }
-        if !ns_capable(c, w.id(), CAP_SYS_ADMIN) {
+        if !capable_in(c, u, CAP_SYS_ADMIN) {
             return Err(-EPERM);
         }
         c.ns.user = u.clone();
@@ -1068,7 +1478,7 @@ fn install(c: &mut crate::cred::Cred, w: &Which) -> Result<bool, i64> {
         c.enter_user_ns();
         return Ok(false);
     }
-    if !ns_capable(c, w.owner(), CAP_SYS_ADMIN) {
+    if !capable_in(c, w.owner(), CAP_SYS_ADMIN) {
         return Err(-EPERM);
     }
     if matches!(w, Which::Mnt(_)) && !ns_capable(c, mine, CAP_SYS_CHROOT) {
@@ -1089,11 +1499,10 @@ fn install(c: &mut crate::cred::Cred, w: &Which) -> Result<bool, i64> {
             return Ok(true);
         }
         Which::Pid(p) => {
-            // いまの (自分の) PID の namespace か、その下のものだけ (aios に入れ子はないので、はじめのところからはどれでも、
-            // 中からはそこだけ)
-            let active = me.pid_ns.as_ref().map(|p| p.id);
-            if active.is_some() && active != p.as_ref().map(|p| p.id) {
-                return Err(crate::why::inval());
+            // いまの (自分の) PID の namespace か、その下のものだけ (Linux の pidns_is_ancestor)
+            let mut up = p.clone();
+            while !same_pid_ns(&up, &me.pid_ns) {
+                up = up.ok_or_else(crate::why::inval)?.parent.clone();
             }
             c.ns.pid = p.clone();
         }
@@ -1183,8 +1592,8 @@ pub fn ns_id(inum: u64) -> u64 {
 
 /// 使われている (Linux の active な) namespace: 番号 (inum) → (種類 CLONE_NEW*, 持ち主のユーザーの namespace の番号。
 /// はじめのユーザーの namespace は 0)。はじめのものはいつも。プロセスが入っているもの (cred の ns、pid は入っているものと
-/// 子のためのもの)、nsfs の口 (開いた fd) のもの、それらの持ち主のユーザーの namespace (Linux の __ns_ref_active_get が
-/// 持ち主をたどる。aios のユーザーの namespace は入れ子にならないので、持ち主はいつもはじめのもの)
+/// 子のためのもの)、nsfs の口 (開いた fd) のもの、それらの持ち主のユーザーの namespace と、その外のもの (Linux の
+/// __ns_ref_active_get が持ち主をたどる)
 fn active() -> alloc::collections::BTreeMap<u64, (u64, u64)> {
     let mut m = alloc::collections::BTreeMap::new();
     for (id, kind) in [(INIT_IPC, CLONE_NEWIPC), (INIT_UTS, CLONE_NEWUTS), (INIT_PID, CLONE_NEWPID), (INIT_CGROUP, CLONE_NEWCGROUP), (INIT_NET, CLONE_NEWNET), (INIT_MNT, CLONE_NEWNS)] {
@@ -1192,31 +1601,36 @@ fn active() -> alloc::collections::BTreeMap<u64, (u64, u64)> {
     }
     m.insert(INIT_USER, (CLONE_NEWUSER, 0));
     let add = |w: &Which, m: &mut alloc::collections::BTreeMap<u64, (u64, u64)>| {
-        let owner = match w {
-            Which::User(u) => u.as_ref().map_or(0, |_| INIT_USER),
-            _ => w.owner(),
-        };
-        m.insert(w.id(), (w.flag(), owner));
+        let mut at = w.owner();
+        if !matches!(w, Which::User(_)) {
+            m.insert(w.id(), (w.flag(), id_of(at)));
+        }
+        while let Some(u) = at {
+            m.insert(u.id, (CLONE_NEWUSER, id_of(&u.by.user)));
+            at = &u.by.user;
+        }
     };
+    let mut open = Vec::new();
     for p in crate::proc::live() {
         if p.state == crate::proc::State::Zombie {
             continue;
         }
         let n = &p.cred.ns;
+        if p.pid_ns.is_some() {
+            open.push(Which::Pid(p.pid_ns.clone()));
+        }
         for w in [
             Which::Uts(n.uts.clone()),
             Which::Ipc(n.ipc.clone()),
             Which::Net(n.net.clone()),
             Which::Mnt(n.mnt.clone()),
             Which::Pid(n.pid.clone()),
-            Which::Pid(p.pid_ns.clone()),
             Which::User(n.user.clone()),
             Which::Cgroup(n.cgroup.clone()),
         ] {
             add(&w, &mut m);
         }
     }
-    let mut open = Vec::new();
     crate::proc::each_open_file(|f| {
         if let crate::file::Kind::Inode(ino, _) = &f.kind
             && let Some(n) = ino.as_any().downcast_ref::<NsInode>()
@@ -1225,14 +1639,15 @@ fn active() -> alloc::collections::BTreeMap<u64, (u64, u64)> {
         }
     });
     for w in open {
-        add(&w, &mut m);
-    }
-    // 持ち主のユーザーの namespace も (子の namespace が使われていれば)
-    let owners: Vec<u64> = m.values().map(|&(_, o)| o).filter(|&o| o != 0 && o != INIT_USER).collect();
-    for o in owners {
-        if USERS.get().get(&o).and_then(|w| w.upgrade()).is_some() {
-            m.insert(o, (CLONE_NEWUSER, INIT_USER));
+        // 内の PID の namespace があれば、その外のものも
+        if let Which::Pid(Some(v)) = &w {
+            let mut up = v.parent.clone();
+            while let Some(u) = up {
+                up = u.parent.clone();
+                add(&Which::Pid(Some(u)), &mut m);
+            }
         }
+        add(&w, &mut m);
     }
     m
 }
@@ -1299,7 +1714,8 @@ pub fn listns(reqp: usize, idsp: usize, nr: usize, flags: u64) -> Result<i64, i6
     }
     let w64 = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
     let w32 = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as u64;
-    let (spare, last, ns_type, user) = (w32(4), w64(8), w32(16), w64(24));
+    let (spare, last, ns_type, user) = (w32(4) | w32(20), w64(8), w32(16), w64(24));
+    // まだ使わない 2 つのところ (spare2 も見るのは Linux 7.5 から)
     if spare != 0 {
         return Err(crate::why::inval());
     }
@@ -1344,12 +1760,42 @@ pub fn listns(reqp: usize, idsp: usize, nr: usize, flags: u64) -> Result<i64, i6
     Ok((out.len() / 8) as i64)
 }
 
+/// namespace の口を開いて fd に (Linux の open_related_ns: O_RDONLY と O_CLOEXEC)
+fn open(w: Which) -> Result<i64, i64> {
+    const EMFILE: i64 = 24;
+    let name = alloc::format!("{}:[{}]", w.name(), w.id());
+    let f = crate::file::new(crate::file::Kind::Inode(Rc::new(NsInode { which: w }), name), 0);
+    crate::proc::current().files().add(f, true, 0).map(|fd| fd as i64).ok_or(-EMFILE)
+}
+
+/// 持ち主のユーザーの namespace (ユーザーの namespace なら、ひとつ外のもの)。いまの自分のユーザーの namespace か、その内の
+/// もののときだけ (Linux の ns_get_owner: でなければ EPERM)
+fn owner_ns(w: &Which) -> Result<Which, i64> {
+    let out = match w {
+        Which::User(None) => return Err(-EPERM),
+        Which::User(Some(u)) => &u.by.user,
+        _ => w.owner(),
+    };
+    if !inside_of(crate::proc::current().cred.ns.user_id(), out) {
+        return Err(-EPERM);
+    }
+    Ok(Which::User(out.clone()))
+}
+
 /// nsfs の口の ioctl (Linux の ns_ioctl): NS_GET_NSTYPE (種類 CLONE_NEW*)、NS_GET_ID (ns_id)、NS_GET_MNTNS_ID (マウントの
 /// namespace でなければ EINVAL)、NS_GET_OWNER_UID (ユーザーの namespace を作った人。ほかは EINVAL)。nsfs でなければ None。
-/// NS_GET_USERNS と NS_GET_PARENT (口を返すもの) はまだない
+/// NS_GET_USERNS (持ち主のユーザーの namespace) と NS_GET_PARENT (ひとつ外のもの: pid と user だけ、ほかは EINVAL) は、その口を
+/// 開いた fd を返す (いまの自分の namespace の外なら EPERM)。NS_GET_PID_FROM_PIDNS など 4 つは、その pid の namespace の番号と
+/// いまの自分のところの番号を読みかえる (なければ ESRCH)
 pub fn nsfs_ioctl(ino: &crate::vfs::InodeRef, req: u64, arg: usize) -> Option<Result<i64, i64>> {
     const NS_GET_NSTYPE: u64 = 0xb703;
+    const NS_GET_USERNS: u64 = 0xb701;
+    const NS_GET_PARENT: u64 = 0xb702;
     const NS_GET_OWNER_UID: u64 = 0xb704;
+    /// NS_GET_PID_FROM_PIDNS、TGID_FROM、PID_IN、TGID_IN
+    const NS_PID_FIRST: u64 = 0x8004_b706;
+    const NS_PID_LAST: u64 = 0x8004_b709;
+    const ESRCH: i64 = 3;
     const NS_GET_MNTNS_ID: u64 = 0x8008_b705;
     const NS_GET_ID: u64 = 0x8008_b70d;
     const EFAULT: i64 = 14;
@@ -1361,7 +1807,35 @@ pub fn nsfs_ioctl(ino: &crate::vfs::InodeRef, req: u64, arg: usize) -> Option<Re
         NS_GET_MNTNS_ID if w.flag() == CLONE_NEWNS => put(&ns_id(w.id()).to_le_bytes()),
         NS_GET_MNTNS_ID => Err(crate::why::inval()),
         NS_GET_OWNER_UID => match w {
-            Which::User(u) => put(&u.as_ref().map_or(0u32, |u| u.owner).to_le_bytes()),
+            Which::User(u) => put(&show_uid(u.as_ref().map_or(0, |u| u.by.uid)).to_le_bytes()),
+            _ => Err(crate::why::inval()),
+        },
+        NS_GET_USERNS => owner_ns(w).and_then(open),
+        NS_GET_PARENT => match w {
+            Which::User(_) => owner_ns(w).and_then(open),
+            Which::Pid(None) => Err(-EPERM),
+            Which::Pid(Some(p)) => {
+                // いまの自分の PID の namespace か、その内のものだけ (pidns_get_parent)
+                let me = &crate::proc::current().pid_ns;
+                let mut up = p.parent.clone();
+                loop {
+                    if same_pid_ns(&up, me) {
+                        break open(Which::Pid(p.parent.clone()));
+                    }
+                    let Some(u) = up else { break Err(-EPERM) };
+                    up = u.parent.clone();
+                }
+            }
+            _ => Err(crate::why::inval()),
+        },
+        NS_PID_FIRST..=NS_PID_LAST => match w {
+            Which::Pid(v) => {
+                let me = &crate::proc::current().pid_ns;
+                let k = req - NS_PID_FIRST;
+                let (from, to) = if k < 2 { (v, me) } else { (me, v) };
+                let t = global_of(arg as u32, from).and_then(crate::proc::find_any);
+                t.and_then(|t| global_in(if k % 2 == 0 { t.pid } else { t.tgid }, to)).map(|n| n as i64).ok_or(-ESRCH)
+            }
             _ => Err(crate::why::inval()),
         },
         _ => return None,

@@ -857,7 +857,7 @@ fn positional(fd: u64, off: i64, write: bool) -> Result<FileRef, i64> {
         if off < 0 {
             return Err(crate::why::inval());
         }
-        if !b.kind.seekable() {
+        if !b.kind.seekable() || write && matches!(&b.kind, Kind::Inode(i, _) if i.no_pwrite()) {
             return Err(-file::ESPIPE);
         }
         if !(if write { b.writable() } else { b.readable() }) {
@@ -1783,6 +1783,10 @@ fn open_tmpfile(full: String, dir: InodeRef, flags: u64, mode: u64) -> R {
     vfs::check_writable(&full)?;
     let c = cred::current();
     parent_writable(&c, &dir)?;
+    // 変えられないディレクトリ (chattr +i) では、できるかを見る前に (vfs_tmpfile の inode_permission)
+    if dir.immutable() {
+        return Err(-cred::EPERM);
+    }
     // LSM (砂場): そのディレクトリの下にふつうのファイルを作り、読み書きする。開いたファイルに覚えるもの (lsm_deny) も
     let lsm_deny = crate::security::file_open(&crate::security::FileOpen { path: &full, flags: flags as u32, dir: true, ouid: 0, how: crate::security::How::Tmpfile, dev: false })?;
     let ino = dir.tmpfile(mode as u32 & 0o7777 & !umask(), flags & O_EXCL == 0)?;
@@ -2411,23 +2415,62 @@ fn statx_more(b: &mut [u8; 256], s: &Stat, mask: u32, ext4: Option<&InodeRef>) {
 /// access(2): 実 uid/gid で確かめる (AT_EACCESS なら実効)
 pub fn faccessat(dirfd: i64, pathp: usize, mode: u64, flags: u64) -> R {
     const AT_EACCESS: u64 = 0x200;
-    let ino = at(dirfd, pathp, flags & AT_SYMLINK_NOFOLLOW)?;
-    let want = (mode & 7) as u32;
-    // サーバーが決めるもの (FUSE の ACCESS: F_OK も聞く)
-    if let Some(r) = ino.access(want) {
-        return r.map(|_| 0);
+    const EROFS: i64 = 30;
+    // mode と flags は int。知らないビットは、パスを見る前に
+    if mode as u32 & !7 != 0 || flags as u32 as u64 & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return Err(crate::why::inval());
     }
-    // ファイルシステムの許し (FUSE の default_permissions の聞きなおしと ACL も) を、実の id で (Linux の
-    // access_override_creds と inode_permission)
-    if want != 0 {
-        let c = cred::current();
-        if flags & AT_EACCESS == 0 {
-            vfs::may(&ino, &ino.meta(), &c.access_override(), want)?;
+    let want = (mode & 7) as u32;
+    let flags_at = flags & (AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH);
+    // 書けるか、実行できるかは、マウントの印も見る (パスがいる)
+    let (ino, full) = if want & (cred::W | cred::X) == 0 {
+        (at(dirfd, pathp, flags_at)?, String::new())
+    } else {
+        let path = user_str(pathp)?;
+        if path.is_empty() {
+            // fd そのもの (AT_EMPTY_PATH)。名前のないものは、マウントもない
+            let ino = at_path(dirfd, &path, flags_at)?;
+            (ino, old_path(dirfd, pathp, flags_at).unwrap_or_default())
         } else {
-            vfs::may(&ino, &ino.meta(), c, want)?;
+            let (full, ino) = at_full(dirfd, &path, flags_at)?;
+            (ino, full)
+        }
+    };
+    let m = ino.meta();
+    let kind = m.mode & S_IFMT;
+    let (ro, attrs) = if full.is_empty() && want & (cred::W | cred::X) == 0 { (false, 0) } else { vfs::mount_says(&full, ino.id().0) };
+    // Linux の do_faccessat の順: noexec のマウントのふつうのファイルは実行できない
+    if want & cred::X != 0 && kind == vfs::S_IFREG && attrs & vfs::ATTR_NOEXEC != 0 {
+        return Err(-cred::EACCES);
+    }
+    // それから inode_permission: 書くなら、読むだけのファイルシステムの EROFS (装置とパイプはよい)、変えられないもの
+    // (chattr +i) の EPERM を、mode を見る前に
+    let plain = matches!(kind, vfs::S_IFREG | vfs::S_IFDIR | vfs::S_IFLNK);
+    if want & cred::W != 0 {
+        if plain && vfs::sb_readonly(ino.id().0) {
+            return Err(-EROFS);
+        }
+        if ino.immutable() {
+            return Err(-cred::EPERM);
         }
     }
-    Ok(0)
+    // サーバーが決めるもの (FUSE の ACCESS: F_OK も聞く)
+    match ino.access(want) {
+        Some(r) => r?,
+        // ファイルシステムの許し (FUSE の default_permissions の聞きなおしと ACL も) を、実の id で (Linux の
+        // access_override_creds と inode_permission)
+        None if want != 0 => {
+            let c = cred::current();
+            if flags & AT_EACCESS == 0 {
+                vfs::may(&ino, &m, &c.access_override(), want)?;
+            } else {
+                vfs::may(&ino, &m, c, want)?;
+            }
+        }
+        None => {}
+    }
+    // 許されても、読むだけのマウントなら (SUSv2)
+    if want & cred::W != 0 && plain && ro { Err(-EROFS) } else { Ok(0) }
 }
 
 pub fn readlinkat(dirfd: i64, pathp: usize, buf: usize, len: usize) -> R {
@@ -4364,13 +4407,11 @@ pub fn fchroot(fd: i64, flags: u64) -> R {
     Ok(0)
 }
 
-/// マウントしてよいか: (外の) root か、自分のマウントの namespace の中で、no_new_privs か、そのマウントの
-/// namespace を作ったユーザーの namespace の中 (外には見えないし、setuid のプログラムをだませない)。
+/// マウントしてよいか (Linux の may_mount: いるマウントの namespace の持ち主のユーザーの namespace に CAP_SYS_ADMIN。Own::may)。
 /// 砂場 (landlock) の中からはだめ (Linux と同じ)
 pub fn may_mount() -> Result<(), i64> {
     let c = cred::current();
-    let own = c.ns.mnt.as_ref().is_some_and(|m| c.no_new_privs || (c.ns.user.is_some() && m.owner == c.ns.user_id() && c.has_cap_own(cred::CAP_SYS_ADMIN)));
-    if c.sandbox.is_some() || !((c.ns.user.is_none() && c.capable(cred::CAP_SYS_ADMIN)) || own) {
+    if c.sandbox.is_some() || !c.ns.mnt.as_ref().map_or_else(|| c.capable(cred::CAP_SYS_ADMIN), |m| m.own.may(c, cred::CAP_SYS_ADMIN)) {
         return Err(-cred::EPERM);
     }
     Ok(())
@@ -5166,7 +5207,6 @@ const XATTR_SIZE_MAX: usize = 65536;
 const XATTR_LIST_MAX: usize = 65536;
 const E2BIG: i64 = 7;
 const XA_ENODATA: i64 = 61;
-const CAP_SETFCAP: u32 = 31;
 
 /// 名前を写す (Linux の import_xattr_name: 0 バイトと 256 バイト以上は ERANGE、読めなければ EFAULT)
 fn xattr_name(p: usize) -> Result<String, i64> {
@@ -5223,7 +5263,7 @@ fn xattr_security(name: &str, ino: &Xt) -> Result<(), i64> {
         return Ok(());
     }
     let c = cred::current();
-    let ok = if name == crate::cred::FCAPS { c.capable_wrt(&ino.meta(), CAP_SETFCAP) } else { c.capable(cred::CAP_SYS_ADMIN) };
+    let ok = if name == crate::cred::FCAPS { c.capable_wrt(&ino.meta(), cred::CAP_SETFCAP) } else { c.capable(cred::CAP_SYS_ADMIN) };
     if !ok {
         return Err(-cred::EPERM);
     }
@@ -5447,7 +5487,7 @@ pub fn setxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep:
             return Err(crate::why::inval());
         }
         let c = cred::current();
-        if !c.capable_wrt(&ino.meta(), CAP_SETFCAP) {
+        if !c.capable_wrt(&ino.meta(), cred::CAP_SETFCAP) {
             return Err(-cred::EPERM);
         }
         v = crate::cred::fcaps_convert(c, &v)?;

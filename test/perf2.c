@@ -16,6 +16,22 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+// 実行の bp_len: x86_64 は sizeof(long) だけ。読みだけのウォッチポイントは x86_64 にはない (EINVAL)
+#ifdef __x86_64__
+#define XLEN sizeof(long)
+#define READS 0
+// QEMU の TCG は、同じ番地に 2 つあると、先のもの (W) の当たりだけを DR6 に出す: 両方 (RW) は読んだときの 2 つだけ
+static int both(void) {
+  unsigned a = 0x40000000, b, c, d;
+  __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
+  return b == 0x54474354 ? 2 : 5;
+}
+#else
+#define XLEN 4
+#define READS 2
+static int both(void) { return 5; }
+#endif
+
 extern char bpfn[];
 __asm__(".text\n.global bpfn\nbpfn:\n  nop\n  ret\n");
 
@@ -66,7 +82,7 @@ static void exec_(void) {
   printf("exec: open %s, counted %llu\n", fd >= 0 ? "ok" : "no", (unsigned long long)v);
   bad |= v != 5;
   // 2 つの同じブレークポイント: どちらも数える
-  long a = bp(HW_BREAKPOINT_X, (uint64_t)bpfn, 4, 0), b = bp(HW_BREAKPOINT_X, (uint64_t)bpfn, 4, 0);
+  long a = bp(HW_BREAKPOINT_X, (uint64_t)bpfn, XLEN, 0), b = bp(HW_BREAKPOINT_X, (uint64_t)bpfn, XLEN, 0);
   ioctl(a, PERF_EVENT_IOC_ENABLE, 0);
   ioctl(b, PERF_EVENT_IOC_ENABLE, 0);
   call(4);
@@ -92,7 +108,7 @@ static void watch(void) {
   ioctl(r, PERF_EVENT_IOC_DISABLE, 0);
   ioctl(rw, PERF_EVENT_IOC_DISABLE, 0);
   printf("watch: write %llu, read %llu, both %llu, value %llu\n", (unsigned long long)val(w), (unsigned long long)val(r), (unsigned long long)val(rw), (unsigned long long)var);
-  bad |= !(val(w) == 3 && val(r) == 2 && val(rw) == 5 && var == 3);
+  bad |= !(val(w) == 3 && val(r) == READS && (int)val(rw) == both() && var == 3);
   close(w);
   close(r);
   close(rw);
@@ -108,7 +124,7 @@ static void watch(void) {
 }
 
 static void inherit(void) {
-  long fd = bp(HW_BREAKPOINT_X, (uint64_t)bpfn, 4, 1);
+  long fd = bp(HW_BREAKPOINT_X, (uint64_t)bpfn, XLEN, 1);
   pid_t c = fork();
   if (c == 0) {
     call(3);
@@ -159,12 +175,12 @@ static void badbp(void) {
   a.bp_len = 8;
   a.disabled = 1;
   printf(" [with kernel %ld]", perf_open(&a, 0));
-  // スロットの数まで (実行 6、読み書き 4: QEMU の cortex-a72 と max)
+  // スロットの数まで (実行 6、読み書き 4: QEMU の cortex-a72 と max。x86_64 は合わせて 4)
   long fds[8];
   int n = 0;
   long last = 0;
   for (int i = 0; i < 8; i++) {
-    last = bp(HW_BREAKPOINT_X, (uint64_t)bpfn + 4 * (i % 2), 4, 0);
+    last = bp(HW_BREAKPOINT_X, (uint64_t)bpfn + 4 * (i % 2), XLEN, 0);
     if (last < 0)
       break;
     fds[n++] = last;
