@@ -271,9 +271,9 @@ pub fn added(b: u8, d: u8) {
 static QUEUE: Bkl<Vec<(u8, u8)>> = Bkl::new(Vec::new());
 static SCANNING: AtomicU32 = AtomicU32::new(0);
 static IDLE: AtomicU32 = AtomicU32::new(0);
-/// modprobe が、見おわるのを待つ長さ (答えないディスクは待たない)
 /// HDD が回りだすのを待つ長さ (Linux の sd_spinup_disk は 100 秒)
 const SPINUP_MS: u64 = 30_000;
+/// modprobe が、見おわるのを待つ長さ (答えないディスクは待たない)
 const SCAN_MS: u64 = 10_000;
 
 /// 装置を見るのを scanner に (1 つに 1 台: 答えないディスクがあっても、ほかのディスクは出る)。起動のとき (まだプロセスが
