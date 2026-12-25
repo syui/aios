@@ -1632,7 +1632,6 @@ impl<'a> Socket<'a> {
         self.tx_buffer.clear();
         self.tuple = None;
         self.ended = Some(AiosEnd::TimedOut);
-        cx.tcp_gave_up();
     }
 
     /// aios: how long to wait for the peer's answer: not past TCP_USER_TIMEOUT (Linux's tcp_clamp_rto_to_user_timeout)
@@ -3156,7 +3155,6 @@ impl<'a> Socket<'a> {
                 self.set_state(State::Closed);
                 self.timer = Timer::new();
                 self.ended = Some(AiosEnd::TimedOut);
-                cx.tcp_gave_up();
             }
         }
 

@@ -844,11 +844,12 @@ pub fn gate_wait(files: &proc::Shared<proc::Files>) -> Option<crate::proc::GateR
     if files.private() {
         return None;
     }
+    let mut w = crate::lastwords::Wait::new();
     loop {
         if let Some(g) = files.get().gate.read() {
             return Some(g);
         }
-        core::hint::spin_loop();
+        w.spin();
     }
 }
 
@@ -3109,8 +3110,9 @@ pub fn pos_slow(f: &FileRef) -> PosSlow {
     let s = pos_slot(f);
     s.slow.fetch_add(1, SeqCst);
     fence(SeqCst);
+    let mut w = crate::lastwords::Wait::new();
     while s.fast.load(SeqCst) {
-        core::hint::spin_loop();
+        w.spin();
     }
     PosSlow(s)
 }

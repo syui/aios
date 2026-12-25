@@ -81,6 +81,7 @@ pub fn serve() {
     if a.need.load(Ordering::Acquire) == a.done.load(Ordering::Relaxed) {
         return;
     }
+    let mut w = crate::lastwords::Wait::new();
     loop {
         let n = a.need.load(Ordering::Acquire);
         if n != a.done.load(Ordering::Relaxed) {
@@ -96,7 +97,7 @@ pub fn serve() {
         if stop == 0 || stop == me + 1 {
             return;
         }
-        core::hint::spin_loop();
+        w.spin();
     }
 }
 
@@ -123,6 +124,7 @@ fn everywhere(root: usize, sync: bool) {
         // 大きなロックを wfe で待っているものも起こす
         crate::arch::send_event();
     }
+    let mut w = crate::lastwords::Wait::new();
     while wait != 0 {
         // 互いに頼みあっても止まらないように
         serve();
@@ -131,7 +133,7 @@ fn everywhere(root: usize, sync: bool) {
                 wait &= !(1 << c);
             }
         }
-        core::hint::spin_loop();
+        w.spin();
     }
     if sync {
         crate::arch::sync_core();

@@ -131,8 +131,8 @@ def install(d, sh, get, put, monitor, given):
           sh("sudo -n systemctl restart aiosd; sleep 2; cmp /boot/Image ~/first && echo same; echo new=$(aios get boot.new); aios health")[1], "same", "new=aios-new+1.conf", "a new kernel is on trial")
     check("package: it boots and stays", alone("", 60), new + " | the new kernel booted | ", clean)
     if dog:
-        check("package: the watchdog and the panic timeout are off again",
-              sh("cat /proc/sys/kernel/panic /proc/sys/kernel/softlockup_panic; while [ $(cut -d. -f1 /proc/uptime) -lt 75 ]; do sleep 1; done; echo up")[1], "0\n0\nup")
+        check("package: the watchdog is off again, the panic timeout is the usual one",
+              sh("cat /proc/sys/kernel/panic /proc/sys/kernel/softlockup_panic; while [ $(cut -d. -f1 /proc/uptime) -lt 75 ]; do sleep 1; done; echo up")[1], "10\n1\nup")
     r = pkg("9.2-1", "~/good")
     check("package: nothing to try in the same kernel", r + "|" + str("on trial" in r or "aios-new" in r), "aikernel 9.2-1", "|False")
     pkg("9.3-1", "~/hang")

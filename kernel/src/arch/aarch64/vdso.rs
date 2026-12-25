@@ -201,8 +201,10 @@ pub fn init() {
     vdsoelf::start(page, &[crate::timer::freq(), pack_real(crate::timer::real_off())]);
 }
 
-/// EL0 からタイマのカウンタを読めるようにする (CPU ごと)
+/// EL0 からタイマのカウンタを読めるようにする (CPU ごと)。あわせて、wfe で待つ CPU を 0.1 ms ほどごとに起こす (Linux の
+/// arch_timer_configure_evtstream): 起こし忘れがあっても進み、終わらない待ちを数えられる (lastwords::Wait)
 pub fn allow_counter() {
-    // EL0PCTEN と EL0VCTEN (物理と仮想のカウンタ)
-    unsafe { core::arch::asm!("msr cntkctl_el1, {}", "isb", in(reg) 3u64) };
+    // EL0PCTEN と EL0VCTEN (物理と仮想のカウンタ)、EVNTEN と EVNTI (カウンタのこのビットが変わるたびに)
+    let bit = (crate::timer::freq() / 10_000).max(2).ilog2().saturating_sub(1).min(15) as u64;
+    unsafe { core::arch::asm!("msr cntkctl_el1, {}", "isb", in(reg) 3 | 1 << 2 | bit << 4) };
 }

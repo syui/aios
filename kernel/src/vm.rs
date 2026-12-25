@@ -30,6 +30,7 @@
 // 選ぶのは clock: AF (アクセスフラグ) を落としておき、次に見たときにまだ落ちていれば追い出す。
 // AF が落ちたページに触れるとアクセスフラグのフォールトになり、fault_page が立てなおす。
 use crate::cell::Bkl;
+use crate::lastwords::Wait;
 use crate::kalloc;
 use crate::smp::MAXCPU;
 use crate::spinlock::SpinLock;
@@ -4450,12 +4451,13 @@ impl PageTable {
     /// ページを入れかえている途中 (PTE_BUSY) なら、終わるのを待つ
     fn entry(&self, va: usize) -> u64 {
         let Some(p) = self.walk(va, false) else { return 0 };
+        let mut w = Wait::new();
         loop {
             let e = unsafe { core::ptr::read_volatile(p) };
             if e != PTE_BUSY {
                 return e;
             }
-            core::hint::spin_loop();
+            w.spin();
         }
     }
 
@@ -4772,8 +4774,9 @@ impl PageTable {
         let Some(pte) = self.walk_fast(page_va) else { return (false, None) };
         let slot = unsafe { AtomicU64::from_ptr(pte) };
         let mut e = slot.load(Ordering::Acquire);
+        let mut w = Wait::new();
         while e == PTE_BUSY {
-            core::hint::spin_loop();
+            w.spin();
             e = slot.load(Ordering::Acquire);
         }
         if is_swap(e) {
@@ -4983,6 +4986,7 @@ impl PageTable {
     /// 途中 (fwriter) なら、入らずに終わるのを待ってから (変える人は、すでに入っている人が出るのを待つだけ)
     // [lockless]
     fn read_enter(&self) {
+        let mut w = Wait::new();
         loop {
             self.fast_users.fetch_add(1, Ordering::SeqCst);
             fence(Ordering::SeqCst);
@@ -4991,7 +4995,7 @@ impl PageTable {
             }
             self.fast_users.fetch_sub(1, Ordering::SeqCst);
             while self.fwriter.load(Ordering::SeqCst) != 0 {
-                core::hint::spin_loop();
+                w.spin();
             }
         }
     }
@@ -5013,6 +5017,7 @@ impl PageTable {
         let me = self as *const PageTable as usize;
         // 大きなロックの側が終わるのを待つのは 1 度だけ (fast_fault と同じく、すぐにふつうの道へ行くと行列がつづく)
         let mut waited = false;
+        let mut w = Wait::new();
         loop {
             if !self.fast_enter() {
                 if waited || !spin_until(|| self.mutators.load(Ordering::SeqCst) == 0) {
@@ -5025,7 +5030,7 @@ impl PageTable {
                 // ほかのスレッドがロックなしで変えている途中 (すぐ終わる)
                 self.fast_leave();
                 while self.fwriter.load(Ordering::SeqCst) != 0 {
-                    core::hint::spin_loop();
+                    w.spin();
                 }
                 continue;
             }
@@ -5039,7 +5044,7 @@ impl PageTable {
                 continue;
             }
             while self.fast_users.load(Ordering::SeqCst) != 1 {
-                core::hint::spin_loop();
+                w.spin();
             }
             return true;
         }
@@ -5232,8 +5237,9 @@ impl PageTable {
     // [lockless]
     fn quiesce(&self) {
         fence(Ordering::SeqCst);
+        let mut w = Wait::new();
         while self.fast_users.load(Ordering::SeqCst) != 0 {
-            core::hint::spin_loop();
+            w.spin();
         }
     }
 
@@ -6132,8 +6138,9 @@ pub fn spin_until(mut cond: impl FnMut() -> bool) -> bool {
 /// ロックも取らないので、すぐ終わる
 pub fn wait_writer(pt: usize) {
     let pt = unsafe { &*(pt as *const PageTable) };
+    let mut w = Wait::new();
     while pt.fwriter.load(Ordering::SeqCst) != 0 {
-        core::hint::spin_loop();
+        w.spin();
     }
 }
 

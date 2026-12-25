@@ -273,13 +273,14 @@ pub fn shootdown(root: usize) {
             wait |= 1 << c;
         }
     }
+    let mut w = crate::lastwords::Wait::new();
     while wait != 0 {
         for c in 0..n {
             if wait >> c & 1 != 0 && (tlb(c).user.load(Ordering::SeqCst) == 0 || tlb(c).done.load(Ordering::SeqCst) >= e) {
                 wait &= !(1 << c);
             }
         }
-        core::hint::spin_loop();
+        w.spin();
     }
 }
 

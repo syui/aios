@@ -273,8 +273,17 @@ pub fn ctl(b: &[u8]) -> Result<(), i64> {
             if crate::proc::current().cred.euid != 0 {
                 return Err(-EPERM);
             }
-            loop {
-                core::hint::spin_loop();
+            // たしかめ用に止まる (lastwords.rs の 3 つの見張り): 大きなロックを持ったまま、大きなロックなしでほかのロックを待って、
+            // 大きなロックも待ちもなしに
+            match arg {
+                "" => spin_forever(),
+                "wait" => crate::smp::unlocked(|| {
+                    let l = crate::spinlock::SpinLock::new(());
+                    let _held = l.lock();
+                    drop(l.lock());
+                }),
+                "silent" => crate::smp::unlocked(|| spin_forever()),
+                _ => return Err(crate::why::inval()),
             }
         }
         "stack" if arg == "exhaust" => {
@@ -289,6 +298,12 @@ pub fn ctl(b: &[u8]) -> Result<(), i64> {
         _ => return Err(crate::why::inval()),
     }
     Ok(())
+}
+
+fn spin_forever() -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
 }
 
 /// stack exhaust: 1 KiB ずつスタックを使って remaining 段まで呼ぶ (Linux の lkdtm の recursive_loop)

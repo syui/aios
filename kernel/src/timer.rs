@@ -366,6 +366,7 @@ pub fn idle(on: bool) {
     if crate::smp::id() == 0 {
         return;
     }
+    crate::lastwords::beat(on);
     if on {
         // 精しい期限 (眠りの期限、itimer や POSIX タイマー、perf) があれば、tick は止めてもそのときだけ鳴らす。もう
         // 過ぎていても (割り込みを止めていたカーネルの中で来た) 鳴らしたまま: wfi がすぐ起きて hr_run が見る。前は
@@ -406,6 +407,7 @@ pub fn init_cpu() {
 pub fn tick() -> bool {
     let cpu = crate::smp::id();
     let now = counter();
+    crate::lastwords::watch_others();
     let h = HR[cpu].load(Ordering::Relaxed);
     if h != 0 && now >= h {
         HR[cpu].store(0, Ordering::Relaxed);
@@ -415,6 +417,7 @@ pub fn tick() -> bool {
         program(cpu);
         return false;
     }
+    crate::lastwords::beat(false);
     crate::proc::account_tick();
     crate::arch::pstate::update();
     // 粗い時計 (どの CPU でも: cpu0 が長く割り込みを止めていても進む)

@@ -16,6 +16,7 @@
 // 起きた CPU は boot.rs と同じページ表で MMU を入れ、自分のスタックでスケジューラに入る。
 // TPIDR_EL1 (x86_64 は GS の指すところ) に CPU の番号を入れておく。
 use alloc::vec::Vec;
+use crate::lastwords::Wait;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 pub const MAXCPU: usize = crate::arch::MAXCPU;
@@ -168,8 +169,9 @@ fn own_user_files() {
     if f != 0 {
         core::sync::atomic::fence(Ordering::SeqCst);
         let b = files_box(f);
+        let mut w = Wait::new();
         while b.load(Ordering::SeqCst) != 0 {
-            core::hint::spin_loop();
+            w.spin();
         }
     }
 }
@@ -228,7 +230,7 @@ pub fn lock() -> u64 {
             // ロックを持ったものが membarrier で待っているかもしれない
             crate::membarrier::serve();
             n = n.wrapping_add(1);
-            if n % (1 << 20) == 0 {
+            if n % (1 << 12) == 0 {
                 watch.look(SERVING.load(Ordering::Relaxed), BKL.load(Ordering::Relaxed));
             }
         }
@@ -407,12 +409,6 @@ fn wait_end(t0: u64) {
 }
 
 // [lockless]
-pub fn wfe() {
-    // 放す側が sev で起こす (大きなロックと同じ。回りつづけると TCG では持っている CPU まで遅くなる)
-    crate::arch::wait_event();
-}
-
-// [lockless]
 pub fn sev() {
     crate::arch::send_event();
 }
@@ -422,8 +418,9 @@ fn fs_acquire(me: usize) {
     if FS_OWNER.compare_exchange(0, me, Ordering::SeqCst, Ordering::Relaxed).is_err() {
         t0 = Some(wait_begin());
         FS_WANT.fetch_add(1, Ordering::SeqCst);
+        let mut w = Wait::new();
         loop {
-            wfe();
+            w.rest();
             if FS_OWNER.load(Ordering::Relaxed) == 0 && FS_OWNER.compare_exchange(0, me, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
                 break;
             }
@@ -431,11 +428,12 @@ fn fs_acquire(me: usize) {
         FS_WANT.fetch_sub(1, Ordering::SeqCst);
     }
     // いっしょに持っているものが出るのを待つ (FS_OWNER を立てたので、新しくは入らない。入りかけたものは FS_OWNER を見て出る)
+    let mut w = Wait::new();
     while FS_READERS.load(Ordering::SeqCst) != 0 {
         if t0.is_none() {
             t0 = Some(wait_begin());
         }
-        wfe();
+        w.rest();
     }
     if let Some(t) = t0 {
         wait_end(t);
@@ -445,6 +443,7 @@ fn fs_acquire(me: usize) {
 // [lockless]
 fn fs_acquire_shared() {
     let mut t0 = None;
+    let mut w = Wait::new();
     loop {
         if FS_OWNER.load(Ordering::SeqCst) == 0 && FS_WANT.load(Ordering::SeqCst) == 0 {
             FS_READERS.fetch_add(1, Ordering::SeqCst);
@@ -458,7 +457,7 @@ fn fs_acquire_shared() {
         if t0.is_none() {
             t0 = Some(wait_begin());
         }
-        wfe();
+        w.rest();
     }
     if let Some(t) = t0 {
         wait_end(t);

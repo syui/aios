@@ -1607,17 +1607,14 @@ pub fn poll() {
         let failed = !failures.is_empty();
         for p in failures {
             link_failure(n, &p);
-            changed = true;
         }
         if n.dev.lo.is_empty() && !failed {
             break;
         }
-        changed |= n.iface.poll(now(), &mut n.dev, &mut n.sockets) == smoltcp::iface::PollResult::SocketStateChanged;
+        n.iface.poll(now(), &mut n.dev, &mut n.sockets);
     }
     // 次にそのあて先へ送るものは、また問い合わせから (__neigh_event_send の NUD_FAILED)
     n.iface.forget_failed_neighbors();
-    // 相手の答えをあきらめた TCP (なにも送らないので、poll の答えには出ない)
-    changed |= n.iface.take_tcp_gave_up();
     dhcp_event(n);
     sync6(n);
     expire4(n);

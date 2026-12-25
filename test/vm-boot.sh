@@ -209,8 +209,8 @@ r=$(pkg 9.4-1 "$dir/Image-boot-good")
 r=$(alone "" 60)
 check settled-boots "$r" "boot-good | the new kernel booted | "
 r=$(vm run 'cat /proc/sys/kernel/panic /proc/sys/kernel/softlockup_panic; while [ $(cut -d. -f1 /proc/uptime) -lt 75 ]; do sleep 1; done; echo up' -t 100)
-check settled "$r" "0
-0
+check settled "$r" "10
+1
 up"
 
 echo "boot: $n checks, $fail failed"

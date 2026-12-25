@@ -161,8 +161,6 @@ pub struct InterfaceInner {
     tcp_door: Option<TcpDoorFn>,
     /// aios: the first sequence number of a connection (local and remote end)
     tcp_isn: Option<fn(IpEndpoint, IpEndpoint) -> u32>,
-    /// aios: a TCP socket gave up since the host last asked: nothing was sent, so `poll` does not tell
-    tcp_gave_up: bool,
 }
 
 /// aios: see `Interface::set_tcp_door`
@@ -307,7 +305,6 @@ impl Interface {
                 #[cfg(feature = "socket-tcp")]
                 tcp_door: None,
                 tcp_isn: None,
-                tcp_gave_up: false,
                 #[cfg(feature = "medium-ieee802154")]
                 sequence_no,
                 #[cfg(feature = "medium-ieee802154")]
@@ -341,11 +338,6 @@ impl Interface {
     #[cfg(feature = "socket-tcp")]
     pub fn set_tcp_door(&mut self, f: Option<TcpDoorFn>) {
         self.inner.tcp_door = f;
-    }
-
-    /// aios: did a TCP socket give up (its state changed, without anything sent)?
-    pub fn take_tcp_gave_up(&mut self) -> bool {
-        core::mem::take(&mut self.inner.tcp_gave_up)
     }
 
     /// aios: take the IP packets (header first) that were dropped because neighbor discovery failed.
@@ -870,11 +862,6 @@ impl Interface {
 }
 
 impl InterfaceInner {
-    /// aios: see `Interface::take_tcp_gave_up`
-    pub(crate) fn tcp_gave_up(&mut self) {
-        self.tcp_gave_up = true;
-    }
-
     #[allow(unused)] // unused depending on which sockets are enabled
     pub(crate) fn now(&self) -> Instant {
         self.now

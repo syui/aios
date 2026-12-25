@@ -96,8 +96,8 @@ heapless は 0.8 でなく 0.9.4 から (0.8 には RUSTSEC-2026-0574〜0582)。
   途中までの ACK なら次の穴も送り (`recovering`)、送りなおしのこだまの重複 ACK は新しい落ちとは見ない (`recover`)。相手の窓が 0 の
   ままなら、あいたかを聞く (`window_probe`: Linux の tcp_send_probe0。もとは窓があいた知らせが落ちると止まった)。この
   ファイルのテスト (cargo test には dev-dependencies を足す) と test/x86-net.py
-- TCP の再送をあきらめる (`src/socket/tcp.rs` の `AiosGiveUp`、`set_give_up`、`gives_up`、`answer_wait`、`AiosEnd`、`ended`、
-  `src/iface/interface/mod.rs` の `take_tcp_gave_up`): 足したもの。もとは相手が黙ると、いつまでも送りなおした (set_timeout は
+- TCP の再送をあきらめる (`src/socket/tcp.rs` の `AiosGiveUp`、`set_give_up`、`gives_up`、`answer_wait`、`AiosEnd`、`ended`):
+  足したもの。もとは相手が黙ると、いつまでも送りなおした (set_timeout は
   最後に何か届いてからの時間で、終わるときに RST を送る)。Linux の tcp_write_timeout と同じ数えかた: 時間切れの数 (`timeouts`) は
   新しいところに ACK が来ると 0 に。SYN は TCP_SYNCNT に 4 を足した回数か、それにかかるはずの時間で、はじめの 4 回は待ちを
   倍にしない (tcp_syn_linear_timeouts: 1、2、3、4、5、7、11 … 秒に送る)。つながったあとは tcp_retries2 の回数ぶんの時間。

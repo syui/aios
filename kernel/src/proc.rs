@@ -340,8 +340,9 @@ impl Gate {
         let me = crate::smp::id() + 1;
         let took = self.writer.load(Relaxed) != me;
         if took {
+            let mut w = crate::lastwords::Wait::new();
             while self.writer.compare_exchange(0, me, Acquire, Relaxed).is_err() {
-                core::hint::spin_loop();
+                w.spin();
             }
         }
         self.enter_write(took)
@@ -366,8 +367,9 @@ impl Gate {
         debug_assert!(!crate::smp::fs_shared_here() && !crate::smp::fs_owned_here(), "the gate of an fd table is wanted under the ext4 lock");
         self.mutators.fetch_add(1, SeqCst);
         fence(SeqCst);
+        let mut w = crate::lastwords::Wait::new();
         while self.users.load(SeqCst) != 0 {
-            core::hint::spin_loop();
+            w.spin();
         }
         GateWrite(self, took)
     }

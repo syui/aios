@@ -314,7 +314,7 @@ Linux と同じ場所と形。書けるのは root。値の表は kernel/src/sys
 | 名前 | |
 |---|---|
 | `kernel.hostname` | uname の nodename (sethostname と同じ) |
-| `kernel.panic` `kernel.softlockup_panic` | 落ちたとき起こしなおすまでの秒数 (0 (既定) なら止まったまま、負ならすぐ) と、大きなロックをはなさない CPU があれば落ちたことにするか。はじめの値はコマンドラインの同じ名前 (doc/debug.md) |
+| `kernel.panic` `kernel.softlockup_panic` | 落ちたとき起こしなおすまでの秒数 (既定は 10。0 なら止まったまま、負ならすぐ) と、止まった CPU を見つけたら落ちたことにするか (既定は 1)。はじめの値はコマンドラインの同じ名前 (doc/debug.md) |
 | `kernel.ostype` `kernel.osrelease` | 読むだけ。uname の sysname と release (`kernel.uname` で変わる) |
 | `kernel.uname` | uname の形 (aios が足したもの)。`aios` (既定。`uname -a` は `aios HOST <aios の版> #1 aikernel aarch64 aios`: はじめとおしりは OS、`#1` のあとはカーネルの名前。おしりは pkg/rust/coreutils の uname-aios.patch) か `linux` (sysname Linux、release `7.4.0-aios-<aios の版>`、/proc/version も Linux の形)。UTS の namespace ごと (子は親のものを受けつぐ。自分で分けた UTS の中の人も書ける)。glibc を静的につないだ Linux のプログラム (公式の protoc など) は release が 3.7.0 より古いと「FATAL: kernel too old」で止まるので、それを動かすところを linux に。aibox --image の中は既定で linux。test/uname.c |
 | `kernel.sched_timeslice_ms` | ほかに順番をゆずるまで走る長さ (既定 10 = 1 tick。10 ms の倍数に切り上げ、1 秒まで)。長くすると切りかえが減り、短いほど返事が速い |

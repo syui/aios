@@ -162,12 +162,12 @@ pub fn promote() -> Result<(), String> {
 }
 
 /// 試すカーネルで起動したあと、OPTIONS で足したものをもとにもどす: 番犬を止め ('V' を書いて閉じる)、落ちたときのことは
-/// aios.conf に書いてあるとおりに (なければ、止まったまま字を見せる)
+/// aios.conf に書いてあるとおりに (なければ、カーネルが言われないときの値: lastwords.rs)
 pub fn settle() {
     let _ = fs::OpenOptions::new().write(true).open("/dev/watchdog").and_then(|mut f| std::io::Write::write_all(&mut f, b"V"));
     let own = options("aios.conf");
-    for name in ["panic", "softlockup_panic"] {
-        let v = own.split_whitespace().find_map(|w| w.strip_prefix(name)?.strip_prefix('=')).unwrap_or("0");
+    for (name, or) in [("panic", "10"), ("softlockup_panic", "1")] {
+        let v = own.split_whitespace().find_map(|w| w.strip_prefix(name)?.strip_prefix('=')).unwrap_or(or);
         // 古いカーネルにはない
         let _ = fs::write(format!("/proc/sys/kernel/{}", name), v);
     }

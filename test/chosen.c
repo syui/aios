@@ -574,6 +574,30 @@ static void recvmmsg_error(void) {
           n == 1 && sr < 0 && es == EFAULT && r[0] < 0 && e[0] == EAGAIN, got);
 }
 
+static long sysctl_num(const char *path) {
+    char b[32] = "";
+    int fd = open(path, O_RDONLY);
+    long n = read(fd, b, sizeof b - 1);
+    close(fd);
+    return n > 0 ? atol(b) : -1000;
+}
+
+static void panic_reboot(void) {
+    // 起動のとき何も言わなければ: aios は落ちたら 10 秒で起こしなおし、止まった CPU を見つけたら落ちたことにする。Linux は
+    // 落ちたら止まったままで (0)、止まった CPU は知らせるだけ (0)。コマンドラインに書いてあれば、その値なので見ない
+    char b[4096] = "", got[100];
+    int fd = open("/proc/cmdline", O_RDONLY);
+    read(fd, b, sizeof b - 1);
+    close(fd);
+    if (strstr(b, "panic=")) {
+        printf("ok panic-reboot: the command line says it\n");
+        return;
+    }
+    long p = sysctl_num("/proc/sys/kernel/panic"), l = sysctl_num("/proc/sys/kernel/softlockup_panic");
+    snprintf(got, sizeof got, "kernel.panic = %ld, kernel.softlockup_panic = %ld", p, l);
+    check("panic-reboot", p == 10 && l == 1, p == 0 && l <= 0, got);
+}
+
 static void sendmmsg_error(void) {
     // UDP の loopback へ 2 つ送るつもりで、2 つめの中身を読めないところにした sendmmsg: 1 つ送って 1 を返し、2 つめは
     // EFAULT。aios はそのエラーをとっておき、SO_ERROR か次の送り (send、sendto、sendmsg、sendmmsg、write) で返す
@@ -1466,6 +1490,7 @@ int main(int argc, char **argv) {
             timerfd_cputime();
             recvmmsg_error();
             sendmmsg_error();
+            panic_reboot();
             pdeathsig_thread();
             stop_eintr();
             rlimit_cpu_raise();
