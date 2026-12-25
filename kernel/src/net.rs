@@ -1493,9 +1493,9 @@ static POLLED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::ne
 
 /// ソケットのようすを見る前の poll。着いたものは割り込みが運ぶので、いま済んだばかり (0.2 ms) ならしない: poll(2) で見張る
 /// fd の 1 つごとに、ソケットをみなひと回りしないように (前は、つながりが 500 あると、パケットが 1 つ来るたびに 20 ms かかり、
-/// そのあいだ大きなロックを持っていた)
+/// そのあいだ大きなロックを持っていた)。やりのこし (MORE) があれば、つづきを
 pub fn glance() {
-    if crate::timer::uptime_ns() - POLLED.load(Ordering::Relaxed) > 200_000 {
+    if MORE.load(Ordering::Relaxed) || crate::timer::uptime_ns() - POLLED.load(Ordering::Relaxed) > 200_000 {
         poll();
     }
 }
@@ -1537,6 +1537,16 @@ pub fn poll() {
             break;
         }
         later();
+    }
+    // smoltcp は 1 回に、ソケットごとに 1 つだけ送る: 送れるもの (窓と cwnd の分) をみな出すまで (Linux の tcp_write_xmit)。
+    // 次の poll は、だれも読み書きしなければ 5 tick 先。口の入れ物があくのを待つものも、次の tick か、ソケットを見るとき (glance) に
+    while changed && !MORE.load(Ordering::Relaxed) && n.iface.poll_egress(now(), &mut n.dev, &mut n.sockets) == smoltcp::iface::PollResult::SocketStateChanged {
+        if crate::timer::uptime_ns() >= t0 + BUDGET_NS {
+            MORE.store(true, Ordering::Relaxed);
+        }
+    }
+    if !n.dev.txq.is_empty() {
+        MORE.store(true, Ordering::Relaxed);
     }
     // 自分あてに出したものを受け取る (ARP の問い合わせ → 答え → パケット、と続くので何回か)。近所さがしがしくじった
     // あて先は、この回のあいだ、それを待っていたパケット (ソケットの列にあるもの。1 回の poll でソケットごとに 1 つ)

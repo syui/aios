@@ -107,7 +107,8 @@ class Peer:
 
     def send_far(self, sp, seq, opt):
         """RTT 秒はなれた相手: 来たものを RTT 秒あとに見る。箱 (窓) と、倍々に増える cwnd の分だけ送る。/lossy は
-        ところどころ落とし、SACK を見て穴だけ送りなおす"""
+        ところどころ落とし、SACK を見て穴だけ送りなおす。1 秒なにも進まなければ、届いたとわかっていないものをみな
+        (混んだ機械では、QEMU の受け口があふれて終わりのほうがまとめて落ちる)"""
         def options(o):
             i, r = 0, {}
             while i < len(o) and o[i]:
@@ -121,7 +122,7 @@ class Peer:
         me, inbox, at = 7000, self.srv[sp], 0
         self.tcp(80, sp, me, seq + 1, SYN | ACK, opt=b"\x02\x04\x05\xb4\x01\x03\x03\x07\x04\x02\x01\x01")
         base, peer, body, una, sent, edge, cwnd = me + 1, seq + 1, None, 0, 0, 0, 14600
-        lose, sacked, again, t0, moved = set(), set(), {}, time.time(), time.time()
+        lose, sacked, again, gone, t0, moved = set(), set(), {}, 0, time.time(), time.time()
         while time.time() - t0 < 100:
             while at < len(inbox) and inbox[at][0] <= time.time():
                 _, seq, ack, win, o, data = inbox[at]
@@ -153,12 +154,12 @@ class Peer:
             if not body:
                 time.sleep(0.001)
                 continue
-            top, out = max(sacked, default=0), []
+            top, out = max(gone, max(sacked, default=0)), []
             for a in range(una, top, 1460):
                 if a not in sacked and time.time() - again.get(a, 0) > RTT * 1.2:
                     out.append(a)
             if time.time() - moved > 1 and sent > una:
-                out, moved = [una], time.time()
+                out, moved, gone = [una], time.time(), sent
             for a in out[:32]:
                 again[a] = time.time()
                 self.tcp(80, sp, base + a, peer, ACK, body[a:a + 1460])
