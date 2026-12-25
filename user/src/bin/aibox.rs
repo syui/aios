@@ -21,8 +21,8 @@
 //
 //   aibox new | shell | clone | ls | stop | rm NAME、aibox use NAME: 残る砂場 (部屋。machinectl のようなもの)。lib/room.rs
 //
-//   aibox [-b HOST:PATH[:ro]]... [-e K[=V]]... [-u USER] [--entrypoint CMD] [--uname aios|linux] [--no-net] [-n PORT]...
-//         [--tmpfs PATH[:size=SIZE,mode=MODE,exec]]... [-m SIZE] [--pids-limit N] [--cpus N] [--ulimit NAME=SOFT[:HARD]]... [--init] [-v] --image IMAGE [ARG]...
+//   aibox [-b HOST:PATH[:ro]]... [-e K[=V]]... [-u USER] [--entrypoint CMD] [--uname aios|linux] [-p [IP:]HOST:PORT]...
+//         [--link [IP:]HOST:PORT]... [--allow IP[/N][:PORT]]... [--net out|host|none] [-n PORT]... [--tmpfs PATH[:size=SIZE,mode=MODE,exec]]... [-m SIZE] [--pids-limit N] [--cpus N] [--ulimit NAME=SOFT[:HARD]]... [--init] [-v] --image IMAGE [ARG]...
 //   container image (OCI) をそのまま動かす (docker run のかわり。root も docker もいらない)。IMAGE は
 //   ap image -o X.tar で作ったもの (OCI のアーカイブ。置き場に入れる)、OCI layout のディレクトリ (パスは / ./ ../ で
 //   始めるか .tar で終わる)、置き場の名前
@@ -39,11 +39,17 @@
 //   ファイルは動かせない (-b のところは動かせる)。--tmpfs で空の tmpfs をほかにも (/tmp と言えばその大きさなどを)。メモリ、プロセスの数、CPU の上限は aiosd が作る入れもの (cage.rs) で、
 //   -m と --pids-limit と --cpus (docker と同じ名前)。言わなければ RAM の 4 分の 3 と 2048。頼んだ上限がつけられなければ
 //   動かさない。--ulimit は nofile、nproc、core、fsize、stack、memlock、as、cpu、data (core は言わなければ 0)。
+//   ネットワークも分ける (netgate.rs と kernel/src/gate.rs)。言わなければ、インターネットへは出られ、この機械のほかのサービスと
+//   LAN にはとどかず、外からは入れない。-p で外の口を中へ (docker の -p と同じ。IP を言わなければ 0.0.0.0)、--link で中の
+//   127.0.0.1:PORT を外のサービス (言わなければ 127.0.0.1) へ、--allow で LAN の番地へも。--net none (--no-net) は出ない、
+//   --net host は外と同じ
 //   --init なら中の 1 番は小さな親になる (ゾンビを片づけ、TERM などを渡す: docker run --init)
 #[path = "../lib/cage.rs"]
 mod cage;
 #[path = "../lib/landlock.rs"]
 mod landlock;
+#[path = "../lib/netgate.rs"]
+mod netgate;
 #[path = "../lib/ocistore.rs"]
 mod ocistore;
 #[path = "../lib/place.rs"]
@@ -94,7 +100,7 @@ fn lo_up() {
 fn usage() -> ! {
     eprintln!("usage: aibox [-w PATH]... [-W PATH]... [-n PORT]... [--no-net] [--tmp] [--root] [--deny SYSCALL,...] [--kill SYSCALL,...] [-v] [--] CMD [ARG]...");
     eprintln!("       aibox new | shell | clone | ls | stop | rm | use | toggle ...   (rooms; a command with such a name: aibox -- ls)");
-    eprintln!("       aibox [-b HOST:PATH[:ro]]... [-e K[=V]]... [-u USER] [--entrypoint CMD] [--uname aios|linux] [--no-net] [-n PORT]... [--tmpfs PATH[:size=SIZE,mode=MODE,exec]]... [-m SIZE] [--pids-limit N] [--cpus N] [--ulimit NAME=SOFT[:HARD]]... [--init] [-v] --image IMAGE [ARG]...");
+    eprintln!("       aibox [-b HOST:PATH[:ro]]... [-e K[=V]]... [-u USER] [--entrypoint CMD] [--uname aios|linux] [-p [IP:]HOST:PORT]... [--link [IP:]HOST:PORT]... [--allow IP[/N][:PORT]]... [--net out|host|none] [-n PORT]... [--tmpfs PATH[:size=SIZE,mode=MODE,exec]]... [-m SIZE] [--pids-limit N] [--cpus N] [--ulimit NAME=SOFT[:HARD]]... [--init] [-v] --image IMAGE [ARG]...");
     std::process::exit(2);
 }
 
@@ -148,6 +154,27 @@ fn main() {
             }
             "--no-net" => {
                 ports.get_or_insert_with(Vec::new);
+                img.net.mode = netgate::Mode::None;
+            }
+            o @ ("-p" | "--publish" | "--link" | "--allow" | "--net") => {
+                i += 1;
+                let v = args.get(i).cloned().unwrap_or_else(|| usage());
+                let ok = match o {
+                    "--net" => match v.as_str() {
+                        "out" => Some(netgate::Mode::Out),
+                        "host" => Some(netgate::Mode::Host),
+                        "none" => Some(netgate::Mode::None),
+                        _ => None,
+                    }
+                    .map(|m| img.net.mode = m),
+                    "--allow" => netgate::allowed(&v).map(|a| img.net.allow.push(a)),
+                    "--link" => netgate::port_pair(&v, std::net::Ipv4Addr::LOCALHOST).map(|p| img.net.link.push(p)),
+                    _ => netgate::port_pair(&v, std::net::Ipv4Addr::UNSPECIFIED).map(|p| img.net.publish.push(p)),
+                };
+                if ok.is_none() {
+                    eprintln!("aibox: {} {}: bad value", o, v);
+                    std::process::exit(2);
+                }
             }
             "--tmp" => private_tmp = true,
             "--root" => {
@@ -407,6 +434,7 @@ struct Image {
     init: bool,
     /// (中のパス, 動かせるか, tmpfs のオプション)
     tmpfs: Vec<(String, bool, String)>,
+    net: netgate::Net,
 }
 
 /// --tmpfs PATH[:OPTION,...] (docker と同じ形。size、mode、exec。rw、noexec、nosuid、nodev はいつものことなので読みとばす)
@@ -659,6 +687,12 @@ fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], ki
         }
     };
 
+    if o.net.mode == netgate::Mode::Host && !(o.net.publish.is_empty() && o.net.link.is_empty() && o.net.allow.is_empty()) {
+        fail("-p, --link and --allow are not for --net host");
+    }
+    // 外の口は、分ける前に持つ (使われていれば、ここで終わる)
+    let socks = if o.net.isolated() { o.net.open().unwrap_or_else(|e| fail(e)) } else { vec![] };
+
     // ユーザーの namespace: 外の自分を中の uid と gid に (それより先に作る。中ではマウントと chroot ができる)
     let (me, mygid) = unsafe { (libc::getuid(), libc::getgid()) };
     let userns = || -> std::io::Result<()> {
@@ -767,10 +801,10 @@ fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], ki
     }
     need(read_only(&root), "root (ro)");
 
-    // PID と UTS と IPC (System V の共有メモリ: docker と同じく、コンテナごとに) と CGROUP (と --no-net なら NET) を分けて、
+    // PID と UTS と IPC (System V の共有メモリ: docker と同じく、コンテナごとに) と CGROUP と NET (--net host でなければ) を分けて、
     // 子が中の 1 番になる
     let mut ns = libc::CLONE_NEWPID | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC | libc::CLONE_NEWCGROUP;
-    if ports.is_some_and(|p| p.is_empty()) {
+    if o.net.isolated() {
         ns |= libc::CLONE_NEWNET;
     }
     if unsafe { libc::unshare(ns) } != 0 {
@@ -778,6 +812,7 @@ fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], ki
     }
     if ns & libc::CLONE_NEWNET != 0 {
         lo_up();
+        o.net.apply(&socks).unwrap_or_else(|e| fail(e));
     }
     unsafe { libc::sethostname(host.as_ptr().cast(), host.len()) };
     // uname の形 (分けた UTS のもの。中のものはみな受けつぐ)
@@ -798,6 +833,7 @@ fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], ki
         }
         // 口を持つのは外の親だけ (親が終われば、中のものもみな止まる)
         drop(held);
+        drop(socks);
         let r = cstr(&root.display().to_string());
         if unsafe { libc::chroot(r.as_ptr()) } != 0 {
             fail(format!("chroot: {}", std::io::Error::last_os_error()));

@@ -9,7 +9,10 @@
 //   files     入れるパス。ELF なら、musl のローダーと同じ探し方 (PT_INTERP、DT_NEEDED、RPATH と RUNPATH、
 //             /etc/ld-musl-aarch64.path、なければ /lib:/usr/local/lib:/usr/lib) で要るライブラリもいっしょに。
 //             ディレクトリなら中をみな、リンクはその先も
+//   exclude   files のディレクトリの中の、入れないもの (* は 1 つまで。postgres の JIT が要る libLLVM は 150 MB)
 //   config    OCI の config (Entrypoint、Cmd、User、WorkingDir、Env ...)
+//   x86_64    その CPU のときに置きかえるキー (aarch64 も同じ。config は中のキーごと)。x86_64 の node と PostgreSQL は Arch の
+//             パッケージ (glibc) なので、ファイルの場所がちがう
 //   add       自分のファイル: [{"from": DEF のところからのパス, "to": image の中のパス}] (ファイル、ディレクトリ、リンク)。
 //             いちばん上の層に入れ、ELF なら要るライブラリを packages からたどる (静的なものは何も足さない)。
 //             "owner": "UID:GID" と "mode": "0640" で、写したものみなの持ち主と mode を (Dockerfile の COPY --chown --chmod)
@@ -32,7 +35,7 @@
 // (/var/cache/aipkg にチェックサムの合うものがあれば、それを使う)。root でなくてよい
 use crate::ocistore::{self, Ref};
 use crate::place;
-use crate::{dep_name, die, fetch_pkg, get, list, parse_conf, parse_desc, parse_pkginfo, provider, sha256_file, tar_reader, write_desc, Desc, CACHE, CONF};
+use crate::{dep_name, die, fetch_pkg, get, list, parse_conf, parse_desc, parse_pkginfo, provider, satisfies, sha256_file, tar_reader, write_desc, Desc, CACHE, CONF};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,6 +70,8 @@ struct Image {
     want: BTreeSet<String>,
     /// ELF をたどったもの
     seen: BTreeSet<String>,
+    /// 入れないもの
+    exclude: Vec<String>,
 }
 
 fn hex(b: &[u8]) -> String {
@@ -109,22 +114,30 @@ fn read_db(bytes: Vec<u8>) -> BTreeMap<String, Desc> {
     out
 }
 
-/// packages と、その依存 (依存が先)
+/// packages と、その依存 (依存が先)。いくつものパッケージが provides で持つ名前 (libssl.so=4-64) は、もう入れるもの (名前を言った
+/// packages も) が持っていればそれ、なければ版の合うただ 1 つ (aipkg の resolve と同じ)
 fn closure(pkgs: &[String], sync: &BTreeMap<String, (usize, Desc)>) -> Vec<String> {
-    fn visit(n: &str, sync: &BTreeMap<String, (usize, Desc)>, seen: &mut BTreeSet<String>, out: &mut Vec<String>) {
-        let n = provider(sync, n);
+    fn visit(dep: &str, pkgs: &[String], sync: &BTreeMap<String, (usize, Desc)>, seen: &mut BTreeSet<String>, out: &mut Vec<String>) {
+        let has = |n: &&String| sync.get(*n).is_some_and(|(_, d)| satisfies(d, dep));
+        let n = match sync.contains_key(dep_name(dep)) {
+            true => provider(sync, dep),
+            false => seen.iter().chain(pkgs).find(has).cloned().unwrap_or_else(|| provider(sync, dep)),
+        };
         if !seen.insert(n.clone()) {
             return;
         }
-        let Some((_, d)) = sync.get(&n) else { die(format!("image: package not found: {}", n)) };
+        let Some((_, d)) = sync.get(&n) else {
+            let some: Vec<&str> = sync.iter().filter(|(_, (_, d))| satisfies(d, dep)).map(|(n, _)| n.as_str()).collect();
+            die(if some.is_empty() { format!("image: package not found: {}", dep) } else { format!("image: {} is provided by {}: name one in packages", dep, some.join(", ")) })
+        };
         for dep in list(d, "DEPENDS") {
-            visit(dep_name(dep), sync, seen, out);
+            visit(dep, pkgs, sync, seen, out);
         }
         out.push(n);
     }
     let (mut seen, mut out) = (BTreeSet::new(), vec![]);
     for p in pkgs {
-        visit(p, sync, &mut seen, &mut out);
+        visit(p, pkgs, sync, &mut seen, &mut out);
     }
     out
 }
@@ -261,7 +274,7 @@ impl Image {
     /// path を入れる (ELF ならライブラリも、ディレクトリなら中もみな)
     fn add(&mut self, path: &str, why: &str) {
         let Some(p) = self.resolve(path, true) else { die(format!("image: {} ({}) is not in the packages", path, why)) };
-        if p.is_empty() {
+        if p.is_empty() || self.exclude.iter().any(|x| x.split_once('*').map_or(*x == p, |(a, b)| p.len() >= a.len() + b.len() && p.starts_with(a) && p.ends_with(b))) {
             return;
         }
         match self.meta.get(&p).map(|m| m.kind.clone()) {
@@ -305,11 +318,9 @@ impl Image {
             None => dirs.extend(["/lib", "/usr/local/lib", "/usr/lib"].map(String::from)),
         }
         for n in needed {
-            // libc、libpthread、librt、libm、libdl、libutil、libxnet は musl そのもの
-            if let Some(rest) = n.strip_prefix("lib") {
-                if ["c.", "pthread.", "rt.", "m.", "dl.", "util.", "xnet."].iter().any(|r| rest.starts_with(r)) {
-                    continue;
-                }
+            // libc、libpthread、librt、libm、libdl、libutil、libxnet は musl そのもの (glibc のものは libc.so.6 のように番号がつく)
+            if ["libc.so", "libpthread.so", "librt.so", "libm.so", "libdl.so", "libutil.so", "libxnet.so"].contains(&n.as_str()) {
+                continue;
             }
             let found = if n.contains('/') {
                 Some(n.clone())
@@ -515,7 +526,16 @@ pub fn main(args: &[String]) {
         }
     }
     let Some(def) = def else { die("usage: ap image [--conf FILE] [-o OUT] DEF.json") };
-    let d: Value = serde_json::from_str(&fs::read_to_string(&def).unwrap_or_else(|e| die(format!("{}: {}", def, e)))).unwrap_or_else(|e| die(format!("{}: {}", def, e)));
+    let mut d: Value = serde_json::from_str(&fs::read_to_string(&def).unwrap_or_else(|e| die(format!("{}: {}", def, e)))).unwrap_or_else(|e| die(format!("{}: {}", def, e)));
+    // CPU ごとにちがうところ ("x86_64": {...}): 中のキーで置きかえる (config は、その中のキーごとに)
+    if let Value::Object(over) = d[std::env::consts::ARCH].take() {
+        for (k, v) in over {
+            match (k.as_str(), v) {
+                ("config", Value::Object(c)) => c.into_iter().for_each(|(k, v)| d["config"][k] = v),
+                (_, v) => d[k] = v,
+            }
+        }
+    }
     let strs = |k: &str| -> Vec<String> { d[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default() };
     let name = d["name"].as_str().unwrap_or_else(|| die(format!("{}: no name", def))).to_string();
     let (pkgs, files) = (strs("packages"), strs("files"));
@@ -656,7 +676,8 @@ pub fn main(args: &[String]) {
     }
 
     // 入れるものを選ぶ
-    let mut img = Image { root: root.clone(), meta, want: BTreeSet::new(), seen: BTreeSet::new() };
+    let exclude = strs("exclude").iter().map(|p| norm(p)).collect();
+    let mut img = Image { root: root.clone(), meta, want: BTreeSet::new(), seen: BTreeSet::new(), exclude };
     // install: パッケージをまるごと (ap -S で入れたのと同じ根)
     if install {
         img.want = img.meta.keys().cloned().collect();

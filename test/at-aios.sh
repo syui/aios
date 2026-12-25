@@ -18,10 +18,10 @@ up() {
   for i in aios-postgres:19.0 aios-redis:8.10.3 aios-node:latest; do ap image pull ghcr.io/syui/$i 2>&1 | tail -1; done
   mkdir -p ~/at/data/postgres ~/at/data/redis ~/at/configs/postgres/init ~/at/build
   printf 'CREATE DATABASE plc;\nCREATE DATABASE bgs;\nCREATE DATABASE carstore;\nCREATE DATABASE bsky;\n' > ~/at/configs/postgres/init/init.sql
-  (aibox -b ~/at/data/postgres:/var/lib/postgresql -b ~/at/configs/postgres/init:/docker-entrypoint-initdb.d:ro \
+  (aibox -p 127.0.0.1:5432:5432 -b ~/at/data/postgres:/var/lib/postgresql -b ~/at/configs/postgres/init:/docker-entrypoint-initdb.d:ro \
     -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=$pw -e POSTGRES_DB=healthcheck \
     --image ghcr.io/syui/aios-postgres:19.0 > ~/at/pg.log 2>&1 &)
-  (aibox -b ~/at/data/redis:/data --image ghcr.io/syui/aios-redis:8.10.3 > ~/at/redis.log 2>&1 &)
+  (aibox -p 127.0.0.1:6379:6379 -b ~/at/data/redis:/data --image ghcr.io/syui/aios-redis:8.10.3 > ~/at/redis.log 2>&1 &)
   [ -x ~/.local/bin/pnpm ] || npm install -g --prefix ~/.local pnpm@11.11.0 > ~/at/pnpm-i.log 2>&1
   cd ~/at/build
   if [ ! -d plc ]; then
@@ -31,7 +31,7 @@ up() {
   (cd plc && pnpm install --frozen-lockfile > ~/at/plc-install.log 2>&1 && pnpm run build > ~/at/plc-build.log 2>&1) || { echo "plc build failed"; exit 1; }
   for i in $(seq 1 30); do grep -q "init process complete" ~/at/pg.log && break; sleep 2; done
   creds='{"username":"postgres","password":"'$pw'","host":"127.0.0.1","port":"5432","database":"plc"}'
-  (aibox -b ~/at/build/plc:/app:ro -e ENABLE_MIGRATIONS=true -e "DB_CREDS_JSON=$creds" -e "DB_MIGRATE_CREDS_JSON=$creds" \
+  (aibox -p 127.0.0.1:2582:2582 --link 5432:5432 -b ~/at/build/plc:/app:ro -e ENABLE_MIGRATIONS=true -e "DB_CREDS_JSON=$creds" -e "DB_MIGRATE_CREDS_JSON=$creds" \
     -e PORT=2582 -e NODE_ENV=production --image ghcr.io/syui/aios-node:latest \
     --enable-source-maps --import=/app/packages/server/dist/telemetry.js /app/packages/server/service/index.js > ~/at/plc.log 2>&1 &)
   for i in $(seq 1 30); do fetch http://127.0.0.1:2582/_health -o /dev/null >/dev/null 2>&1 && break; sleep 2; done
@@ -77,7 +77,7 @@ check() {
     echo "PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX=$(hex)"
   } > ~/at/pds.env
   . ~/at/pds.env
-  fetch http://127.0.0.1:2583/xrpc/_health -o /dev/null >/dev/null 2>&1 || (aibox -b ~/at/build/pds-deploy:/app/services/pds:ro -b ~/at/data/pds:/data \
+  fetch http://127.0.0.1:2583/xrpc/_health -o /dev/null >/dev/null 2>&1 || (aibox -p 127.0.0.1:2583:2583 --link 2582:2582 -b ~/at/build/pds-deploy:/app/services/pds:ro -b ~/at/data/pds:/data \
     -e PDS_HOSTNAME=pds.test -e PDS_PORT=2583 -e PDS_DEV_MODE=true -e PDS_INVITE_REQUIRED=false \
     -e PDS_SERVICE_HANDLE_DOMAINS=.test -e PDS_DATA_DIRECTORY=/data -e PDS_BLOBSTORE_DISK_LOCATION=/data/blocks \
     -e PDS_DID_PLC_URL=http://127.0.0.1:2582 -e "PDS_JWT_SECRET=$PDS_JWT_SECRET" -e "PDS_ADMIN_PASSWORD=$PDS_ADMIN_PASSWORD" -e "PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX=$PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX" \
