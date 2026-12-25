@@ -72,6 +72,8 @@ enum Node {
     /// /proc/PID/cgroup (cgroup1.rs と cgroup.rs の proc_text)
     Cgroup(u32),
     SelfLink,
+    /// /proc/thread-self (Linux の proc_setup_thread_self: PID/task/TID)
+    ThreadSelf,
     Mounts,
     Uptime,
     Meminfo,
@@ -354,6 +356,7 @@ impl ProcInode {
         match self.node {
             Node::Root => 1,
             Node::SelfLink => 2,
+            Node::ThreadSelf => 0x7e,
             Node::Cgroups => 61,
             Node::Filesystems => 62,
             Node::Cgroup(p) => (p as u64) << 16 | 0x75,
@@ -1502,7 +1505,7 @@ impl Inode for ProcInode {
             // だれでも開けるが、書けるのは自分のものだけ (write_at)。prev は読むだけ
             Node::Attr(_, _, k) if ATTRS[k as usize] != "prev" => S_IFREG | 0o666,
             Node::NsLink(..) => S_IFLNK | 0o777,
-            Node::SelfLink | Node::NetLink | Node::Cwd(_) | Node::RootLink(_) | Node::Exe(_) => S_IFLNK | 0o777,
+            Node::SelfLink | Node::ThreadSelf | Node::NetLink | Node::Cwd(_) | Node::RootLink(_) | Node::Exe(_) => S_IFLNK | 0o777,
             Node::Auxv(_) | Node::Syscall(_) | Node::Mountstats(_) | Node::Pagemap(_) => S_IFREG | 0o400,
             Node::Mem(_) => S_IFREG | 0o600,
             Node::MapFilesDir(_) => S_IFDIR | 0o500,
@@ -1884,6 +1887,10 @@ impl Inode for ProcInode {
         }
         match self.node {
             Node::SelfLink => Ok(format!("{}", crate::ns::local_or_0(proc::current().tgid))),
+            Node::ThreadSelf => {
+                let p = proc::current();
+                Ok(format!("{}/task/{}", crate::ns::local_or_0(p.tgid), crate::ns::local_or_0(p.pid)))
+            }
             Node::NetLink => Ok("self/net".into()),
             Node::MapFile(pid, s, e) => {
                 let l = leader(pid)?;
@@ -1933,6 +1940,7 @@ impl Inode for ProcInode {
         let num = name.parse::<u32>().ok();
         let node = match (self.node, name) {
             (Node::Root, "self") => Node::SelfLink,
+            (Node::Root, "thread-self") => Node::ThreadSelf,
             (Node::Root, "cgroups") => Node::Cgroups,
             (Node::Root, "filesystems") => Node::Filesystems,
             (Node::Root, "mounts") => Node::Mounts,
@@ -2109,6 +2117,7 @@ impl Inode for ProcInode {
         match self.node {
             Node::Root => {
                 add("self".into(), Node::SelfLink);
+                add("thread-self".into(), Node::ThreadSelf);
                 add("cgroups".into(), Node::Cgroups);
                 add("filesystems".into(), Node::Filesystems);
                 add("mounts".into(), Node::Mounts);
@@ -2378,7 +2387,7 @@ fn stacks_text(tgid: u32) -> alloc::string::String {
         // futex で待っているなら、そのアドレスと、待つときの値と、いまの値
         if p.last_sys.0 == crate::syscall::nr::FUTEX && p.state == State::Sleeping {
             let mut w = [0u8; 4];
-            let now = pt.copy_in(&mut w, tf.arg(0) as usize).map(|_| u32::from_le_bytes(w) as i64).unwrap_or(-1);
+            let now = if pt.copy_in_nofault(tf.arg(0) as usize, &mut w) { u32::from_le_bytes(w) as i64 } else { -1 };
             let _ = writeln!(out, "  futex {:#x} op {} val {} now {}", tf.arg(0), tf.arg(1), tf.arg(2) as u32, now);
         }
         for (what, va) in core::iter::once(("pc", pc)).chain(lr.map(|lr| ("lr", lr))) {
@@ -2391,7 +2400,7 @@ fn stacks_text(tgid: u32) -> alloc::string::String {
                 break;
             }
             let mut b = [0u8; 16];
-            if pt.copy_in(&mut b, f as usize).is_none() {
+            if !pt.copy_in_nofault(f as usize, &mut b) {
                 break;
             }
             let next = u64::from_le_bytes(b[..8].try_into().unwrap());
@@ -2408,7 +2417,7 @@ fn stacks_text(tgid: u32) -> alloc::string::String {
         while got < buf.len() {
             let chunk = 4096 - ((sp as usize + got) & 4095);
             let chunk = chunk.min(buf.len() - got);
-            if pt.copy_in(&mut buf[got..got + chunk], sp as usize + got).is_none() {
+            if !pt.copy_in_nofault(sp as usize + got, &mut buf[got..got + chunk]) {
                 break;
             }
             got += chunk;

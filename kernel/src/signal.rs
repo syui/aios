@@ -1184,8 +1184,7 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
 // ---- ptrace の止まり (Linux の kernel/signal.c の ptrace_stop、ptrace_signal、kernel/ptrace.c の ptrace_report_syscall) ----
 
 /// ptrace で止まる: status (wait に知らせるもの) と siginfo を置き、tracer を起こして SIGCHLD (CLD_TRAPPED) を送り、
-/// 続けさせられるまで眠る (proc::ptrace_sleep)。続けさせたときに入れるシグナル (0 はなし)。tracer がいなくなったか
-/// SIGKILL なら 0
+/// 続けさせられるまで眠る (proc::ptrace_sleep)。続けさせたときに入れるシグナル (0 はなし)。SIGKILL なら 0
 pub fn ptrace_stop(tf: &mut TrapFrame, status: i32, sig: i32, info: SigInfo) -> i32 {
     ptrace_stop_kind(tf, status, sig, info, 0, false)
 }
@@ -1220,7 +1219,10 @@ fn ptrace_stop_kind(tf: &mut TrapFrame, status: i32, sig: i32, info: SigInfo, ki
     if p.killed {
         return 0;
     }
-    p.pt_resume.take().unwrap_or(0)
+    // tracer が見ないまま (wait せずに) いなくなったら、止まったときのシグナルはそのまま (Linux の ptrace_stop の exit_code: wait が
+    // 0 にするまで残る)
+    let unseen = if p.ptracer == 0 && !p.pt_reported { status >> 8 & 0xff } else { 0 };
+    p.pt_resume.take().unwrap_or(if unseen < NSIG as i32 { unseen } else { 0 })
 }
 
 /// ptrace されているもののグループの止まり (Linux の do_signal_stop と do_jobctl_trap): tracer に知らせて、続けさせられる

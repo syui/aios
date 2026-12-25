@@ -6,13 +6,12 @@
 // CPU の時計 (CLOCK_PROCESS_CPUTIME_ID と CLOCK_THREAD_CPUTIME_ID: 作ったプロセスかスレッドのもの) は tick ごと (cpu0) に
 // 見る: aios がえらんだちがい (timerfd-cputime)。Linux は EINVAL (timerfd_create(2) の BUGS:
 // timer_create はできるのに)。シグナルなしで、epoll などで CPU を使いすぎたことを待てる
-use crate::cell::Bkl;
+use crate::cell::{Bkl, RefCell};
 use crate::file::{self, Kind};
 use crate::proc;
 use crate::timer::{Clock, clock_ns, mono_of};
 use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
 const EAGAIN: i64 = 11;
 const EFAULT: i64 = 14;

@@ -5,14 +5,13 @@
 // read は struct inotify_event (wd, mask, cookie, len, name) を並べて返す。名前は 16 バイトにそろえる (Linux と同じ)。
 // 同じできごとが続けば 1 つにまとめる (書くたびの IN_MODIFY があふれないように)。
 // 見張っている人がいなければ、知らせるところはすぐ戻る
-use crate::cell::Bkl;
+use crate::cell::{Bkl, RefCell};
 use crate::file::{self, Kind};
 use crate::proc;
 use crate::vfs::{self, InodeRef};
 use alloc::collections::VecDeque;
 use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
 const EAGAIN: i64 = 11;
 const EEXIST: i64 = 17;

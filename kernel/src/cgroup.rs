@@ -3328,7 +3328,7 @@ struct MemEvent {
     /// 入れもの (0 は根)
     slot: u16,
     ev: MemEv,
-    efd: Weak<core::cell::RefCell<crate::epoll::EventFd>>,
+    efd: Weak<crate::cell::RefCell<crate::epoll::EventFd>>,
 }
 
 static MEM_EVENTS: Bkl<Vec<MemEvent>> = Bkl::new(Vec::new());

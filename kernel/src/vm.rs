@@ -4376,6 +4376,9 @@ impl PageTable {
     /// va のページ (なければ作る。write なら書けるように) の物理アドレスで f を。門の中で呼ぶので、そのあいだにほかの
     /// スレッドがロックなしの道でページを入れかえたり外したりしても、ページは手放されない (手放す側が quiesce で待つ)
     fn with_page(&mut self, va: usize, write: bool, f: impl FnOnce(usize)) -> Option<()> {
+        #[cfg(aios_yield)]
+        crate::debug::uaccess_yield();
+        crate::proc::copied_page();
         loop {
             {
                 let _r = self.reading();
@@ -5434,6 +5437,7 @@ impl PageTable {
                     break;
                 }
                 va += PGSIZE;
+                crate::proc::copied_page();
             }
         }
         true
@@ -5513,6 +5517,7 @@ impl PageTable {
                     Err(_) => return Err(-ENOMEM),
                 }
             }
+            crate::proc::copied_page();
         }
         Ok(())
     }

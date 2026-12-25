@@ -2515,6 +2515,10 @@ pub fn scheduler() -> ! {
     use core::sync::atomic::Ordering::Relaxed;
     loop {
         let mut ran = false;
+        // 長くカーネルにいたもの (give_way) のあと: ロックを放し、来ている割り込みを受けてから選ぶ
+        if STAY[crate::smp::id()].air.swap(false, Relaxed) {
+            open_air(false);
+        }
         let t0 = crate::timer::uptime_ns();
         if let Some(i) = pick(NEXT.load(Relaxed)) {
             NEXT.store((i + 1) % NPROC, Relaxed);
@@ -2625,24 +2629,34 @@ pub fn scheduler() -> ! {
                 crate::smp::set_idle(false);
                 continue;
             }
-            // 眠るあいだに、ほかの CPU が (大きなロックを取って) いま載せているページ表を捨てるかもしれない
-            crate::vm::deactivate();
-            crate::smp::unlock();
-            crate::vm::free_deferred();
-            crate::timer::idle(true);
-            // 割り込みを止めたまま wfi で眠る (止めていても、来ている割り込みがあれば起きる)。
-            // 先に割り込みを開けると、そのすきに来た IPI をここで受けてしまい、そのあとの wfi で
-            // 仕事があるのに眠りこむ (ほかの CPU が起こしたのに起きない)
-            crate::arch::wait_irq();
-            // 起こした割り込みをここで受ける
-            crate::trap::intr_on();
-            crate::arch::isync();
-            crate::trap::intr_off();
-            crate::timer::idle(false);
-            crate::smp::set_idle(false);
-            crate::smp::lock();
+            open_air(true);
         }
     }
+}
+
+/// スケジューラが大きなロックを放し、来ている割り込みを受けて、また取る (割り込みを開けるのは、ここだけ)。idle なら、
+/// 割り込みが来るまで眠ってから
+fn open_air(idle: bool) {
+    // 放しているあいだに、ほかの CPU が (大きなロックを取って) いま載せているページ表を捨てるかもしれない
+    crate::vm::deactivate();
+    crate::smp::unlock();
+    crate::vm::free_deferred();
+    if idle {
+        crate::timer::idle(true);
+        // 割り込みを止めたまま wfi で眠る (止めていても、来ている割り込みがあれば起きる)。
+        // 先に割り込みを開けると、そのすきに来た IPI をここで受けてしまい、そのあとの wfi で
+        // 仕事があるのに眠りこむ (ほかの CPU が起こしたのに起きない)
+        crate::arch::wait_irq();
+    }
+    // 起こした割り込みをここで受ける
+    crate::trap::intr_on();
+    crate::arch::isync();
+    crate::trap::intr_off();
+    if idle {
+        crate::timer::idle(false);
+        crate::smp::set_idle(false);
+    }
+    crate::smp::lock();
 }
 
 /// CPU ごとのソフトウェアの数 (perf の CPU ごとのイベント: 0 ページフォルト、1 小さいフォルト、2 大きいフォルト、
@@ -2658,6 +2672,8 @@ pub fn cpu_sw(kind: usize) {
 fn sched() {
     debug_assert!(crate::smp::holding(), "sched without the big kernel lock");
     crate::smp::SWITCHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    #[cfg(aios_yield)]
+    crate::borrows::check("slept");
     let p = current();
     if p.state == State::Runnable {
         p.nivcsw += 1;
@@ -3442,6 +3458,7 @@ fn exit_status(status: i32) -> ! {
             crate::smp::set_user_pt(0);
         }
         p.state = State::Zombie;
+        crate::ns::one_gone(p);
         // cgroup から出た (最後の 1 つなら cgroup.events の populated が 0 に)
         cgroup_changed(p.cgroup);
         thread_gone(p.tgid);
@@ -3467,6 +3484,7 @@ fn exit_status(status: i32) -> ! {
     crate::file::release_deferred(true);
     p.timers.clear();
     drop(_p);
+    crate::ns::wait_gone(p);
     // アドレス空間はここで捨てる (Linux の exit_mm と同じ)。前は親が wait するまでゾンビが持っていたので、OOM で
     // 殺したものが終わっても、親が片付けるまでメモリが戻らず、そのあいだに次のものまで殺していた。ゾンビの
     // /proc/PID/stat と status の大きさは 0 になる (Linux と同じ)。外してから捨てる (exec と同じ。もうユーザーの
@@ -3487,6 +3505,7 @@ fn exit_status(status: i32) -> ! {
     p.xstatus = p.group_exit.unwrap_or(status);
     uncharge_kstack(p);
     p.state = State::Zombie;
+    crate::ns::one_gone(p);
     cgroup_changed(p.cgroup);
     // 親に知らせるのは、ほかのスレッドがみな終わってから (Linux の exit_notify の thread_group_empty)。残っていれば、
     // 最後に終わるスレッドが知らせる
@@ -3755,7 +3774,22 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         None => None,
     };
     let _p = crate::debug::span("proc:fork_slot");
-    let child = match alloc_proc() {
+    // PID の namespace: スレッドは親と同じ、プロセスは親がこれから作る子のもの (unshare / CLONE_NEWPID)
+    let pid_ns = if thread { parent.pid_ns.clone() } else { cred.ns.pid.clone().or_else(|| parent.pid_ns.clone()) };
+    let born = || {
+        // 上で眠っているあいだに SIGKILL が来ていれば、生まれない (Linux の copy_process の fatal_signal_pending)。ここから子が
+        // みなに見えるまでは眠らない (見えないうちに来た SIGKILL や freeze や tracer の終わりを、子が受けそこなわないように)
+        if current().killed {
+            return Err(-EINTR);
+        }
+        // 1 番が終わった namespace なら ENOMEM (Linux の alloc_pid)
+        let vpid = match &pid_ns {
+            Some(ns) => Some(ns.alloc().ok_or(-ENOMEM)?),
+            None => None,
+        };
+        Ok((alloc_proc()?, vpid))
+    };
+    let (child, vpid) = match born() {
         Ok(c) => c,
         Err(e) => {
             if let Some((fd, _)) = pidfd {
@@ -3781,10 +3815,9 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     if !thread {
         child.altstack = parent.altstack;
     }
-    // PID の namespace: スレッドは親と同じ、プロセスは親がこれから作る子のもの (unshare / CLONE_NEWPID)
-    child.pid_ns = if thread { parent.pid_ns.clone() } else { cred.ns.pid.clone().or_else(|| parent.pid_ns.clone()) };
-    if let Some(ns) = &child.pid_ns {
-        child.vpid = ns.alloc();
+    child.pid_ns = pid_ns;
+    if let Some(v) = vpid {
+        child.vpid = v;
     }
     child.ns_init = if thread { parent.ns_init } else { child.vpid == 1 };
     child.cred = cred;
@@ -3864,11 +3897,6 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         ctf.set_sp(stack as u64);
     }
     let tid = child.pid;
-    if flags & CLONE_PARENT_SETTID != 0 {
-        // 親から見た番号 (clone の返す値と同じ。PID の namespace の中なら中の番号)
-        let seen = crate::ns::child_seen(child);
-        parent.pt().copy_out(ptid, &seen.to_le_bytes());
-    }
     if flags & CLONE_CHILD_SETTID != 0 {
         child.set_child_tid = ctid;
     }
@@ -3907,6 +3935,15 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     let _p = crate::debug::span("proc:fork_run");
     // カーネルのスタックは作ったタスクの memory の入れものに (Linux の dup_task_struct: CLONE_INTO_CGROUP の先でなく)
     child.kstack_memcg = crate::memcg::charge_stack(KSTACK_PAGES);
+    if flags & CLONE_PARENT_SETTID != 0 {
+        // 親から見た番号 (clone の返す値と同じ。PID の namespace の中なら中の番号)。書くあいだに眠ることがあるので、子は
+        // 起こされない眠りで (Linux の TASK_NEW: みなに見えて、走りだすのは書いたあと)
+        let seen = crate::ns::child_seen(child);
+        child.nointr = true;
+        child.state = State::Sleeping;
+        parent.pt().copy_out(ptid, &seen.to_le_bytes());
+        child.nointr = false;
+    }
     make_runnable(child);
     crate::smp::wake_idle_in(1, child.affinity);
     // 空だった cgroup に入った (cgroup.events の populated)
@@ -4282,18 +4319,80 @@ pub fn wait(pid: i64, options: u64) -> Result<(u32, i32), i64> {
 /// カーネルの中では割り込みを止めているので、動いていたのはユーザーモード
 pub fn account_tick() {
     if let Some(i) = cur() {
-        // cgroup の cpu controller があれば、cpu.max に時間をつけ、入れものの重み (cpu.weight) をかける
-        let w = match *CPU_HOOKS.get() {
-            Some(h) if CPU_GROUPS.load(core::sync::atomic::Ordering::Relaxed) => (h.tick)(&procs()[i], 1_000_000_000 / crate::timer::HZ),
-            _ => weight(&procs()[i]),
-        };
         let p = &mut procs()[i];
         p.utime += 1;
-        // nice の重みで (Linux の CFS の vruntime: 走った時間 × 1024 / 重み)。nice 0 は 1 tick で 1
-        p.vfrac += (1 << 20) / w.max(1);
-        p.recent = p.recent.saturating_add(p.vfrac >> 10);
-        p.vfrac &= 1023;
+        charge(p, crate::timer::TICK_NS);
         p.slice = p.slice.saturating_add(1);
+    }
+}
+
+/// 走った ns を、順番を決める数 (recent) と、入れものの cpu.max につける
+fn charge(p: &mut Proc, ns: u64) {
+    // cgroup の cpu controller があれば、cpu.max に時間をつけ、入れものの重み (cpu.weight) をかける
+    let w = match *CPU_HOOKS.get() {
+        Some(h) if CPU_GROUPS.load(core::sync::atomic::Ordering::Relaxed) => (h.tick)(p, ns),
+        _ => weight(p),
+    };
+    // nice の重みで (Linux の CFS の vruntime: 走った時間 × 1024 / 重み)。nice 0 は 1 tick で 1
+    let v = p.vfrac as u64 + (ns << 20) / crate::timer::TICK_NS / w.max(1) as u64;
+    p.recent = p.recent.saturating_add((v >> 10).min(u32::MAX as u64) as u32);
+    p.vfrac = (v & 1023) as u32;
+}
+
+// ---- 長いシステムコール ----
+
+/// CPU ごとの、カーネルに長くいるものの見張り
+#[repr(align(64))]
+struct Stay {
+    /// 写したページの数
+    pages: core::sync::atomic::AtomicU32,
+    /// 見はじめたときの大きなロックの番と時刻 (番が変わっていれば、そのあいだに放している)
+    turn: core::sync::atomic::AtomicUsize,
+    since: core::sync::atomic::AtomicU64,
+    /// スケジューラに、ロックを放して割り込みを受けてから選ぶように頼む印
+    air: core::sync::atomic::AtomicBool,
+}
+static STAY: [Stay; MAXCPU] = [const {
+    use core::sync::atomic::*;
+    Stay { pages: AtomicU32::new(0), turn: AtomicUsize::new(0), since: AtomicU64::new(0), air: AtomicBool::new(false) }
+}; MAXCPU];
+
+/// これより長く大きなロックを持ったままなら、放してゆずる
+const STAY_NS: u64 = 2_000_000;
+
+/// ユーザーのメモリを 1 ページ写すたびに (vm::PageTable::with_page): 64 ページに 1 度 give_way。写すところはもともと眠ることが
+/// ある (FUSE のページ) ので、借りも、変わるものへの参照も持っていない (AIOS_YIELD=1 のカーネルと fuzz がたしかめる)
+#[inline]
+pub fn copied_page() {
+    let pages = &STAY[crate::smp::id()].pages;
+    let n = pages.load(core::sync::atomic::Ordering::Relaxed).wrapping_add(1);
+    pages.store(n, core::sync::atomic::Ordering::Relaxed);
+    if n % 64 == 0 {
+        give_way();
+    }
+}
+
+/// 長いくりかえしの中から: 大きなロックを STAY_NS より長く持っていれば、放して、来ている割り込みを受け、ゆずる (Linux の
+/// cond_resched)。カーネルは割り込みを止めて動くので、こうしないと、大きな長さの 1 回の呼び出し (getrandom、mincore) のあいだ、
+/// ほかの CPU はカーネルに入れず、cpu0 ならタイマも止まる: ふつうの人が機械を止められ、20 秒で softlockup の panic になった。
+/// 使った時間は順番と cpu.max にもつける (割り込みが来ないので、tick では数えられない)
+#[cold]
+pub fn give_way() {
+    use core::sync::atomic::Ordering::Relaxed;
+    if !crate::smp::holding() || cur().is_none() || noio_on() {
+        return;
+    }
+    let s = &STAY[crate::smp::id()];
+    let (turn, now) = (crate::smp::turn(), crate::timer::uptime_ns());
+    if s.turn.swap(turn, Relaxed) != turn {
+        s.since.store(now, Relaxed);
+        return;
+    }
+    let ns = now.saturating_sub(s.since.load(Relaxed));
+    if ns >= STAY_NS {
+        charge(current(), ns);
+        s.air.store(true, Relaxed);
+        yield_now();
     }
 }
 

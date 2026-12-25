@@ -11,14 +11,14 @@
 //                  (sigio_perm)
 // aios とちがうところ: 持ち主は番号で覚える (Linux は struct pid)。持ち主が終わって番号がほかのプロセスに使われると、
 // そちらに送る
-use crate::cell::Bkl;
+use crate::cell::{Bkl, RefCell};
 use crate::file::{FileRef, OpenFile};
 use crate::proc;
 use crate::signal::{self, SigInfo};
 use alloc::collections::BTreeMap;
 use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 
 pub const F_OWNER_TID: i32 = 0;
 pub const F_OWNER_PID: i32 = 1;

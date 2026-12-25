@@ -23,6 +23,7 @@
   {"name": "legacy", "type": "core", "src": "src/arch/aarch64/legacy.rs", "what": "古いシステムコール (open、stat、fork など)。arm64 の表にはないので、なにもしない"},
   {"name": "spinlock", "type": "core", "src": "src/spinlock.rs", "what": "割り込みを止めて取るスピンロック (もう止まっていれば DAIF に触らない)", "bench": "kernel/src/lockstat.rs (lockbench: echo lockbench > /proc/ai/ctl。1 回の ns を kmsg に)"},
   {"name": "cell", "type": "core", "src": "src/cell.rs", "what": "static mut のかわりに、守り手を型に書く入れもの (Bkl<T>: 大きなロックを持たずに中を出せば、その場所を /proc/bkl と kmsg に。Once<T>: 1 度だけ入れて、あとはロックなしで読む)"},
+  {"name": "borrows", "type": "core", "src": "src/borrows.rs", "what": "調べもの用のビルド (AIOS_YIELD=1) だけの RefCell: 借りたままユーザーのメモリを写すところと眠るところを、はじめの 1 度だけ知らせる (test/fuzz.py と test/x86-vm.py が見る)。ふつうのビルドには入らない"},
   {"name": "kalloc", "type": "core", "src": "src/kalloc.rs", "what": "物理ページ (4KiB) アロケータ (buddy: 4 KiB から 4 MiB のかたまり、返ったものはまとめなおす)"},
   {"name": "kstack", "type": "core", "src": "src/kstack.rs", "what": "カーネルのスタックの出し入れ: スロットごとに決まった番地へ、使うときに続いたページを写し (下はガード)、余れば外して返す"},
   {"name": "heap", "type": "core", "src": "src/heap.rs", "what": "カーネルヒープ: bss 上の固定領域 (とメモリに合わせて足したもの) を切り分ける。ロック、使っている量、どこで取ったか (heap trace)", "bench": "kernel/src/lockstat.rs (lockbench の heap alloc+free)。足りないときは、まだ使っていないページを足し、ページキャッシュを捨て、耐えるところ (heap::fallible: read/write の入れ物など) には null で ENOMEM、耐えないところには予備 (2 MiB) から渡して oom.rs に空けてもらう (前は panic だった)"},

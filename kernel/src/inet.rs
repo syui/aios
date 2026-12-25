@@ -28,7 +28,7 @@
 //
 // 大きなロックの中で動く (Rc と RefCell)。借りたまま眠らない、2 つのソケットを同時に借りない (自分につないだものは
 // 相手が自分)
-use crate::cell::Bkl;
+use crate::cell::{Bkl, RefCell};
 use crate::file::{self, FileRef, Kind, Stat};
 use crate::net;
 use crate::proc;
@@ -37,7 +37,6 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::{Rc, Weak};
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use smoltcp::iface::{SocketHandle, SocketSet, TcpDoor};
 use smoltcp::socket::{tcp, udp};
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpRepr, IpVersion, Ipv4Address, Ipv6Address, TcpControl, TcpRepr};
@@ -1407,7 +1406,7 @@ fn reuse_detach(u: &InetRef) {
 /// なら組を作り (でなければ EINVAL)、表にあるのに組がなければ EINVAL (TCP の SO_REUSEPORT で listen したものには
 /// listen が作った組がある)。前のプログラムは置きかえる
 fn reuse_attach(u: &InetRef, val: &[u8]) -> Result<(), i64> {
-    if val.len() != 16 {
+    if val.len() < crate::sockfilter::FPROG {
         return Err(crate::why::inval());
     }
     if u.borrow().sk.filter_locked {
@@ -1946,13 +1945,14 @@ pub fn listen(u: &InetRef, backlog: u64) -> R {
 // ---- TCP: つなぐ ----
 
 impl Inet {
-    /// ファイアウォールが落としたデータの送りなおしをやめる (Linux の tcp_done と tcp_disconnect の tcp_clear_xmit_timers と
-    /// tcp_write_queue_purge)
+    /// ファイアウォールが落としたデータの送りなおしと、おくらせている ACK をやめる (Linux の tcp_done と tcp_disconnect の
+    /// tcp_clear_xmit_timers と tcp_write_queue_purge)。時計だけがのこると、tick が同じものをくりかえして機械ごと止まった
     fn fw_clear(&mut self) {
-        self.fw_hold.clear();
+        self.fw_hold = VecDeque::new();
         self.fw_next = 0;
         self.fw_tries = 0;
         self.fw_fin = false;
+        self.ack_due = 0;
     }
 }
 
@@ -3313,7 +3313,11 @@ fn tcp_disconnect(u: &InetRef) -> Result<(), i64> {
     }
     if old != St::Close {
         unhash(&mut u.borrow_mut());
-        u.borrow_mut().state = St::Close;
+        {
+            let mut s = u.borrow_mut();
+            s.state = St::Close;
+            s.fw_clear();
+        }
         if !lock_port {
             put_port(u);
         }

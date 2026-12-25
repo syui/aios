@@ -13,7 +13,8 @@ use alloc::rc::{Rc, Weak};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::cell::{Cell, RefCell};
+use crate::cell::RefCell;
+use core::cell::Cell;
 
 const DEVPTS_MAGIC: u64 = 0x1cd1;
 /// 1 つの組の端末の数 (装置の番号の minor が 8 ビットなので)

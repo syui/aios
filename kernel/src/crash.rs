@@ -45,11 +45,11 @@ pub fn stack_bytes(pt: &mut crate::vm::PageTable, sp: usize, max: usize) -> Vec<
     // (カーネルのスタックは小さいので、ヒープに)
     let mut page = alloc::vec![0u8; 4096];
     let mut va = sp;
-    // ページの境目までずつ (スタックの終わりで写っていなくなったらやめる)
+    // ページの境目までずつ、眠らずに (地図を hold したまま、落ちるまぎわに)。スタックの終わりか、スワップにあるところでやめる
     while va < sp.saturating_add(max) {
         let n = 4096 - (va & 4095);
         // (メモリが足りなければ、そこまで)
-        if out.try_reserve(n).is_err() || pt.copy_in(&mut page[..n], va).is_none() {
+        if out.try_reserve(n).is_err() || !pt.copy_in_nofault(va, &mut page[..n]) {
             break;
         }
         out.extend_from_slice(&page[..n]);
@@ -90,7 +90,9 @@ fn text_at(pt: &mut crate::vm::PageTable, va: u64) -> Option<String> {
     let mut b = [0u8; 160];
     // ページの終わりにあっても読めるところまで
     let n = (4096 - (va as usize & 4095)).min(b.len());
-    pt.copy_in(&mut b[..n], va as usize)?;
+    if !pt.copy_in_nofault(va as usize, &mut b[..n]) {
+        return None;
+    }
     let z = b[..n].iter().position(|&c| c == 0).unwrap_or(n);
     let s = core::str::from_utf8(&b[..z]).ok()?;
     (z >= 4 && s.chars().all(|c| !c.is_control() || c == '\n')).then(|| String::from(s))
@@ -109,7 +111,7 @@ pub fn record(p: &mut Proc, tf: &TrapFrame, sig: i32, info: &SigInfo) {
     let _h = pt.hold();
     // コマンドライン (NUL は空白に)
     let mut cmd = alloc::vec![0u8; args.1.saturating_sub(args.0).min(CMD)];
-    if pt.copy_in(&mut cmd, args.0).is_none() {
+    if !pt.copy_in_nofault(args.0, &mut cmd) {
         cmd.clear();
     }
     let cmd = String::from_utf8_lossy(&cmd).trim_end_matches('\0').replace('\0', " ");
