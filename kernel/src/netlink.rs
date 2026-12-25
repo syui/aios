@@ -576,6 +576,8 @@ pub fn setsockopt(n: &NetlinkRef, level: u64, opt: u64, val: &[u8]) -> R {
                 SO_RCVBUF | SO_RCVBUFFORCE => s.rcvbuf = ((v.max(0) as usize).min(BUF_DEFAULT) * 2).max(2304),
                 SO_SNDBUF | SO_SNDBUFFORCE => s.sndbuf = ((v.max(0) as usize).min(BUF_DEFAULT) * 2).max(4608),
                 SO_PASSCRED => s.passcred = v != 0,
+                // SO_PASSPIDFD、SO_PASSRIGHTS、SO_PASSPIDFD_THREAD、SO_PASSCRED_THREAD は AF_UNIX だけ (Linux の sk_setsockopt)
+                76 | 83 | 86 | 88 => return Err(-EOPNOTSUPP),
                 SO_LOCK_FILTER => s.filter_locked = v != 0,
                 _ => return Err(-ENOPROTOOPT),
             }
@@ -640,6 +642,8 @@ pub fn getsockopt(n: &NetlinkRef, level: u64, opt: u64) -> Result<Vec<u8>, i64> 
         (SOL_SOCKET, SO_RCVBUF) => Ok(int(s.rcvbuf as u32)),
         (SOL_SOCKET, SO_SNDBUF) => Ok(int(s.sndbuf as u32)),
         (SOL_SOCKET, SO_PASSCRED) => Ok(int(s.passcred as u32)),
+        // AF_UNIX だけのもの (上のと、SO_PEERPIDFD_THREAD)
+        (SOL_SOCKET, 76 | 83 | 86 | 87 | 88) => Err(-EOPNOTSUPP),
         // SO_GET_FILTER: つけた命令のまま (len と optlen は命令の数なので、socket.rs の getsockopt が見る)
         (SOL_SOCKET, SO_ATTACH_FILTER) => Ok(s.filter.as_ref().map_or(Vec::new(), |p| p.orig_insns())),
         (SOL_SOCKET, SO_LOCK_FILTER) => Ok(int(s.filter_locked as u32)),

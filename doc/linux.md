@@ -39,6 +39,8 @@ Linux よりよくする候補をまとめる。
 - pidfd: exe、cwd、root の fd を返す ioctl (PIDFD_GET_EXE / CWD / ROOT)、PIDFD_GETFD_NO_SHARED_FILES、process_mrelease の
   直し、ほかの pid namespace の相手の EREMOTE (doc/syscall.md の「pidfd」。`test/pidfdget.c`)
 - timerfd_create の CLOCK_TAI (doc/syscall.md の「時計を合わせる」。`test/clockset.c`)
+- SO_PASSCRED_THREAD と SCM_CREDENTIALS_THREAD (doc/syscall.md の「相手を pidfd で見る」。`test/credthread.c`)
+- setxattrat などは、名前が空なら O_PATH の fd でも (f*xattr は EBADF のまま)
 
 7.4 とぶつかるもの (答えが変わる) は 7.5-rc1 を手本にするときに (doc/todo.json の linux-7.5-rc1)。
 

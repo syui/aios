@@ -5344,7 +5344,7 @@ fn xattr_file(f: &FileRef) -> Result<Xt, i64> {
     Ok(Xt::Anon(m, sock))
 }
 
-/// xattr のシステムコールの相手: fd があればそれ (O_PATH や開いていないものは EBADF。パイプとソケットと名前のない
+/// xattr のシステムコールの相手: fd があればそれ (開いていないものと、f*xattr の O_PATH は EBADF。パイプとソケットと名前のない
 /// inode のほかの、inode のないものは EINVAL)、なければ dirfd と path (flags の AT_SYMLINK_NOFOLLOW と
 /// AT_EMPTY_PATH。/proc/self/fd/N が inode のないものなら、その fd と同じ)。write なら読むだけのマウントは EROFS。書くなら、パスでたどったもののパス (先頭 / なし: 変わった
 /// ことの知らせ。xattr_changed) も
@@ -5352,7 +5352,8 @@ fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bo
     match fd {
         Some(fd) => {
             let f = file_of(fd)?;
-            if f.borrow().flags & file::O_PATH != 0 {
+            // xattrat の仲間 (AT_EMPTY_PATH) は O_PATH の fd でもよい (Linux 7.5 の fd_raw。f*xattr は EBADF)
+            if f.borrow().flags & file::O_PATH != 0 && flags & AT_EMPTY_PATH == 0 {
                 return Err(-EBADF);
             }
             if write {
