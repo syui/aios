@@ -40,7 +40,9 @@ Linux よりよくする候補をまとめる。
   直し、ほかの pid namespace の相手の EREMOTE (doc/syscall.md の「pidfd」。`test/pidfdget.c`)
 - timerfd_create の CLOCK_TAI (doc/syscall.md の「時計を合わせる」。`test/clockset.c`)
 - SO_PASSCRED_THREAD と SCM_CREDENTIALS_THREAD (doc/syscall.md の「相手を pidfd で見る」。`test/credthread.c`)
-- setxattrat などは、名前が空なら O_PATH の fd でも (f*xattr は EBADF のまま)
+- setxattrat などは、名前が空なら O_PATH の fd でも (f*xattr は EBADF のまま)。listxattrat と removexattrat も、
+  AT_EMPTY_PATH で AT_FDCWD ならいまのディレクトリ (`test/whiteout.c`)
+- open の O_CREAT | O_EXCL | O_DIRECTORY (doc/fs.md の「open の新しいフラグ」。`test/linux75.c`)
 - 小さい直し (`test/linux75.c`): listns の spare2、mremap で伸ばすときのファイルの位置の上限、まだつけていないマウントの
   statmount、からっぽの namespace をほかから見る statmount と listmount
 - OOM killer と vfork の子 (doc/syscall.md の「oom_score_adj」。`test/oomshare.c`)

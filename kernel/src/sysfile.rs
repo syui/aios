@@ -5486,7 +5486,7 @@ fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bo
         // 書くなら、たどるのは 1 度 (Linux の filename_setxattr: たどってから mnt_want_write。2 度たどると FUSE の許しを
         // 2 度たずねる)
         None if write => {
-            let path = user_str(pathp)?;
+            let path = xattr_path(pathp, flags)?;
             if flags & AT_SYMLINK_NOFOLLOW == 0 && !path.is_empty() && let Some(Ok(x)) = fd_link(dirfd, &path).map(|f| xattr_file(&f)) {
                 return Ok((x, None));
             }
@@ -5496,7 +5496,7 @@ fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bo
             Ok((Xt::Ino(ino), Some(full.into_owned())))
         }
         None => {
-            let path = user_str(pathp)?;
+            let path = xattr_path(pathp, flags)?;
             if flags & AT_SYMLINK_NOFOLLOW == 0 && let Some(Ok(x)) = fd_link(dirfd, &path).map(|f| xattr_file(&f)) {
                 return Ok((x, None));
             }
@@ -5696,6 +5696,11 @@ fn xattrat_fd(dirfd: i64, pathp: usize, at_flags: u64) -> Result<Option<u64>, i6
         return Ok(Some(dirfd as u64));
     }
     Ok(None)
+}
+
+/// *xattrat のパス: AT_EMPTY_PATH なら NULL でもよい (いまのディレクトリ。Linux の getname_maybe_null)
+fn xattr_path(pathp: usize, at_flags: u64) -> Result<String, i64> {
+    if pathp == 0 && at_flags & AT_EMPTY_PATH != 0 { Ok(String::new()) } else { user_str(pathp) }
 }
 
 /// struct xattr_args (value、size、flags: 16 バイト) を写す (大きさが 16 より小さければ EINVAL、4096 より大きければ
