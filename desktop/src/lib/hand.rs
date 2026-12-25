@@ -1,6 +1,6 @@
 // aiwm への頼み: AI (aish-desk) が、窓を見て、動かし、マウスとキーを使う (口は door.rs)
 //   $XDG_RUNTIME_DIR/aiwm。1 行に 1 つ、上からする。読めない行が 1 つでもあれば、何もしない。答えは 1 行の JSON
-//     see                        モニター、ワークスペース、窓 (番号、場所、題) も答える
+//     see                        モニター、ワークスペース、窓 (番号、場所、題)、ポインタの下の窓 (over。題の帯も) も答える
 //     do [窓] 命令                sway の書き方の命令 (config.rs)。窓 (see の id) を言えば、それを作業中にしてから
 //     point X Y                  ポインタをそこへ (場所はどれも、モニターをみな並べた絵の中の画素)
 //     button left|right|middle 1|0   押す、離す
@@ -8,6 +8,8 @@
 //     key Ctrl+s                 キーを押して離す (bindsym の書き方)。作業中の窓に、そのまま
 //     text 字                     作業中の窓に打つ。日本語も (入力欄に、確定した字として)
 //     say 字                      画面の下に出す (なければ消す)
+//     said N 字                   声が、そのことばのはじめの N 字 (空白は数えない) まで言った: 言った字に色をつけ、出しておく。
+//                                もうほかのことばを出していれば、何もしない (aivoice の字幕)
 //   いつも答えるもの: pointer (場所)、person (人がマウスかキーボードを使った数)、できなければ error。
 //   person が増えたら、頼んだほうは手を止める (人が先)。押したままのボタンは、頼みがとだえるか人が使えば、aiwm が離す
 // 見ている人にも (配信でも) 何をしているかわかるように、AI が動かすポインタには光の輪、押したところには波を描く。
@@ -25,6 +27,8 @@ const WAVE_MS: u32 = 400;
 const WAVE_R: i32 = 46;
 /// ことばを出しておく時間: はじめの分と、1 字ごと、いちばん長く
 const SAY_MS: (u32, u32, u32) = (2500, 110, 14_000);
+/// 声のとちゅうのことばは、said がこれだけ来なければ消えはじめる
+const SAID_MS: u32 = 1500;
 /// 頼みがこれだけ来なければ、押したままのボタンを離す
 const HOLD_MS: u32 = 3000;
 /// 人がマウスを動かした、とみる長さ (画素) と、足しあわせる時間 (机がゆれただけの 1 画素ずつは数えない)
@@ -44,6 +48,7 @@ pub enum Ask {
     Key(u32, Vec<u16>),
     Text(String),
     Say(String),
+    Said(u32, String),
 }
 
 /// 頼みをみな読む。1 つでも読めなければ、そのわけ
@@ -87,6 +92,10 @@ fn ask(line: &str) -> Result<Ask, String> {
         }
         ("text", _) if !rest.is_empty() => Ask::Text(rest.into()),
         ("say", _) => Ask::Say(rest.trim().into()),
+        ("said", _) => {
+            let (n, text) = rest.split_once(' ').ok_or_else(bad)?;
+            Ask::Said(n.parse().map_err(|_| bad())?, text.trim().into())
+        }
         _ => return Err(bad()),
     })
 }
@@ -99,7 +108,10 @@ fn win_id(s: &str) -> Option<(usize, u32)> {
 
 /// 画面の下に出していることば
 struct Said {
+    text: String,
     lines: Vec<String>,
+    /// 声が言った字の数
+    spoken: u32,
     /// どのモニターに
     out: usize,
     from: u32,
@@ -113,8 +125,8 @@ pub enum Glow {
     Halo(i32, i32, u32),
     /// 押したところ、半径、濃さ
     Wave(i32, i32, i32, u32),
-    /// ことば (lines) の濃さ
-    Say(u32),
+    /// ことば (lines) の濃さと、声が言った字の数
+    Say(u32, u32),
 }
 
 #[derive(Default)]
@@ -151,13 +163,20 @@ impl Hand {
         self.wave = Some((x, y, now));
     }
 
-    /// ことばをモニター out に出す (lines が空なら消す)。いままでのものは、すぐかわる
-    pub fn say(&mut self, lines: Vec<String>, out: usize, now: u32) {
+    /// ことば text をモニター out に出す (lines はそれを行に分けたもの。空なら消す)。いままでのものは、すぐかわる
+    pub fn say(&mut self, text: &str, lines: Vec<String>, out: usize, now: u32) {
         let n = lines.iter().map(|l| l.chars().count() as u32).sum::<u32>();
         let ms = (SAY_MS.0 + n * SAY_MS.1).min(SAY_MS.2);
-        self.said = (!lines.is_empty()).then_some(Said { lines, out, from: now, ms });
+        self.said = (!lines.is_empty()).then_some(Said { text: text.into(), lines, spoken: 0, out, from: now, ms });
         // 同じ濃さでも、中身がちがうので描きなおす
-        self.shown.retain(|g| !matches!(g, Glow::Say(_)));
+        self.shown.retain(|g| !matches!(g, Glow::Say(..)));
+    }
+
+    /// 声が、ことば text の n 字めまで言った
+    pub fn spoken(&mut self, n: u32, text: &str, now: u32) {
+        if let Some(s) = self.said.as_mut().filter(|s| s.text == text) {
+            (s.spoken, s.from, s.ms) = (n, now, SAID_MS);
+        }
     }
 
     /// 出していることばと、モニター
@@ -212,9 +231,9 @@ impl Hand {
             out.push(Glow::Wave(x, y, r, left as u32 * 255 / WAVE_MS));
         }
         if let Some(s) = &self.said {
-            out.push(Glow::Say(fade(now.wrapping_sub(s.from), s.ms)));
+            out.push(Glow::Say(fade(now.wrapping_sub(s.from), s.ms), s.spoken));
         }
-        out.retain(|g| !matches!(g, Glow::Halo(.., 0) | Glow::Wave(.., 0) | Glow::Say(0)));
+        out.retain(|g| !matches!(g, Glow::Halo(.., 0) | Glow::Wave(.., 0) | Glow::Say(0, _)));
         out
     }
 
@@ -238,7 +257,7 @@ impl Glow {
         let (x, y, r) = match *self {
             Glow::Halo(x, y, _) => (x + TIP.0, y + TIP.1, HALO_R),
             Glow::Wave(x, y, r, _) => (x, y, r),
-            Glow::Say(_) => return None,
+            Glow::Say(..) => return None,
         };
         let r = r + HALO_W as i32 + 1;
         Some((x - r, y - r, 2 * r + 1, 2 * r + 1))
@@ -249,7 +268,7 @@ impl Glow {
         let (cx, cy, r, a, inner) = match *self {
             Glow::Halo(x, y, a) => (x + TIP.0, y + TIP.1, HALO_R, a, 0.22),
             Glow::Wave(x, y, r, a) => (x, y, r, a, 0.0),
-            Glow::Say(_) => return 0,
+            Glow::Say(..) => return 0,
         };
         let d = ((x - cx) as f32).hypot((y - cy) as f32);
         let ring = (HALO_W / 2.0 + 0.5 - (d - r as f32).abs()).clamp(0.0, 1.0);
@@ -297,6 +316,19 @@ pub fn wrap(s: &str, w: i32, max: usize, width: impl Fn(&str) -> i32) -> Vec<Str
     lines
 }
 
+/// 行のうち、言ったところの長さ (バイト)。left は、まだ数えていない言った字の数 (この行の分を引く)
+pub fn spoken_part(line: &str, left: &mut u32) -> usize {
+    let mut end = 0;
+    for (i, c) in line.char_indices().filter(|(_, c)| !c.is_whitespace()) {
+        if *left == 0 {
+            break;
+        }
+        *left -= 1;
+        end = i + c.len_utf8();
+    }
+    end
+}
+
 /// 字を打つキー (修飾キー, キー)。その配列で打てなければ None
 pub fn typed(c: char, layout: &str) -> Option<(u32, u16)> {
     match c {
@@ -316,7 +348,7 @@ mod tests {
 
     #[test]
     fn reading() {
-        let all = asks("see\ndo 3.7 focus\ndo workspace 2\ndo 3.7 move to workspace 2\npoint 10 -5\nbutton left 1\nwheel -3\nkey Ctrl+Shift+s\ntext  あ b \nsay  やあ \nsay\n".as_bytes());
+        let all = asks("see\ndo 3.7 focus\ndo workspace 2\ndo 3.7 move to workspace 2\npoint 10 -5\nbutton left 1\nwheel -3\nkey Ctrl+Shift+s\ntext  あ b \nsay  やあ \nsay\nsaid 2 や あ \n".as_bytes());
         let id = Some((3, 7));
         assert_eq!(
             all.unwrap(),
@@ -332,10 +364,11 @@ mod tests {
                 Ask::Text(" あ b ".into()),
                 Ask::Say("やあ".into()),
                 Ask::Say("".into()),
+                Ask::Said(2, "や あ".into()),
             ]
         );
         assert_eq!(asks(b""), Ok(vec![]));
-        for bad in ["dance", "see me", "do", "do focus", "do dance", "do 3.7", "do exit", "do 3.7 exit", "point 1", "button left", "button up 1", "wheel x", "wheel 1000", "key", "key nokey", "text"] {
+        for bad in ["dance", "see me", "do", "do focus", "do dance", "do 3.7", "do exit", "do 3.7 exit", "point 1", "button left", "button up 1", "wheel x", "wheel 1000", "key", "key nokey", "text", "said", "said 3", "said x あ"] {
             assert!(asks(format!("see\n{}\n", bad).as_bytes()).is_err(), "{}", bad);
         }
         assert!(asks(b"say \xff").is_err());
@@ -369,11 +402,24 @@ mod tests {
     #[test]
     fn saying() {
         let mut h = Hand::default();
-        h.say(vec!["やあ".into()], 1, 100);
-        assert_eq!((h.glow(100, None), h.said().map(|s| (s.0.len(), s.1))), (vec![Glow::Say(255)], Some((1, 1))));
+        h.say("やあ", vec!["やあ".into()], 1, 100);
+        assert_eq!((h.glow(100, None), h.said().map(|s| (s.0.len(), s.1))), (vec![Glow::Say(255, 0)], Some((1, 1))));
         assert_eq!(h.wait(100), Some(SAY_MS.0 + 2 * SAY_MS.1));
-        h.say(vec![], 1, 200);
-        assert_eq!((h.glow(200, None), h.wait(200)), (vec![], None));
+        // 声が言っていく。言っているあいだは消えない。ほかのことばの声なら、何もかわらない
+        h.spoken(1, "やあ", 9000);
+        assert_eq!((h.glow(9000, None), h.wait(9000)), (vec![Glow::Say(255, 1)], Some(SAID_MS)));
+        h.spoken(2, "ほか", 9100);
+        assert_eq!(h.glow(9100, None), [Glow::Say(255, 1)]);
+        h.say("", vec![], 1, 9200);
+        assert_eq!((h.glow(9200, None), h.wait(9200)), (vec![], None));
+    }
+
+    #[test]
+    fn what_was_said() {
+        let mut left = 6;
+        let parts = ["ab あ", "い う。", "え"].map(|l| l[..spoken_part(l, &mut left)].to_string());
+        assert_eq!((parts, left), (["ab あ".into(), "い う。".into(), "".to_string()], 0));
+        assert_eq!((spoken_part("あい", &mut 1), spoken_part("あ い", &mut 0), spoken_part("", &mut 3)), (3, 0, 0));
     }
 
     #[test]
