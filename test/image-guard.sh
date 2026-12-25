@@ -49,6 +49,16 @@ I="--image $D/l"
 # はじめの 1 つで層をひろげる。そのあとは、いっしょに動かす
 t runs "$(run $I sh -c 'echo hi; id -u' | tail -2)" "$(printf 'hi\n1000')"
 p() { name=$1; shift; "$@" > "$name.out" 2>&1; echo "rc $?" >> "$name.out"; }
+# p を、出力に $1 (grep の式) が出るまで (20 秒まで): サーバーの起きる早さは、機械とその混みぐあいによる
+pw() {
+  re=$1
+  shift
+  for _ in $(seq 40); do
+    p "$@"
+    grep -q "$re" "$1.out" && return
+    sleep 0.5
+  done
+}
 
 p caps run $I cat /proc/self/status &
 p root run $I sh -c 'touch /x; touch /bin/x; (: > /data/x)' &
@@ -104,8 +114,8 @@ if [ -n "$NG" ]; then
   box=$!
   $A -p 127.0.0.1:7102:80 $I netgate serve 80 second > pub2.out 2>&1 &
   box2=$!
-  sleep 2
-  p published r/bin/netgate say 127.0.0.1 7100
+  pw '^rc 0' published r/bin/netgate say 127.0.0.1 7100
+  pw '^rc 0' second r/bin/netgate say 127.0.0.1 7102
   p inner r/bin/netgate say 127.0.0.1 80
   p taken run -p 7100:81 $I true
   p one run $I netgate kill1
@@ -153,9 +163,8 @@ networks: {away: }
 EOF
   C="$A compose -p guard -f c/compose.yml"
   p c-up $C up -d
-  sleep 2
-  p c-page r/bin/netgate say 127.0.0.1 7103
-  p c-ps $C ps
+  pw '^rc 0' c-page r/bin/netgate say 127.0.0.1 7103
+  pw '^flaky  *exited' c-ps $C ps
   p c-again $C up -d
   echo ping | $C exec -T db sh -c 'cat; id -u; hostname; test -e /tmp/up; exit 9' > c-exec.out 2>&1; echo "rc $?" >> c-exec.out
   p c-noexec $C exec flaky true
@@ -166,8 +175,7 @@ EOF
   kill $x
   wait $x 2>/dev/null
   $C restart web
-  sleep 1
-  p c-page2 r/bin/netgate say 127.0.0.1 7103
+  pw '^rc 0' c-page2 r/bin/netgate say 127.0.0.1 7103
   for f in /proc/[0-9]*/cmdline; do tr '\0' ' ' < $f 2>/dev/null; echo; done | grep -c '^sleep 96' > c-left.out
   # もう一度の up -d: web は変わり、extra は新しく (volume に image の /bin の中身)、flaky はなくなり、db は動いたまま
   $C exec -T db touch /tmp/same
@@ -185,11 +193,10 @@ EOF
   O=$C
   C="$A compose -p guard -f c/next.yml -f c/more.yml"
   p c-change $C up -d
-  sleep 1
-  p c-page3 r/bin/netgate say 127.0.0.1 7103
+  pw '^rc 0' c-page3 r/bin/netgate say 127.0.0.1 7103
   p c-kept $C exec -T db ls /tmp/same
-  p c-udp $C exec -T web netgate ask extra 5433
-  p c-udp2 r/bin/netgate ask 127.0.0.1 7104
+  pw '^rc 0' c-udp $C exec -T web netgate ask extra 5433
+  pw '^rc 0' c-udp2 r/bin/netgate ask 127.0.0.1 7104
   p c-orphans $C up -d --remove-orphans
   p c-ps2 $C ps
   printf 'services: {extra: {image: %s/none}}\n' $D > c/more.yml
