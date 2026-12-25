@@ -1228,7 +1228,8 @@ pub fn sb_readonly(fs: usize) -> bool {
 /// いまの表を写した新しい namespace (unshare / clone の CLONE_NEWNS)。写したマウントは新しい番号 (Linux の copy_tree)。
 /// 持ち主のユーザーの namespace がもとの表とちがうか、特権のない人 (no_new_privs) が作るなら、受けついだマウントの nodev、
 /// nosuid、noexec、読むだけ、atime は、中では外せない (Linux の copy_mnt_ns の lock_mnt_tree)。empty なら根のマウントだけ
-/// (UNSHARE_EMPTY_MNTNS)
+/// (UNSHARE_EMPTY_MNTNS)。その根は、いつも nullfs: Linux の起動のときの namespace の根は nullfs で、見えているルートはその上に
+/// かぶさったもの
 pub fn new_mnt_ns(id: u64, owner: u64, empty: bool) -> Rc<MountNs> {
     let from = current_mnt();
     let lock = owner != from.owner || !global_admin();
@@ -1248,7 +1249,9 @@ pub fn new_mnt_ns(id: u64, owner: u64, empty: bool) -> Rc<MountNs> {
     for i in 0..list.len() {
         list[i].below = old.iter().position(|&o| o == list[i].below).map_or(0, |k| list[k].id);
     }
-    let top = from.top.borrow().clone().map(|mut m| {
+    // 起動のときの中のマウント (vfs_kern_mount) なので、relatime の印もない
+    let null = || Mount { id: root_id, at: (0, 0), on: None, root: crate::nullfs::root(), root_path: "/".into(), source: "nullfs".into(), target: String::new(), fstype: "nullfs".into(), ro: false, attrs: ATTR_STRICTATIME, locked: 0, below: 0 };
+    let top = if empty { Some(null()) } else { from.top.borrow().clone() }.map(|mut m| {
         m.id = root_id;
         if lock {
             m.lock_attrs();
@@ -1765,6 +1768,21 @@ pub fn file_accessed(ino: &InodeRef, path: &str, flags: u32) {
     }
 }
 
+/// ファイルシステム fs の path (たどったあと) のあるマウントの (読むだけか, ATTR_*)。access(2) で見る。path のところにあるのが
+/// ほかのファイルシステム (たどったリンクが名前のないもの (memfd など) をさしていた) なら、どちらもない
+pub fn mount_says(path: &str, fs: usize) -> (bool, u32) {
+    let says = |m: Option<&Mount>| m.filter(|m| m.root.id().0 == fs).map_or((false, 0), |m| (m.ro, m.attrs));
+    if let Some(id) = detached_id(path) {
+        return says(DETACHED.get().get(&id).and_then(|d| d.mounts.first()));
+    }
+    let ns = current_mnt();
+    let l = ns.list.borrow();
+    match containing(&l, path, l.len()) {
+        Some(i) => says(Some(&l[i])),
+        None => says(ns.top.borrow().as_ref()),
+    }
+}
+
 /// path (たどったあと) のあるマウントの印 (ATTR_NOEXEC など: exec、mmap、デバイスを開くときに見る)
 pub fn mount_flags(path: &str) -> u32 {
     if let Some(id) = detached_id(path) {
@@ -2144,7 +2162,8 @@ pub fn pivot_root(root: &str, new: &str, old: &str, old_dir: &InodeRef) -> Resul
         return Err(-EBUSY);
     }
     let root_of = |m: Option<usize>| m.map_or(String::new(), |i| l[i].target.clone());
-    if root_of(root_m) != root || (root_m.is_none() && is_init_mnt(&ns)) {
+    // namespace の根そのもの (下にマウントのないもの) は入れかえられない: からっぽの namespace の nullfs も
+    if root_of(root_m) != root || (root_m.is_none() && (is_init_mnt(&ns) || crate::nullfs::is(&self::root()))) {
         return Err(crate::why::inval());
     }
     let Some(ni) = new_m.filter(|&i| l[i].target == new) else { return Err(crate::why::inval()) };
@@ -2541,7 +2560,7 @@ pub fn mountinfo_text_of(ns: Option<Rc<MountNs>>, root: &str) -> String {
     };
     let mut s = String::new();
     let rid = ns.root_id.get();
-    if let Some(p) = shown("") {
+    if let Some(p) = shown("").filter(|_| !null_covered(&ns)) {
         match &*ns.top.borrow() {
             Some(t) => s.push_str(&line(rid, rid, fs_dev(t.root.id().0), &t.root_path, &p, t.ro, t.attrs, t.root.id().0, &t.fstype, &t.source)),
             None => {
@@ -2557,6 +2576,12 @@ pub fn mountinfo_text_of(ns: Option<Rc<MountNs>>, root: &str) -> String {
         s.push_str(&line(m.id, parent, fs_dev(m.root.id().0), &m.root_path, &p, m.ro, m.attrs, m.root.id().0, &m.fstype, &m.source));
     }
     s
+}
+
+/// からっぽの namespace の根 (nullfs) に、ほかのものをかぶせたか: 中のプロセスは、かぶせたものに chroot していて、下の
+/// nullfs は見えない (aios の / は、いつもいちばん上のもの)
+fn null_covered(ns: &MountNs) -> bool {
+    ns.top.borrow().as_ref().is_some_and(|t| crate::nullfs::is(&t.root)) && ns.list.borrow().iter().any(|m| m.target.is_empty())
 }
 
 /// /proc/mounts (いまの表)
@@ -2576,7 +2601,7 @@ pub fn mounts_text_of(ns: Option<Rc<MountNs>>) -> String {
             (s, t, opts(false, 0, ROOT.get().as_ref().map_or(0, |r| r.id().0)))
         }
     };
-    let mut s = alloc::format!("{} / {} {} 0 0\n", mangle(&src, true), mangle(&ty, true), o);
+    let mut s = if null_covered(&ns) { String::new() } else { alloc::format!("{} / {} {} 0 0\n", mangle(&src, true), mangle(&ty, true), o) };
     for m in ns.list.borrow().iter() {
         let o = opts(m.ro, m.attrs, m.root.id().0);
         s.push_str(&alloc::format!("{} /{} {} {} 0 0\n", mangle(&m.source, true), mangle(&m.target, false), mangle(&m.fstype, true), o));

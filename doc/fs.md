@@ -574,6 +574,21 @@ below) をつけ、もとの根を外すときに残す。
 (statc、fastdir) は、はじめの namespace の / を ROOT と見ているので)。
 test/pivotroot.c (chroot したマウントの中) と test/pivotns.c (namespace の /) は root で Linux と 11 行、16 行同じ。
 
+### nullfs (からっぽの namespace の根)
+
+UNSHARE_EMPTY_MNTNS と CLONE_EMPTY_MNTNS の namespace の根は nullfs (nullfs.rs。Linux 7.0 からの fs/nullfs.c): ずっとからっぽの
+ディレクトリ 1 つだけ。作るのは ENOENT、変えるのと access の W_OK は EPERM、ロックは ENOLCK、inotify と fanotify は EINVAL、読んでも
+atime は変わらない (inode はすべての namespace で 1 つなので、伝わる道を作らない)。mount(2) では作れない。前の aios は、もとの
+ルートのディスクを見せたままだった。使いかたは、fsopen と fsmount と move_mount で / に tmpfs などをかぶせ、その fd に fchdir して
+chroot(".")。ちがうところ: かぶせてから chroot するまで、Linux の / は nullfs のまま、aios の / はもうかぶせたもの (いつもいちばん上)。
+test/nullfs.c
+
+### access(2) とマウントの印
+
+Linux の do_faccessat と同じ順: 実行できるか (X_OK) は、noexec のマウントのふつうのファイルなら EACCES。書けるか (W_OK) は、読むだけの
+ファイルシステムなら EROFS、変えられないもの (chattr +i) なら root も EPERM、それから mode、許されても読むだけのマウントなら EROFS
+(装置とパイプはよい)。前の aios はどれも見ず、読むだけのマウントの中も「書ける」と答えていた (test -w、インストーラ)。test/accessro.c
+
 ### umount
 
 vfs::umount。Linux の do_umount と propagate_mount_busy のように、下のマウントがある (重ねたものも) か、その namespace のプロセス

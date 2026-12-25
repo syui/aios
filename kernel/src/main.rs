@@ -99,6 +99,7 @@ mod procvm;
 mod smp;
 mod procfs;
 mod ns;
+mod nullfs;
 mod seccomp;
 mod sysfs;
 mod sysusb;

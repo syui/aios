@@ -328,6 +328,7 @@ fn fcntl(file: &FileRef, files: usize, cmd: u64, arg: usize) -> Result<i64, i64>
         if ofd && l_pid != 0 {
             return Err(crate::why::inval());
         }
+        no_locks(file)?;
         let hit = recs().get(&key).and_then(|v| {
             v.iter().find(|r| {
                 overlap(r, start, end)
@@ -360,6 +361,7 @@ fn fcntl(file: &FileRef, files: usize, cmd: u64, arg: usize) -> Result<i64, i64>
     if ofd && l_pid != 0 {
         return Err(crate::why::inval());
     }
+    no_locks(file)?;
     let pid = proc::current().tgid;
     if l_type != F_UNLCK {
         let wr = l_type == F_WRLCK;
@@ -435,6 +437,15 @@ fn apply(key: Key, owner: Owner, pid: u32, typ: i16, start: i64, end: i64) {
     proc::wakeup(chan());
 }
 
+/// nullfs は 1 つの inode をみなで分けるので、ロックを置けない (外すのも聞くのも ENOLCK: Linux の nullfs_nolock)
+fn no_locks(f: &FileRef) -> Result<(), i64> {
+    const ENOLCK: i64 = 37;
+    match &f.borrow().kind {
+        Kind::Inode(i, _) if crate::nullfs::is(i) => Err(-ENOLCK),
+        _ => Ok(()),
+    }
+}
+
 /// flock(fd, op): LOCK_SH / LOCK_EX / LOCK_UN (| LOCK_NB)。Linux の順: LOCK_MAND は何もしないで 0、op がだめなら EINVAL、
 /// fd がないか O_PATH なら EBADF (fdget は O_PATH をとばす)、読みも書きもできない口 (O_ACCMODE が 3) は EBADF (LOCK_UN はよい)。
 /// LOCK_NB の切りかえで取れなければ、もとのロックはそのまま (flock-convert)
@@ -465,6 +476,7 @@ fn flock(fd: u64, op: u64) -> Result<i64, i64> {
     if !un && !usable {
         return Err(-EBADF);
     }
+    no_locks(&f)?;
     // 閉じるときに外すものがあるかもしれない: 大きなロックなしの close (棚) はもうしない
     f.borrow_mut().locked = true;
     loop {

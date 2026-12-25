@@ -16,7 +16,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/stat.h>
@@ -119,7 +118,9 @@ static void reap(void) {
   T("1", "%d", gone(pidfd, 5000));
   at = "autoreap: signals to the parent";
   T("0", "%d", chld);
+  // pidfd に終わりが見えてから、番号が消えるまでに少し (exit_notify のあとの release_task)
   at = "autoreap: kill after the end";
+  for (int i = 0; i < 2000 && !kill(p, 0); i++) usleep(1000);
   T("ESRCH", "%s", name(kill(p, 0) ? -errno : 0));
   close(pidfd);
 
@@ -249,8 +250,6 @@ static void sighand(void) {
 
 static void empty(void) {
   if (getuid()) return;
-  // /proc を見るために、先に /proc を開いておく (中では見えない)
-  mkdir("/tmp/c3mnt", 0755);
   if (chdir("/tmp")) return;
   static const char *way[] = {"empty_mntns: clone3", "empty_mntns: unshare"};
   for (int k = 0; k < 2; k++) {
@@ -261,13 +260,13 @@ static void empty(void) {
       char cwd[100] = "";
       struct stat a, b;
       getcwd(cwd, sizeof cwd);
-      // /proc、/tmp はもうマウントされていない: / と同じ装置のもの
+      // 根のマウントだけ (中身は test/nullfs.c)
       int r = strcmp(cwd, "/") != 0;
       if (stat("/", &a) || stat(".", &b) || a.st_ino != b.st_ino) r |= 2;
-      if (access("/proc/self", F_OK) == 0) r |= 4;
-      mkdir("/proc", 0555);
-      if (mount("p", "/proc", "proc", 0, 0)) r |= 8;
-      if (mounts() != 2) r |= 16;
+      if (access("/proc", F_OK) == 0 || access("/tmp", F_OK) == 0) r |= 4;
+      struct { uint32_t size, fd; uint64_t id, param, ns; } q = {32, 0, ~0ull, 0, 0};
+      uint64_t ids[8];
+      if (syscall(458, &q, ids, 8, 0) != 1) r |= 8;
       _exit(r);
     }
     T("exit 0", "%s", how(p));
@@ -289,7 +288,6 @@ static void empty(void) {
     _exit(errno == EPERM ? 0 : 2);
   }
   T("exit 0", "%s", how(p));
-  rmdir("/tmp/c3mnt");
 }
 
 int main(void) {

@@ -204,6 +204,7 @@ pidfd.rs (core)。aios の pid は使いまわさない (NEXT_PID がふえる�
   来ない (終わりは pidfd で待つ)。CLONE_NNP は子だけ no_new_privs に。CLONE_PIDFD_AUTOKILL は、作ったときの pidfd (dup や fork で
   ふえたものも) がみな閉じると、その子を SIGKILL する (親が落ちても残らない。CLONE_AUTOREAP といっしょに。CLONE_NNP でなければ
   CAP_SYS_ADMIN)。CLONE_EMPTY_MNTNS と unshare の UNSHARE_EMPTY_MNTNS は、根のマウントだけのマウントの namespace に (cwd と根も /)。
+  その根は nullfs (doc/fs.md)。
   CLONE_CLEAR_SIGHAND はハンドラを既定に。知らない印は EINVAL (前は受けて何もしなかったので、使えるかを試すプログラムが
   まちがえた)。set_tid はない (EINVAL: aios の pid は使いまわさない)
 - waitid の P_PIDFD: O_NONBLOCK (PIDFD_NONBLOCK) の pidfd は、まだなら EAGAIN (WNOHANG をつけていれば 0)。si_uid は子の実 uid

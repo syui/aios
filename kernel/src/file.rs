@@ -2364,15 +2364,25 @@ impl OpenFile {
             let st = ino.statfs();
             let ext4 = u64::from_le_bytes(st[0..8].try_into().unwrap()) == EXT4_SUPER_MAGIC;
             // 消した (rmdir) ext4 のディレクトリは大きさ 0 のふつうのもの (ext4_rmdir が i_size を 0 にし、索引の
-            // ないディレクトリとして ext4_llseek): 終わりは 0、SEEK_DATA / SEEK_HOLE は ENXIO、位置は s_maxbytes まで
-            if ext4 && ino.meta().nlink == 0 {
-                let maxbytes = u32::MAX as i64 * i64::from_le_bytes(st[8..16].try_into().unwrap()).max(1024);
+            // ないディレクトリとして ext4_llseek): 終わりは 0、位置は s_maxbytes まで。nullfs は . と .. の 2 つで、終わりも
+            // 位置の終わりも 2 (nullfs_dir_llseek)
+            let flat = if crate::nullfs::is(ino) {
+                Some((2, 2))
+            } else if ext4 && ino.meta().nlink == 0 {
+                Some((u32::MAX as i64 * i64::from_le_bytes(st[8..16].try_into().unwrap()).max(1024), 0))
+            } else {
+                None
+            };
+            // Linux の generic_file_llseek_size
+            if let Some((maxbytes, eof)) = flat {
                 let new = match whence {
                     0 => Some(off),
                     1 if off == 0 => return Ok(self.offset),
                     1 => (self.offset as i64).checked_add(off),
-                    2 => Some(off),
-                    3 | 4 => return Err(-6),
+                    2 => off.checked_add(eof),
+                    3 | 4 if off < 0 || off >= eof => return Err(-6),
+                    3 => Some(off),
+                    4 => Some(eof),
                     _ => None,
                 };
                 let new = new.filter(|&n| n >= 0 && n <= maxbytes).ok_or_else(|| crate::why::inval())?;
