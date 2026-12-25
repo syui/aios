@@ -225,7 +225,10 @@ impl Drop for Files {
 /// なるのを待つ。どちらかがかならず相手に気づくので、見ているあいだに fd が閉じられて OpenFile が消えたり、
 /// 表が伸びて場所が変わったりしない (vm.rs の fast_fault と同じ形)。変える人は 1 人ずつ (writer: 持っている CPU + 1。
 /// 大きなロックの中の set と add は入れ子で取る)。大きなロックの外で変えるのは、スレッドで分けた表の close
-/// (file::fast_close_shared) だけ
+/// (file::fast_close_shared) だけ。
+/// ext4 のロック (smp::fs_lock_shared) とは、門が先。見る側は門の中で ext4 のロックを待つことがある (fstat、表にない
+/// 名前の stat)。ext4 のロックを持って門を待つと、門の中の人はそれをひとりで持とうとしている人を、その人は ext4 の
+/// ロックを、変える人は門の中の人を待って、4 つで輪になり、みな止まった (open が fd を置くとき。2026-12-25、test/gaterace.c)
 #[derive(Default)]
 pub struct Gate {
     users: core::sync::atomic::AtomicUsize,
@@ -315,6 +318,7 @@ impl Gate {
     // [lockless]
     fn enter_write(&self, took: bool) -> GateWrite {
         use core::sync::atomic::{Ordering::SeqCst, fence};
+        debug_assert!(!crate::smp::fs_shared_here() && !crate::smp::fs_owned_here(), "the gate of an fd table is wanted under the ext4 lock");
         self.mutators.fetch_add(1, SeqCst);
         fence(SeqCst);
         while self.users.load(SeqCst) != 0 {
@@ -328,6 +332,7 @@ impl Gate {
     /// 閉じるとき、1 つが大きなロックに並ぶと、同じ表のほかのスレッドの close がそれを待ち、みなが並んでいた
     // [lockless]
     pub fn read(&self) -> Option<GateRead<'_>> {
+        debug_assert!(!crate::smp::fs_shared_here() && !crate::smp::fs_owned_here(), "the gate of an fd table is wanted under the ext4 lock");
         let mut g = self.try_read();
         if g.is_none() {
             crate::vm::spin_until(|| {
