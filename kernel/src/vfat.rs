@@ -1057,6 +1057,9 @@ impl FatNode {
 }
 
 impl Inode for FatNode {
+    fn holds_data(&self) -> bool {
+        true
+    }
     fn id(&self) -> (usize, u64) {
         (self.fs.id, self.slot.ino)
     }

@@ -7577,6 +7577,9 @@ impl Inode for ExtInode {
         rc > 1 || self.fs.users.borrow().get(&self.ino).is_some_and(|&n| n > 1)
     }
 
+    fn holds_data(&self) -> bool {
+        true
+    }
     fn ready(&self, what: Soon) {
         crate::vm::free_room(0);
         crate::proc::io_restart(|| {

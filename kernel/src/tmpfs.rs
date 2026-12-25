@@ -693,6 +693,9 @@ impl Inode for TmpInode {
         rc > 2
     }
 
+    fn holds_data(&self) -> bool {
+        true
+    }
     fn sync_alone(&self) -> bool {
         true
     }
