@@ -2,7 +2,7 @@
 # 外 (eth0) から来たおかしなパケットが、中のどこに届くか (kernel/src/net.rs の sound と routed、inet.rs の ext_door、写しの
 # smoltcp): フレームを自分で作って送り、受ける側 (test/netdoor.c が /init) の言うことと、返ってきた TCP を WANT とくらべる
 #   python3 test/netdoor.py KERNEL [--linux [MODULES]] [--slow]
-#   KERNEL は aarch64 か x86_64 のもの (aios の Image か ELF)。--linux なら Linux のもので、MODULES は lib/modules/VER
+#   KERNEL は aarch64 の Image か x86_64 の ELF (Linux は bzImage も)。--linux なら Linux のもので、MODULES は lib/modules/VER
 #   (virtio_net などがモジュールのとき: Alpine の linux-virt)。WANT は Linux 7.3.10 の答え。
 #   --slow は、窓を 0 にしたまま黙る相手の孤児を、時間切れ (100 秒ほど) まで見る。しくじった数を終了コードで
 import glob
