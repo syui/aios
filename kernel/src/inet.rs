@@ -8619,12 +8619,15 @@ fn ext_tcp_info(s: &Inet, h: SocketHandle) -> crate::tcpinfo::Info {
     t.rto = (i.rto * 1000).min(u32::MAX as u64) as u32;
     t.backoff = i.backoff;
     t.retransmits = i.backoff;
-    t.ca_state = if i.loss { 4 } else if i.recovering { 3 } else { 0 };
+    t.ca_state = if i.loss { 4 } else if i.recovering { 3 } else if i.sacked > 0 { 1 } else { 0 };
     t.ato = if a.data_segs_in > 0 { 40_000 } else { 0 };
     t.snd_mss = mss;
     t.rcv_mss = if a.rcv_mss != 0 { a.rcv_mss } else { mss.min(536) };
     t.unacked = (i.in_flight as u32).div_ceil(mss);
-    t.lost = if i.loss { t.unacked } else { 0 };
+    t.sacked = (i.sacked as u32).div_ceil(mss);
+    // Linux の lost_out と retrans_out: 送りなおして返事を待つものは、両方に入る
+    t.lost = if i.loss { t.unacked - t.sacked.min(t.unacked) } else { ((i.lost + i.again) as u32).div_ceil(mss) };
+    t.retrans = (i.again as u32).div_ceil(mss);
     let now = net::now();
     let ack = a.last_ack_in;
     let ago = |x: Option<smoltcp::time::Instant>| match x.or(ack) {
