@@ -2,8 +2,7 @@
 // なので新しいノードはいらない: ノードのブロックを、ブロックをとるロック (ALLOC) の外でとって返すと、ほかの CPU の書きたしと
 // ビットマップと空きの数がこわれる
 //   4 人の子が、とびとびに 4 ブロック書いたファイルの終わりに 1 ブロックずつ書きたし、読んで確かめて消す、を秒数だけ。
-//   どのファイルの中身も自分の書いたもので、みな消したら空きブロックの数がはじめとぴったり同じ。空きの数はディスクぜんたいのものなので、
-//   そのあいだにほかのプログラムがログなどを書いてもずれる: ずれたら、またはじめから (3 回まで)。もれているなら、毎回ずれる
+//   どのファイルの中身も自分の書いたもので、みな消したら空きブロックの数がはじめとぴったり同じ
 //   ./fullroot [秒] [DIR]    Linux でも同じ答え。おしまいに fullroot: N failed
 #define _GNU_SOURCE
 #include <errno.h>
@@ -76,23 +75,21 @@ int main(int c, char **v) {
     return perror(dir), 1;
   // 出したものを受けるファイルのブロックは、数える前にとっておく
   printf("fullroot: %d writers, %d s\n", P, secs);
-  int bad = 0, same = 0;
-  for (int k = 1; k <= 3 && !same && !bad; k++) {
-    long long before = room();
-    double end = now() + secs;
-    for (unsigned i = 0; i < P; i++)
-      if (fork() == 0)
-        _exit(writer(i, end));
-    int st;
-    while (wait(&st) > 0)
-      bad += st != 0;
-    long long after = room();
-    same = before >= 0 && before == after;
-    if (!same)
-      printf("time %d: %lld free blocks before, %lld after\n", k, before, after);
-  }
+  long long before = room();
+  double end = now() + secs;
+  for (unsigned i = 0; i < P; i++)
+    if (fork() == 0)
+      _exit(writer(i, end));
+  int st, bad = 0;
+  while (wait(&st) > 0)
+    bad += st != 0;
   printf("%s every file held what was written\n", bad ? "FAIL" : "ok");
-  printf("%s the free blocks came back\n", same ? "ok" : "FAIL");
+  long long after = room();
+  int same = before >= 0 && before == after;
+  printf("%s the free blocks came back", same ? "ok" : "FAIL");
+  if (!same)
+    printf(": %lld before, %lld after", before, after);
+  printf("\n");
   fails = (bad != 0) + !same;
   if (chdir("/") || rmdir(dir))
     fails += !bad;
