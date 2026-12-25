@@ -759,8 +759,8 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
         {
             let Some(mm) = p.mm.as_ref() else { return false };
             let m = mm.get();
-            // mlockall の MCL_FUTURE はふつうの道で (かけて写す)。RLIMIT_AS / RLIMIT_DATA があるときも (may_map)
-            if m.def_lock != 0 || p.mem_limited {
+            // mlockall の MCL_FUTURE はふつうの道で (かけて写す)。RLIMIT_AS / RLIMIT_DATA があるとき (may_map) と、PR_SET_MDWE も
+            if m.def_lock != 0 || p.mem_limited || m.mdwe != 0 {
                 return false;
             }
             let len = pg_up(a[1] as usize);
@@ -788,7 +788,7 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
             && (a[4] as i32) >= 0
             && file_fits(a[5] as usize, pg_up(a[1] as usize)) =>
         {
-            if p.mem_limited || p.mm.as_ref().is_some_and(|m| m.get().def_lock != 0) {
+            if p.mem_limited || p.mm.as_ref().is_some_and(|m| m.get().def_lock != 0 || m.get().mdwe != 0) {
                 return false;
             }
             match crate::vm::fast_mmap_file(p, a[4] as i32 as u64, a[1] as usize, a[2], a[5] as usize, a[3] & MAP_NORESERVE != 0) {
@@ -2025,14 +2025,18 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
         if flags & MAP_FIXED_NOREPLACE != 0 && m.pt.overlaps(addr, addr.saturating_add(len)) {
             return Err(-EEXIST);
         }
-        // 封じた領域の上には写せない
-        if m.pt.sealed_in(addr, addr.saturating_add(len)) {
-            return Err(-EPERM);
-        }
         addr
     } else {
         pick_area(m, addr, len, flags & crate::arch::abi::MAP_32BIT != 0)?
     };
+    // PR_SET_MDWE: 書けて実行もできる写しは作らせない (Linux の mmap_region のはじめ)
+    if m.mdwe_denies(prot_bits(prot)) {
+        return Err(-EACCES);
+    }
+    // 封じた領域の上には写せない
+    if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 && m.pt.sealed_in(addr, addr.saturating_add(len)) {
+        return Err(-EPERM);
+    }
     let back = match back {
         // ファイルの終わりの va (その先は 0)
         Backing::File { ino, off, fend, ver } => Backing::File { ino, off, fend: va.saturating_add(fend), ver },
@@ -2418,6 +2422,9 @@ fn sys_mprotect(addr: usize, len: usize, prot: u64) -> R {
     }
     // 書けるようにできない領域 (読むだけで開いたファイルの共有の写しなど) は EACCES。その前の領域は変わる (Linux の mprotect_fixup)
     let nowrite = if prot & PROT_WRITE != 0 { proc::current().pt().nowrite_in(addr, addr.saturating_add(pg_up(len))) } else { None };
+    // PR_SET_MDWE なら、実行できるようにするところも
+    let wx = if proc::current().mm().mdwe & proc::MDWE_REFUSE != 0 { proc::current().pt().mdwe_in(addr, addr.saturating_add(pg_up(len)), prot_bits(prot)) } else { None };
+    let nowrite = nowrite.into_iter().chain(wx).min();
     const EACCES: i64 = 13;
     let end = nowrite.unwrap_or(addr + pg_up(len));
     if end > addr {
@@ -3360,6 +3367,8 @@ fn sys_prctl(op: u64, arg: usize, arg3: usize, arg4: u64, arg5: u64) -> R {
     const PR_CAP_AMBIENT: u64 = 47;
     const PR_SET_IO_FLUSHER: u64 = 57;
     const PR_GET_IO_FLUSHER: u64 = 58;
+    const PR_SET_MDWE: u64 = 65;
+    const PR_GET_MDWE: u64 = 66;
     /// CAP_LAST_CAP (40: CAP_CHECKPOINT_RESTORE)
     const CAP_LAST: u64 = 40;
     const EPERM: i64 = 1;
@@ -3470,10 +3479,30 @@ fn sys_prctl(op: u64, arg: usize, arg3: usize, arg4: u64, arg5: u64) -> R {
         }
         // 大きなページは aios にないが、印は持ちものごとに覚える (fork と exec で受けつぐ)
         PR_SET_THP_DISABLE => {
-            if arg3 != 0 || arg4 != 0 || arg5 != 0 {
+            // PR_THP_DISABLE_EXCEPT_ADVISED (Linux 6.18 から): MADV_HUGEPAGE したところのほかだけ
+            const EXCEPT_ADVISED: usize = 1 << 1;
+            if arg3 & !EXCEPT_ADVISED != 0 || (arg == 0 && arg3 != 0) || arg4 != 0 || arg5 != 0 {
                 return Err(crate::why::inval());
             }
-            p.mm().thp_disable = arg != 0;
+            p.mm().thp_disable = (arg != 0) as u8 | arg3 as u8;
+        }
+        // 書けて実行もできるメモリを作らせない約束 (Linux の Memory-Deny-Write-Execute。systemd の MemoryDenyWriteExecute)。
+        // 一度つけたら変えられない。mmap、mprotect、shmat が見る
+        PR_SET_MDWE => {
+            if arg3 != 0 || arg4 != 0 || arg5 != 0 || arg & !((proc::MDWE_REFUSE | proc::MDWE_NO_INHERIT) as usize) != 0 || arg == proc::MDWE_NO_INHERIT as usize {
+                return Err(crate::why::inval());
+            }
+            let m = p.mm();
+            if m.mdwe != 0 && m.mdwe != arg as u8 {
+                return Err(-EPERM);
+            }
+            m.mdwe = arg as u8;
+        }
+        PR_GET_MDWE => {
+            if arg != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
+                return Err(crate::why::inval());
+            }
+            return Ok(p.mm().mdwe as i64);
         }
         PR_GET_THP_DISABLE => {
             if arg != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 {

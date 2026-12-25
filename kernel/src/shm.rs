@@ -291,15 +291,21 @@ fn shmat(id: i64, addr: usize, flags: u64) -> Result<i64, i64> {
     let len = s.size.div_ceil(PGSIZE) * PGSIZE;
     let name = alloc::format!("/SYSV{:08x} (deleted)", s.key as u32);
     let m = proc::current().mm();
+    let wx = m.mdwe_denies(prot);
     let va = if addr != 0 {
         if addr.checked_add(len).is_none() || (flags & SHM_REMAP == 0 && m.pt.overlaps(addr, addr + len)) {
             return Err(crate::why::inval());
         }
         crate::syscall::fixed_ok(addr, len)?;
+        if wx {
+            return Err(-EACCES);
+        }
         if m.pt.sealed_in(addr, addr + len) {
             return Err(-EPERM);
         }
         addr
+    } else if wx {
+        return Err(-EACCES);
     } else {
         let va = m.pt.free_area(m.mmap_next, len);
         m.mmap_next = va + len;

@@ -112,7 +112,11 @@ prctl の知らないもの (手本の設定にないものも) は EINVAL。
 - PDEATHSIG: 親のプロセスが終わり、みなし子をわたすときに送る (aios がえらんだちがい pdeathsig-thread: Linux は子を作った
   スレッドが終わったとき)
 - CHILD_SUBREAPER: 終わったプロセスの子は、いちばん近い生きている SUBREAPER の先祖へ、なければ init へ (find_new_reaper)
-- THP_DISABLE (fork と exec で受けつぐ)、TIMING、TSC、MCE_KILL (覚えるだけ)、IO_FLUSHER と SET_MM (CAP_SYS_RESOURCE)、
+- MDWE (Memory-Deny-Write-Execute。systemd の MemoryDenyWriteExecute): つけると、書けて実行もできるメモリを作らせない。mmap と
+  shmat は書けて実行もできる写しを、mprotect はそれと、実行できなかったところを実行できるようにするのを断る (EACCES。前の領域までは
+  変わる: vm.rs の mdwe_in)。一度つけたら変えられず (EPERM)、fork と exec で受けつぐ (NO_INHERIT なら受けつがない)。書けて実行も
+  できるセグメントのあるプログラムは、exec すると SIGSEGV (Linux の elf_load と同じ)。大きなロックなしの mmap は通らない。test/mdwe.c
+- THP_DISABLE (fork と exec で受けつぐ。EXCEPT_ADVISED の印も覚える)、TIMING、TSC、MCE_KILL (覚えるだけ)、IO_FLUSHER と SET_MM (CAP_SYS_RESOURCE)、
   GET_TID_ADDRESS、TIMERSLACK (/proc/PID/timerslack_ns も。はじめ 50000 ns。aios のタイマーは使わない)
 - KEEPCAPS、SECUREBITS、CAPBSET_*、CAP_AMBIENT は doc/security.md の「capability」、DUMPABLE は「dumpable と /proc/PID の
   持ち主」、TASK_PERF_EVENTS_* は「perf_event_open」

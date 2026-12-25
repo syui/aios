@@ -5426,6 +5426,28 @@ impl PageTable {
         self.vmas_in(start, end).find(|(_, v)| v.nowrite).map(|(s, _)| start.max(*s))
     }
 
+    /// [start, end) を prot にするとき、PR_SET_MDWE が断るはじめの番地 (Linux の map_deny_write_exec): 書けて実行もできるようにする
+    /// か、実行できなかったところを実行できるようにする。すき間まで
+    pub fn mdwe_in(&self, start: usize, end: usize, prot: u8) -> Option<usize> {
+        if prot & PROT_EXEC == 0 {
+            return None;
+        }
+        let mut va = start;
+        while va < end {
+            let (_, v) = self.find(va)?;
+            if prot & PROT_WRITE != 0 || v.prot & PROT_EXEC == 0 {
+                return Some(va);
+            }
+            va = v.end;
+        }
+        None
+    }
+
+    /// 書けて実行もできる領域があるか (スタックのほかに)
+    pub fn has_wx(&self, stack: usize) -> bool {
+        self.vmas.iter().any(|(&s, v)| v.prot & (PROT_WRITE | PROT_EXEC) == PROT_WRITE | PROT_EXEC && !(s..v.end).contains(&stack))
+    }
+
     /// start から始まる領域を、あとからも書けるようにできないものに
     pub fn set_nowrite(&mut self, start: usize) {
         if let Some(v) = self.vmas.get_mut(&start) {

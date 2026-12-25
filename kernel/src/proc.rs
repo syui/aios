@@ -171,7 +171,9 @@ pub struct Mm {
     /// exec で積んだ auxv (型と値の並び。AT_NULL まで: /proc/PID/auxv。Linux の mm->saved_auxv)
     pub auxv: Vec<u64>,
     /// PR_SET_THP_DISABLE の印 (fork でも exec でも受けつぐ: Linux の MMF_DISABLE_THP)
-    pub thp_disable: bool,
+    pub thp_disable: u8,
+    /// PR_SET_MDWE の印 (MDWE_REFUSE、MDWE_NO_INHERIT): 書けて実行もできる写しを作らせない。fork と exec で受けつぐ
+    pub mdwe: u8,
     /// mlockall の MCL_FUTURE (Linux の mm->def_flags の VM_LOCKED (1) と VM_LOCKONFAULT (2)): これから写すものにも
     /// mlock をかける。fork と exec では受けつがない
     pub def_lock: u8,
@@ -205,7 +207,22 @@ fn mm_id() -> u64 {
     NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
+/// PR_SET_MDWE の印: 書けて実行もできる写しを断る、fork と exec の子にはわたさない
+pub const MDWE_REFUSE: u8 = 1;
+pub const MDWE_NO_INHERIT: u8 = 2;
+
 impl Mm {
+    /// fork の子と exec のあとの mdwe (Linux の mmf_init_legacy_flags)
+    fn mdwe_child(&self) -> u8 {
+        if self.mdwe & MDWE_NO_INHERIT != 0 { 0 } else { self.mdwe }
+    }
+
+    /// prot で新しく写すのを断るか (Linux の map_deny_write_exec)
+    pub fn mdwe_denies(&self, prot: u8) -> bool {
+        use crate::vm::{PROT_EXEC, PROT_WRITE};
+        self.mdwe & MDWE_REFUSE != 0 && prot & (PROT_WRITE | PROT_EXEC) == PROT_WRITE | PROT_EXEC
+    }
+
     /// 作る (exe_id の箱を数える: maybe_executing)
     fn shared(m: Mm) -> Shared<Mm> {
         if let Some(b) = exe_box(m.exe_id) {
@@ -1356,7 +1373,7 @@ impl Proc {
         self.personality = self.exec_personality(img.per_clear);
         // exec で受けつぐ印 (PR_SET_THP_DISABLE と coredump_filter) は、呼ぶ側が前のアドレス空間から写す (exec はここへ来る
         // 前に前のものを外している)
-        self.mm = Some(Mm::shared(Mm { id: mm_id(), pt: img.pagetable, heap_start: img.brk, brk: img.brk, start_stack: img.sp, vdso: img.vdso, mmap_next: img.mmap, exe: img.exe, exe_id: img.exe_id, args: img.args, dumpable: 1, user_ns: if img.nondump { crate::ns::INIT_USER } else { self.cred.ns.user_id() }, auxv: img.auxv, thp_disable: false, def_lock: 0, membarrier: AtomicU32::new(0), cids: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: img.held }));
+        self.mm = Some(Mm::shared(Mm { id: mm_id(), pt: img.pagetable, heap_start: img.brk, brk: img.brk, start_stack: img.sp, vdso: img.vdso, mmap_next: img.mmap, exe: img.exe, exe_id: img.exe_id, args: img.args, dumpable: 1, user_ns: if img.nondump { crate::ns::INIT_USER } else { self.cred.ns.user_id() }, auxv: img.auxv, thp_disable: 0, mdwe: 0, def_lock: 0, membarrier: AtomicU32::new(0), cids: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: img.held }));
         self.tf().start_user(img.entry as u64, img.sp as u64);
         // PR_SPEC_DISABLE_NOEXEC は exec で外れる。PSTATE.SSBS は印から
         crate::cpuvuln::exec(&mut self.spec_ssb);
@@ -3667,7 +3684,7 @@ pub fn wake_parent(tgid: u32) {
 /// 空のアドレス空間 (カーネルのスレッドと、終わるところで待つもの)
 fn empty_mm() -> Option<Shared<Mm>> {
     let pt = PageTable::new()?;
-    Some(Mm::shared(Mm { id: mm_id(), pt, heap_start: 0, brk: 0, start_stack: 0, vdso: 0, mmap_next: crate::aslr::MMAP, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, user_ns: crate::ns::INIT_USER, auxv: Vec::new(), thp_disable: false, def_lock: 0, membarrier: AtomicU32::new(0), cids: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }))
+    Some(Mm::shared(Mm { id: mm_id(), pt, heap_start: 0, brk: 0, start_stack: 0, vdso: 0, mmap_next: crate::aslr::MMAP, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, user_ns: crate::ns::INIT_USER, auxv: Vec::new(), thp_disable: 0, mdwe: 0, def_lock: 0, membarrier: AtomicU32::new(0), cids: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }))
 }
 
 /// 空の fd の表
@@ -3976,7 +3993,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
             None => m.pt.fork(),
         };
         let pt = pt.ok_or(-ENOMEM)?;
-        Mm::shared(Mm { id: mm_id(), pt, heap_start: m.heap_start, brk: m.brk, start_stack: m.start_stack, vdso: m.vdso, mmap_next: m.mmap_next, exe: m.exe.clone(), exe_id: m.exe_id, args: m.args, dumpable: m.dumpable, user_ns: m.user_ns, auxv: m.auxv.clone(), thp_disable: m.thp_disable, def_lock: 0, membarrier: AtomicU32::new(m.membarrier.load(core::sync::atomic::Ordering::Relaxed)), cids: 0, peak_vm: m.peak_vm, coredump_filter: m.coredump_filter, files: m.files.clone() })
+        Mm::shared(Mm { id: mm_id(), pt, heap_start: m.heap_start, brk: m.brk, start_stack: m.start_stack, vdso: m.vdso, mmap_next: m.mmap_next, exe: m.exe.clone(), exe_id: m.exe_id, args: m.args, dumpable: m.dumpable, user_ns: m.user_ns, auxv: m.auxv.clone(), thp_disable: m.thp_disable, mdwe: m.mdwe_child(), def_lock: 0, membarrier: AtomicU32::new(m.membarrier.load(core::sync::atomic::Ordering::Relaxed)), cids: 0, peak_vm: m.peak_vm, coredump_filter: m.coredump_filter, files: m.files.clone() })
     };
     let files = if flags & CLONE_FILES != 0 {
         parent.files.clone().unwrap()
@@ -4328,7 +4345,7 @@ fn finish_exec(p: &mut Proc, mut img: Image, comm: &str) {
     // 新しいラベルでプログラムを写せなければ、Linux と同じく戻れないところの先で SIGSEGV (security::bprm_mmap_file)
     p.cred.label = img.bprm.label.clone();
     crate::security::bprm_committed_creds(&mut p.cred);
-    let fatal = img.bprm.fatal;
+    let mut fatal = img.bprm.fatal;
     // 前のプログラムの robust futex (Linux の futex_exec_release: 前のアドレス空間で、外す前に)
     crate::futex::exit_robust_list();
     crate::rseq::reset(p);
@@ -4351,12 +4368,15 @@ fn finish_exec(p: &mut Proc, mut img: Image, comm: &str) {
     if let Some(h) = perf() {
         h.exec(p);
     }
-    // 前のアドレス空間から受けつぐ印: PR_SET_THP_DISABLE (MMF_DISABLE_THP) と coredump_filter (Linux の mmf_init_flags。
+    // 前のアドレス空間から受けつぐ印: PR_SET_THP_DISABLE (MMF_DISABLE_THP) と PR_SET_MDWE と coredump_filter (Linux の mmf_init_flags。
     // 前は load_image が外したあとの self.mm を見ていて、どちらも exec で既定にもどっていた)
     if let Some(o) = old.as_ref() {
-        let (thp, filter) = (o.get().thp_disable, o.get().coredump_filter);
+        let (thp, mdwe, filter) = (o.get().thp_disable, o.get().mdwe_child(), o.get().coredump_filter);
         p.mm().thp_disable = thp;
+        p.mm().mdwe = mdwe;
         p.mm().coredump_filter = filter;
+        // 書けて実行もできるセグメントのあるプログラムは、もう始められない (Linux の elf_load の EACCES は SIGSEGV に)
+        fatal |= mdwe != 0 && p.mm().pt.has_wx(p.mm().start_stack);
     }
     if p.cred.euid != old_euid || p.cred.egid != old_egid || p.cred.fsuid != old_fsuid || p.cred.fsgid != old_fsgid {
         dumpable = suid_dumpable;
