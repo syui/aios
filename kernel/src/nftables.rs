@@ -629,7 +629,8 @@ fn batch(data: &[u8], me: u32, out: &mut Vec<Vec<u8>>, ack: &AckFn) {
     }
     let ba = parse(&begin[(NLMSG_HDRLEN + 4).min(begin.len())..], NLMSG_HDRLEN + 4, NFNL_BATCH_GENID);
     let genid = ba[NFNL_BATCH_GENID as usize].filter(|a| a.d.len() >= 4).map_or(0, |a| a.be32());
-    let raw = u16::from_le_bytes([begin[NLMSG_HDRLEN + 2], begin[NLMSG_HDRLEN + 3]]);
+    // 長さが頭より短くても、nfgenmsg はデータから読む (Linux と同じ)
+    let raw = u16::from_le_bytes([data[NLMSG_HDRLEN + 2], data[NLMSG_HDRLEN + 3]]);
     // 古い nft は res_id を CPU の順で書く
     let res_id = if raw == NFNL_SUBSYS_NFTABLES { raw } else { u16::from_be(raw) };
     if res_id >= NFNL_SUBSYS_COUNT {
@@ -742,15 +743,20 @@ fn validate(st: &State) -> Result<(), i64> {
 fn table_validate(t: &Table) -> Result<(), i64> {
     for c in &t.chains {
         if let Some(b) = &c.base {
-            chain_validate(t, c, b.hooknum, 0)?;
+            chain_validate(t, c, b.hooknum, 0, &mut BTreeMap::new())?;
         }
     }
     Ok(())
 }
 
-fn chain_validate(t: &Table, c: &Chain, hook: u32, level: usize) -> Result<(), i64> {
+/// seen は、この基の鎖からもう見た鎖の、いちばん深かった段: それより浅ければ、もうたしかめてある (Linux の nft_chain_vstate。
+/// 枝わかれのたびにたどりなおすと、鎖の数だけ倍々にふえて、カーネルが止まる)
+fn chain_validate(t: &Table, c: &Chain, hook: u32, level: usize, seen: &mut BTreeMap<*const Chain, usize>) -> Result<(), i64> {
     if level == NFT_JUMP_STACK_SIZE {
         return Err(EMLINK);
+    }
+    if seen.get(&(c as *const Chain)).is_some_and(|&l| l >= level) {
+        return Ok(());
     }
     let hooks = |mask: u32| if mask & (1 << hook) != 0 { Ok(()) } else { Err(EOPNOTSUPP) };
     for r in &c.rules {
@@ -766,7 +772,7 @@ fn chain_validate(t: &Table, c: &Chain, hook: u32, level: usize) -> Result<(), i
                 Op::Meta(_, 33 | 34) => hooks(0b110)?,
                 Op::Verdict(NFT_JUMP | NFT_GOTO, Some(n)) => {
                     if let Some(x) = t.chains.iter().find(|x| &x.name == n) {
-                        chain_validate(t, x, hook, level + 1)?;
+                        chain_validate(t, x, hook, level + 1, seen)?;
                     }
                 }
                 Op::Lookup { dreg: Some(0), .. } => {
@@ -775,7 +781,7 @@ fn chain_validate(t: &Table, c: &Chain, hook: u32, level: usize) -> Result<(), i
                             if let Some(Data::Verdict(NFT_JUMP | NFT_GOTO, Some(n))) = &el.data
                                 && let Some(x) = t.chains.iter().find(|x| &x.name == n)
                             {
-                                chain_validate(t, x, hook, level + 1)?;
+                                chain_validate(t, x, hook, level + 1, seen)?;
                             }
                         }
                     }
@@ -784,6 +790,7 @@ fn chain_validate(t: &Table, c: &Chain, hook: u32, level: usize) -> Result<(), i
             }
         }
     }
+    seen.insert(c, level);
     Ok(())
 }
 
