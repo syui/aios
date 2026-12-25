@@ -28,13 +28,22 @@ kind_of() {
   return 1
 }
 
+# ai/repo は、読んでいるあいだにも新しくなる (publish): 一覧と署名とファイルが食いちがえば、少し待って一覧から読みなおす
+again() {
+  try=$((try + 1))
+  [ "$try" -le 4 ] || { echo "rootfs: $1" >&2; exit 1; }
+  echo "rootfs: $1; reading $kind/aios.db again" >&2
+  rm -rf "$tmp/db-$kind"
+  sleep $((try * 5))
+}
+
 db() {
   [ -d "$tmp/db-$1" ] && return 0
-  mkdir "$tmp/db-$1"
-  curl -fsSL --retry 3 "$top/$1/aios.db" -o "$tmp/aios-$1.db"
-  curl -fsSL --retry 3 "$top/$1/aios.db.sig" -o "$tmp/aios-$1.db.sig"
-  bin/dbsig.sh verify "$tmp/aios-$1.db" "$tmp/aios-$1.db.sig" "$CARCH/$1"
-  tar -xzf "$tmp/aios-$1.db" -C "$tmp/db-$1"
+  curl -fsSL --retry 3 "$top/$1/aios.db" -o "$tmp/aios-$1.db" &&
+    curl -fsSL --retry 3 "$top/$1/aios.db.sig" -o "$tmp/aios-$1.db.sig" &&
+    bin/dbsig.sh verify "$tmp/aios-$1.db" "$tmp/aios-$1.db.sig" "$CARCH/$1" &&
+    mkdir "$tmp/db-$1" &&
+    tar -xzf "$tmp/aios-$1.db" -C "$tmp/db-$1"
 }
 
 built() {
@@ -43,34 +52,38 @@ built() {
 }
 
 fetch() {
-  d=
-  f=
   kind=$2
   repo=repo/$CARCH/$kind
-  db "$kind"
-  for x in "$tmp/db-$kind/$1"-[0-9]*; do
-    [ -f "$x/desc" ] || continue
-    [ "$(sed -n '/^%NAME%$/{n;p;}' "$x/desc")" = "$1" ] && d=$x
-  done
-  if [ -z "$d" ]; then
-    echo "rootfs: $1 is not in $top/$kind; building it here"
+  try=0
+  while :; do
+    f=
+    d=
+    db "$kind" || { again "cannot get a signed $kind/aios.db"; continue; }
+    for x in "$tmp/db-$kind/$1"-[0-9]*; do
+      [ -f "$x/desc" ] || continue
+      [ "$(sed -n '/^%NAME%$/{n;p;}' "$x/desc")" = "$1" ] && d=$x
+    done
+    if [ -z "$d" ]; then
+      echo "rootfs: $1 is not in $top/$kind; building it here"
+      return 0
+    fi
+    file=$(sed -n '/^%FILENAME%$/{n;p;}' "$d/desc")
+    case $file in '' | */* | .*) echo "rootfs: $1: bad file name in aios.db: $file" >&2; exit 1 ;; esac
+    sum=$(sed -n '/^%SHA256SUM%$/{n;p;}' "$d/desc")
+    if [ ! -f "$repo/$file" ]; then
+      echo "fetch: $file"
+      mkdir -p "$repo"
+      curl -fsSL --retry 3 "$top/$kind/$file" -o "$repo/$file.part" || { again "cannot get $file"; continue; }
+      mv "$repo/$file.part" "$repo/$file"
+    fi
+    if [ -n "$sum" ] && [ "$(sha256 "$repo/$file")" != "$sum" ]; then
+      rm -f "$repo/$file"
+      again "$file: checksum mismatch"
+      continue
+    fi
+    f=$repo/$file
     return 0
-  fi
-  file=$(sed -n '/^%FILENAME%$/{n;p;}' "$d/desc")
-  case $file in '' | */* | .*) echo "rootfs: $1: bad file name in aios.db: $file" >&2; exit 1 ;; esac
-  sum=$(sed -n '/^%SHA256SUM%$/{n;p;}' "$d/desc")
-  if [ ! -f "$repo/$file" ]; then
-    echo "fetch: $file"
-    mkdir -p "$repo"
-    curl -fsSL --retry 3 "$top/$kind/$file" -o "$repo/$file.part"
-    mv "$repo/$file.part" "$repo/$file"
-  fi
-  if [ -n "$sum" ] && [ "$(sha256 "$repo/$file")" != "$sum" ]; then
-    echo "$file: checksum mismatch" >&2
-    rm -f "$repo/$file"
-    exit 1
-  fi
-  f=$repo/$file
+  done
 }
 
 register() {
