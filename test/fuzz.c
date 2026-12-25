@@ -5,13 +5,17 @@
 // 呼びつづける。引数は、だいたい形の合うもの (いろいろな fd、パス、入れ物、大きさ、フラグ) と、でたらめなもの。落ちるのはプロセスだけで、
 // カーネルは倒れず、あとでほかのプログラムがふつうに動き、メモリがもどること
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
 #include <grp.h>
+#include <linux/netlink.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sched.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,6 +24,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
@@ -38,6 +43,9 @@
 #ifndef SYS_statmount
 #define SYS_statmount 457
 #define SYS_listmount 458
+#endif
+#ifndef SYS_memfd_secret
+#define SYS_memfd_secret 447
 #endif
 
 static uint64_t x;
@@ -125,7 +133,7 @@ static uint64_t arg(int t) {
     case PATH: { char *p = (char *)ptr(); if (p < (char *)buf || p > (char *)buf + BUF - 64) return (uint64_t)p; strcpy(p, paths[R(N(paths))]); return (uint64_t)p; }
     case OFF: return R(2) ? R(200000) : odd();
     case MEM: return R(8) ? (uint64_t)buf + R(BUF / 4096) * 4096 : R(2) ? 0x10000000 + R(256) * 4096 : odd();
-    case SIG: return R(65);
+    case SIG: { int s = R(65); return (s == SIGKILL || s == SIGSTOP) && R(20) ? 0 : s; }
     case PIDT: return R(3) ? getpid() : R(3) ? 0 : R(2) ? 1 + R(4) : odd();
     case ID: return R(3) ? 0 : R(2) ? 1000 : odd();
     case DIRFD: return R(3) ? AT_FDCWD : fd();
@@ -173,7 +181,9 @@ static const struct call { short nr; unsigned char a[6]; } calls[] = {
 static void add(int f) { if (f >= 0 && nfd < 64) fds[nfd++] = f; }
 
 static void openings(void) {
-    int p[2];
+    int p[2], up = socket(AF_INET, SOCK_DGRAM, 0);
+    struct ifreq lo = { .ifr_name = "lo", .ifr_flags = IFF_UP };
+    ioctl(up, SIOCSIFFLAGS, &lo), close(up);
     add(open("a", O_RDWR | O_CREAT, 0644)), add(open("b", O_RDWR | O_CREAT | O_APPEND, 0644)), add(open(".", O_RDONLY | O_DIRECTORY)), add(open("/", O_PATH));
     mkdir("d", 0755), mkdir("d/e", 0755), symlink("a", "l"), mkfifo("fifo", 0644), add(open("fifo", O_RDWR | O_NONBLOCK));
     (void)!write(fds[0], buf, 9000);
@@ -193,13 +203,251 @@ static void openings(void) {
     add(syscall(SYS_memfd_create, "m", 3)), add(syscall(SYS_pidfd_open, getpid(), 0));
     sigset_t s;
     sigfillset(&s), add(signalfd(-1, &s, SFD_NONBLOCK));
-    static const char *f[] = { "/proc/self/maps", "/proc/self/mem", "/proc/self/ns/net", "/proc/self/ns/mnt", "/proc/self/ns/user", "/proc/self/status", "/proc/net/tcp", "/dev/null", "/dev/zero", "/dev/ptmx", "/dev/random", "/proc/self/task", "/dev/fuse", "/dev/rtc0", "/dev/dri/renderD128", "/dev/snd/timer" };
+    static const char *f[] = { "/proc/self/maps", "/proc/self/mem", "/proc/self/ns/net", "/proc/self/ns/mnt", "/proc/self/ns/user", "/proc/self/status", "/proc/net/tcp", "/dev/null", "/dev/zero", "/dev/ptmx", "/dev/random", "/proc/self/task", "/dev/fuse", "/dev/rtc0", "/dev/dri/renderD128", "/dev/dri/card0", "/dev/input/event0", "/dev/snd/timer" };
     for (unsigned i = 0; i < N(f); i++) if (R(3) && nfd < 60) { int q = open(f[i], O_RDWR | O_NONBLOCK); add(q >= 0 ? q : open(f[i], O_RDONLY | O_NONBLOCK)); }
 }
 
-static void tick(int s) { (void)s; }
+// ---- 形の合ったもの: でたらめな引数では奥まで届かないところ (netlink、nftables、ソケットのオプション、BPF のフィルタ、ioctl、FUSE) ----
 
-static void one(uint64_t seed, int verbose) {
+static unsigned char msg[16384];
+static int at;
+static void put(const void *p, int n) { if (at + n + 8 < (int)sizeof msg) memcpy(msg + at, p, n), at += n; while (at & 3) msg[at++] = 0; }
+static uint32_t few(void) { return R(3) ? R(20) : R(2) ? 1u << R(32) : odd(); }
+static const char *names[] = { "t", "c", "s", "m", "o", "lo", "v0", "v1", "b0", "veth", "bridge", "dummy", "vlan", "filter", "nat", "route", "accept", "" };
+static const char *exprs[] = { "payload", "cmp", "bitwise", "immediate", "lookup", "meta", "ct", "nat", "masq", "redir", "limit", "counter", "log", "reject", "dynset", "byteorder", "range", "exthdr",
+    "fib", "socket", "tproxy", "notrack", "quota", "objref", "numgen", "hash", "queue", "dup", "fwd", "rt", "osf", "connlimit", "last", "inner", "flow_offload", "synproxy", "xfrm", "tunnel" };
+
+static int open_attr(int t) { int o = at; uint16_t h[2] = { 0, t }; put(h, 4); return o; }
+static void close_attr(int o) { uint16_t n = R(200) ? at - o : R(65536); memcpy(msg + o, &n, 2); }
+static void attr(int t, const void *p, int n) { int o = open_attr(t); uint16_t l = 4 + n; put(p, n), memcpy(msg + o, &l, 2); }
+static void num(int t, uint32_t v) { v = htonl(v); attr(t, &v, 4); }
+static void name(int t) { const char *s = names[R(N(names))]; attr(t, s, strlen(s) + 1); }
+
+// 属性をいくつか。be はネットワークの並びの数 (nftables)
+static void attrs(int depth, int be, int most) {
+    for (int i = R(6); i >= 0; i--) {
+        int t = 1 + R(most);
+        uint64_t v = few();
+        switch (R(7)) {
+        case 0: name(t); break;
+        case 1: if (depth) { int o = open_attr(t | (R(4) ? 0x8000 : 0)); attrs(depth - 1, be, most), close_attr(o); } break;
+        case 2: v = be ? (uint64_t)htonl(v) << 32 | htonl(v >> 32) : v, attr(t, &v, 8); break;
+        case 3: attr(t, &v, R(9)); break;
+        case 4: attr(t, buf + R(BUF - 256), R(200)); break;
+        default: be ? num(t, v) : attr(t, &v, 4);
+        }
+    }
+}
+
+// 種類ごとの、うまくいった数と、送った数 (奥まで届いているか)
+static volatile long *count; // [0] はみなで呼んだ数
+enum { NFT = 1, ROUTE, DIAG, BPF, OPTION, IOCTL, FUSE, KINDS };
+static void tally(int kind, int ok) { if (count) __atomic_add_fetch(&count[kind * 2 + !ok], 1, __ATOMIC_RELAXED); }
+
+static int nlmsg(int type, int flags) {
+    static uint32_t seq;
+    int o = at;
+    uint32_t h[4] = { 0, type | flags << 16, ++seq, 0 };
+    put(h, 16);
+    return o;
+}
+static void nlend(int o) { uint32_t n = at - o; memcpy(msg + o, &n, 4); }
+
+// NFTA_DATA: 値か、判定
+static void data(int t) {
+    int o = open_attr(t | 0x8000);
+    if (R(3)) { uint32_t v[4] = { few(), few(), few(), few() }; attr(1, v, R(4) ? 4 << R(3) : R(17)); }
+    else { int q = open_attr(2 | 0x8000); num(1, R(3) ? R(2) : -R(6)); if (R(2)) name(2); close_attr(q); }
+    close_attr(o);
+}
+
+static void nft(void) {
+    static const unsigned char fam[] = { 1, 2, 10, 2, 7, 5 };
+    uint32_t g = htonl(10) & 0xffff0000, f = fam[R(N(fam))];
+    at = 0;
+    int o = nlmsg(16, 1);
+    put(&g, 4), nlend(o);
+    for (int k = 1 + R(6); k; k--) {
+        static const unsigned char kind[] = { 0, 3, 6, 9, 12, 18, 22, 2, 5, 8, 11, 14, 20, 25, 1, 4, 7, 10, 13, 16, 19, 21, 24 };
+        int ty = kind[R(R(3) ? 7 : N(kind))];
+        o = nlmsg(10 << 8 | ty, 1 | 4 | (R(3) ? 0x400 : R(16) << 8));
+        put(&f, 4);
+        if (!R(5)) { attrs(3, 1, 14), nlend(o); continue; }
+        attr(1, "t", 2);
+        if (ty == 3) { // 鎖
+            attr(3, "c", 2);
+            if (R(3)) {
+                static const char *ct[] = { "filter", "nat", "route" };
+                int q = open_attr(4 | 0x8000);
+                num(1, R(R(5) ? 5 : 9)), num(2, R(2) ? 0 : R(400) - 200);
+                if (R(4) == 0) name(3);
+                close_attr(q), num(5, R(4) ? 1 : 0), attr(7, ct[R(3)], strlen("filter") + 1);
+            }
+        } else if (ty == 9 || ty == 12) { // 組と、その中身
+            attr(2, R(3) ? "s" : "m", 2);
+            if (ty == 9) {
+                num(3, R(2) ? 0 : R(2) ? 8 : R(1 << 9)), num(4, few()), num(5, R(4) ? 4 << R(3) : few()), num(10, R(100));
+                if (R(2)) num(6, R(2) ? few() : 0xffffff00), num(7, 4 << R(3));
+                if (!R(3)) attrs(2, 1, 18);
+            } else {
+                int q = open_attr(3 | 0x8000);
+                for (int e = 1 + R(4); e; e--) {
+                    int w = open_attr(1 | 0x8000);
+                    data(1);
+                    if (R(2)) data(2);
+                    if (!R(3)) num(3, R(3));
+                    if (!R(4)) attrs(1, 1, 10);
+                    close_attr(w);
+                }
+                close_attr(q);
+            }
+        } else if (ty == 6) { // 決まり
+            attr(2, "c", 2);
+            int q = open_attr(4 | 0x8000);
+            for (int e = 1 + R(5); e; e--) {
+                int w = open_attr(1 | 0x8000), v = R(R(2) ? 12 : N(exprs));
+                attr(1, exprs[v], strlen(exprs[v]) + 1);
+                int y = open_attr(2 | 0x8000);
+                for (int a = 1; a < 10; a++) {
+                    if (!R(4)) continue;
+                    // payload、cmp、bitwise、immediate、lookup、meta …: 番号の小さい属性はレジスタか、位置と長さ
+                    if ((v == 1 && a == 3) || (v == 2 && (a == 4 || a == 5 || a == 7)) || (v == 3 && a == 2) || (v == 16 && (a == 3 || a == 4))) data(a);
+                    else if (v == 4 && a == 1) attr(a, R(3) ? "s" : "m", 2);
+                    else if (!R(12)) attrs(1, 1, 8);
+                    else num(a, R(3) ? R(R(2) ? 5 : 24) : few());
+                }
+                close_attr(y), close_attr(w);
+            }
+            close_attr(q);
+        } else attrs(2, 1, 8);
+        nlend(o);
+    }
+    o = nlmsg(17, 1);
+    put(&g, 4), nlend(o);
+}
+
+static void route(void) {
+    at = 0;
+    for (int k = 1 + R(3); k; k--) {
+        int o = nlmsg(16 + R(R(3) ? 40 : 110), 1 | (R(2) ? 0x600 : R(16) << 8) | R(8));
+        uint32_t h[4] = { R(2) ? 2 : R(2) ? 10 : few(), R(4), few(), R(2) ? few() : 0 };
+        if (R(2)) h[0] |= R(33) << 8;
+        put(h, R(8) ? 4 << R(3) : R(17)); // rtgenmsg、ifaddrmsg、rtmsg、ifinfomsg
+        attrs(3, 0, R(3) ? 20 : 64), nlend(o);
+    }
+}
+
+static void to_kernel(int kind, int proto, void (*make)(void)) {
+    int s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, proto);
+    struct sockaddr_nl k = { AF_NETLINK };
+    make();
+    if (!R(10)) for (int i = 1 + R(4); i; i--) msg[R(at)] = rnd();
+    sendto(s, msg, at, MSG_DONTWAIT, (void *)&k, sizeof k);
+    for (int n; (n = recv(s, buf, 65536, MSG_DONTWAIT)) > 0;)
+        for (struct nlmsghdr *h = (void *)buf; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) tally(kind, h->nlmsg_type != NLMSG_ERROR || !*(int *)NLMSG_DATA(h));
+    close(s);
+}
+
+static void diag(void) {
+    at = 0;
+    int o = nlmsg(R(4) ? 20 : R(24), 1 | (R(3) ? 0x300 : R(16) << 8));
+    uint32_t b[14] = { (R(3) ? 2 : R(40)) | (R(2) ? 6 : 17) << 8 | R(256) << 16, R(2) ? -1 : few() };
+    for (int i = 2; i < 14; i++) b[i] = R(2) ? 0 : few();
+    put(b, R(6) ? 56 : R(57)), attrs(1, 0, 4), nlend(o);
+}
+
+static void filter(void) {
+    struct { uint16_t code; uint8_t jt, jf; uint32_t k; } f[32];
+    static const uint16_t op[] = { 0x20, 0x28, 0x30, 0x40, 0x48, 0x50, 0xb1, 0, 1, 0x60, 0x61, 2, 3, 4, 0xc, 0x14, 0x24, 0x34, 0x3c, 0x94, 0x9c, 0x44, 0x54, 0x64, 0x6c, 0x74, 0x7c, 0x84, 0xa4, 5, 0x15, 0x1d, 0x25, 0x35, 0x45, 0x80, 0x81, 7, 0x87 };
+    int n = 1 + R(31);
+    for (int i = 0; i < n; i++) f[i].code = R(50) ? op[R(N(op))] : rnd(), f[i].jt = R(R(20) ? n - i : 256), f[i].jf = R(R(20) ? n - i : 256), f[i].k = R(3) ? R(64) : R(2) ? 0xfffff000 + R(80) : few();
+    f[n - 1].code = R(2) ? 6 : 0x16, f[n - 1].k = R(2) ? 0xffff : R(100);
+    struct { uint16_t n; void *f; } p = { n, f };
+    tally(BPF, !setsockopt(fd(), SOL_SOCKET, R(3) ? 26 : 51, &p, sizeof p));
+}
+
+static void option(void) {
+    static const short lv[] = { 1, 0, 6, 17, 41, 255, 270, 263, 58, 1, 0, 6, 41, 136, 132 };
+    int f = fd(), l = lv[R(N(lv))], o = R(R(4) ? 80 : 130);
+    socklen_t n = R(3) ? 4 : R(2) ? 1 << R(9) : R(300);
+    uint32_t v[80];
+    for (int i = 0; i < 80; i++) v[i] = few();
+    tally(OPTION, !(R(4) ? setsockopt(f, l, o, v, n) : getsockopt(f, l, o, buf, &n)));
+}
+
+static void coded_ioctl(void) {
+    // 番号の種類と、それを受けるもの
+    static const struct { unsigned char type; const char *path; } on[] = { { 'd', "/dev/dri/card0" }, { 'd', "/dev/dri/renderD128" }, { 'd', "/dev/dri/card0" }, { 'T', "/dev/ptmx" }, { 'T', "/dev/tty" }, { 'f', "a" }, { 'X', "a" },
+        { 'E', "/dev/input/event0" }, { 0xe5, "/dev/fuse" }, { 0xb7, "/proc/self/ns/mnt" }, { 0xb7, "/proc/self/ns/pid" }, { 'p', "/dev/rtc0" }, { 'U', "/dev/snd/controlC0" }, { 'A', "/dev/snd/pcmC0D0p" }, { 'T', "/dev/snd/timer" },
+        { 0x12, "/dev/vda" }, { 'S', "/dev/loop-control" }, { 'L', "/dev/loop0" }, { 'U', "/dev/uhid" } };
+    static int f[N(on)];
+    int i = R(N(on)), sz = R(3) ? 4 << R(5) : R(300), no = R(2) ? R(32) : R(256);
+    if (f[i] <= 0 && (f[i] = open(on[i].path, O_RDWR | O_NONBLOCK)) < 0) f[i] = open(on[i].path, O_RDONLY | O_NONBLOCK);
+    int q = f[i] >= 0 && R(8) ? f[i] : fd();
+    if (on[i].type == 'd') no = R(3) ? 0xa0 + R(0x30) : no;
+    if (on[i].type == 'd' && R(4)) for (uint32_t *u = (uint32_t *)buf, k = 0; k < 64; k++) u[k] = R(3) ? R(48) : few();
+    int r = ioctl(q, (on[i].type == 'T' && R(4) ? 0 : R(5) ? 3u : R(4)) << 30 | (on[i].type == 'T' && R(4) ? 0 : sz << 16) | on[i].type << 8 | no, R(2) ? (void *)buf : ptr());
+    tally(IOCTL, r >= 0);
+}
+
+static void fuse(void) {
+    char o[100];
+    int f = open("/dev/fuse", O_RDWR | O_NONBLOCK);
+    snprintf(o, sizeof o, "fd=%d,rootmode=%o,user_id=%d,group_id=%d", f, R(6) ? 040000 : 0100000, 0, 0);
+    mkdir("d", 0755), mount("f", "d", "fuse", MS_NOSUID | MS_NODEV, o);
+    uint32_t *q = (uint32_t *)msg;
+    int first = 1;
+    for (int k = 0; k < 40; k++) {
+        if (!k) { pid_t c = syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0); if (!c) { struct stat s; stat("d/a", &s), close(open("d/a", O_RDWR | O_CREAT, 0644)), truncate("d/a", few()), _exit(0); } }
+        int n = read(f, msg, sizeof msg);
+        if (n < 40) { usleep(300); continue; }
+        uint32_t r[64] = { 0, R(4) || first ? 0 : -R(120), q[2], q[3] };
+        for (int i = 4; i < 64; i++) r[i] = R(2) ? 0 : few();
+        if (q[1] == 26 && R(8)) r[4] = 7, r[5] = 31 + R(12), r[6] = 65536, first = 0;
+        r[0] = R(6) ? 16 + R(30) * 8 : R(257);
+        if (q[1] == 26 && R(8)) r[0] = 16 + 64;
+        if (r[1] && R(8)) r[0] = 16;
+        tally(FUSE, write(f, r, r[0]) > 0);
+    }
+    close(f), umount2("d", MNT_DETACH);
+}
+
+static void shaped(void) {
+    switch (R(12)) {
+    case 0: case 1: case 2: to_kernel(NFT, 12, nft); break;
+    case 3: case 4: to_kernel(ROUTE, 0, route); break;
+    case 5: to_kernel(DIAG, 4, diag); break;
+    case 6: filter(); break;
+    case 7: case 8: option(); break;
+    case 9: case 10: coded_ioctl(); break;
+    case 11:
+        if (!R(20)) fuse();
+        else { // 規則を通るもの
+            struct sockaddr_in a = { AF_INET, htons(1 + R(3) * 4000), { htonl(INADDR_LOOPBACK) } };
+            int s = socket(AF_INET, SOCK_DGRAM, 0);
+            sendto(s, buf, R(1200), MSG_DONTWAIT, (void *)&a, sizeof a), close(s);
+        }
+    }
+}
+
+static sigjmp_buf again;
+
+// 自分のメモリをこわしても、作りなおしてつづける
+static void tick(int s) {
+    if (s != SIGSEGV && s != SIGBUS && s != SIGILL && s != SIGSYS) return;
+    mmap(buf, BUF, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    siglongjmp(again, 1);
+}
+
+static void hold(void) {
+    static char alt[65536];
+    stack_t ss = { .ss_sp = alt, .ss_size = sizeof alt };
+    struct sigaction sa = { .sa_handler = tick, .sa_flags = SA_ONSTACK | SA_NODEFER };
+    sigaltstack(&ss, 0);
+    for (int i = 1; i < 32; i++) if (i != SIGCHLD) sigaction(i, &sa, 0);
+}
+
+static void one(uint64_t seed, int verbose, int calm) {
     x = seed * 0x9e3779b97f4a7c15ull | 1;
     for (int i = 0; i < 8; i++) rnd();
     struct rlimit as = { 1 << 30, 1 << 30 }, np = { 60, 60 }, no = { 256, 256 }, fs = { 8 << 20, 8 << 20 }, co = { 0, 0 };
@@ -210,15 +458,23 @@ static void one(uint64_t seed, int verbose) {
     snprintf(dir, sizeof dir, "/tmp/fz%llx", (unsigned long long)seed);
     mkdir(dir, 0755), (void)!chdir(dir);
     openings();
-    struct sigaction sa = { .sa_handler = tick };
-    sigaction(SIGALRM, &sa, 0);
+    if (calm) for (;;) {
+        if (R(4) == 0) fill();
+        if (!sigsetjmp(again, 0)) hold(), shaped();
+    }
     int only = R(3) ? -1 : (int)R(N(calls)); // ときどき、近くの呼び出しだけを何度も
-    for (long i = 0;; i++) {
+    static long i;
+    if (sigsetjmp(again, 0)) i++;
+    for (;; i++) {
         if (i % 64 == 0) {
+            hold();
+            sigset_t none;
+            sigemptyset(&none), sigprocmask(SIG_SETMASK, &none, 0);
             struct itimerval t = { { 0, 5000 }, { 0, 5000 } };
             setitimer(ITIMER_REAL, &t, 0);
         }
         if (i % 3 == 0 && !madvise(buf, 4096, MADV_NORMAL)) fill();
+        if (!R(12)) shaped();
         struct call c = calls[only >= 0 && R(3) ? (only + R(6)) % N(calls) : R(N(calls))];
         uint64_t a[6];
         for (int k = 0; k < 6; k++) a[k] = c.a[k] || R(8) ? arg(c.a[k]) : 0;
@@ -227,6 +483,7 @@ static void one(uint64_t seed, int verbose) {
 #ifdef SYS_vfork
         if (c.nr == SYS_vfork || c.nr == SYS_fork) continue;
 #endif
+        if (count) __atomic_add_fetch(count, 1, __ATOMIC_RELAXED);
         if (c.nr == SYS_clone) a[0] &= ~(uint64_t)0x4100, a[1] = 0; // CLONE_VM と CLONE_VFORK は、同じスタックを取りあうだけ
         if (verbose) fprintf(stderr, "%ld: %d(%#llx, %#llx, %#llx, %#llx, %#llx, %#llx)\n", i, c.nr, (long long)a[0], (long long)a[1], (long long)a[2], (long long)a[3], (long long)a[4], (long long)a[5]);
         long r = syscall(c.nr, a[0], a[1], a[2], a[3], a[4], a[5]);
@@ -246,26 +503,95 @@ static long avail(const char *what) {
     return k;
 }
 
+// /proc/meminfo の、はじめとおわりで 4 MB より変わったところ
+static char mem0[4096], mem1[4096];
+static void meminfo(char *b) {
+    int f = open("/proc/meminfo", O_RDONLY), n = read(f, b, 4095);
+    b[n > 0 ? n : 0] = 0, close(f);
+}
+static void changed(void) {
+    for (char *l = strtok(mem1, "\n"); l; l = strtok(0, "\n")) {
+        char k[64];
+        long a = 0, b = 0;
+        if (sscanf(l, "%63[^:]: %ld", k, &b) != 2) continue;
+        char *o = strstr(mem0, k);
+        if (o) sscanf(o + strlen(k) + 1, "%ld", &a);
+        if (labs(b - a) > 4096) printf("  mem %s %+ld kB\n", k, b - a);
+    }
+}
+
+// 残っているプロセス (1 番の子でなく、カーネルのスレッドでもないもの) の数
+static int left(void) {
+    DIR *d = opendir("/proc");
+    struct dirent *e;
+    int n = 0;
+    while (d && (e = readdir(d))) {
+        char f[64], b[512] = "";
+        int p = atoi(e->d_name), q;
+        if (p <= 1) continue;
+        snprintf(f, sizeof f, "/proc/%d/stat", p);
+        if ((q = open(f, O_RDONLY)) < 0) continue;
+        (void)!read(q, b, 511), close(q);
+        char *s = strrchr(b, ')'), st;
+        int pp;
+        if (!s || sscanf(s + 1, " %c %d", &st, &pp) != 2 || pp == 2 || pp == 0) continue;
+        char w[2][160] = { "", "" };
+        for (int i = 0; i < 2; i++) {
+            snprintf(f, sizeof f, "/proc/%d/%s", p, i ? "syscall" : "wchan");
+            if ((q = open(f, O_RDONLY)) >= 0) (void)!read(q, w[i], 159), close(q);
+        }
+        strtok(w[1], "\n");
+        if (n++ < 12) printf("  left: %.60s wchan %s syscall %.60s\n", b, w[0], w[1]);
+        else continue;
+        char l[256];
+        snprintf(f, sizeof f, "/proc/%d/status", p);
+        FILE *g = fopen(f, "r");
+        printf("  left:  ");
+        while (g && fgets(l, sizeof l, g))
+            if (strstr("Uid Gid Cap NSp Tra Thr Sig Shd", (char[]){ l[0], l[1], l[2], 0 })) {
+                for (char *c = l; *c; c++) if (*c == '\t' || *c == '\n') *c = ' ';
+                printf(" %s", l);
+            }
+        printf("\n");
+        if (g) fclose(g);
+    }
+    if (d) closedir(d);
+    return n;
+}
+
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 
 static pid_t start(uint64_t seed, int verbose) {
     pid_t p = fork();
     if (p) return p;
     setsid();
-    int nul = open("/dev/null", O_RDWR);
+    int nul = open("/dev/null", O_RDWR), con = dup(1), told = 0;
     for (int i = 0; i < (verbose ? 1 : 3); i++) dup2(nul, i);
-    if (geteuid() == 0) (void)!setgroups(0, 0), (void)!setresgid(1000, 1000, 1000), (void)!setresuid(1000, 1000, 1000);
-    int f = CLONE_NEWUSER | CLONE_NEWPID | (seed % 2 ? CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWCGROUP : 0);
-    if (unshare(f)) _exit(9);
-    if (seed % 4 < 3) { // 中の root に
+    // 8 回に 1 回は、本物の root のまま (nftables は、はじめの namespace の root だけ)。形の合ったものだけを
+    int root = seed % 8 == 4 && geteuid() == 0;
+    if (root) { if (unshare(CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWIPC)) _exit(9); mount(0, "/", 0, MS_REC | MS_PRIVATE, 0); }
+    else if (geteuid() == 0) (void)!setgroups(0, 0), (void)!setresgid(1000, 1000, 1000), (void)!setresuid(1000, 1000, 1000);
+    int f = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWIPC | (seed % 2 ? CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWUTS | CLONE_NEWCGROUP : 0);
+    if (!root && unshare(f)) _exit(9);
+    if (!root && seed % 4 < 3) { // 中の root に
         int d = open("/proc/self/setgroups", O_WRONLY); (void)!write(d, "deny", 4), close(d);
         d = open("/proc/self/uid_map", O_WRONLY); (void)!write(d, "0 1000 1", 8), close(d);
         d = open("/proc/self/gid_map", O_WRONLY); (void)!write(d, "0 1000 1", 8), close(d);
     }
     pid_t k = fork();
-    if (k == 0) { one(seed, verbose); _exit(0); }
-    int st;
-    while (waitpid(k, &st, 0) < 0 && errno == EINTR) {}
+    if (k == 0) { close(con); setsid(); one(seed, verbose, root || seed % 8 == 1); _exit(0); }
+    // 1.5 秒で、PID の namespace の 1 番ごと
+    int st = 0, q;
+    double t = now();
+    // (PTRACE_TRACEME した子の、止まった知らせは、終わりではない)
+    while ((q = waitpid(k, &st, WNOHANG)) != k || WIFSTOPPED(st)) {
+        if (q < 0 && errno == ECHILD) break;
+        if (now() - t > 1.5) {
+            int r = kill(k, SIGKILL);
+            if (now() - t > 15 && !told++) dprintf(con, "  seed %llu: SIGKILL to %d: %d errno %d, wait %d %#x\n", (unsigned long long)seed, k, r, r ? errno : 0, q, st);
+        }
+        usleep(3000);
+    }
     _exit(WIFEXITED(st) ? WEXITSTATUS(st) : 64 + (WTERMSIG(st) & 63));
 }
 
@@ -303,11 +629,12 @@ int main(int c, char **v) {
     setvbuf(stdout, 0, _IONBF, 0);
     if (getpid() == 1) boot(&secs, &seed, &n);
     if (n < 1 || n > 64) n = 8;
+    count = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     struct { pid_t p; double at; uint64_t seed; } k[64] = { 0 };
     // はじめの 1 回ぶん (キャッシュなど) のあとからくらべる
     long before = 0;
     double t0 = now(), slow = 0;
-    long rounds = 0, died = 0, stuck = 0;
+    long rounds = 0, stuck = 0;
     for (;;) {
         double t = now();
         int live = 0;
@@ -317,23 +644,28 @@ int main(int c, char **v) {
         while (e || now() - t < 0.02) {
             while ((q = waitpid(-1, 0, WNOHANG)) > 0) {
                 if (q == e) e = 0, slow = now() - t > slow ? now() - t : slow;
-                for (int i = 0; i < n; i++) if (k[i].p == q) died += k[i].at > 0, k[i].p = 0;
+                for (int i = 0; i < n; i++) if (k[i].p == q && kill(q, 0)) k[i].p = 0;
             }
             usleep(500);
         }
         for (int i = 0; i < n; i++) {
-            if (k[i].p && k[i].at > 0 && t - k[i].at > 1.5) kill(-k[i].p, SIGKILL), kill(k[i].p, SIGKILL), k[i].at = -t; // PID の namespace の 1 番ごと
-            if (k[i].p && k[i].at < 0 && t + k[i].at > 20) printf("  seed %llu: does not end after SIGKILL\n", (unsigned long long)k[i].seed), stuck++, k[i].p = 0;
+            if (k[i].p && t - k[i].at > 20) printf("  seed %llu: does not end after SIGKILL\n", (unsigned long long)k[i].seed), stuck++, k[i].p = 0;
             if (!k[i].p && k[i].at) clean(k[i].seed), k[i].at = 0;
             if (!k[i].p && t - t0 < secs && !(verbose && rounds)) k[i].seed = seed++, k[i].at = now(), k[i].p = start(k[i].seed, verbose), rounds++;
             live += k[i].p != 0;
         }
-        if (!before && t - t0 > 4) before = avail("MemAvailable:");
+        if (!before && t - t0 > 4) before = avail("MemAvailable:"), meminfo(mem0);
         if (!live) break;
     }
     sleep(3);
     long after = avail("MemAvailable:");
-    printf("  %ld rounds, %ld ended by themselves, the slowest `true` took %.0f ms, MemAvailable %ld -> %ld kB\n", rounds, died, slow * 1000, before, after);
+    printf("  %ld rounds, %ld calls, the slowest `true` took %.0f ms, MemAvailable %ld -> %ld kB\n", rounds, *count, slow * 1000, before, after);
+    static const char *kinds[] = { "", "nftables", "rtnetlink", "sock_diag", "filters", "options", "ioctls", "fuse" };
+    printf("  accepted:");
+    for (int i = 1; i < KINDS; i++) printf(" %s %ld of %ld", kinds[i], count[i * 2], count[i * 2] + count[i * 2 + 1]);
+    puts("");
+    meminfo(mem1), changed();
+    stuck += left();
     printf("%s\n", stuck ? "fuzz: stuck" : "fuzz: alive");
     if (getpid() == 1) sync(), reboot(RB_POWER_OFF);
     return stuck != 0;
