@@ -2525,6 +2525,10 @@ fn sys_mincore(addr: usize, len: usize, vec: usize) -> R {
         if gap {
             return Err(-ENOMEM);
         }
+        proc::give_way();
+        if p.killed {
+            return Err(-EINTR_);
+        }
     }
     Ok(0)
 }

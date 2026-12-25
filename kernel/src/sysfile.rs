@@ -598,7 +598,7 @@ fn read_flags(fd: u64, buf: usize, len: usize, flags: u32, dontwait: bool, ra: u
             break;
         }
         done += n;
-        if !whole || n < tmp.len() || done >= len {
+        if !whole || n < tmp.len() || done >= len || proc::current().killed {
             break;
         }
     }
@@ -718,7 +718,7 @@ fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>
             Err(_) => break,
         };
         done += n;
-        if !whole || n < tmp.len() || done >= len {
+        if !whole || n < tmp.len() || done >= len || proc::current().killed {
             break;
         }
     }
@@ -805,7 +805,7 @@ fn pread_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32, ra: usize)
             break;
         }
         done += n;
-        if n < tmp.len() {
+        if n < tmp.len() || proc::current().killed {
             break;
         }
     }
@@ -874,7 +874,7 @@ fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
             Err(_) => break,
         };
         done += n;
-        if n < tmp.len() {
+        if n < tmp.len() || proc::current().killed {
             break;
         }
     }

@@ -205,6 +205,18 @@ vm::UNMAPPED から drop_unmapped が。Linux の delayed_fput の考え)。
   える。Linux の current_time) を使い、ロックの中で時計を読まない。細かい時計でつけた時刻 (utimensat の NOW、
   ftruncate、tmpfs) は床に覚え、粗い時刻はそれより前にならない (Linux の multigrain の floor)
 
+### 長くいるものと、ユーザーのメモリを写すところ
+
+- カーネルは割り込みを止めて動くので、大きな長さの 1 回の呼び出し (1 TiB の mincore、2 GiB の getrandom) が大きなロックを
+  持ちつづけると、ほかの CPU はカーネルに入れず、cpu0 ならタイマも止まる。proc::give_way (Linux の cond_resched) が、2 ms より
+  長く持っていれば放し、来ている割り込みを受けて、ゆずる。使った時間は順番と cpu.max にもつける
+- 呼ばれるのは、ユーザーのメモリを写すところ (vm の with_page: 64 ページに 1 度見る) と、先に写す道 (MAP_POPULATE、mlock)、
+  ファイルからファイルへ写す道。QEMU (TCG) で、ほかの人が待ついちばん長い時間は、mincore で 7580 → 53 ms、getrandom
+  (256 MiB) で 5700 → 39 ms (同じ VM の Linux は 89 と 250 ms)
+- だから、ユーザーのメモリを写す (copy_in、copy_out、get_user、put_user、user_str) と、そこで眠ることがある (はじめからそう:
+  FUSE のページは、サーバーの答えを待つ)。写すあいだ、RefCell の借りも、表 (Bkl) の中への参照も持たない: 先に写してから借りる、
+  借りを放してから写す、写したあとに引きなおす。守られているかは `AIOS_YIELD=1` のカーネルで見る (doc/debug.md)
+
 ### ext4 のロック (extfs.rs の fs_lock)
 
 ext4 の中は ext4 のロックで守る。ext4 に入るところ (Inode のメソッド、ExtInode を捨てるところ、ExtFs の外から呼ぶ関数)
