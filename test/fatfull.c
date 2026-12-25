@@ -1,5 +1,5 @@
 // vfat で、しくじった操作や名前を変えることがデータをなくさないか (Linux と同じ答え)。16 MiB の FAT16 の像を作ってマウントする
-// (root で)。引数はブロック装置 (中身は消える。aios はこちらで: test/badfat.py が区画で動かす) か、像を置くディレクトリ (loop で。Linux):
+// (root で)。引数はブロック装置 (中身は消える。test/badfat.py が区画で動かす) か、像を置くディレクトリ (loop で):
 //   - 開いたまま消したファイルは読み書きでき、ほかのファイルを作っても混ざらない。閉じればクラスタが返る
 //   - 名前を変えても、開いた口と inode の番号はそのまま。もうあるものへの rename は置きかえ。自分の中へは EINVAL
 //   - 大文字と小文字だけがちがう名前への rename
@@ -123,6 +123,8 @@ int main(int c, char **v) {
     int ctl = open("/dev/loop-control", O_RDWR), n = ctl < 0 ? -1 : ioctl(ctl, LOOP_CTL_GET_FREE);
     snprintf(dev, sizeof dev, "/dev/loop%d", n);
     l = open(dev, O_RDWR);
+    errno = 0;
+    CHECK(mount(dev, "/tmp", "vfat", 0, "") && (errno == EIO || errno == ENODEV), "mount an empty loop");
     struct loop_config lc = { .fd = fd, .info = { .lo_flags = LO_FLAGS_AUTOCLEAR } };
     if (l < 0 || ioctl(l, LOOP_CONFIGURE, &lc)) return perror(dev), 2;
     unlink(img);

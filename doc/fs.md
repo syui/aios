@@ -203,8 +203,9 @@ test/fchroot.c は root で Linux と 8 行同じ。
 リンクは 65000 まで (EMLINK)。シンボリックリンクは 40 こまで (ELOOP)、パスは終わりの 0 もふくめて 4096 バイトまで (ENAMETOOLONG)。ディレクトリの数は、索引つきで 65000 をこえると 1 (数えない: RO_COMPAT の dir_nlink)。
 
 vfat (vfat.rs) の inode の番号はエントリの場所から決めるが、使っているあいだ (開いた口、cwd) は、名前を変えても、消しても
-そのまま (Slot)。開いたまま消したファイルのクラスタは、閉じるまで返さない。マウントできるのはディスクと区画だけ (loop は
-ENXIO)。test/badfat.py が test/fatfull.c を区画で動かし、そのあとこわれた FAT を test/badfat.c でためす。
+そのまま (Slot)。開いたまま消したファイルのクラスタは、閉じるまで返さない。マウントできるのは、ディスク、区画と
+loop (mount -o loop)。fsync と sync は、ディスクの書きこみのキャッシュも (loop なら、もとのファイルも) 出す。test/fatfull.c は loop で、test/badfat.py は
+それを区画で動かし、そのあとこわれた FAT を test/badfat.c でためす。
 
 ### fstrim (FITRIM)
 

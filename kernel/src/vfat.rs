@@ -16,6 +16,7 @@
 // ロック (lock) で 1 つずつにして、RefCell は読み書きをまたいで借りない。開いたファイルも借りたままにしない (sleeps)。
 // meta は、開いたファイルを借りて呼ばれることがある (lseek の SEEK_END) ので、覚えていればロックも読み書きもしない。
 use crate::block::{self, Part, SECTOR};
+use crate::file::{FileOps, Kind};
 use crate::tmpfs::statfs_bytes;
 use crate::vfs::*;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -35,9 +36,59 @@ const LOWER_BASE: u8 = 0x08;
 const LOWER_EXT: u8 = 0x10;
 const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
 
+/// もとの装置
+enum Dev {
+    /// 区画。マウントしているあいだディスクをつかむ (外した USB のディスクは、umount まで放さない)
+    Part(Part, block::DiskRef),
+    /// ほかのブロック装置 (loop) を開いた口と、その番号
+    Node(Rc<dyn FileOps>, (u32, u32)),
+}
+
+impl Dev {
+    /// セクタの数
+    fn len(&self) -> u64 {
+        match self {
+            Dev::Part(p, _) => p.len,
+            Dev::Node(o, _) => o.size().unwrap_or(0).max(0) as u64 / SECTOR as u64,
+        }
+    }
+
+    fn num(&self) -> (u32, u32) {
+        match self {
+            Dev::Part(p, _) => block::dev_of_part(p),
+            Dev::Node(_, n) => *n,
+        }
+    }
+
+    fn read(&self, s: u64, buf: &mut [u8]) -> Result<(), i64> {
+        match self {
+            Dev::Part(p, _) => block::read_part(p, s, buf),
+            // 短いのは、装置の終わりをまたいだ
+            Dev::Node(o, _) => o.read_at(s as usize * SECTOR, buf).and_then(|n| if n == buf.len() { Ok(()) } else { Err(-EIO) }),
+        }
+    }
+
+    fn write(&self, s: u64, data: &[u8]) -> Result<(), i64> {
+        match self {
+            Dev::Part(p, _) => block::write_part(p, s, data),
+            Dev::Node(o, _) => o.write_at(s as usize * SECTOR, data).and_then(|n| if n == data.len() { Ok(()) } else { Err(-EIO) }),
+        }
+    }
+
+    /// 書きこみのキャッシュをディスクへ (loop なら、もとのファイルの fsync)
+    fn flush(&self) -> Result<(), i64> {
+        match self {
+            Dev::Part(p, _) => block::flush_part(p, true),
+            Dev::Node(o, _) => o.fsync(),
+        }
+    }
+}
+
 pub struct FatFs {
     id: usize,
-    part: Part,
+    dev: Dev,
+    /// ディスクに書いて、まだ書きこみのキャッシュを出していない (sync で出す)
+    cached: Cell<bool>,
     fat32: bool,
     /// クラスタの大きさ (バイト)
     csize: usize,
@@ -77,10 +128,10 @@ pub struct FatFs {
     dead: RefCell<Vec<(u64, u32)>>,
     /// FAT32 の FSInfo のセクタ (0 はなし)
     info: u64,
-    /// マウントしているあいだディスクをつかむ (外した USB のディスクは、umount まで放さない)
-    _disk: crate::block::DiskRef,
 }
 
+/// FatFs::open が装置を読めなかった
+const UNREADABLE: &str = "read error";
 /// 1 回に読み書きする大きさの上限
 const IO_MAX: usize = 64 * 1024;
 /// 続けて書かれた中身をどこまでためるか
@@ -173,7 +224,7 @@ fn u32_at(b: &[u8], o: usize) -> u32 {
 static MOUNTED: crate::cell::Bkl<Vec<((u32, u32), alloc::rc::Weak<FatFs>)>> = crate::cell::Bkl::new(Vec::new());
 
 /// mount -t vfat DEV DIR (ブロック装置の FAT。Linux の vfat_fs_type の get_tree_bdev): 装置は lookup_bdev で、FAT で
-/// なければ EINVAL、書けない装置を書けるようには EACCES、同じ装置を ro と rw のちがいでは EBUSY。印は Linux の既定
+/// なければ EINVAL、読めなければ (中身のない loop も) EIO、書けない装置を書けるようには EACCES、同じ装置を ro と rw のちがいでは EBUSY。印は Linux の既定
 /// (fmask、dmask、codepage、iocharset、shortname、errors) を出す。data のオプションはまだ見ない
 pub fn mount_dev(source: Option<&str>, _data: &str, ro: bool) -> Result<InodeRef, i64> {
     const EACCES: i64 = 13;
@@ -186,11 +237,25 @@ pub fn mount_dev(source: Option<&str>, _data: &str, ro: bool) -> Result<InodeRef
         }
         return Ok(fs.root());
     }
-    let p = block::part_of_dev(bd.0, bd.1).ok_or(-6)?;
-    if !ro && block::read_only(&p) {
+    let (dev, dev_ro) = match block::part_of_dev(bd.0, bd.1) {
+        Some(p) => {
+            let ro = block::read_only(&p);
+            (Dev::Part(p, block::DiskRef::new(p.disk)), ro)
+        }
+        None => {
+            let Kind::Ops(o) = crate::file::open_blkdev(bd.0, bd.1, if ro { crate::file::O_RDONLY } else { crate::file::O_RDWR })? else { return Err(-6) };
+            let (dev_ro, lbs) = o.bdev().unwrap_or((false, SECTOR as u32));
+            // 512 バイトずつ読み書きできないもの (Linux の「logical sector size too small for device」)
+            if lbs as usize > SECTOR {
+                return Err(-EIO);
+            }
+            (Dev::Node(o, bd), dev_ro)
+        }
+    };
+    if !ro && dev_ro {
         return Err(-EACCES);
     }
-    let fs = FatFs::mount(p).map_err(|_| crate::why::inval())?;
+    let fs = FatFs::open(dev).map_err(|e| if e == UNREADABLE { -EIO } else { crate::why::inval() })?;
     crate::vfs::set_sb_ro(fs.id, ro);
     crate::vfs::set_fs_opts(fs.id, String::from(",fmask=0022,dmask=0022,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro"));
     MOUNTED.get().push((bd, Rc::downgrade(&fs)));
@@ -200,8 +265,12 @@ pub fn mount_dev(source: Option<&str>, _data: &str, ro: bool) -> Result<InodeRef
 impl FatFs {
     /// 区画 p の FAT を開く
     pub fn mount(p: Part) -> Result<Rc<FatFs>, &'static str> {
+        Self::open(Dev::Part(p, block::DiskRef::new(p.disk)))
+    }
+
+    fn open(dev: Dev) -> Result<Rc<FatFs>, &'static str> {
         let mut bs = vec![0u8; SECTOR];
-        block::read_part(&p, 0, &mut bs).map_err(|_| "read error")?;
+        dev.read(0, &mut bs).map_err(|_| UNREADABLE)?;
         if bs[510] != 0x55 || bs[511] != 0xaa || u16_at(&bs, 11) as usize != SECTOR {
             return Err("not FAT");
         }
@@ -225,7 +294,7 @@ impl FatFs {
         let fat_start = reserved;
         let root_start = fat_start + nfats * fat_sectors;
         let data_start = root_start + root_sectors;
-        if data_start >= total.min(p.len) {
+        if data_start >= total.min(dev.len()) {
             return Err("the FAT does not fit in the disk");
         }
         let clusters = (total - data_start) / spc as u64;
@@ -243,21 +312,22 @@ impl FatFs {
         // 覚えるのは、クラスタのある分だけ (大きさは FAT の言うままなので、とれなければマウントをことわる)
         let mut fat = crate::heap::try_vec(((clusters as usize + 2) * each as usize).next_multiple_of(SECTOR), true).map_err(|_| "out of memory")?;
         for (i, chunk) in fat.chunks_mut(IO_MAX).enumerate() {
-            block::read_part(&p, fat_start + (i * IO_MAX / SECTOR) as u64, chunk).map_err(|_| "read error")?;
+            dev.read(fat_start + (i * IO_MAX / SECTOR) as u64, chunk).map_err(|_| UNREADABLE)?;
         }
         let mut info = if fat32 { u16_at(&bs, 48) as u64 } else { 0 };
         if info != 0 {
             let mut sec = vec![0u8; SECTOR];
-            if block::read_part(&p, info, &mut sec).is_err() || u32_at(&sec, 0) != 0x4161_5252 || u32_at(&sec, 484) != 0x6141_7272 {
+            if dev.read(info, &mut sec).is_err() || u32_at(&sec, 0) != 0x4161_5252 || u32_at(&sec, 484) != 0x6141_7272 {
                 info = 0;
             }
         }
         let id = new_fs_id();
-        let (ma, mi) = block::dev_of_part(&p);
+        let (ma, mi) = dev.num();
         crate::vfs::set_fs_dev(id, ma, mi);
         Ok(Rc::new(FatFs {
             id,
-            part: p,
+            dev,
+            cached: Cell::new(false),
             fat32,
             csize: spc * SECTOR,
             fat_start,
@@ -282,7 +352,6 @@ impl FatFs {
             next_ino: Cell::new(1 << 60),
             dead: RefCell::new(Vec::new()),
             info,
-            _disk: crate::block::DiskRef::new(p.disk),
         }))
     }
 
@@ -424,13 +493,18 @@ impl FatFs {
         }
     }
 
+    fn write(&self, s: u64, data: &[u8]) -> Result<(), i64> {
+        self.cached.set(true);
+        self.dev.write(s, data)
+    }
+
     /// ためた中身を書く。しくじったら戻す (ロックを持っているので、そのあいだにほかのものは足されない)
     fn put_tail(&self) -> Result<(), i64> {
         let (s, v) = core::mem::take(&mut *self.tail.borrow_mut());
         if v.is_empty() {
             return Ok(());
         }
-        let r = block::write_part(&self.part, s, &v);
+        let r = self.write(s, &v);
         if r.is_err() {
             *self.tail.borrow_mut() = (s, v);
         }
@@ -446,7 +520,7 @@ impl FatFs {
         if hit {
             self.put_tail()?;
         }
-        block::read_part(&self.part, s, buf)
+        self.dev.read(s, buf)
     }
 
     /// ファイルの中身のセクタを書く: ためた分に続くなら足し、続かなければ、ためた分を書いてからためる
@@ -474,10 +548,10 @@ impl FatFs {
         let r = (|| {
             if self.info != 0 {
                 let mut sec = [0u8; SECTOR];
-                block::read_part(&self.part, self.info, &mut sec)?;
+                self.dev.read(self.info, &mut sec)?;
                 sec[488..492].copy_from_slice(&(self.free_count() as u32).to_le_bytes());
                 sec[492..496].copy_from_slice(&self.hint.borrow().to_le_bytes());
-                block::write_part(&self.part, self.info, &sec)?;
+                self.write(self.info, &sec)?;
             }
             // 続いたセクタはまとめて
             let v: Vec<u64> = dirty.iter().copied().collect();
@@ -485,7 +559,7 @@ impl FatFs {
                 let at = run[0] as usize * SECTOR;
                 let data = self.fat.borrow()[at..at + run.len() * SECTOR].to_vec();
                 for i in 0..self.nfats {
-                    block::write_part(&self.part, self.fat_start + i * self.fat_sectors + run[0], &data)?;
+                    self.write(self.fat_start + i * self.fat_sectors + run[0], &data)?;
                 }
             }
             Ok(())
@@ -503,7 +577,7 @@ impl FatFs {
         let dirty: Vec<u64> = self.dirs.borrow().iter().filter(|(_, d)| d.1).map(|(s, _)| *s).collect();
         for s in dirty {
             let Some(sec) = self.dirs.borrow().get(&s).map(|d| d.0) else { continue };
-            block::write_part(&self.part, s, &sec)?;
+            self.write(s, &sec)?;
             if let Some(d) = self.dirs.borrow_mut().get_mut(&s) {
                 d.1 = d.0 != sec;
             }
@@ -1034,13 +1108,17 @@ impl Inode for FatNode {
     }
 
     fn sync(&self) -> Result<(), i64> {
-        // 書き出しのスレッド (暇なら 1 秒ごと) からは、書いてから 5 秒たったものだけ
-        let since = self.fs.since.get();
-        if since == 0 || crate::vfs::in_flusher() && crate::timer::ticks() < since + AGE {
+        // 書き出しのスレッド (暇なら 1 秒ごと) からは、書いてから 5 秒たったものだけ。ディスクのキャッシュは、頼まれたときに出す
+        let (fs, since) = (&self.fs, self.fs.since.get());
+        let bg = crate::vfs::in_flusher();
+        if since != 0 && !(bg && crate::timer::ticks() < since + AGE) {
+            let _l = fs.lock();
+            fs.commit()?;
+        }
+        if bg || !fs.cached.replace(false) {
             return Ok(());
         }
-        let _l = self.fs.lock();
-        self.fs.commit()
+        fs.dev.flush().inspect_err(|_| fs.cached.set(true))
     }
 
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
