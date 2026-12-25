@@ -678,7 +678,7 @@ fn url(r: &mut Report, t: &str, wait: Duration) {
     let Ok(u) = http::parse_url(t) else { return };
     let l = netlook::look().unwrap_or_default();
     let h = u.host.trim_start_matches('[').trim_end_matches(']');
-    let (mut s, to) = match http::proxy_for(&u) {
+    let (s, to) = match http::proxy_for(&u) {
         // プロキシを通る: まずプロキシまで、それから CONNECT
         Some(p) => {
             let Ok((_, ph, pp)) = http::proxy_parts(&p) else {
@@ -716,6 +716,7 @@ fn url(r: &mut Report, t: &str, wait: Duration) {
         }
     };
     let _ = (s.set_read_timeout(Some(wait)), s.set_write_timeout(Some(wait)));
+    let mut s = tls::Quiet(s);
     // HEAD に答えないサーバーもある: GET で、頭だけ読んで切る
     let req = format!("GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: aios-net\r\nAccept: */*\r\nConnection: close\r\n\r\n", u.path, if matches!((u.scheme, u.port), ("http", 80) | ("https", 443)) { u.host.to_string() } else { format!("{}:{}", u.host, u.port) });
     if u.scheme == "http" {
