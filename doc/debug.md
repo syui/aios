@@ -55,6 +55,12 @@ aish-sys の `stack` の `file` でたどれる)。Claude は aish-sys の `watc
 `aiwatch --rescue` は、起こしそこねた futex のスレッドを知らせたあとで起こしなおす。`aiwatch --once` は 3 回見て結果を
 出して終わる (`test/watch.c` でわざと作れる)。
 
+## カーネルのログ (/dev/kmsg)
+
+`dmesg` と同じログを、`/dev/kmsg` でも読み書きできる (Linux と同じ形: 1 回の read で 1 行、「優先度,番号,µs,-;文」)。箱の
+中の journald や、ログを集めるものはこちらを読む。書けるのは root だけで、頭に `<優先度>` をつけられる。書きすぎでログが
+流れないように、開いたものごとに 5 秒に 10 こまで (`/proc/sys/kernel/printk_devkmsg` = `ratelimit` / `on` / `off`)。
+
 ## カーネルが落ちたとき・止まったとき (lastwords)
 
 落ちる (panic) と、ほかの CPU を止めて、わけと、すべての CPU がいたところを出す (kernel/src/lastwords.rs)。画面を GPU の
