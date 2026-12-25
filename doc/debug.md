@@ -57,8 +57,8 @@ aish-sys の `stack` の `file` でたどれる)。Claude は aish-sys の `watc
 
 ## カーネルのログ (/dev/kmsg)
 
-`dmesg` と同じログを、`/dev/kmsg` でも読み書きできる (Linux と同じ形: 1 回の read で 1 行、「優先度,番号,µs,-;文」)。箱の
-中の journald や、ログを集めるものはこちらを読む。書けるのは root だけで、頭に `<優先度>` をつけられる。書きすぎでログが
+`dmesg` と同じログを、`/dev/kmsg` でも読み書きできる (Linux と同じ形: 1 回の read で 1 行、「優先度,番号,µs,-;文」)。ログを
+集めるもの (journald など) はこちらを読む。書けるのは root だけで、頭に `<優先度>` をつけられる。書きすぎでログが
 流れないように、開いたものごとに 5 秒に 10 こまで (`/proc/sys/kernel/printk_devkmsg` = `ratelimit` / `on` / `off`)。
 
 ## カーネルが落ちたとき・止まったとき (lastwords)
