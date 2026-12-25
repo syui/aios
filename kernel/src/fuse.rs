@@ -3236,6 +3236,9 @@ impl Inode for Node {
     fn open_file(&self, flags: u32) -> Option<Result<InodeRef, i64>> {
         Some(Handle::open(self.rc(), flags).map(|h| h as InodeRef))
     }
+    fn no_atomic_mkdir(&self) -> bool {
+        true
+    }
     fn create_open(&self, name: &str, mode: u32, flags: u32) -> Option<Result<(InodeRef, InodeRef), i64>> {
         if !self.conn.has(NO_CREATE) {
             return None;
@@ -4015,6 +4018,9 @@ impl Inode for Handle {
     }
     fn create(&self, name: &str, mode: u32, node: NewNode) -> Result<InodeRef, i64> {
         self.node.create(name, mode, node)
+    }
+    fn no_atomic_mkdir(&self) -> bool {
+        true
     }
     fn create_open(&self, name: &str, mode: u32, flags: u32) -> Option<Result<(InodeRef, InodeRef), i64>> {
         self.node.create_open(name, mode, flags)

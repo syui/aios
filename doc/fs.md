@@ -8,6 +8,20 @@ API、statmount、pivot_root、umount、tmpfs のオプション) を Linux に�
 
 ## ファイル
 
+### open の新しいフラグ
+
+sysfile.rs の open_flags (openat は知らないフラグを捨て、openat2 は EINVAL) と check_open_flags (Linux の build_open_flags:
+組み合わせは、パスも dirfd も見る前に確かめる)。
+
+- O_EMPTYPATH (1 << 26。Linux 7.4): 名前が空なら dirfd のファイルそのもの (AT_FDCWD はいまのディレクトリ) を開きなおす。O_PATH
+  の口から読む口を、読む口から書く口を、/proc がなくても。許可は inode でもう 1 度見る。名前のないもの (パイプ、端末) は
+  そのもの (open_same)、ソケットと eventfd などは ENXIO
+- OPENAT2_REGULAR (1 << 32。Linux 7.4。openat2 だけ): ふつうのファイルでなければ、開く前に EFTYPE (134): FIFO で止まらず、装置を
+  動かさない。O_CREAT で作ってもよい。O_DIRECTORY といっしょは EINVAL
+- O_CREAT | O_EXCL | O_DIRECTORY (Linux 7.5): ディレクトリを作って、そのまま開く。mkdir と open のあいだに、ほかの人のものと
+  すりかわらない。O_EXCL がないか、書く口か、O_TRUNC なら EINVAL。FUSE では EOPNOTSUPP (Inode::no_atomic_mkdir)
+- test/openempty.c は Linux 7.4 と同じ。test/linux75.c の mkdir_open は、7.5 でなければ「old」
+
 ### 拡張属性 (xattr)
 
 setxattr、getxattr、listxattr、removexattr と l・f のもの、setxattrat などの *xattrat (Linux 6.13)。

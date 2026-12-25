@@ -1588,23 +1588,39 @@ pub fn readahead(fd: u64, off: i64, count: usize) -> R {
     Ok(0)
 }
 
-/// openat のフラグ (Linux の build_open_how と build_open_flags): O_PATH なら、ほかは O_DIRECTORY、O_NOFOLLOW、
-/// O_CLOEXEC だけ残す (知らないものは見ない: openat2 とちがう)。O_CREAT と O_DIRECTORY はいっしょに使えない
-/// (O_TMPFILE も O_DIRECTORY をふくむので O_CREAT とは使えない)。O_TMPFILE は O_DIRECTORY とともに、書く口で。
-/// パスも dirfd も見る前に確かめる (EINVAL が先)
+/// openat のフラグ (Linux の build_open_how): 知らないものは捨て (openat2 は EINVAL)、O_PATH なら、いっしょに使えるもの
+/// だけ残す。あとは openat2 と同じに確かめる
 fn open_flags(flags: u64) -> Result<u64, i64> {
-    let flags = if flags & O_PATH != 0 { flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) } else { flags };
-    if flags & (O_CREAT | O_DIRECTORY) == O_CREAT | O_DIRECTORY {
+    let flags = flags & VALID_OPEN_FLAGS;
+    check_open_flags(if flags & O_PATH != 0 { flags & O_PATH_FLAGS } else { flags })
+}
+
+/// open のフラグの組み合わせ (Linux の build_open_flags)。O_CREAT | O_DIRECTORY は、ディレクトリを作ってそのまま開く
+/// (Linux 7.5 から。mkdir と open のあいだに、ほかの人のものとすりかわらない): O_EXCL とともに、書く口でも O_TRUNC でも
+/// なく (O_TMPFILE は O_DIRECTORY をふくむので O_CREAT とは使えない)。O_TMPFILE は O_DIRECTORY とともに、書く口で。
+/// パスも dirfd も見る前に確かめる (EINVAL が先)
+fn check_open_flags(flags: u64) -> Result<u64, i64> {
+    let read_only = flags as u32 & file::O_ACCMODE == file::O_RDONLY && flags & O_TRUNC == 0;
+    if is_mkdir(flags) && (flags & O_EXCL == 0 || flags & O_TMPFILE != 0 || !read_only) {
         return Err(crate::why::inval());
     }
     if flags & O_TMPFILE != 0 && (flags & O_DIRECTORY == 0 || flags as u32 & file::O_ACCMODE == file::O_RDONLY) {
         return Err(crate::why::inval());
     }
+    // ふつうのファイルとディレクトリを、いっしょには求められない
+    if flags & (O_DIRECTORY | OPENAT2_REGULAR) == O_DIRECTORY | OPENAT2_REGULAR {
+        return Err(crate::why::inval());
+    }
     Ok(flags)
 }
 
+/// ディレクトリを作って開く open か (Linux の O_IS_MKDIR)
+fn is_mkdir(flags: u64) -> bool {
+    flags & (O_CREAT | O_DIRECTORY) == O_CREAT | O_DIRECTORY
+}
+
 pub fn openat(dirfd: i64, pathp: usize, flags: u64, mode: u64) -> R {
-    open_async(open_path(dirfd, pathp, flags, mode))
+    open_async(open_flags(flags).and_then(|f| open_path(dirfd, pathp, f, mode)))
 }
 
 /// open の O_ASYNC: F_SETFL で立てたのと同じく、fasync のあるもの (FIFO、端末 ...) の知らせの表に入れる (fasync::toggle。
@@ -1620,12 +1636,56 @@ fn open_async(r: R) -> R {
     r
 }
 
+/// O_EMPTYPATH で名前が空のもの (Linux の LOOKUP_EMPTY の path_init): dirfd のファイルそのもの (AT_FDCWD はいまの
+/// ディレクトリ) を開きなおす。/proc/self/fd/N を開くのと同じで、/proc がなくてもできる
+fn open_empty(dirfd: i64, flags: u64, mode: u64) -> R {
+    let (ino, at) = if dirfd == AT_FDCWD {
+        let (ino, full) = start_dir(dirfd)?;
+        (ino, Spot::new(full))
+    } else {
+        let f = file_of(dirfd as u64)?;
+        let node = f.borrow().node().map(|(i, p)| (i.clone(), p.clone()));
+        match node {
+            Some(n) => n,
+            None => return open_same(f, flags),
+        }
+    };
+    if flags & O_TMPFILE != 0 {
+        return open_tmpfile(at.here().into_owned(), ino, flags, mode);
+    }
+    open_found(Ok((at, ino)), flags, mode)
+}
+
+/// 名前のないもの (パイプ、ソケット、端末、eventfd ...) を開きなおす: そのもの [quirk tty-root-fdlink]
+fn open_same(f: FileRef, flags: u64) -> R {
+    if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+        return Err(-EEXIST);
+    }
+    if flags & OPENAT2_REGULAR != 0 {
+        return Err(-EFTYPE);
+    }
+    if flags & O_DIRECTORY != 0 {
+        return Err(-ENOTDIR);
+    }
+    // ソケットは開けない (sock_no_open)。名前のない inode (eventfd、epoll、pidfd など) は root のもので、ほかの人には
+    // 許しがなく (EACCES)、root も開けない
+    if flags & O_PATH == 0 {
+        match f.borrow().stat().mode & S_IFMT {
+            vfs::S_IFSOCK => return Err(-ENXIO),
+            0 => return Err(if crate::cred::current().capable(crate::cred::CAP_DAC_OVERRIDE) { -ENXIO } else { -EACCES }),
+            _ => {}
+        }
+    }
+    let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0)?;
+    Ok(fd as i64)
+}
+
+/// flags は open_flags か check_open_flags を通したもの
 fn open_path(dirfd: i64, pathp: usize, flags: u64, mode: u64) -> R {
     let path = user_str(pathp)?;
-    let flags = open_flags(flags)?;
     proc::current().files().spare()?;
     if path.is_empty() {
-        return Err(-ENOENT);
+        return if flags & O_EMPTYPATH != 0 { open_empty(dirfd, flags, mode) } else { Err(-ENOENT) };
     }
     // 開いているディレクトリからはそこから (ルートからたどりなおさない: 上のディレクトリが通れなくなっても、
     // 名前が変わっても。Linux と同じ)
@@ -1638,34 +1698,27 @@ fn open_path(dirfd: i64, pathp: usize, flags: u64, mode: u64) -> R {
     // O_CREAT と O_EXCL なら、最後のリンクはたどらない (リンクがあれば EEXIST。Linux と同じ)
     let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL;
     if follow && let Some(f) = fd_link(dirfd, &path) {
-        // ソケットは開けない (sock_no_open)。名前のない inode (eventfd、epoll、pidfd など) は root のもので、ほかの人には
-        // 許しがなく (EACCES)、root も開けない
-        if flags & O_PATH == 0 {
-            match f.borrow().stat().mode & S_IFMT {
-                vfs::S_IFSOCK => return Err(-ENXIO),
-                0 => return Err(if crate::cred::current().capable(crate::cred::CAP_DAC_OVERRIDE) { -ENXIO } else { -EACCES }),
-                _ => {}
-            }
-        }
-        let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0)?;
-        return Ok(fd as i64);
+        return open_same(f, flags);
     }
     // O_CREAT: 親までたどってから (そこまでのしくじりが先)、. .. / はもうあるディレクトリ (O_EXCL なら EEXIST、
-    // でなければ EISDIR。あとに / があっても)、name/ は作らない (あってもなくても EISDIR)。Linux の
-    // open_last_lookups (. と .. を先に見る) と do_open
+    // でなければ EISDIR。あとに / があっても)、name/ は作らない (あってもなくても EISDIR。ディレクトリを作るならよい)。
+    // Linux の open_last_lookups (. と .. を先に見る) と do_open
     // そのあと最後の名前を 1 つずつ (リンクの中身の最後の名前も)。なければ作り、リンクの中身が name/ なら EISDIR
     // (O_CREAT と O_TMPFILE はいっしょに使えない: open_flags)
     if flags & O_CREAT != 0 {
         let p = vfs::parent_last(start, &cwd, &path)?;
         p.alive()?;
+        if is_mkdir(flags) && p.dir.no_atomic_mkdir() {
+            return Err(-vfs::EOPNOTSUPP);
+        }
         if p.last != vfs::Last::Norm {
             return Err(if flags & O_EXCL != 0 { -EEXIST } else { -EISDIR });
         }
-        if p.slash {
+        if p.slash && !is_mkdir(flags) {
             return Err(-EISDIR);
         }
         learn_parent(&p);
-        return open_found(create_target(p, follow, flags & O_EXCL != 0)?, flags, mode);
+        return open_found(create_target(p, follow, flags)?, flags, mode);
     }
     // O_TMPFILE: そのディレクトリに名前のないファイル
     if flags & O_TMPFILE != 0 {
@@ -1709,19 +1762,20 @@ const SIMPLE_OPEN: u64 = crate::arch::abi::O_LARGEFILE as u64 | O_CLOEXEC | 0o40
 /// Inode::lookup_fresh)
 type Found = Result<(Spot, InodeRef), (InodeRef, String, String)>;
 
-fn create_target(mut p: vfs::Parent, follow: bool, excl: bool) -> Result<Found, i64> {
+fn create_target(mut p: vfs::Parent, follow: bool, flags: u64) -> Result<Found, i64> {
+    let (excl, mkdir) = (flags & O_EXCL != 0, is_mkdir(flags));
     for _ in 0..40 {
         if p.last != vfs::Last::Norm {
             return Err(-EISDIR);
         }
         // name/ には作れない (あってもなくても EISDIR): たどったリンクの中身の終わりの / も (Linux の
-        // open_last_lookups は、引く前に nd->last のあとの / を見る)
-        if p.slash {
+        // open_last_lookups は、引く前に nd->last のあとの / を見る)。ディレクトリなら作れる
+        if p.slash && !mkdir {
             return Err(-EISDIR);
         }
         p.alive()?;
         p.name_ok()?;
-        p.dir.ready(vfs::Soon::Create(&p.name, false));
+        p.dir.ready(vfs::Soon::Create(&p.name, mkdir));
         // あるものは、かぶせてあればその上のもの (ファイルの bind マウント: /etc/hosts などを O_CREAT で開いても下に書かない)
         let link = match if excl { p.dir.lookup_fresh(&p.name) } else { p.dir.lookup(&p.name) }.map(|i| vfs::cross_by(&p.home(), &p.name, i)) {
             Ok((_, c)) if follow && c.meta().mode & S_IFMT == vfs::S_IFLNK => {
@@ -1785,11 +1839,18 @@ fn open_tmpfile(full: String, dir: InodeRef, flags: u64, mode: u64) -> R {
     Ok(fd as i64)
 }
 
-// openat2 の open_how.flags に使えるもの (arm64 の値: O_ACCMODE と O_CREAT から __O_TMPFILE まで)。知らないものは EINVAL
-// (openat は知らないものを見ない)
-const VALID_OPEN_FLAGS: u64 = 0o37777703;
+/// open のフラグ (O_ACCMODE と O_CREAT から __O_TMPFILE までと、O_EMPTYPATH)。知らないものは、openat2 では EINVAL
+/// (openat は捨てる)
+const VALID_OPEN_FLAGS: u64 = 0o37777703 | O_EMPTYPATH;
 const O_PATH: u64 = 0o10000000;
 const O_TMPFILE: u64 = 0o20000000;
+/// 名前が空なら dirfd のファイルそのものを開きなおす (Linux 7.4 から)
+const O_EMPTYPATH: u64 = 1 << 26;
+/// O_PATH といっしょに使えるもの
+const O_PATH_FLAGS: u64 = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_EMPTYPATH;
+/// openat2 だけのもの (int に入らない上の 32 ビット。Linux 7.4 から): ふつうのファイルでなければ開かない (EFTYPE)
+const OPENAT2_REGULAR: u64 = 1 << 32;
+const EFTYPE: i64 = 134;
 
 /// openat2(dirfd, path, how, size): struct open_how { u64 flags; u64 mode; u64 resolve; } (版 0 は 24 バイト。後ろに増えた
 /// ところは 0 でなければ E2BIG)。openat とちがい、知らない flags、O_CREAT (か O_TMPFILE) なしの mode、O_PATH と
@@ -1818,16 +1879,16 @@ fn openat2_how(dirfd: i64, pathp: usize, howp: usize, size: usize) -> R {
     }
     let word = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
     let (flags, mode, resolve) = (word(0), word(1), word(2));
-    if flags & !VALID_OPEN_FLAGS != 0 || mode & !0o7777 != 0 || resolve & !vfs::RESOLVE_ALL != 0 {
+    if flags & !(VALID_OPEN_FLAGS | OPENAT2_REGULAR) != 0 || mode & !0o7777 != 0 || resolve & !vfs::RESOLVE_ALL != 0 {
         return Err(crate::why::inval());
     }
     if mode != 0 && flags & (O_CREAT | O_TMPFILE) == 0 {
         return Err(crate::why::inval());
     }
-    if flags & O_PATH != 0 && flags & !(O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) != 0 {
+    if flags & O_PATH != 0 && flags & !O_PATH_FLAGS != 0 {
         return Err(crate::why::inval());
     }
-    open_flags(flags)?;
+    check_open_flags(flags)?;
     if resolve & vfs::RESOLVE_BENEATH != 0 && resolve & vfs::RESOLVE_IN_ROOT != 0 {
         return Err(crate::why::inval());
     }
@@ -1840,8 +1901,13 @@ fn openat2_how(dirfd: i64, pathp: usize, howp: usize, size: usize) -> R {
     let path = user_str(pathp)?;
     proc::current().files().spare()?;
     if path.is_empty() {
-        return Err(-ENOENT);
+        return if flags & O_EMPTYPATH != 0 { open_empty(dirfd, flags, mode) } else { Err(-ENOENT) };
     }
+    // ディレクトリを作るなら、name/ は name と同じ
+    let path = match path.trim_end_matches('/') {
+        t if is_mkdir(flags) && !t.is_empty() => String::from(t),
+        _ => path,
+    };
     // 絶対パスでも dirfd は使う (IN_ROOT のルート)
     let start = start_dir(dirfd)?;
     // O_CREAT と O_EXCL なら、最後のリンクはたどらない (リンクがあれば EEXIST。Linux と同じ)
@@ -1879,6 +1945,9 @@ fn openat2_how(dirfd: i64, pathp: usize, howp: usize, size: usize) -> R {
     }
     let creat = flags & O_CREAT != 0;
     let found = match vfs::lookup_resolve_excl(start, &path, follow, resolve, creat, creat && flags & O_EXCL != 0)? {
+        vfs::Resolved::Found(_, ino) | vfs::Resolved::Missing(ino, ..) if is_mkdir(flags) && ino.no_atomic_mkdir() => {
+            return Err(-vfs::EOPNOTSUPP);
+        }
         vfs::Resolved::Found(full, ino) => Ok((Spot::new(full), ino)),
         vfs::Resolved::Missing(parent, dir, name) if flags & O_CREAT != 0 => {
             // name/ は作れない
@@ -1917,6 +1986,42 @@ fn start_dir(dirfd: i64) -> Result<(InodeRef, String), i64> {
     }
 }
 
+/// O_CREAT でなかった名前に、ふつうのファイルを: 作ったものと、開いた口 (作って、そのまま開けるファイルシステムは 1 度に:
+/// FUSE の CREATE)
+fn make_file(parent: &InodeRef, name: &str, full: &str, flags: u64, mode: u64) -> Result<(InodeRef, Option<InodeRef>), i64> {
+    vfs::check_writable(full)?;
+    // Linux の may_o_create の順: LSM の作る (security_path_mknod: landlock の MAKE_REG、AppArmor の create)、それから
+    // 親の許可 (DAC)
+    crate::security::path_mknod(full, vfs::S_IFREG | (mode as u32 & 0o7777), 0)?;
+    let c = cred::current();
+    parent_writable(&c, parent)?;
+    break_deleg(parent)?;
+    let mode = mode as u32 & 0o7777 & !umask();
+    let (ino, opened) = match parent.create_open(name, mode, flags as u32) {
+        Some(r) => r.map(|(ino, h)| (ino, Some(h)))?,
+        None => (parent.create(name, mode, NewNode::File)?, None),
+    };
+    own_new(&c, parent, &ino)?;
+    vfs::remember_new(full, parent, name, &ino);
+    inotify::entry(parent, name, &ino, inotify::IN_CREATE);
+    Ok((ino, opened))
+}
+
+/// なかった名前に、ディレクトリを (mkdirat と、open の O_CREAT | O_DIRECTORY)
+fn make_dir(parent: &InodeRef, name: &str, full: &str, mode: u64) -> Result<InodeRef, i64> {
+    vfs::check_writable(full)?;
+    crate::security::path_mkdir(full)?;
+    let c = cred::current();
+    parent_writable(&c, parent)?;
+    break_deleg(parent)?;
+    // setuid と setgid は落とす (Linux の vfs_mkdir は S_IRWXUGO と S_ISVTX だけ。setgid は親が setgid なら own_new が)
+    let ino = parent.create(name, mode as u32 & 0o1777 & !umask(), NewNode::Dir)?;
+    own_new(&c, parent, &ino)?;
+    vfs::remember_new(full, parent, name, &ino);
+    inotify::entry(parent, name, &ino, inotify::IN_CREATE | inotify::IN_ISDIR);
+    Ok(ino)
+}
+
 /// openat と openat2 の残り: あったもの (パス, inode) を開くか、なかったもの (親, 名前, パス) を O_CREAT で作って開く
 fn open_found(found: Found, flags: u64, mode: u64) -> R {
     let (at, ino) = match found {
@@ -1929,6 +2034,9 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
             if flags & O_CREAT != 0 && found.1.meta().is_dir() {
                 return Err(-EISDIR);
             }
+            if flags & OPENAT2_REGULAR != 0 && found.1.meta().mode & S_IFMT != vfs::S_IFREG {
+                return Err(-EFTYPE);
+            }
             if flags & O_DIRECTORY != 0 && !found.1.meta().is_dir() {
                 return Err(-ENOTDIR);
             }
@@ -1936,31 +2044,19 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
         }
         Err((parent, name, full)) => {
             let at = Spot::new(full.clone());
-            vfs::check_writable(&full)?;
-            // Linux の may_o_create の順: LSM の作る (security_path_mknod: landlock の MAKE_REG、AppArmor の create)、それから
-            // 親の許可 (DAC)
-            crate::security::path_mknod(&full, vfs::S_IFREG | (mode as u32 & 0o7777), 0)?;
-            let c = cred::current();
-            parent_writable(&c, &parent)?;
-            break_deleg(&parent)?;
-            // 作って、そのまま開けるファイルシステムは 1 度に (FUSE の CREATE)
-            let (ino, opened) = match parent.create_open(&name, mode as u32 & 0o7777 & !umask(), flags as u32) {
-                Some(r) => {
-                    let (ino, h) = r?;
-                    (ino, Some(h))
-                }
-                None => (parent.create(&name, mode as u32 & 0o7777 & !umask(), NewNode::File)?, None),
-            };
-            own_new(&c, &parent, &ino)?;
-            vfs::remember_new(&full, &parent, &name, &ino);
-            inotify::entry(&parent, &name, &ino, inotify::IN_CREATE);
+            let dir = is_mkdir(flags);
+            let (ino, opened) = if dir { (make_dir(&parent, &name, &full, mode)?, None) } else { make_file(&parent, &name, &full, flags, mode)? };
             // 作ったばかりのものは mode に関係なく開ける (DAC)。LSM の開く (security_file_open: landlock の READ_FILE /
             // WRITE_FILE、AppArmor の open) は作ったあとに: だめなら作ったものは残る (Linux と同じ)。返すのは開いたファイルに
             // 覚えるもの (lsm_deny)
-            let lsm_deny = crate::security::file_open(&crate::security::FileOpen { path: &full, flags: flags as u32, dir: false, ouid: ino.meta().uid, how: crate::security::How::Created, dev: false })?;
+            let lsm_deny = crate::security::file_open(&crate::security::FileOpen { path: &full, flags: flags as u32, dir, ouid: ino.meta().uid, how: crate::security::How::Created, dev: false })?;
             // fanotify の開く許し (Linux の do_dentry_open の fsnotify_open_perm_and_set_mode: 作ったものも。だめでも作った
             // ものは残る)
             vfs::notify::perm(&full, &ino, vfs::notify::FS_OPEN_PERM)?;
+            // ディレクトリは O_DIRECT で開けない (開くところで見るので、作ったものは残る)
+            if dir && flags as u32 & crate::arch::abi::O_DIRECT != 0 {
+                return Err(crate::why::inval());
+            }
             // 開いた口ごとのもの (FUSE の OPEN。CREATE で開いたものはそれ)
             let ino = match opened {
                 Some(h) => h,
@@ -2557,17 +2653,7 @@ pub fn mkdirat(dirfd: i64, pathp: usize, mode: u64) -> R {
     }
     p.dir.no_new()?;
     let full = p.full();
-    let (parent, name) = (p.dir, p.name);
-    vfs::check_writable(&full)?;
-    crate::security::path_mkdir(&full)?;
-    let c = cred::current();
-    parent_writable(&c, &parent)?;
-    break_deleg(&parent)?;
-    // setuid と setgid は落とす (Linux の vfs_mkdir は S_IRWXUGO と S_ISVTX だけ。setgid は親が setgid なら own_new が)
-    let ino = parent.create(&name, mode as u32 & 0o1777 & !umask(), NewNode::Dir)?;
-    own_new(&c, &parent, &ino)?;
-    vfs::remember_new(&full, &parent, &name, &ino);
-    inotify::entry(&parent, &name, &ino, inotify::IN_CREATE | inotify::IN_ISDIR);
+    make_dir(&p.dir, &p.name, &full, mode)?;
     Ok(0)
 }
 

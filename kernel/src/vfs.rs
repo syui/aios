@@ -318,6 +318,11 @@ pub trait Inode {
     fn encode_fh(&self, _parent: Option<&InodeRef>) -> Option<(i32, Vec<u8>)> {
         None
     }
+    /// ディレクトリを作ってそのまま開くこと (open の O_CREAT | O_DIRECTORY) ができないファイルシステムか (Linux の
+    /// SB_I_NO_ATOMIC_MKDIR: FUSE)。名前を引く前に EOPNOTSUPP
+    fn no_atomic_mkdir(&self) -> bool {
+        false
+    }
     /// ハンドルを解けるか (fh_to_dentry) と、親つきのものも解けるか (fh_to_parent: AT_HANDLE_CONNECTABLE)
     fn can_decode_fh(&self) -> (bool, bool) {
         (false, false)

@@ -2,7 +2,8 @@
 //   listns の spare2 が 0 でなければ EINVAL、mremap で伸ばした先がファイルにありえない位置なら EINVAL、
 //   まだどこにもつけていないマウント (fsmount、open_tree の OPEN_TREE_CLONE) の口の statmount (STATMOUNT_BY_FD)、
 //   からっぽのマウントの namespace をほかの namespace から見る statmount と listmount、
-//   ソケットの拡張属性が 128 こか 128 KiB のときの書きかえ (ENOSPC だった)
+//   ソケットの拡張属性が 128 こか 128 KiB のときの書きかえ (ENOSPC だった)、
+//   open の O_CREAT | O_DIRECTORY | O_EXCL (ディレクトリを作ってそのまま開く: EINVAL だった)
 // それと、はなれたマウントの中のもののマウントの番号 (statx)、もとの名前へのリンク (EXDEV: これは前からおなじ)。root でだけ
 // test/ldiff.sh --root linux75 で Linux とくらべる。CI (vm-ctests) では、want とちがえば 1
 // gcc -O2 -static -o linux75 test/linux75.c
@@ -16,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -94,6 +96,95 @@ static uint64_t mid(int fd, const char *n, int *root) {
   return x.stx_mnt_id;
 }
 
+// open でディレクトリを作る
+#define MKDIR (O_CREAT | O_DIRECTORY | O_EXCL)
+static const char *O(long r) {
+  const char *s = E(r);
+  if (r >= 0) close((int)r), s = "ok";
+  return s;
+}
+static long oa2(int dirfd, const char *path, uint64_t flags, uint64_t mode, uint64_t resolve) {
+  return syscall(437, dirfd, path, &(uint64_t[3]){flags, mode, resolve}, 24);
+}
+static void mkdir_open(void) {
+  char top[] = "/tmp/linux75dXXXXXX";
+  if (!mkdtemp(top) || chdir(top)) {
+    perror("mkdtemp");
+    return;
+  }
+  mode_t um = umask(022);
+  // どの版でも EINVAL
+  T("mkdir no O_EXCL", "EINVAL", 0, "%s", O(open("d", O_CREAT | O_DIRECTORY, 0755)));
+  T("mkdir O_RDWR", "EINVAL", 0, "%s", O(open("d", MKDIR | O_RDWR, 0755)));
+  T("mkdir O_WRONLY", "EINVAL", 0, "%s", O(open("d", MKDIR | O_WRONLY, 0755)));
+  T("mkdir O_TRUNC", "EINVAL", 0, "%s", O(open("d", MKDIR | O_TRUNC, 0755)));
+  T("mkdir O_TMPFILE", "EINVAL", 0, "%s", O(open("d", MKDIR | O_TMPFILE | O_RDWR, 0755)));
+  T("mkdir none", "ENOENT", 0, "%s", E(access("d", F_OK)));
+
+  int in = inotify_init1(IN_NONBLOCK);
+  inotify_add_watch(in, ".", IN_CREATE | IN_OPEN | IN_CLOSE);
+  int fd = open("d", MKDIR | O_CLOEXEC, 07777);
+  T("mkdir", "ok", "EINVAL", "%s", fd < 0 ? E(-1) : "ok");
+  if (fd >= 0) {
+    struct stat a = {0}, b = {0};
+    fstat(fd, &a), stat("d", &b);
+    T("mkdir stat", "1 41755", 0, "%d %o", a.st_ino == b.st_ino && a.st_dev == b.st_dev, a.st_mode);
+    T("mkdir flags", "1 1", 0, "%d %d", fcntl(fd, F_GETFD), (fcntl(fd, F_GETFL) & (O_CREAT | O_EXCL | O_DIRECTORY)) == O_DIRECTORY);
+    char ev[400] __attribute__((aligned(8))), got[80] = "";
+    long n = read(in, ev, sizeof ev);
+    for (long i = 0; i < n; i += sizeof(struct inotify_event) + ((struct inotify_event *)(ev + i))->len)
+      snprintf(got + strlen(got), sizeof got - strlen(got), "%s%x", i ? " " : "", ((struct inotify_event *)(ev + i))->mask);
+    T("mkdir events", "40000100 40000020", 0, "%s", got);
+    const char *in1 = O(openat(fd, "f", O_CREAT | O_RDWR, 0600)), *in2 = O(openat(fd, "e/", MKDIR, 0700));
+    T("mkdir inside", "ok ok 1", 0, "%s %s %d", in1, in2, !access("d/e/.", F_OK));
+    fchmod(fd, 02775);
+    close(openat(fd, "g", MKDIR, 0750));
+    stat("d/g", &a);
+    T("mkdir in setgid", "42750", 0, "%o", a.st_mode);
+    close(fd);
+
+    if (symlink("nowhere", "l") || symlink("d", "ld")) perror("symlink");
+    close(open("f", O_CREAT, 0600));
+    static const char *const there[] = {"d", "d/", "f", "l", "ld", "ld/", ".", "..", "/", "d/."};
+    for (unsigned i = 0; i < sizeof there / sizeof *there; i++) {
+      char at[40];
+      snprintf(at, sizeof at, "mkdir over %s", there[i]);
+      const char *r1 = O(open(there[i], MKDIR, 0755)), *r2 = O(oa2(AT_FDCWD, there[i], MKDIR, 0755, 0x10 /* RESOLVE_IN_ROOT */));
+      T(at, "EEXIST EEXIST", 0, "%s %s", r1, r2);
+    }
+    const char *r1 = O(open("no/x", MKDIR, 0755)), *r2 = O(open("f/x", MKDIR, 0755));
+    T("mkdir in none", "ENOENT ENOTDIR", 0, "%s %s", r1, r2);
+    r1 = O(oa2(AT_FDCWD, "d/b///", MKDIR, 0755, 0x8 /* RESOLVE_BENEATH */)), r2 = O(oa2(AT_FDCWD, "../x", MKDIR, 0755, 0x8));
+    T("mkdir BENEATH", "ok EXDEV 0", 0, "%s %s %d", r1, r2, access("d/b/.", F_OK));
+    r1 = O(oa2(AT_FDCWD, "o", MKDIR | O_PATH, 0, 0)), r2 = O(open("o", MKDIR | O_PATH, 0755));
+    T("mkdir O_PATH", "EINVAL ENOENT", 0, "%s %s", r1, r2);
+    r1 = O(oa2(AT_FDCWD, "o", MKDIR | 1ull << 32, 0755, 0)), r2 = O(openat(AT_FDCWD, "", MKDIR | 1 << 26, 0755));
+    T("mkdir regular, empty", "EINVAL EEXIST", 0, "%s %s", r1, r2);
+    r1 = O(open("direct", MKDIR | O_DIRECT, 0755));
+    T("mkdir O_DIRECT", "EINVAL 0", 0, "%s %d", r1, access("direct", F_OK));
+    fflush(stdout);
+    int k = fork(), st = 0;
+    if (!k) {
+      if (chmod(".", 0755) || setresuid(65534, 65534, 65534)) _exit(100);
+      _exit(open("n", MKDIR, 0755) < 0 ? errno : 0);
+    }
+    waitpid(k, &st, 0);
+    T("mkdir nobody", "13", 0, "%d", WEXITSTATUS(st));
+    if (!mount("linux75", "d", "tmpfs", MS_RDONLY, 0)) {
+      r1 = O(open("d/x", MKDIR, 0755));
+      T("mkdir read-only", "EROFS", 0, "%s", r1);
+      umount2("d", MNT_DETACH);
+    }
+  }
+  close(in);
+  umask(um);
+  static const char *const all[] = {"d/f", "f", "l", "ld"}, *const dirs[] = {"d/e", "d/g", "d/b", "d", "direct"};
+  for (unsigned i = 0; i < 4; i++) unlink(all[i]);
+  for (unsigned i = 0; i < 5; i++) rmdir(dirs[i]);
+  if (chdir("/")) perror("chdir");
+  T("mkdir cleaned", "0", 0, "%s", E(rmdir(top)));
+}
+
 int main(void) {
   if (geteuid()) return puts("skip: not root"), 0;
   setvbuf(stdout, 0, _IOLBF, 0);
@@ -121,6 +212,8 @@ int main(void) {
   void *v = mremap(q, 0x8000, 0x20000, MREMAP_MAYMOVE);
   T("grow over the end", "EINVAL", "ok", "%s", v == MAP_FAILED ? E(-1) : "ok");
   close(fd);
+
+  mkdir_open();
 
   // ソケットの拡張属性: 限りは、書いたあとの数と大きさで
   int so = socket(AF_UNIX, SOCK_STREAM, 0), n = 0;
