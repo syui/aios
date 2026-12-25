@@ -670,7 +670,8 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
         // 自分のスレッドの CPU の時計 (3) まで。プロセスやほかのものの CPU の時計、知らない時計はふつうの道へ
         CLOCK_GETTIME if matches!(a[0], 0 | 1 | 3..=7 | 11) => {
             let ns = match a[0] {
-                CLOCK_REALTIME | CLOCK_REALTIME_COARSE | 11 => timer::epoch_ns(),
+                CLOCK_REALTIME | CLOCK_REALTIME_COARSE => timer::epoch_ns(),
+                11 => timer::tai_ns(),
                 3 => proc::cpu_ns(p),
                 _ => timer::uptime_ns(),
             };
@@ -977,7 +978,13 @@ fn do_settime(ts: Option<(i64, i64)>, tz: Option<(i32, i32)>) -> R {
         }
     }
     if let Some((s, ns)) = ts {
-        timer::set_realtime(s as u64 * 1_000_000_000 + ns as u64);
+        let to = s as u64 * 1_000_000_000 + ns as u64;
+        // 起動が 1970 年より前になる時刻にはできない (Linux の do_settimeofday64: CLOCK_REALTIME は CLOCK_MONOTONIC より
+        // 小さくならない)
+        if to < timer::uptime_ns() {
+            return Err(crate::why::inval());
+        }
+        timer::set_realtime(to);
         ntp_clear();
     }
     Ok(0)
@@ -1122,7 +1129,7 @@ fn do_adjtimex(b: &mut [u8; 208]) -> R {
         let (s, frac) = (g64(b, 72), g64(b, 80));
         let delta = s as i128 * 1_000_000_000 + if modes & ADJ_NANO != 0 { frac } else { frac * 1000 } as i128;
         let now = timer::epoch_ns() as i128 + delta;
-        if now < 0 {
+        if now < timer::uptime_ns() as i128 {
             return Err(crate::why::inval());
         }
         timer::set_realtime(now as u64);
@@ -1165,6 +1172,7 @@ fn do_adjtimex(b: &mut [u8; 208]) -> R {
             let c = g64(b, 48);
             if (0..=10_000_000).contains(&c) {
                 n.tai = c as i32;
+                timer::set_tai(c as u64);
             }
         }
         if modes & ADJ_OFFSET != 0 && n.status & STA_PLL != 0 {
@@ -2682,18 +2690,21 @@ fn sys_clock_nanosleep(clock: u64, flags: u64, req: usize, rem: usize) -> R {
 fn sys_nanosleep(clock: u64, flags: u64, req: usize, rem: usize) -> R {
     const TIMER_ABSTIME: u64 = 1;
     let want = read_valid_timespec(req)?;
-    let now_ns = || if matches!(clock as i32, 0 | 8 | 11) { timer::epoch_ns() } else { timer::uptime_ns() };
-    // 期限は起動からの ns (tick の境めでなく、そのときに起きる: proc::sleep_until_ns)。時刻 (TIMER_ABSTIME) は同じ引数で
-    // やりなおせば同じ期限
-    let until = if flags & TIMER_ABSTIME != 0 {
-        timer::uptime_ns().saturating_add(want.saturating_sub(now_ns())).max(1)
-    } else {
-        proc::timeout_at(want)
-    };
+    // 時刻 (TIMER_ABSTIME): その時計で待つ (壁の時計を合わせたら、合わせた時計で: Linux の hrtimer の CLOCK_REALTIME)。同じ
+    // 引数でやりなおせば同じ期限
+    if flags & TIMER_ABSTIME != 0 {
+        let c = timer::clock_of(clock as i32, false)?;
+        while timer::clock_ns(c)? < want {
+            proc::sleep_due(0, Some(timer::Due { clock: c, at: want }))?;
+        }
+        return Ok(0);
+    }
+    // 期限は起動からの ns (tick の境めでなく、そのときに起きる: proc::sleep_until_ns)
+    let until = proc::timeout_at(want);
     while timer::uptime_ns() < until {
         // chan 0 は誰も起こさないので、期限まで眠る
         if let Err(e) = proc::sleep_until_ns(0, until) {
-            if rem != 0 && flags & TIMER_ABSTIME == 0 {
+            if rem != 0 {
                 out(rem, &timespec(until.saturating_sub(timer::uptime_ns())))?;
             }
             return Err(e);

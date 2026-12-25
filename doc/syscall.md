@@ -335,7 +335,7 @@ MAP_SHARED、SHM_RDONLY の shmat は、あとから mprotect で書けるよう
 Linux の posix-timers と posix-cpu-timers と同じ。
 
 - CPU 時間はスレッドが走った時間を ns で足す (proc.rs の `cpu_ns`: Linux の sum_exec_runtime)。終わったスレッドの分は代表へ
-- 時計 (timer.rs の `clock_of`): REALTIME、REALTIME_COARSE、REALTIME_ALARM、TAI (UTC との差は 0) は壁、MONOTONIC、
+- 時計 (timer.rs の `clock_of`): REALTIME、REALTIME_COARSE、REALTIME_ALARM は壁、TAI は壁に ADJ_TAI の秒を足したもの、MONOTONIC、
   MONOTONIC_RAW、MONOTONIC_COARSE、BOOTTIME、BOOTTIME_ALARM は起動から、PROCESS_CPUTIME_ID と THREAD_CPUTIME_ID は自分の CPU
   時間。負のもの (`clock_getcpuclockid`、`pthread_getcpuclockid`) はその pid の CPU 時間 (スレッドの時計は同じスレッドグループ
   のものだけ)。知らない番号は EINVAL
@@ -352,11 +352,17 @@ test/cputime.c (clock_nanosleep、utime / stime、子の時間) は 7.4-rc1 と 
 Linux と同じ順と許し (CAP_SYS_TIME。合わせられるのは CLOCK_REALTIME だけ)。壁の時計は timer::REAL_OFF (起動からの時計との
 差、ns) で、set_realtime で変える。vDSO の vvar も差を 1 語で持ち、合わせればどのプロセスの vDSO もすぐ見る。adjtimex は
 Linux の ntp.c の値を覚えて答える (STA_UNSYNC、maxerror、TIME_ERROR / TIME_OK)。ADJ_SETOFFSET は時計をすぐ動かし、
-adjtime (ADJ_OFFSET_SINGLESHOT) は 1 秒に 500 µs ずつ動かす (timer::slew。tick ごとに、たったぶんだけ)。まだないもの:
-時計の進みを変えること (ADJ_FREQUENCY と ADJ_OFFSET の PLL)、TAI の差を CLOCK_TAI に足すこと、壁の時計で決めたタイマーを合わせなおすこと (clock_was_set)。
+adjtime (ADJ_OFFSET_SINGLESHOT) は 1 秒に 500 µs ずつ動かす (timer::slew。tick ごとに、たったぶんだけ)。起動が 1970 年より前に
+なる時刻は EINVAL。まだないもの: 時計の進みを変えること (ADJ_FREQUENCY と ADJ_OFFSET の PLL)。
 起動して 1 回めの tz だけの settimeofday は、RTC がその土地の時刻だったとみて時計をずらす (timekeeping_warp_clock)。init は systemd と
 同じく、/etc/adjtime の 3 行めが LOCAL なら (Windows といっしょに使う PC) それで UTC に直し、ちがえば 0 を渡しておく。
 test/settime.c は Linux と root でない形 9 行、root の形 15 行同じ (adjtime の行はあとから足したので、まだくらべていない)。
+
+時計を合わせたら、壁の時計 (と TAI) の時刻で待つものは、合わせた時計で起きる (Linux の clock_was_set): 期限を「どの時計の
+何 ns」で持ち (timer::Due、mono_of)、合わせたとき (timer::was_set) に、眠っているもの (proc::clock_was_set: clock_nanosleep、
+futex の FUTEX_CLOCK_REALTIME) と、timerfd と POSIX タイマーの期限を見なおす。長さで待つものは変わらない。timerfd の
+TFD_TIMER_CANCEL_ON_SET は、合わせられたら read と settime が ECANCELED (systemd の timer と cron はこれで決めなおす)。
+test/clockset.c は root で 26 行同じ (CLOCK_TAI の timerfd は Linux 7.5 から: 7.4 では EINVAL)。
 
 ### tick より細かい眠りとタイマ
 
@@ -411,7 +417,7 @@ Go の runtime は版の表があるつもりで読む)、`__kernel_clock_getres
 した子では 0 から (aios はメモリが足りなくても捨てない)。mmap の型 (MAP_SHARED、MAP_PRIVATE、MAP_SHARED_VALIDATE、
 MAP_DROPPABLE) のほかは EINVAL。test/vdso.c (Go と同じ読み方) は Linux 7.4 と 36 行、test/vgetrandom.c は 8 行同じ。
 
-x86_64 は版が `LINUX_2.6` で、`__vdso_clock_gettime` (時計は 0、1、4〜7、11)、`__vdso_gettimeofday`、`__vdso_time`、
+x86_64 は版が `LINUX_2.6` で、`__vdso_clock_gettime` (時計は 0、1、4〜7。TAI はシステムコールで)、`__vdso_gettimeofday`、`__vdso_time`、
 `__vdso_getcpu`、`__vdso_clock_getres` (いつもシステムコール) と、`__vdso_` のつかない WEAK の別名。`__vdso_getrandom` と
 `__vdso_sgx_enter_enclave` はない (libc は getrandom のシステムコールにする)。
 

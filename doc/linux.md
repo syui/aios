@@ -29,6 +29,19 @@ Linux よりよくする候補をまとめる。
 4. test/chosen.c を新しい Linux で動かし (`SAME` が出たら、えらんだちがいの表を見なおす)、test/fsbugs.c と `sysdiff -r`
    で手本のまちがいが直ったかを見る
 
+まだ版のないもの (merge window のとちゅう) は、木を取って同じ設定 (test/linux.config) で作った Image を build/linux/NAME/ に、
+設定の sha256 を config.sha256 に置けば、`--linux NAME` でくらべられる。
+
+### 7.5 から、先に合わせたもの
+
+7.5-rc1 はまだ出ていない (2026-12-25。merge window の木でくらべた)。
+
+- pidfd: exe、cwd、root の fd を返す ioctl (PIDFD_GET_EXE / CWD / ROOT)、PIDFD_GETFD_NO_SHARED_FILES、process_mrelease の
+  直し、ほかの pid namespace の相手の EREMOTE (doc/syscall.md の「pidfd」。`test/pidfdget.c`)
+- timerfd_create の CLOCK_TAI (doc/syscall.md の「時計を合わせる」。`test/clockset.c`)
+
+7.4 とぶつかるもの (答えが変わる) は 7.5-rc1 を手本にするときに (doc/todo.json の linux-7.5-rc1)。
+
 ### 7.4 で変わって、aios も合わせたもの
 
 システムコールの表は 7.3 と同じ。
@@ -53,6 +66,11 @@ Linux よりよくする候補をまとめる。
 
 手本を読んでいて合わせたもの (版の変わりめではない):
 
+- ほかのプロセスを見てよいか (`__ptrace_may_access`) は、ptrace.rs の may_access 1 つで決める: ptrace、/proc/PID、
+  pidfd_getfd と pidfd の ioctl、kcmp、perf、get_robust_list、setns。前はそれぞれで見ていて、ユーザー namespace と
+  capability (相手の permitted が自分のものにふくまれるか) を見ないところがあった
+- 壁の時計を合わせたら、その時刻で待つものを合わせなおす (doc/syscall.md の「時計を合わせる」。`test/clockset.c`)
+- リースと、大きなロックなしの open がぶつかるとき (doc/fs.md の「リースと delegation」。`test/leaserace.c`)
 - PTRACE_O_SUSPEND_SECCOMP (check_ptrace_options): CAP_SYS_ADMIN がいり、呼ぶほうに seccomp がかかっているか、呼ぶほうも
   SUSPEND_SECCOMP で ptrace されていれば EPERM。印をつけたあいだは seccomp を見ない (CRIU の restore)。PTRACE_SEIZE の
   知らない印は EIO (SETOPTIONS は EINVAL)。`test/ptrace3.c`

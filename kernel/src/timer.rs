@@ -145,8 +145,8 @@ pub fn epoch_of(y: i64, m: i64, d: i64, hh: u64, mm: u64, ss: u64) -> Option<u64
 }
 
 /// 壁の時計を ns (UNIX) に合わせる (Linux の do_settimeofday64)。細かい時計でつけた時刻の床も同じだけ動かす (Linux の
-/// multigrain の床は起動からの時計で持つので、壁の時計を戻すといっしょに戻る)。vDSO の vvar にも。壁の時計で決めた
-/// タイマー (TIMER_ABSTIME の CLOCK_REALTIME の眠り、timerfd の CANCEL_ON_SET) はまだ合わせなおさない。adjtime の残りは捨てる
+/// multigrain の床は起動からの時計で持つので、壁の時計を戻すといっしょに戻る)。vDSO の vvar にも。壁の時計の時刻で待って
+/// いるものは、合わせた時計で待ちなおす (was_set)。adjtime の残りは捨てる
 pub fn set_realtime(ns: u64) {
     slew(0);
     let new = ns.wrapping_sub(uptime_ns());
@@ -154,6 +154,70 @@ pub fn set_realtime(ns: u64) {
     let delta = new.wrapping_sub(old);
     let _ = FLOOR.try_update(Ordering::SeqCst, Ordering::SeqCst, |f| Some(if f == 0 { 0 } else { f.wrapping_add(delta) }));
     crate::vdso::set_real_off(new);
+    REAL_SETS.fetch_add(1, Ordering::Relaxed);
+    was_set();
+}
+
+/// TAI (CLOCK_TAI) と UTC の差 (ns。うるう秒の数: いまは 37 秒)。はじめは 0 で、adjtimex の ADJ_TAI が置く (Linux の
+/// tk->tai_offset)
+static TAI_OFF: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_tai(sec: u64) {
+    if TAI_OFF.swap(sec * 1_000_000_000, Ordering::SeqCst) != sec * 1_000_000_000 {
+        TAI_SETS.fetch_add(1, Ordering::Relaxed);
+        was_set();
+    }
+}
+
+// [lockless]
+pub fn tai_ns() -> u64 {
+    epoch_ns().wrapping_add(TAI_OFF.load(Ordering::Relaxed))
+}
+
+/// 壁の時計と、TAI の差を合わせた数 (timerfd の TFD_TIMER_CANCEL_ON_SET が、合わせられたことに気づく)
+static REAL_SETS: AtomicU64 = AtomicU64::new(0);
+static TAI_SETS: AtomicU64 = AtomicU64::new(0);
+
+pub fn sets(c: Clock) -> u64 {
+    match c {
+        Clock::Real => REAL_SETS.load(Ordering::Relaxed),
+        Clock::Tai => REAL_SETS.load(Ordering::Relaxed) + TAI_SETS.load(Ordering::Relaxed),
+        _ => 0,
+    }
+}
+
+/// 壁の時計か TAI を合わせたあと (Linux の clock_was_set): その時計の時刻で待っているものの期限を見なおす。大きなロックの
+/// 中で呼ぶ
+fn was_set() {
+    crate::proc::clock_was_set();
+    for (_, h) in &HRS {
+        let f = h.load(Ordering::Acquire);
+        if f == 0 {
+            break;
+        }
+        // SAFETY: hr_hook が fn() -> u64 だけを置く
+        let f: fn() -> u64 = unsafe { core::mem::transmute::<usize, fn() -> u64>(f) };
+        let next = f();
+        hr_at(f, next, true);
+    }
+}
+
+/// 待つ期限: その時計の時刻 at (ns)。壁の時計と TAI のものは、時計を合わせると動く (proc::sleep_due)
+#[derive(Clone, Copy, PartialEq)]
+pub struct Due {
+    pub clock: Clock,
+    pub at: u64,
+}
+
+/// 時計 c の時刻 at は、起動からの何 ns か (起動より前なら 1: もう過ぎている)。CPU の時計は None
+pub fn mono_of(c: Clock, at: u64) -> Option<u64> {
+    let off = match c {
+        Clock::Real => REAL_OFF.load(Ordering::Relaxed),
+        Clock::Tai => REAL_OFF.load(Ordering::Relaxed).wrapping_add(TAI_OFF.load(Ordering::Relaxed)),
+        Clock::Mono => 0,
+        Clock::Cpu { .. } => return None,
+    };
+    Some((at as i128 - off as i64 as i128).clamp(1, u64::MAX as i128) as u64)
 }
 
 /// 壁の時計を少しずつ動かす残り (ns。adjtime)。1 秒に 500 µs まで (Linux の MAX_TICKADJ) なので、1 回の tick で 5 µs
@@ -196,8 +260,10 @@ pub const TICK_NS: u64 = 1_000_000_000 / HZ;
 /// clockid の中身
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Clock {
-    /// 壁の時計 (REALTIME 0、REALTIME_COARSE 5、REALTIME_ALARM 8、TAI 11: TAI と UTC の差は 0)
+    /// 壁の時計 (REALTIME 0、REALTIME_COARSE 5、REALTIME_ALARM 8)
     Real,
+    /// TAI (11): 壁の時計に、うるう秒 (set_tai) を足したもの
+    Tai,
     /// 起動からの時計 (MONOTONIC 1、MONOTONIC_RAW 4、MONOTONIC_COARSE 6、BOOTTIME 7、BOOTTIME_ALARM 9: 眠らないので同じ)
     Mono,
     /// CPU の時計: スレッドのものか (でなければプロセス)、本当の番号 (tid か tgid)、PROF (0) / VIRT (1) / SCHED (2)
@@ -212,7 +278,8 @@ pub fn clock_of(clk: i32, gettime: bool) -> Result<Clock, i64> {
     const EINVAL: i64 = 22;
     let me = crate::proc::current();
     match clk {
-        0 | 5 | 8 | 11 => Ok(Clock::Real),
+        0 | 5 | 8 => Ok(Clock::Real),
+        11 => Ok(Clock::Tai),
         1 | 4 | 6 | 7 | 9 => Ok(Clock::Mono),
         2 => Ok(Clock::Cpu { thread: false, pid: me.tgid, which: 2 }),
         3 => Ok(Clock::Cpu { thread: true, pid: me.pid, which: 2 }),
@@ -249,6 +316,7 @@ pub fn clock_ns(c: Clock) -> Result<u64, i64> {
     const EINVAL: i64 = 22;
     Ok(match c {
         Clock::Real => epoch_ns(),
+        Clock::Tai => tai_ns(),
         Clock::Mono => uptime_ns(),
         Clock::Cpu { thread: true, pid, which } => {
             let t = crate::proc::find_thread(pid).ok_or(-EINVAL)?;
@@ -266,7 +334,7 @@ pub fn clock_ns(c: Clock) -> Result<u64, i64> {
 pub fn clock_res(c: Clock, clk: i32) -> u64 {
     match c {
         Clock::Cpu { which: 2, .. } => 1,
-        Clock::Real | Clock::Mono if !matches!(clk, 5 | 6) => 1,
+        Clock::Real | Clock::Tai | Clock::Mono if !matches!(clk, 5 | 6) => 1,
         _ => TICK_NS,
     }
 }

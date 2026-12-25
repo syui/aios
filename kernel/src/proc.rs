@@ -952,6 +952,8 @@ pub struct Proc {
     pub wake_at: u64,
     /// 精しい期限 (起動からの ns。0 は無し: sleep_until_ns。wake_at はそれを切り上げた tick で、念のため)
     pub wake_ns: u64,
+    /// その期限を決めた、壁の時計か TAI の時刻 (sleep_due。時計を合わせたら wake_ns を直す: clock_was_set)
+    wake_due: Option<crate::timer::Due>,
     /// ソケットの受けとりで眠るときの締め切り (tick、0 なら無し。recvmmsg の timeout: socket::mmsg がおく)
     pub recv_deadline: u64,
     /// このシステムコールが待っている期限 (起動からの ns、0 は無し。timeout_at が置く): シグナルで割りこまれたら、
@@ -1135,6 +1137,7 @@ impl Proc {
         last_sp: 0,
         wake_at: 0,
         wake_ns: 0,
+        wake_due: None,
         recv_deadline: 0,
         call_at: 0,
         restart_at: 0,
@@ -2736,6 +2739,30 @@ pub fn sleep_until_ns(chan: usize, deadline: u64) -> Result<bool, i64> {
         return Err(-EINTR);
     }
     Ok(!timed_out)
+}
+
+/// sleep_until_ns と同じで、期限は時計 due の時刻 (None は無し): 眠っているあいだに壁の時計を合わせられたら、合わせた時計で
+/// 待つ (Linux の hrtimer の CLOCK_REALTIME と CLOCK_TAI: clock_nanosleep と futex)
+pub fn sleep_due(chan: usize, due: Option<crate::timer::Due>) -> Result<bool, i64> {
+    use crate::timer::Clock;
+    let at = due.and_then(|d| crate::timer::mono_of(d.clock, d.at)).unwrap_or(0);
+    current().wake_due = due.filter(|d| matches!(d.clock, Clock::Real | Clock::Tai));
+    let r = sleep_until_ns(chan, at);
+    current().wake_due = None;
+    r
+}
+
+/// 壁の時計か TAI を合わせたとき (timer::was_set): その時刻まで眠っているもの (sleep_due) の期限を直し、過ぎたものを起こす
+pub fn clock_was_set() {
+    for p in live() {
+        if p.state == State::Sleeping
+            && p.wake_ns != 0
+            && let Some(at) = p.wake_due.and_then(|d| crate::timer::mono_of(d.clock, d.at))
+        {
+            (p.wake_ns, p.wake_at) = (at, at.div_ceil(crate::timer::TICK_NS).max(1));
+        }
+    }
+    wake_expired_ns(crate::timer::uptime_ns());
 }
 
 /// poll / select / epoll で眠る: keys (見張っているものの印) のどれかが poll_wake されるか、何でも起こす
