@@ -368,7 +368,8 @@ pub fn ai_stack(tid: u32) -> Option<alloc::string::String> {
     // ページの境目までずつ (スタックの終わりで写っていなくなったらやめる)
     while va < sp as usize + 64 * 1024 {
         let n = 4096 - (va & 4095);
-        if pt.copy_in(&mut page[..n], va).is_none() {
+        // 眠らずに (人の表を hold したまま)。スワップやファイルにあるページで終わる
+        if !pt.copy_in_nofault(va, &mut page[..n]) {
             break;
         }
         for b in &page[..n] {

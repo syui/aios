@@ -1374,7 +1374,7 @@ fn reuse_detach(u: &InetRef) {
 /// なら組を作り (でなければ EINVAL)、表にあるのに組がなければ EINVAL (TCP の SO_REUSEPORT で listen したものには
 /// listen が作った組がある)。前のプログラムは置きかえる
 fn reuse_attach(u: &InetRef, val: &[u8]) -> Result<(), i64> {
-    if val.len() != 16 {
+    if val.len() < crate::sockfilter::FPROG {
         return Err(crate::why::inval());
     }
     if u.borrow().sk.filter_locked {

@@ -1392,9 +1392,10 @@ fn setprop(k: &mut Kms, f: &DrmFile, obj: u32, typ: u32, prop: u32, v: u64) -> R
 }
 
 fn getpropblob(k: &Kms, a: &mut [u8]) -> Result<(), i64> {
-    let data = &k.blobs.get(&le32(a, 0)).ok_or(-ENOENT)?.data;
+    // 写すあいだに消されてもよいように、写しを
+    let data = k.blobs.get(&le32(a, 0)).ok_or(-ENOENT)?.data.to_vec();
     if le32(a, 4) as usize == data.len() {
-        copy_out(le64(a, 8), data)?;
+        copy_out(le64(a, 8), &data)?;
     }
     set32(a, 4, data.len() as u32);
     Ok(())

@@ -1089,9 +1089,14 @@ pub fn ioctl(n: usize, id: usize, req: u64, arg: usize) -> Result<i64, i64> {
     const GMASK: u64 = 0x8010_4592;
     const SMASK: u64 = 0x4010_4593;
     let copy_in = |b: &mut [u8], at: usize| proc::current().pt().copy_in(b, at).ok_or(-EFAULT);
-    client(n, id)?;
-    let d = live(n)?;
-    let me = d.clients.iter().position(|c| c.id == id).ok_or(-EINVAL)?;
+    // ユーザーのメモリを写したあとは、装置も口も引きなおす (そのあいだに閉じたり外したりされる)
+    let mine = || {
+        client(n, id)?;
+        let d = live(n)?;
+        let me = d.clients.iter().position(|c| c.id == id).ok_or(-EINVAL)?;
+        Ok::<_, i64>((d, me))
+    };
+    let (d, me) = mine()?;
     match req {
         GRAB if arg != 0 => {
             if d.grab.is_some() {
@@ -1125,6 +1130,7 @@ pub fn ioctl(n: usize, id: usize, req: u64, arg: usize) -> Result<i64, i64> {
                 7 => 2,
                 _ => return Err(-EINVAL),
             };
+            let (d, me) = mine()?;
             let c = &mut d.clients[me];
             if c.clk != clk {
                 c.clk = clk;
@@ -1157,7 +1163,7 @@ pub fn ioctl(n: usize, id: usize, req: u64, arg: usize) -> Result<i64, i64> {
             }
             let mut b = [0u8; 48];
             copy_in(&mut b, arg)?;
-            let k = ff_upload(d, id, &b)?;
+            let k = ff_upload(mine()?.0, id, &b)?;
             return proc::current().pt().copy_out(arg + 2, &k.to_le_bytes()).ok_or(-EFAULT).map(|_| 0);
         }
         RMFF => {
@@ -1186,10 +1192,12 @@ pub fn ioctl(n: usize, id: usize, req: u64, arg: usize) -> Result<i64, i64> {
                 }
                 let mut mask = alloc::vec![0u8; size];
                 copy_in(&mut mask[..codes.min(size)], ptr)?;
+                let (d, me) = mine()?;
                 d.clients[me].masks[t] = Some(mask);
                 return Ok(0);
             }
             if cnt > 0 {
+                let (d, me) = mine()?;
                 let mem = d.clients[me].masks[t].clone().unwrap_or_else(|| alloc::vec![0xff; size]);
                 proc::current().pt().copy_out(ptr, &mem[..codes.min(size)]).ok_or(-EFAULT)?;
             }
@@ -1218,6 +1226,7 @@ pub fn ioctl(n: usize, id: usize, req: u64, arg: usize) -> Result<i64, i64> {
             return Err(-EINVAL);
         }
         let v: [i32; 6] = core::array::from_fn(|i| i32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()));
+        let d = mine()?.0;
         d.absv[axis as usize] = v[0];
         let a = [v[1], v[2], v[3], v[4], v[5]];
         match d.abs.iter_mut().find(|x| x.0 == axis) {
@@ -1270,7 +1279,7 @@ pub fn ioctl(n: usize, id: usize, req: u64, arg: usize) -> Result<i64, i64> {
             d.clients[me].flush(t);
             let r = bits_out(st, maxbit);
             if r.is_err() {
-                d.clients[me].syn_dropped();
+                client(n, id)?.syn_dropped();
             }
             r
         }

@@ -3298,13 +3298,15 @@ pub fn dup3(old: u64, new: u64, flags: u64) -> R {
 pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
     let p = proc::current().files();
     let entry = p.fds.get_mut(fd as usize).and_then(|f| f.as_mut()).ok_or(-EBADF)?;
+    // 開いたファイルは写しで: ユーザーのメモリを写すあいだに、ほかのスレッドが fd の表を動かすことがある
+    let file = entry.file.clone();
     // O_PATH の fd にできるのは、写す、FD_CLOEXEC、F_GETFL、たずねるもの だけ (Linux の check_fcntl_cmd)
-    if entry.file.borrow().flags & file::O_PATH != 0 && !matches!(cmd, F_DUPFD | F_DUPFD_CLOEXEC | F_GETFD | F_SETFD | F_GETFL | F_DUPFD_QUERY | F_CREATED_QUERY) {
+    if file.borrow().flags & file::O_PATH != 0 && !matches!(cmd, F_DUPFD | F_DUPFD_CLOEXEC | F_GETFD | F_SETFD | F_GETFL | F_DUPFD_QUERY | F_CREATED_QUERY) {
         return Err(-EBADF);
     }
     match cmd {
         F_DUPFD | F_DUPFD_CLOEXEC => {
-            let f = entry.file.clone();
+            let f = file.clone();
             let n = p.add(f, cmd == F_DUPFD_CLOEXEC, arg as usize).ok_or(-EMFILE)?;
             Ok(n as i64)
         }
@@ -3313,7 +3315,7 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
             entry.cloexec = arg & FD_CLOEXEC != 0;
             Ok(0)
         }
-        F_GETFL => Ok(entry.file.borrow().linux_flags() as i64),
+        F_GETFL => Ok(file.borrow().linux_flags() as i64),
         F_SETFL => {
             // 変えられるのは O_APPEND、O_NONBLOCK、O_DIRECT、O_NOATIME (Linux の SETFL_MASK) と O_DSYNC、O_SYNC。
             // O_NOATIME をつけるのは持ち主か root だけ (EPERM)、O_DIRECT はふつうのファイルとパイプだけ (EINVAL。setfl)。
@@ -3324,7 +3326,7 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
             const O_SYNC: u32 = 0o4010000;
             const MASK: u32 = file::O_APPEND | O_NONBLOCK | O_DIRECT | O_NOATIME | O_SYNC;
             let arg = arg as u32;
-            let mut f = entry.file.borrow_mut();
+            let mut f = file.borrow_mut();
             // 足すだけのもの (chattr +a) の O_APPEND は変えられない (Linux の setfl)
             if (arg ^ f.flags) & file::O_APPEND != 0
                 && let Kind::Inode(i, _) = &f.kind
@@ -3351,9 +3353,8 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
             // の f_op->fasync。ないものは何もしない)
             if (arg ^ f.flags) & crate::fasync::FASYNC != 0 {
                 drop(f);
-                let file = entry.file.clone();
                 crate::fasync::toggle(fd as i32, &file, arg & crate::fasync::FASYNC != 0);
-                f = entry.file.borrow_mut();
+                f = file.borrow_mut();
             }
             f.flags = (f.flags & !MASK) | (arg & MASK);
             if let Kind::Ops(o) = &f.kind {
@@ -3362,16 +3363,16 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
             Ok(0)
         }
         // 持ち主と、知らせるシグナル (fasync.rs)。F_GETOWN のグループは負 (-4095 より上なら libc はエラーと思う: Linux と同じ)
-        F_SETOWN => crate::fasync::setown(&entry.file.clone(), arg as i32),
-        F_GETOWN => Ok(crate::fasync::getown(&entry.file.clone())),
+        F_SETOWN => crate::fasync::setown(&file, arg as i32),
+        F_GETOWN => Ok(crate::fasync::getown(&file)),
         F_SETOWN_EX => {
             let mut b = [0u8; 8];
             proc::current().pt().copy_in(&mut b, arg as usize).ok_or(-EFAULT)?;
             let w = |o: usize| i32::from_le_bytes(b[o..o + 4].try_into().unwrap());
-            crate::fasync::setown_ex(&entry.file.clone(), w(0), w(4))
+            crate::fasync::setown_ex(&file, w(0), w(4))
         }
         F_GETOWN_EX => {
-            let (t, pid) = crate::fasync::getown_ex(&entry.file.clone());
+            let (t, pid) = crate::fasync::getown_ex(&file);
             let mut b = [0u8; 8];
             b[..4].copy_from_slice(&t.to_le_bytes());
             b[4..].copy_from_slice(&pid.to_le_bytes());
@@ -3379,28 +3380,28 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
             Ok(0)
         }
         F_GETOWNER_UIDS => {
-            let (u, e) = crate::fasync::owner_uids(&entry.file.clone());
+            let (u, e) = crate::fasync::owner_uids(&file);
             let mut b = [0u8; 8];
             b[..4].copy_from_slice(&u.to_le_bytes());
             b[4..].copy_from_slice(&e.to_le_bytes());
             out(arg as usize, &b)?;
             Ok(0)
         }
-        F_SETSIG => crate::fasync::setsig(&entry.file.clone(), arg as i32),
-        F_GETSIG => Ok(crate::fasync::getsig(&entry.file.clone())),
+        F_SETSIG => crate::fasync::setsig(&file, arg as i32),
+        F_GETSIG => Ok(crate::fasync::getsig(&file)),
         // arg の fd が同じ開いたファイルか (dup したものか)
         F_DUPFD_QUERY => {
-            let me = entry.file.clone();
+            let me = file.clone();
             let other = p.fds.get(arg as i32 as usize).and_then(|f| f.as_ref()).ok_or(-EBADF)?;
             Ok(alloc::rc::Rc::ptr_eq(&me, &other.file) as i64)
         }
-        F_CREATED_QUERY => Ok(entry.file.borrow().created as i64),
+        F_CREATED_QUERY => Ok(file.borrow().created as i64),
         // リース (locks.rs: Linux の fcntl_setlease、fcntl_getlease)
-        F_SETLEASE => file::locks().setlease(fd as i32, &entry.file.clone(), arg as i32 as i64, false),
-        F_GETLEASE => Ok(file::locks().getlease(&entry.file.clone(), false)),
+        F_SETLEASE => file::locks().setlease(fd as i32, &file, arg as i32 as i64, false),
+        F_GETLEASE => Ok(file::locks().getlease(&file, false)),
         // dnotify (inotify.rs: Linux の fcntl_dirnotify)
         F_NOTIFY => {
-            let f = entry.file.clone();
+            let f = file.clone();
             crate::vfs::notify::dirnotify(fd as i32, &f, p as *const proc::Files as usize, arg as u32)
         }
         // struct delegation { d_flags、d_type、__pad }: d_flags と __pad は 0 (Linux の fcntl_setdeleg、fcntl_getdeleg)
@@ -3410,7 +3411,7 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
             if b[..4] != [0; 4] || b[6..8] != [0; 2] {
                 return Err(crate::why::inval());
             }
-            let f = entry.file.clone();
+            let f = file.clone();
             if cmd == F_SETDELEG {
                 return file::locks().setlease(fd as i32, &f, u16::from_le_bytes([b[4], b[5]]) as i16 as i64, true);
             }
@@ -3422,14 +3423,14 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
         // 書き込みの寿命の見こみ (Linux の inode->i_write_hint: 中だけで覚える)。たしかめる順は Linux の
         // fcntl_set_rw_hint: 変えられない印 (+i)、持ち主か CAP_FOWNER (EPERM)、読む (EFAULT)、値 (EINVAL)
         F_GET_RW_HINT => {
-            let h = rw_hint(&entry.file.borrow());
+            let h = rw_hint(&file.borrow());
             out(arg as usize, &h.to_le_bytes())?;
             Ok(0)
         }
         F_SET_RW_HINT => {
             // 写すあいだは借りない (フォルトで眠ることがある)
             let st = {
-                let f = entry.file.borrow();
+                let f = file.borrow();
                 if let Kind::Inode(i, _) = &f.kind
                     && i.immutable()
                 {
@@ -3456,7 +3457,7 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
         }
         // memfd の封 (seal)。memfd でなければ EINVAL
         F_GET_SEALS | F_ADD_SEALS => {
-            let f = entry.file.borrow();
+            let f = file.borrow();
             let Kind::Inode(ino, _) = &f.kind else { return Err(crate::why::inval()) };
             if cmd == F_GET_SEALS {
                 return ino.seals().map(|s| s as i64).ok_or_else(|| crate::why::inval());
@@ -3469,7 +3470,7 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
         }
         // POSIX のレコードロック (F_GETLK / F_SETLK / F_SETLKW) と OFD ロック (36〜38): locks.rs
         5..=7 | 36..=38 => {
-            let f = entry.file.clone();
+            let f = file.clone();
             let files = p as *const proc::Files as usize;
             // LSM (file_lock。AppArmor): F_SETLK* と F_OFD_SETLK* は k、書くロック (F_WRLCK) は w も
             if crate::security::path_mediated() && !matches!(cmd, 5 | 36) {
@@ -3479,7 +3480,7 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
             }
             file::locks().fcntl(&f, files, cmd, arg as usize)
         }
-        F_GETPIPE_SZ | F_SETPIPE_SZ => match &entry.file.borrow().kind {
+        F_GETPIPE_SZ | F_SETPIPE_SZ => match &file.borrow().kind {
             Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => {
                 let mut p = p.borrow_mut();
                 if cmd == F_SETPIPE_SZ {
@@ -4145,11 +4146,11 @@ pub fn mount(srcp: usize, targetp: usize, typep: usize, flags: u64, datap: usize
         let source = if srcp != 0 { user_str(srcp)? } else { fstype.clone() };
         (root, source, fstype)
     };
-    // MS_RDONLY の新しい tmpfs と FUSE は、マウントもファイルシステムも読むだけ (Linux の SB_RDONLY と MNT_READONLY)。
     // 根がファイルのもの (FUSE の rootmode) はファイルに、ディレクトリのものはディレクトリに (Linux の graft_tree。作ったあと)
     if root.meta().is_dir() != dir.meta().is_dir() {
         return Err(-ENOTDIR);
     }
+    // MS_RDONLY の新しい tmpfs と FUSE は、マウントもファイルシステムも読むだけ (Linux の SB_RDONLY と MNT_READONLY)。
     // proc などの分けあうファイルシステムは、マウントだけ
     if flags & MS_RDONLY != 0 && (fstype == "tmpfs" || matches!(fstype.split('.').next(), Some("fuse" | "fuseblk"))) {
         vfs::set_sb_ro(root.id().0, true);

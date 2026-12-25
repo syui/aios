@@ -545,7 +545,7 @@ pub fn setsockopt(n: &NetlinkRef, level: u64, opt: u64, val: &[u8]) -> R {
             // SO_DETACH_FILTER (止めてあれば EPERM、なければ ENOENT)、SO_LOCK_FILTER (止めたら外せない)
             let locked = n.borrow().filter_locked;
             match opt {
-                SO_ATTACH_FILTER if val.len() != 16 => return Err(crate::why::inval()),
+                SO_ATTACH_FILTER if val.len() < crate::sockfilter::FPROG => return Err(crate::why::inval()),
                 SO_ATTACH_FILTER | SO_DETACH_FILTER if locked => return Err(-EPERM),
                 SO_LOCK_FILTER if locked && v == 0 => return Err(-EPERM),
                 SO_ATTACH_FILTER => {

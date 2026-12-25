@@ -2305,7 +2305,7 @@ fn stacks_text(tgid: u32) -> alloc::string::String {
         // futex で待っているなら、そのアドレスと、待つときの値と、いまの値
         if p.last_sys.0 == crate::syscall::nr::FUTEX && p.state == State::Sleeping {
             let mut w = [0u8; 4];
-            let now = pt.copy_in(&mut w, tf.arg(0) as usize).map(|_| u32::from_le_bytes(w) as i64).unwrap_or(-1);
+            let now = if pt.copy_in_nofault(tf.arg(0) as usize, &mut w) { u32::from_le_bytes(w) as i64 } else { -1 };
             let _ = writeln!(out, "  futex {:#x} op {} val {} now {}", tf.arg(0), tf.arg(1), tf.arg(2) as u32, now);
         }
         for (what, va) in core::iter::once(("pc", pc)).chain(lr.map(|lr| ("lr", lr))) {
@@ -2318,7 +2318,7 @@ fn stacks_text(tgid: u32) -> alloc::string::String {
                 break;
             }
             let mut b = [0u8; 16];
-            if pt.copy_in(&mut b, f as usize).is_none() {
+            if !pt.copy_in_nofault(f as usize, &mut b) {
                 break;
             }
             let next = u64::from_le_bytes(b[..8].try_into().unwrap());
@@ -2335,7 +2335,7 @@ fn stacks_text(tgid: u32) -> alloc::string::String {
         while got < buf.len() {
             let chunk = 4096 - ((sp as usize + got) & 4095);
             let chunk = chunk.min(buf.len() - got);
-            if pt.copy_in(&mut buf[got..got + chunk], sp as usize + got).is_none() {
+            if !pt.copy_in_nofault(sp as usize + got, &mut buf[got..got + chunk]) {
                 break;
             }
             got += chunk;

@@ -936,10 +936,18 @@ fn dev_read(conn: &Rc<Conn>, size: usize, nonblock: bool, put: &mut dyn FnMut(&[
                 conn.finish(&r, Err(-EIO));
                 continue;
             }
-            let copied = put(&r.msg.borrow());
+            // 写すあいだは借りない (眠ることがある)
+            let m = r.msg.take();
+            let copied = put(&m);
+            r.msg.replace(m);
             if let Err(e) = copied {
                 conn.finish(&r, Err(-EIO));
                 return Err(e);
+            }
+            // 写すあいだに切れた: どの並びにもいなかったので、ここで終わらせる (Linux の fuse_dev_do_read の err_unlock)
+            if !conn.st.borrow().connected {
+                conn.finish(&r, Err(-ECONNABORTED));
+                return Err(-ENODEV);
             }
             r.state.set(SENT);
             // 答えのない要求 (force の FORGET、NOTIFY_REPLY) は読まれたら終わり (Linux の FR_ISREPLY のないもの)
