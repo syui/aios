@@ -1053,6 +1053,13 @@ fn trunc_ret(s: &Socket, k: usize, full: usize, flags: u64) -> usize {
     if raw && flags & crate::inet::MSG_TRUNC != 0 { full } else { k }
 }
 
+/// ping と raw の IPv4 の bind の番地 (ping_check_bind_addr と raw_bind): 自分のものでなければ EADDRNOTAVAIL (raw は組あてと
+/// ブロードキャストもよい)
+fn bind4_check(a: u32, ping: bool, netns: u64) -> Result<(), i64> {
+    let ok = a == 0 || crate::inet::is_local(a, netns) || (!ping && crate::inet::is_special(a));
+    ok.then_some(()).ok_or(-EADDRNOTAVAIL)
+}
+
 /// ping6 の bind の名前 (ping_check_bind_addr): sockaddr_in6 の 28 バイト、AF_INET6、:: かユニキャスト (組あてと v4 に
 /// 写したものは EINVAL)、scope のいる番地は scope id (ない口は ENODEV)、自分の番地 (でなければ EADDRNOTAVAIL)
 fn ping6_bind_check(va: usize, len: usize, netns: u64) -> Result<(), i64> {
@@ -1514,6 +1521,9 @@ pub fn bind(fd: u64, addr: usize, len: usize) -> R {
                 ping6_bind_check(addr, len, s.borrow().netns)?;
             }
             let ep = read_addr(addr, len, v6)?;
+            if let IpAddress::Ipv4(a) = ep.addr {
+                bind4_check(u32::from_be_bytes(a.octets()), ping, s.borrow().netns)?;
+            }
             let mut s = s.borrow_mut();
             // ping_bind: id を決めたものは EINVAL。決めたら id をとる (ping_get_port)
             if ping && s.handle.is_some() {
@@ -2532,7 +2542,7 @@ fn read_msghdr(va: usize) -> Result<MsgHdr, i64> {
     let u = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) as usize;
     let (iov_at, iovlen) = (u(16), u(24));
     if iovlen > 1024 {
-        return Err(crate::why::inval());
+        return Err(-EMSGSIZE);
     }
     let mut iov = Vec::with_capacity(iovlen);
     for i in 0..iovlen {

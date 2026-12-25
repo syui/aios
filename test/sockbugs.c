@@ -4,6 +4,9 @@
 //   sendmsg のありえない大きさ (iovec のあわせて 2 GiB は EMSGSIZE、付帯データ 1 GiB は ENOBUFS)
 //   AF_UNIX の口を口で送ってつないだ長い鎖 (SCM_RIGHTS) をまとめて閉じる
 //   TCP の MSG_WAITALL と SO_RCVLOWAT、つながりを切ったあとの TCP_CORK ののこり
+//   短い入れ物の getsockopt (IPv6)、iovec が多すぎる recvmsg、ほかの人の番地への ping と raw の bind、ふつうの人の netlink の
+//   組と相手、/proc/net/unix に見えるもの (自分の NET の namespace だけ)、root が作った NET の lo を UP にするのと、道のない
+//   ところからの組あてとブロードキャスト (ENETUNREACH。IP_MULTICAST_IF の口があれば送れる)
 //   HOST PORT PATH をつけると、eth0 で HTTP の相手から MSG_WAITALL と SO_RCVLOWAT、近所にいない相手への UDP も
 // Linux と同じ答え。失敗した数を返す。root で (ping_group_range を書いて、もとに戻す)
 // gcc -O2 -static -pthread -o sockbugs test/sockbugs.c
@@ -15,15 +18,21 @@
 #include <netinet/in.h>
 #include <netinet/ip_icmp.h>
 #include <netinet/tcp.h>
+#include <linux/netlink.h>
+#include <net/if.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -314,6 +323,120 @@ udp:
     close(s), close(d);
 }
 
+static int in_unix(const char *name) {
+    FILE *f = fopen("/proc/net/unix", "r");
+    char l[512];
+    int n = 0;
+    while (f && fgets(l, sizeof l, f)) n += strstr(l, name) != NULL;
+    if (f) fclose(f);
+    return n;
+}
+
+// 引数の端と、許し
+static void edges(void) {
+    int s = socket(AF_INET6, SOCK_STREAM, 0);
+    unsigned char b[8];
+    socklen_t n = 2;
+    memset(b, 0xee, sizeof b);
+    if (s >= 0) {
+        is("getsockopt(IPV6_UNICAST_HOPS) into 2 bytes", R(getsockopt(s, IPPROTO_IPV6, IPV6_UNICAST_HOPS, b, &n)), 0);
+        is("  its length", n, 2);
+        is("  and nothing after them", b[2] == 0xee && b[3] == 0xee, 1);
+    }
+    close(s);
+
+    s = socket(AF_INET, SOCK_DGRAM, 0);
+    static struct iovec v[1025];
+    struct msghdr m = {.msg_iov = v, .msg_iovlen = 1025};
+    is("recvmsg with 1025 pieces", R(recvmsg(s, &m, MSG_DONTWAIT)), -EMSGSIZE);
+    is("sendmsg with 1025 pieces", R(sendmsg(s, &m, 0)), -EMSGSIZE);
+    close(s);
+
+    struct sockaddr_in a = {.sin_family = AF_INET};
+    for (int raw = 0; raw < 2; raw++) {
+        static const struct { const char *ip; int ping, raw; } t[] = {{"127.0.0.1", 0, 0}, {"192.0.2.1", -EADDRNOTAVAIL, -EADDRNOTAVAIL}, {"224.0.0.1", -EADDRNOTAVAIL, 0}, {"255.255.255.255", -EADDRNOTAVAIL, 0}};
+        for (int i = 0; i < 4; i++) {
+            char what[64];
+            snprintf(what, sizeof what, "bind a %s socket to %s", raw ? "raw" : "ping", t[i].ip);
+            s = socket(AF_INET, raw ? SOCK_RAW : SOCK_DGRAM, IPPROTO_ICMP);
+            inet_pton(AF_INET, t[i].ip, &a.sin_addr);
+            is(what, R(bind(s, (void *)&a, sizeof a)), raw ? t[i].raw : t[i].ping);
+            close(s);
+        }
+    }
+
+    // 自分の NET の namespace のものだけ
+    struct sockaddr_un u = {.sun_family = AF_UNIX, .sun_path = "\0sockbugs-here"};
+    s = socket(AF_UNIX, SOCK_STREAM, 0);
+    is("bind an abstract name", R(bind(s, (void *)&u, sizeof(sa_family_t) + 14)), 0);
+    is("/proc/net/unix has it", in_unix("@sockbugs-here"), 1);
+    pid_t c = fork();
+    if (!c) _exit(unshare(CLONE_NEWUSER | CLONE_NEWNET) ? 77 : in_unix("@sockbugs-here"));
+    int st;
+    waitpid(c, &st, 0);
+    if (WEXITSTATUS(st) != 77) is("/proc/net/unix of another network", WEXITSTATUS(st), 0);
+    close(s);
+
+    // root が作った NET: はじめは lo も DOWN
+    fflush(stdout);
+    c = fork();
+    if (!c) {
+        bad = 0;
+        if (unshare(CLONE_NEWNET)) _exit(0);
+        struct ifreq q = {.ifr_name = "lo", .ifr_flags = IFF_UP};
+        struct in_addr lo = {htonl(INADDR_LOOPBACK)}, none = {0};
+        int one = 1, up = 0;
+        s = socket(AF_INET, SOCK_DGRAM, 0);
+        setsockopt(s, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
+        a.sin_port = htons(9);
+    again:
+        printf("     a new network, lo %s\n", up ? "up" : "down");
+        for (int i = 0; i < 4; i++) {
+            static const char *ip[] = {"224.0.0.5", "255.255.255.255", "224.0.0.5", "255.255.255.255"};
+            char what[80];
+            setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, i < 2 ? &none : &lo, sizeof lo);
+            inet_pton(AF_INET, ip[i], &a.sin_addr);
+            snprintf(what, sizeof what, "send to %s%s", ip[i], i < 2 ? "" : " with IP_MULTICAST_IF lo");
+            is(what, R(sendto(s, "x", 1, 0, (void *)&a, sizeof a)), up && i == 2 ? 1 : -ENETUNREACH);
+        }
+        if (!up++) {
+            is("lo up", R(ioctl(s, SIOCSIFFLAGS, &q)), 0);
+            goto again;
+        }
+        fflush(stdout);
+        _exit(bad);
+    }
+    waitpid(c, &st, 0);
+    bad += WEXITSTATUS(st);
+
+    // ふつうの人は、netlink でほかのソケットへ送れない。nftables と conntrack の知らせも聞けない
+    fflush(stdout);
+    c = fork();
+    if (!c) {
+        bad = 0;
+        if (setresgid(1234, 1234, 1234) || setresuid(1234, 1234, 1234)) _exit(1);
+        struct sockaddr_nl to = {.nl_family = AF_NETLINK, .nl_pid = 1234}, group = {.nl_family = AF_NETLINK, .nl_groups = 1}, kernel = {.nl_family = AF_NETLINK};
+        int g = 1;
+        s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+        is("netlink: connect to a port", R(connect(s, (void *)&to, sizeof to)), -EPERM);
+        is("netlink: connect to a group", R(connect(s, (void *)&group, sizeof group)), -EPERM);
+        is("netlink: connect to the kernel", R(connect(s, (void *)&kernel, sizeof kernel)), 0);
+        close(s);
+        s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+        is("netlink: listen to NETLINK_ROUTE", R(bind(s, (void *)&group, sizeof group)), 0);
+        close(s);
+        s = socket(AF_NETLINK, SOCK_RAW, NETLINK_NETFILTER);
+        if (s >= 0) {
+            is("netlink: listen to NETLINK_NETFILTER", R(bind(s, (void *)&group, sizeof group)), -EPERM);
+            is("netlink: join a group of NETLINK_NETFILTER", R(setsockopt(s, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &g, 4)), -EPERM);
+        }
+        fflush(stdout);
+        _exit(bad);
+    }
+    waitpid(c, &st, 0);
+    bad += WEXITSTATUS(st);
+}
+
 int main(int argc, char **argv) {
     char old[64] = "";
     int f = open("/proc/sys/net/ipv4/ping_group_range", O_RDWR);
@@ -327,6 +450,7 @@ int main(int argc, char **argv) {
     shared("ping6", 1, 0);
     shared("raw ICMP", 0, 1);
     shared("raw ICMPv6", 1, 1);
+    edges();
     tcp();
     chain(3000);
     if (argc == 4) eth(argv[1], atoi(argv[2]), argv[3]);

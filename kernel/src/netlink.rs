@@ -298,6 +298,9 @@ pub fn bind(n: &NetlinkRef, a: &[u8]) -> R {
             return Err(-EPERM);
         }
     }
+    if groups != 0 {
+        may_listen(protocol)?;
+    }
     if bound {
         if pid != cur {
             return Err(crate::why::inval());
@@ -322,6 +325,15 @@ pub fn bind(n: &NetlinkRef, a: &[u8]) -> R {
     Ok(0)
 }
 
+/// 組に入ってよいか (netlink_allowed の NL_CFG_F_NONROOT_RECV): NETLINK_NETFILTER (つながりと決まりの知らせ) だけは
+/// CAP_NET_ADMIN がいる
+fn may_listen(protocol: u32) -> Result<(), i64> {
+    if protocol == crate::nftables::NETLINK_NETFILTER && !crate::ns::net_admin() {
+        return Err(-EPERM);
+    }
+    Ok(())
+}
+
 /// connect (netlink_connect: AF_UNSPEC は相手を外す。ほかは相手のポートと組を覚え、まだなら自分のポートを決める)
 pub fn connect(n: &NetlinkRef, a: &[u8]) -> R {
     if a.len() >= 2 && a[0] == 0 && a[1] == 0 {
@@ -331,7 +343,8 @@ pub fn connect(n: &NetlinkRef, a: &[u8]) -> R {
         return Ok(0);
     }
     let (pid, groups) = sockaddr(a)?;
-    if groups != 0 && !proc::current().cred.capable(crate::cred::CAP_NET_ADMIN) {
+    // ほかのソケットと組へ送れるのは CAP_NET_ADMIN だけ (NL_CFG_F_NONROOT_SEND のあるプロトコルは aios にない)
+    if (pid != 0 || groups != 0) && !crate::ns::net_admin() {
         return Err(-EPERM);
     }
     autobind(n);
@@ -358,7 +371,7 @@ pub fn send(n: &NetlinkRef, len: usize, data: impl FnOnce() -> Result<Vec<u8>, i
         Some(a) => {
             let (pid, g) = sockaddr(a)?;
             // NETLINK_ROUTE はほかのソケットへ送るのも組へ送るのも CAP_NET_ADMIN (NL_CFG_F_NONROOT_SEND がない)
-            if (pid != 0 || g != 0) && !proc::current().cred.capable(crate::cred::CAP_NET_ADMIN) {
+            if (pid != 0 || g != 0) && !crate::ns::net_admin() {
                 return Err(-EPERM);
             }
             (pid, g)
@@ -577,6 +590,7 @@ pub fn setsockopt(n: &NetlinkRef, level: u64, opt: u64, val: &[u8]) -> R {
                     let protocol = n.borrow().protocol;
                     let audit = protocol == crate::audit::NETLINK_AUDIT;
                     let max = if protocol == NETLINK_ROUTE { RTNLGRP_MAX } else { 32 };
+                    may_listen(protocol)?;
                     if v == 0 || v > max {
                         return Err(crate::why::inval());
                     }

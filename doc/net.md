@@ -42,12 +42,18 @@ kernel/vendor/smoltcp/AIOS.md): 窓はセグメントで数えて、はじめは
 
 窓を 0 にした相手へは、間をのばしながらたしかめ (window probe) を送り、答えがなければ、つながったものは tcp_retries2 回
 (ETIMEDOUT)、close したあとの残りは 8 回であきらめる (答えがあっても、間がいちばん長くなったら。Linux の tcp_probe_timer)。
-close したあとの残りは RAM の 16 分の 1 まで (1 つ 96 KiB から) で、こえたら RST。まだ: keepalive の答えがないときは、いつまでも待つ。
+close したあとの残りは RAM の 16 分の 1 まで (1 つ 96 KiB から) で、こえたら RST。閉じたあとの残りが使っている組 (ポートと相手)
+では、つなぎなおせない (EADDRNOTAVAIL)。
+
+SO_KEEPALIVE は、外とのつながりでも Linux の tcp_keepalive_timer と同じ: 何も来ないまま TCP_KEEPIDLE (2 時間) たつと聞き、
+TCP_KEEPINTVL (75 秒) ごとに TCP_KEEPCNT (9) 回聞いて答えがなければ、RST を送って ETIMEDOUT。
 
 外から来たものは、Linux の ip_rcv_core、ip_route_input_slow、ip6_rcv_core と同じところで、ソケットより前に捨てる (net.rs の sound と
 routed): 頭の長さやチェックサムのおかしい IPv4、127/8 と自分の番地と組からのもの、::1 と ::ffff:a.b.c.d からのもの、自分のものでない
 番地あてのもの。AF_INET の listen は IPv4 だけ、IPV6_V6ONLY なら IPv6 だけに答える。つながりのはじめの番号は、番地とポートの鍵つきの
-hash + 時計 (RFC 6528)。たしかめ: `python3 test/netdoor.py KERNEL` (答えは Linux 7.3.10 のもの。`--linux` で本物の Linux に)。
+hash + 時計 (RFC 6528)。同じポートの UDP のソケットがいくつもあれば、受けるのは Linux の udp4_lib_lookup2 がえらぶもの (つないだ
+相手、bind した番地、むすんだ口のいちばん合うもの。inet.rs の udp_lookup) で、ブロードキャストは受けられるものみな。たしかめ:
+`python3 test/netdoor.py KERNEL` (答えは Linux 7.3.10 と 7.4 のもの。`--linux` で本物の Linux に)。
 
 外から断片で来た IPv4 と IPv6 (MTU より大きい UDP や ping) は `kernel/src/defrag.rs` が組みたてる (Linux の ip_fragment.c、
 inet_fragment.c、reassembly.c)。30 秒 (IPv6 は 60 秒) でそろわなければ捨てて ICMP の時間切れを返し、少しでも重なるものが来た組は
@@ -86,7 +92,8 @@ Linux と同じ nftables で、本物の nft (パッケージ nftables: nft 1.1.
 
 kernel/src/netlink.rs。AF_NETLINK の NETLINK_ROUTE (下の「道の表 (NETLINK_ROUTE)」)、NETLINK_NETFILTER (段階 1 と 3)、
 NETLINK_AUDIT (audit.rs)、NETLINK_SOCK_DIAG (下の「ソケットの一覧 (NETLINK_SOCK_DIAG)」)。ほかの protocol は EPROTONOSUPPORT。ソケットのきまり (ポート、dump と NLMSG_DONE、ACK と
-NETLINK_EXT_ACK、MSG_TRUNC、root でなければ変える type は EPERM) は Linux と同じ (test/netlink.c の 79 の答え)。口の番号は
+NETLINK_EXT_ACK、MSG_TRUNC、root でなければ変える type は EPERM) は Linux と同じ (test/netlink.c の 79 の答え)。ほかのソケットか組への
+connect と送り、NETLINK_NETFILTER の組に入るのは CAP_NET_ADMIN (netlink_allowed。test/sockbugs.c)。口の番号は
 Linux と同じ lo 1、eth0 2。ioctl (kernel/src/netif.rs) の SIOCGIFCONF は、はじめの NET では eth0 だけ (aios の ip、
 networkd、aios は、はじめのものを eth0 とみなす。lo は名前で聞ける)。
 
@@ -457,14 +464,17 @@ INET_DIAG_INFO で出す。TCP のソケットにはそのあと INET_DIAG_CONG 
   までの echo を送り受けする (v4 は IP の頭とあわせて 65535 まで、こえれば EMSGSIZE)。smoltcp のソケットの入れ物は送るほ
   うが IPv6 の頭と 65535 バイト、受けるほうはその 2 つぶん (raw は送ったものの折りかえしと答え)。受ける入れ物が小さけれ
   ば MSG_TRUNC
-- UDP が受ける v4 の ICMP のエラー (inet.rs の icmp4_udp と icmp_err_udp: Linux の icmp_unreach と __udp4_lib_err): lo
+- つなぐ途中の TCP が受ける v4 の ICMP のエラー (inet.rs の icmp4_sock と tcp_icmp: Linux の tcp_v4_err): 番号が送ったものなら、
+  その errno (port unreachable は ECONNREFUSED) でやめる。frag needed と source quench、チェックサムのおかしいもの、つながった
+  あとのものは見ない。test/netdoor.py
+- UDP が受ける v4 の ICMP のエラー (inet.rs の icmp4_sock と icmp_err_udp: Linux の icmp_unreach と __udp4_lib_err): lo
   と eth0 で受けた自分あての ICMP のエラー (raw のソケットから流したものも) を、中の IP と UDP の頭 (中のあて先と送り
   元、受けた口) でさがしたソケットに。中の IP の頭と 8 バイトのないもの、code が 15 をこえる到達不能、断片の組みたての時
   間切れ、redirect は捨てる (raw と ping も同じ icmp4_parse)。errno は到達不能が icmp_err_convert (FRAG_NEEDED は
   EMSGSIZE で hard、IP_PMTUDISC_DONT なら出さない)、PARAMPROB は EPROTO (hard)、時間切れは EHOSTUNREACH、source quench
   は出さない。IP_RECVERR ならエラーの行列 (中身は ICMP にのった UDP の頭のうしろ、info は MTU と PARAMPROB の場所、
-  IP_PKTINFO はその ICMP のあて先と口) と sk_err、でなければ hard で connect したものだけ sk_err。QEMU のユーザーネット
-  ワークは UDP の閉じたポートに port unreachable を返さないので、eth0 で受けるものはたしかめられない
+  IP_PKTINFO はその ICMP のあて先と口) と sk_err、でなければ hard で connect したものだけ sk_err。eth0 で受けるものは
+  test/netdoor.py
 - TCP の送るときの時刻 (inet.rs の tx_ts_sent と tx_ts_acked: Linux の tcp_tx_timestamp と tcp_ack_tstamp): 中どうしの
   TCP と TCP6 で、送る印 (付帯データの SO_TIMESTAMPING も) のある sendmsg の最後のバイトを lo に流したときに SCHED と
   SND (中身はそのバイトをふくむ segment の MAC の頭から、口は lo)、相手が受けたときに ACK (中身だけ、口なし)。TCP_CORK
@@ -626,7 +636,11 @@ Linux の新しい netns と同じ: 口は lo だけで、はじめは DOWN (`fl
 
 - netlink、getifaddrs と if_nameindex、ioctl、/proc/net (dev、route、if_inet6、ipv6_route、arp) も、その NET のものを見せる。
   はじめの NET の知らせは、ほかの NET の netlink のソケットには送らない
-- 変えてよいのは、その NET を作れた人 (ユーザーの namespace の中か no_new_privs: Linux の ns_capable(CAP_NET_ADMIN))。中で
+- 道があるのは 127.0.0.0/8 と ::1 だけ。組あてと 255.255.255.255 は、口か送り元を決めていなければ (IP_MULTICAST_IF、
+  SO_BINDTODEVICE、bind) ENETUNREACH (inet.rs の mcast_route)
+- AF_UNIX の /proc/net/unix も、その NET のものだけ
+- 変えてよいのは、その NET を作れた人 (ユーザーの namespace の中か no_new_privs: Linux の ns_capable(CAP_NET_ADMIN)) と、
+  はじめのユーザーの namespace の CAP_NET_ADMIN (root の unshare -n)。中で
   変えられるのは lo の UP / DOWN だけ (番地や道を足すのは EOPNOTSUPP: aios の番地と道の表はまだ 1 つ)
 - はじめの NET でも: SIOCGIFTXQLEN (lo も eth0 も 1000)、SIOCSIFFLAGS と RTM_NEWLINK (root。いまと同じならよく、DOWN には
   できない: EOPNOTSUPP)、/proc/net/arp (IPv4 の近所)

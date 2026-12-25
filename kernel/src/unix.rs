@@ -2491,14 +2491,16 @@ pub fn debug(u: &UnixRef) -> String {
 
 /// /proc/net/unix (Linux の unix_seq_show と同じ形: Num RefCount Protocol Flags Type St Inode Path)。Num は Linux も
 /// ふつうの人には 0 (kptr_restrict)。Flags の 00010000 は listen しているもの、St は 01 がつながっていない、03 が
-/// つながっている。抽象名前空間の名前は @ から (NUL は @)。accept されていない口も出す (名前は listen しているもの)
+/// つながっている。抽象名前空間の名前は @ から (NUL は @)。accept されていない口も出す (名前は listen しているもの)。
+/// 出すのは、読む人の NET の namespace のものだけ
 pub fn proc_net() -> String {
+    let net = crate::ns::net().unwrap_or(0);
     let mut out = String::from("Num       RefCount Protocol Flags    Type St Inode Path\n");
     let all = ALL.get();
     for w in all.iter() {
         let Some(u) = w.upgrade() else { continue };
         let s = u.borrow();
-        if s.dead {
+        if s.dead || s.net != net {
             continue;
         }
         let flags = if s.state == State::Listen { 0x10000 } else { 0 };

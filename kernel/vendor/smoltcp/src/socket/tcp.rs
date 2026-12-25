@@ -249,6 +249,9 @@ pub struct AiosGiveUp {
     pub orphan: bool,
     /// TCP_USER_TIMEOUT, in place of the time the retries take
     pub user_timeout: Option<Duration>,
+    /// SO_KEEPALIVE: after this long without a word from the peer (TCP_KEEPIDLE) ask, then again after TCP_KEEPINTVL,
+    /// and give up when TCP_KEEPCNT of them went unanswered
+    pub keepalive: Option<(Duration, Duration, u8)>,
 }
 
 /// aios: how a connection ended, when nobody here closed it
@@ -257,6 +260,9 @@ pub enum AiosEnd {
     TimedOut,
     Reset,
 }
+
+/// aios: never send smaller segments, whatever the peer asks for (Linux's tcp_min_snd_mss)
+const MIN_SND_MSS: usize = 48;
 
 /// aios: the first SYNs are sent again without waiting longer each time (Linux's tcp_syn_linear_timeouts)
 const SYN_LINEAR: u8 = 4;
@@ -606,6 +612,11 @@ pub struct Socket<'a> {
     /// aios: when to give up (None: never), how many times the timer ran out since the peer last acknowledged
     /// something new, and since when it did not (Linux's icsk_retransmits and retrans_stamp)
     give_up: Option<AiosGiveUp>,
+    /// aios: for SO_KEEPALIVE: when the peer was last heard (or SO_KEEPALIVE set), when it was last asked, and how many
+    /// of those questions have had no answer
+    keep_heard: Option<Instant>,
+    keep_asked: Instant,
+    keep_probes: u8,
     timeouts: u8,
     unanswered: Instant,
     ended: Option<AiosEnd>,
@@ -716,6 +727,9 @@ impl<'a> Socket<'a> {
             rx_tune: RxTune::new(),
             aios: AiosStats::default(),
             give_up: None,
+            keep_heard: None,
+            keep_asked: Instant::ZERO,
+            keep_probes: 0,
             timeouts: 0,
             unanswered: Instant::ZERO,
             ended: None,
@@ -1005,8 +1019,13 @@ impl<'a> Socket<'a> {
         self.remote_win_shift = Self::win_shift_for(self.rx_max);
     }
 
-    /// aios: the size the receive buffer should have, if it is too small for how fast the application reads what
-    /// the peer sends in one round trip. Hand the new storage to [grow_rx_buffer](#method.grow_rx_buffer).
+    /// aios: is this sequence number one that we may have sent and the peer has not acknowledged? An ICMP error is
+    /// about this connection only then.
+    pub fn unacked_seq(&self, seq: u32) -> bool {
+        let seq = TcpSeqNumber(seq as i32);
+        seq >= self.local_seq_no && seq <= self.local_seq_no + self.tx_buffer.len()
+    }
+
     /// aios: the state of the connection and what it counted, for TCP_INFO (Linux's tcp_get_info)
     pub fn aios_info(&self) -> AiosInfo {
         let sent = (self.remote_last_seq - self.local_seq_no) as usize;
@@ -1039,6 +1058,8 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// aios: the size the receive buffer should have, if it is too small for how fast the application reads what
+    /// the peer sends in one round trip. Hand the new storage to [grow_rx_buffer](#method.grow_rx_buffer).
     pub fn rx_want(&self) -> Option<usize> {
         (self.rx_tune.want > self.rx_buffer.capacity()).then_some(self.rx_tune.want)
     }
@@ -1411,6 +1432,27 @@ impl<'a> Socket<'a> {
     /// aios: give up after this many tries (None: never)
     pub fn set_give_up(&mut self, give_up: Option<AiosGiveUp>) {
         self.give_up = give_up;
+        if self.keepalive().is_none() {
+            self.keep_heard = None;
+            self.keep_probes = 0;
+        }
+    }
+
+    fn keepalive(&self) -> Option<(Duration, Duration, u8)> {
+        self.give_up.and_then(|g| g.keepalive)
+    }
+
+    /// aios: when to ask an idle peer whether it is still there (Linux's tcp_keepalive_timer: not with data under way,
+    /// which has its own timers)
+    fn keep_due(&self) -> Option<Instant> {
+        let (idle, interval, _) = self.keepalive()?;
+        let heard = self.keep_heard?;
+        let open = !matches!(
+            self.state,
+            State::Closed | State::Listen | State::SynSent | State::SynReceived | State::TimeWait
+        );
+        (open && self.tx_buffer.is_empty() && self.remote_last_seq == self.local_seq_no)
+            .then(|| if self.keep_probes == 0 { heard + idle } else { self.keep_asked + interval })
     }
 
     /// aios: what `set_give_up` set
@@ -2230,7 +2272,7 @@ impl<'a> Socket<'a> {
                         tcp_trace!("received SYNACK with zero MSS, ignoring");
                         return None;
                     }
-                    self.remote_mss = max_seg_size as usize
+                    self.remote_mss = (max_seg_size as usize).max(MIN_SND_MSS)
                 }
 
                 let tuple = Tuple {
@@ -2284,7 +2326,7 @@ impl<'a> Socket<'a> {
                         tcp_trace!("received SYNACK with zero MSS, ignoring");
                         return None;
                     }
-                    self.remote_mss = max_seg_size as usize;
+                    self.remote_mss = (max_seg_size as usize).max(MIN_SND_MSS);
                 }
 
                 self.remote_seq_no = repr.seq_number + 1;
@@ -2397,6 +2439,10 @@ impl<'a> Socket<'a> {
 
         // Update remote state.
         self.remote_last_ts = Some(cx.now());
+        if self.keepalive().is_some() {
+            self.keep_heard = Some(cx.now());
+            self.keep_probes = 0;
+        }
         if repr.ack_number.is_some() {
             self.probes = 0;
         }
@@ -2845,6 +2891,9 @@ impl<'a> Socket<'a> {
             // but from the first transmitted one.
             self.remote_last_ts = Some(cx.now());
         }
+        if self.keep_heard.is_none() && self.keepalive().is_some() {
+            self.keep_heard = Some(cx.now());
+        }
 
         // Check if any state needs to be changed because of a timer.
         if self.timed_out(cx.now()) {
@@ -2918,6 +2967,23 @@ impl<'a> Socket<'a> {
             return Ok(());
         }
 
+        // aios: SO_KEEPALIVE: ask, or give up with an RST (tcp_send_active_reset and tcp_write_err)
+        let keep = self.keep_due().is_some_and(|t| cx.now() >= t);
+        if let (true, Some((_, _, count))) = (keep, self.keepalive()) {
+            let user_timeout = self.give_up.and_then(|g| g.user_timeout);
+            let enough = match (user_timeout, self.keep_heard) {
+                (Some(t), Some(heard)) => self.keep_probes > 0 && cx.now() >= heard + t,
+                _ => self.keep_probes >= count,
+            };
+            if enough {
+                net_debug!("gave up after {} keep-alives", self.keep_probes);
+                self.set_state(State::Closed);
+                self.timer = Timer::new();
+                self.ended = Some(AiosEnd::TimedOut);
+                cx.tcp_gave_up();
+            }
+        }
+
         // Decide whether we're sending a packet.
         if self.seq_to_transmit(cx) {
             // If we have data to transmit and it fits into partner's window, do it.
@@ -2931,7 +2997,7 @@ impl<'a> Socket<'a> {
         } else if self.state == State::Closed {
             // If we need to abort the connection, do it.
             tcp_trace!("outgoing segment will abort connection");
-        } else if self.timer.should_keep_alive(cx.now()) {
+        } else if self.timer.should_keep_alive(cx.now()) || keep {
             // If we need to transmit a keep-alive packet, do it.
             tcp_trace!("keep-alive timer expired");
         } else if self.timer.should_close(cx.now()) {
@@ -3065,7 +3131,7 @@ impl<'a> Socket<'a> {
         // sequence space will elicit an ACK, we only need to send an explicit packet if we
         // couldn't fill the sequence space with anything.
         let is_keep_alive;
-        if self.timer.should_keep_alive(cx.now()) && repr.is_empty() {
+        if (self.timer.should_keep_alive(cx.now()) || keep) && self.state != State::Closed && repr.is_empty() {
             repr.seq_number = repr.seq_number - 1;
             repr.payload = b"\x00"; // RFC 1122 says we should do this
             is_keep_alive = true;
@@ -3150,6 +3216,11 @@ impl<'a> Socket<'a> {
                 }
                 _ => a.snd_max = Some(end),
             }
+        }
+
+        if keep && is_keep_alive {
+            self.keep_asked = cx.now();
+            self.keep_probes = self.keep_probes.saturating_add(1);
         }
 
         // We've sent something, whether useful data or a keep-alive packet, so rewind
@@ -3259,8 +3330,14 @@ impl<'a> Socket<'a> {
                 (_, _) => PollAt::Ingress,
             };
 
+            let keep_poll_at = match (self.keep_due(), self.keep_heard) {
+                (Some(t), _) => PollAt::Time(t),
+                (None, None) if self.keepalive().is_some() => PollAt::Now,
+                _ => PollAt::Ingress,
+            };
+
             // We wait for the earliest of our timers to fire.
-            *[self.timer.poll_at(), timeout_poll_at, delayed_ack_poll_at]
+            *[self.timer.poll_at(), timeout_poll_at, delayed_ack_poll_at, keep_poll_at]
                 .iter()
                 .min()
                 .unwrap_or(&PollAt::Ingress)
