@@ -99,6 +99,12 @@ pub struct Socket<'a> {
 }
 
 impl<'a> Socket<'a> {
+    /// aios: give back the storage of the buffers with nothing in them (`PacketBuffer::sized`)
+    pub fn aios_rest(&mut self) {
+        self.rx_buffer.rest();
+        self.tx_buffer.rest();
+    }
+
     /// Create a raw IP socket bound to the given IP version and datagram protocol,
     /// with the given buffers.
     pub fn new(

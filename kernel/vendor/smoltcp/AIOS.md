@@ -109,6 +109,9 @@ heapless は 0.8 でなく 0.9.4 から (0.8 には RUSTSEC-2026-0574〜0582)。
   `aios_mem` と `aios_set_mem_max`): 足したもの。もとは窓の大きさのメモリをはじめから持つ。窓は `rx_cap` から数え、データが来たときと
   書いたときに 4 KiB から倍に広げる (穴のあとに来たものも移す)。メモリがないか、みなの合計が上限なら、来たものは捨てる。
   このファイルのテスト (`test_sized*`)
+- UDP と raw と ICMP の箱も同じ (`src/storage/packet_buffer.rs` の `sized`、`room`、`rest`、`storage`、3 つのソケットの
+  `aios_rest`): 足したもの。2 KiB から倍に広げ、入っているものは頭から順にならべなおす。上限はこえない。このファイルのテスト
+  (`test_sized`)
 - TCP の受ける箱を広げる (`src/socket/tcp.rs` の `set_rx_max`、`tune_rx`、`rx_want`、`grow_rx`、`src/storage/ring_buffer.rs` の
   `copy_to`): 足したもの。届くたびに往復の時間と 1 往復に読まれた量を測り、箱が足りなければ `rx_want` が大きさを言う。広げるのは
   aios の inet.rs (読んだあと。メモリの都合を見る)。窓の倍率は `set_rx_max` の大きさから決める。SYN の窓は倍率をかけずに送るので、

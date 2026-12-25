@@ -132,6 +132,12 @@ pub struct Socket<'a> {
 }
 
 impl<'a> Socket<'a> {
+    /// aios: give back the storage of the buffers with nothing in them (`PacketBuffer::sized`)
+    pub fn aios_rest(&mut self) {
+        self.rx_buffer.rest();
+        self.tx_buffer.rest();
+    }
+
     /// Create an UDP socket with the given buffers.
     pub fn new(rx_buffer: PacketBuffer<'a>, tx_buffer: PacketBuffer<'a>) -> Socket<'a> {
         Socket {

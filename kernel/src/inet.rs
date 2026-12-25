@@ -8649,13 +8649,17 @@ fn ext_rest() {
     tcp::aios_set_mem_max(ext_mem() / 2 * 3);
     let now = net::now();
     for (_, s) in n.sockets.iter_mut() {
-        if let smoltcp::socket::Socket::Tcp(t) = s
-            && t.aios_storage() > 0
-        {
-            let i = t.aios_info().stats;
-            if i.last_data_in.max(i.last_data_out).is_none_or(|at| now - at >= smoltcp::time::Duration::from_secs(1)) {
-                t.aios_rest();
+        match s {
+            smoltcp::socket::Socket::Tcp(t) if t.aios_storage() > 0 => {
+                let i = t.aios_info().stats;
+                if i.last_data_in.max(i.last_data_out).is_none_or(|at| now - at >= smoltcp::time::Duration::from_secs(1)) {
+                    t.aios_rest();
+                }
             }
+            smoltcp::socket::Socket::Udp(s) => s.aios_rest(),
+            smoltcp::socket::Socket::Raw(s) => s.aios_rest(),
+            smoltcp::socket::Socket::Icmp(s) => s.aios_rest(),
+            _ => {}
         }
     }
 }
@@ -9170,10 +9174,9 @@ fn ext_udp_open(u: &InetRef, port: u16) {
         (s.uc_ttl, if v4 { Some(IpVersion::Ipv4) } else { s.v6only.then_some(IpVersion::Ipv6) })
     };
     let Some(n) = net::get() else { return };
-    let boxed = |n, bytes| udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; n], alloc::vec![0; bytes]);
     // どちらも IPv6 のいちばん大きいデータグラム (65527) が入るように。受けるほうは、読み手が起きるまでにつづけて来る分も
-    // (Linux の rcvbuf は 212992)
-    let sock = udp::Socket::new(boxed(128, 128 * 1024), boxed(16, 64 * 1024));
+    // (Linux の rcvbuf は 212992)。メモリは中に入った分だけ (返すのは ext_rest)
+    let sock = udp::Socket::new(udp::PacketBuffer::sized(128, 128 * 1024), udp::PacketBuffer::sized(16, 64 * 1024));
     let h = n.sockets.add(sock);
     if udp_sock(h).bind(IpListenEndpoint { addr: None, port }).is_err() {
         n.sockets.remove(h);
@@ -9201,9 +9204,8 @@ fn ext_udp_pull(u: &InetRef) {
         if !sock.can_recv() {
             break;
         }
-        let mut buf = alloc::vec![0u8; 65536];
-        let Ok((k, meta)) = sock.recv_slice(&mut buf) else { break };
-        buf.truncate(k);
+        let Ok((data, meta)) = sock.recv() else { break };
+        let (buf, k) = (data.to_vec(), data.len());
         let ts = udp_truesize(k);
         let mut s = u.borrow_mut();
         let tstamp = rx_time(&s);

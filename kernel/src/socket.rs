@@ -784,13 +784,12 @@ impl Socket {
         if let Some(h) = self.handle {
             return Ok(h);
         }
-        let meta = || vec![raw::PacketMetadata::EMPTY; 16];
         let (ver, proto) = match (&self.proto, self.ipproto) {
             (Proto::Raw6, _) => (IpVersion::Ipv6, IpProtocol::Icmpv6),
             (_, 2) => (IpVersion::Ipv4, IpProtocol::Igmp),
             _ => (IpVersion::Ipv4, IpProtocol::Icmp),
         };
-        let mut sock = raw::Socket::new(ver, proto, raw::PacketBuffer::new(meta(), vec![0; PKT_RX]), raw::PacketBuffer::new(meta(), vec![0; PKT_TX]));
+        let mut sock = raw::Socket::new(ver, proto, raw::PacketBuffer::sized(16, PKT_RX), raw::PacketBuffer::sized(16, PKT_TX));
         sock.set_filter(Some((raw_filter, self.ino)));
         let h = n()?.sockets.add(sock);
         self.handle = Some(h);
@@ -810,8 +809,7 @@ impl Socket {
         if let Some(h) = self.handle {
             return Ok(h);
         }
-        let meta = || vec![icmp::PacketMetadata::EMPTY; 16];
-        let mut sock = icmp::Socket::new(icmp::PacketBuffer::new(meta(), vec![0; PKT_RX]), icmp::PacketBuffer::new(meta(), vec![0; PKT_TX]));
+        let mut sock = icmp::Socket::new(icmp::PacketBuffer::sized(16, PKT_RX), icmp::PacketBuffer::sized(16, PKT_TX));
         let id = self.local.map(|l| l.port).filter(|&p| p != 0).unwrap_or_else(next_id);
         sock.bind(icmp::Endpoint::Ident(id)).map_err(|_| -EADDRINUSE)?;
         sock.set_hop_limit(self.ttl);
