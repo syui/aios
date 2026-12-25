@@ -43,7 +43,14 @@ static int commit(void) {
             if (h->nlmsg_type == NLMSG_ERROR) got = 1, e = e ? e : -((struct nlmsgerr *)NLMSG_DATA(h))->error;
     return e;
 }
-static void table(int type) { int o = msg(NFT(type), type == NFT_MSG_NEWTABLE ? NLM_F_CREATE : 0, NFPROTO_IPV4, 0); str(NFTA_TABLE_NAME, "deep"), end(o); }
+// 表は眠ったまま (dormant) 作る: たしかめは同じで、パケットは通らない。起きていると、このあいだにだれかのパケットが 1 つでも出たとき、
+// 鎖を本当に 8 の 14 乗回たどって、カーネルが止まる (Linux も、着くたびにたどる)
+static void table(int type) {
+    int o = msg(NFT(type), type == NFT_MSG_NEWTABLE ? NLM_F_CREATE : 0, NFPROTO_IPV4, 0);
+    str(NFTA_TABLE_NAME, "deep");
+    if (type == NFT_MSG_NEWTABLE) num(NFTA_TABLE_FLAGS, NFT_TABLE_F_DORMANT);
+    end(o);
+}
 static void chain(const char *name, int hook) {
     int o = msg(NFT(NFT_MSG_NEWCHAIN), NLM_F_CREATE, NFPROTO_IPV4, 0);
     str(NFTA_CHAIN_TABLE, "deep"), str(NFTA_CHAIN_NAME, name);
