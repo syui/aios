@@ -18,10 +18,12 @@ pub const MAX_RAM: usize = 16 * GIB;
 unsafe extern "C" {
     /// boot.rs の TTBR1 の L1 (1 GiB ずつ) と、そのすぐ後ろの KPTI のトランポリンの表 (tramp_l1、tramp_l2、tramp_l3)
     static mut boot_l1_hi: [[u64; 512]; 4];
+    /// MMU を入れる間だけの TTBR0 の L0
+    static boot_l0_lo: [u64; 512];
 }
 
-/// boot.rs と同じ、通常のメモリの 1 GiB ブロックの属性
-const ATTR_NORMAL: u64 = (1 << 54) | (1 << 10) | (3 << 8) | (1 << 2) | 1;
+/// boot.rs と同じ、通常のメモリの 1 GiB ブロックの属性 (だれも実行しない)
+const ATTR_NORMAL: u64 = (1 << 54) | (1 << 53) | (1 << 10) | (3 << 8) | (1 << 2) | 1;
 /// KPTI のとき、カーネルの写像に足す nG (ASID 0 の TLB にだけ入り、ユーザー (ASID 1) からは TLB でも見えない)
 const PTE_NG: u64 = 1 << 11;
 static NG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -99,12 +101,44 @@ pub fn set_ram(base: usize, size: usize) {
     let blocks = size.div_ceil(GIB);
     unsafe {
         let l1 = &mut (*(&raw mut boot_l1_hi))[0];
-        for i in 0..MAX_RAM / GIB {
+        // はじめの 1 GiB はカーネルのあるところ (boot.rs の L2 のまま)
+        for i in 1..MAX_RAM / GIB {
             l1[1 + i] = if i < blocks { (base + i * GIB) as u64 | ATTR_NORMAL | ng() } else { 0 };
         }
         core::arch::asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb");
     }
     PHYSTOP.set(base + size);
+}
+
+/// カーネルを、書けるか走らせられるかのどちらかだけにする: boot.rs が、写すときからそうしている (コードを書きかえる手当てはない)
+pub fn protect() {}
+
+/// 書けて走らせられるページがないかを、カーネルの表をぜんぶたどって見る (Linux の CONFIG_DEBUG_WX、ptdump_check_wx)。CPU がみな
+/// 起きたあとに 1 度
+pub fn check_wx() {
+    let mut bad = (0, 0);
+    walk(&raw const boot_l1_hi as *const u64, 1, KBASE, &mut bad);
+    walk(&raw const boot_l0_lo as *const u64, 0, 0, &mut bad);
+    match bad {
+        (0, _) => println!("Checked W+X mappings: passed, no W+X pages found"),
+        (n, va) => println!("Checked W+X mappings: FAILED, {} W+X pages found, the first at {:#x}", n, va),
+    }
+}
+
+fn walk(t: *const u64, level: usize, va: usize, bad: &mut (usize, usize)) {
+    let shift = 39 - 9 * level;
+    for i in 0..512 {
+        let e = unsafe { t.add(i).read_volatile() };
+        let va = va + (i << shift);
+        if level < 3 && e & 3 == 3 {
+            walk(p2v((e & super::paging::PTE_ADDR) as usize) as *const u64, level + 1, va, bad);
+        } else if e & 1 != 0 && e & (1 << 53 | 1 << 7) == 0 {
+            if bad.0 == 0 {
+                bad.1 = va;
+            }
+            bad.0 += 1 << (shift - 12);
+        }
+    }
 }
 
 /// boot.rs と同じ、装置の 1 GiB ブロックの属性 (MAIR の 0 番: Device-nGnRnE、実行しない)
@@ -176,8 +210,8 @@ pub fn set_kstack_dirs(dirs: &[[u64; 512]; crate::kstack::DIRS]) {
     }
 }
 
-/// KPTI (Linux の UNMAP_KERNEL_AT_EL0 と kpti_install_ng_mappings): カーネルの写像 (TTBR1 の L1 のブロックと、その下の
-/// L2 のブロック) をみな nG にし、[va, va + len) (トランポリン: 16 KiB にそろえた 16 KiB まで) だけを写す表を作る。
+/// KPTI (Linux の UNMAP_KERNEL_AT_EL0 と kpti_install_ng_mappings): カーネルの写像 (TTBR1 の L1 と L2 のブロックと、L3 の
+/// ページ) をみな nG にし、[va, va + len) (トランポリン: 16 KiB にそろえた 16 KiB まで) だけを写す表を作る。
 /// トランポリンは同じ仮想アドレスに写す (カーネルの表ではブロックの中、こちらは 4 KiB のページ。どちらも nG で
 /// ASID がちがうので TLB でぶつからない)。ほかの CPU を起こす前に呼ぶ
 pub fn kpti_tables(va: usize, len: usize) {
@@ -186,20 +220,16 @@ pub fn kpti_tables(va: usize, len: usize) {
     assert!(va % 0x4000 == 0 && len <= 0x4000, "kpti: trampoline layout");
     NG.store(PTE_NG, core::sync::atomic::Ordering::Relaxed);
     unsafe {
-        let l1 = &mut (*(&raw mut boot_l1_hi))[0];
-        for e in l1.iter_mut() {
-            match *e & 3 {
-                1 => *e |= PTE_NG,
-                // ラズパイの 2 MiB ずつの表
-                3 => {
-                    let l2 = &mut *(p2v((*e & 0x0000_ffff_ffff_f000) as usize) as *mut [u64; 512]);
-                    for b in l2.iter_mut().filter(|b| **b & 3 == 1) {
-                        *b |= PTE_NG;
-                    }
+        fn global(t: *mut [u64; 512], level: usize) {
+            for e in unsafe { &mut *t } {
+                match *e & 3 {
+                    3 if level < 3 => global(p2v((*e & super::paging::PTE_ADDR) as usize) as *mut [u64; 512], level + 1),
+                    0 => {}
+                    _ => *e |= PTE_NG,
                 }
-                _ => {}
             }
         }
+        global(&raw mut boot_l1_hi as *mut [u64; 512], 1);
         // KPTI のときのユーザーのあいだの TTBR1 の表 (L1、L2、L3)
         let [_, t1, t2, t3] = &mut *(&raw mut boot_l1_hi);
         t1[(va - KBASE) >> 30] = v2p(t2.as_ptr() as usize) as u64 | 3;

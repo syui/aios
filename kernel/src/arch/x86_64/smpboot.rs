@@ -129,7 +129,8 @@ fn within(us: u64, cond: impl Fn() -> bool) -> bool {
     true
 }
 
-/// 踏み台を、下の 640 KiB の使えるページ (0x8000 から) に写す。下の 1 GiB を 1:1 で写しておく
+/// 踏み台を、下の 640 KiB の使えるページ (0x8000 から) に写す。そのページだけを 1:1 で、読むのと走らせるのだけに写す表も作る (つなぐのは、
+/// 起こすあいだだけ: start)
 fn trampoline() -> Option<usize> {
     let pa = match TRAMP.load(Ordering::Relaxed) {
         0 => super::memlayout::low_page()?,
@@ -144,17 +145,15 @@ fn trampoline() -> Option<usize> {
         put(&raw const ap_far32, pa + (&raw const ap_tramp32 as usize - base));
         put(&raw const ap_far64, pa + (&raw const ap_tramp64 as usize - base));
         put(&raw const ap_cr3, v2p(&raw const boot_pml4 as usize));
-        // 起動のときに走っていたところの 1:1 (boot.rs) は、もう要らない
-        for (i, e) in boot_pd_id.iter().enumerate() {
-            e.store((i << 21) as u64 | 0x83, Ordering::Relaxed);
-        }
-        for e in boot_pdpt_id.iter().skip(1) {
+        // 起動のときに走っていたところの 1:1 (boot.rs。memlayout::protect が外した) の表を使いまわす
+        let pt = crate::kalloc::alloc()? as *mut u64;
+        *pt.add(pa >> 12) = pa as u64 | 0x21;
+        for e in boot_pd_id.iter().chain(&boot_pdpt_id) {
             e.store(0, Ordering::Relaxed);
         }
+        boot_pd_id[0].store(v2p(pt as usize) as u64 | 3, Ordering::Relaxed);
         boot_pdpt_id[0].store(v2p(&raw const boot_pd_id as usize) as u64 | 3, Ordering::Relaxed);
-        boot_pml4[0].store(v2p(&raw const boot_pdpt_id as usize) as u64 | 3, Ordering::Relaxed);
     }
-    super::paging::flush_all_local();
     if has_leaf(7) && cpuid(7, 0)[1] & 1 << 1 != 0 {
         TSC_ADJUST.store(rdmsr(MSR_TSC_ADJUST), Ordering::Relaxed);
     }
@@ -167,6 +166,12 @@ pub fn start(cpu: usize, apic: u64, _method: Option<&str>, _release: Option<u64>
     const INIT: u32 = 0x4500;
     const STARTUP: u32 = 0x4600;
     let pa = trampoline().ok_or(-12)?;
+    // 踏み台の 1:1 の写しは、ここにいるあいだだけ
+    let low = |e: u64| {
+        unsafe { boot_pml4[0].store(e, Ordering::SeqCst) };
+        super::paging::flush_all_local();
+    };
+    low(v2p(&raw const boot_pdpt_id as usize) as u64 | 3);
     ap_stack.store(&raw const secondary_stacks as usize + (cpu + 1) * crate::smp::STACK_SIZE, Ordering::Relaxed);
     AP_CPU.store(cpu, Ordering::SeqCst);
     let up = || AP_UP.load(Ordering::Acquire) == cpu;
@@ -177,12 +182,14 @@ pub fn start(cpu: usize, apic: u64, _method: Option<&str>, _release: Option<u64>
         for _ in 0..tries {
             icr(apic as u32, STARTUP | (pa >> 12) as u32);
             if within(if tries == 1 { 50_000 } else { 200_000 }, up) {
+                low(0);
                 warp(cpu);
                 return Ok(());
             }
         }
     }
     icr(apic as u32, INIT);
+    low(0);
     Err(-110)
 }
 

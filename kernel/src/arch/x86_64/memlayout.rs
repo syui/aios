@@ -4,7 +4,7 @@
 //                                   phystop まで (あいだの 4 GiB の下の穴には装置がある: そこは MTRR がキャッシュさせない)
 //   VMAP_VA  0xffff_c900_0000_0000  装置 (map_device: 2 MiB ずつ) と、その後ろにカーネルのスタック (kstack.rs)
 //   KTEXT    0xffff_ffff_8000_0000  カーネル (リンクした場所。-mcmodel=kernel)。置かれた物理の場所は boot.rs が決める
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub const KBASE: usize = 0xffff_8880_0000_0000;
 pub const KTEXT: usize = 0xffff_ffff_8000_0000;
@@ -28,7 +28,11 @@ const ATTR_SCREEN: u64 = ATTR_RAM | 1 << 12;
 unsafe extern "C" {
     static boot_image_pa: u64;
     static _start: u8;
+    static _srodata: u8;
+    static _sdata: u8;
     static __kernel_end: u8;
+    static boot_pml4: [AtomicU64; 512];
+    static boot_pd_hi: [AtomicU64; 512];
     static mut boot_pd_ram: [u64; 512 * (MAX_RAM / GIB)];
     static mut boot_pd_dev: [u64; 512 * DEV_PDS];
     static mut boot_pdpt_vmap: [u64; 512];
@@ -107,6 +111,109 @@ pub fn set_ram(base: usize, size: usize) {
     RAM.set(top - base);
     LOW.set(base);
     crate::kalloc::reserve(image_pa(), &raw const __kernel_end as usize - &raw const _start as usize);
+}
+
+const PS: u64 = 1 << 7;
+/// カーネルのコード (P | A | G)、定数 (さらに NX)、データ (P | RW | A | D | G | NX) の 4 KiB の項目。2 MiB なら PS も
+const TEXT: u64 = 0x121;
+const RODATA: u64 = 1 << 63 | TEXT;
+const DATA: u64 = 1 << 63 | 0x163;
+
+/// カーネルのどこも、書けるか走らせられるかのどちらかだけにする (Linux の mark_rodata_ro、STRICT_KERNEL_RWX): コードは読むのと
+/// 走らせるのだけ、定数は読むだけ、ほかは走らせない。物理メモリの写しのほうからも、コードと定数は書けない。起動のときの 1:1 の
+/// 写しは外す (0 番地のあたりを触れば、フォルトになる)。手当てがコードを書きかえたあと (cpuvuln::init)、ほかの CPU の前に 1 度
+pub fn protect() {
+    let at = |s: *const u8| s as usize - &raw const _start as usize;
+    let (ro, data, end) = (at(&raw const _srodata), at(&raw const _sdata), at(&raw const __kernel_end));
+    let image = move |o: usize| match o {
+        o if o < ro => TEXT,
+        o if o < data => RODATA,
+        o if o < end => DATA,
+        _ => 0,
+    };
+    let alias = move |o: usize| if o < data { RODATA } else { DATA };
+    let n = end.div_ceil(MIB2);
+    unsafe {
+        let hi = (&raw const boot_pd_hi as *mut u64).add(1);
+        let ram = (&raw mut boot_pd_ram as *mut u64).add(image_pa() / MIB2);
+        // 先に、同じ属性のまま 4 KiB ずつに割って、TLB を消す。大きさと許しをいちどに変えると、走っているコードの 2 MiB と 4 KiB の
+        // 写しが TLB にならんで、止まる CPU がある (Linux の __split_large_page)
+        split(hi, n, image);
+        split(ram, n, alias);
+        super::paging::flush_kernel();
+        set(hi, n, image);
+        set(ram, n, alias);
+        boot_pml4[0].store(0, Ordering::SeqCst);
+    }
+    super::paging::flush_kernel();
+}
+
+/// PD の項目 pd から n こ (attr の 0 から) のうち、途中で属性の変わる 2 MiB を、4 KiB ずつの表に。表は、できてからつなぐ (volatile)
+unsafe fn split(pd: *mut u64, n: usize, attr: impl Fn(usize) -> u64) {
+    for k in 0..n {
+        if attr(k * MIB2) != attr((k + 1) * MIB2 - PGSIZE) {
+            let t = crate::kalloc::alloc().expect("protect: no memory") as *mut u64;
+            unsafe {
+                let e = pd.add(k).read_volatile() & !PS;
+                for i in 0..512 {
+                    t.add(i).write_volatile(e + (i * PGSIZE) as u64);
+                }
+                pd.add(k).write_volatile(v2p(t as usize) as u64 | 3);
+            }
+        }
+    }
+}
+
+/// その項目 (割ったものは、中のページ) の属性を attr に。0 なら写さない
+unsafe fn set(pd: *mut u64, n: usize, attr: impl Fn(usize) -> u64) {
+    let with = |e: *mut u64, o: usize, size: u64| unsafe {
+        let a = attr(o);
+        e.write_volatile(if a == 0 { 0 } else { e.read_volatile() & super::paging::PTE_ADDR | a | size });
+    };
+    for k in 0..n {
+        let e = unsafe { pd.add(k).read_volatile() };
+        if e & PS != 0 {
+            with(unsafe { pd.add(k) }, k * MIB2, PS);
+            continue;
+        }
+        let t = p2v((e & super::paging::PTE_ADDR) as usize) as *mut u64;
+        for i in 0..512 {
+            with(unsafe { t.add(i) }, k * MIB2 + i * PGSIZE, 0);
+        }
+    }
+}
+
+/// 書けて走らせられるページがないかを、カーネルの表をぜんぶたどって見る (Linux の CONFIG_DEBUG_WX、ptdump_check_wx)。CPU がみな
+/// 起きたあとに 1 度
+pub fn check_wx() {
+    let mut bad = (0, 0);
+    walk(&raw const boot_pml4 as *const u64, 0, 0, true, true, &mut bad);
+    walk(p2v(super::paging::empty_root()) as *const u64, 0, 0, true, true, &mut bad);
+    match bad {
+        (0, _) => println!("x86/mm: Checked W+X mappings: passed, no W+X pages found."),
+        (n, va) => println!("x86/mm: Checked W+X mappings: FAILED, {} W+X pages found, the first at {:#x}", n, va),
+    }
+}
+
+fn walk(t: *const u64, level: usize, va: usize, w: bool, x: bool, bad: &mut (usize, usize)) {
+    let shift = 39 - 9 * level;
+    for i in 0..512 {
+        let e = unsafe { t.add(i).read_volatile() };
+        if e & 1 == 0 {
+            continue;
+        }
+        // 上の半分の番地は、48 ビットめから上もみな 1
+        let va = if level == 0 && i >= 256 { usize::MAX << 48 } else { va } | i << shift;
+        let (w, x) = (w && e & 2 != 0, x && e >> 63 == 0);
+        if level < 3 && e & PS == 0 {
+            walk(p2v((e & super::paging::PTE_ADDR) as usize) as *const u64, level + 1, va, w, x, bad);
+        } else if w && x {
+            if bad.0 == 0 {
+                bad.1 = va;
+            }
+            bad.0 += 1 << (shift - 12);
+        }
+    }
 }
 
 /// RAM の範囲の中の、使えないところ [はじめ, 終わり) (set_ram のあとに 1 度)

@@ -22,7 +22,10 @@ SECTIONS
         KEEP(*(.text.boot))
         *(.text .text.*)
     }
-    .rodata : ALIGN(4096) { *(.rodata .rodata.*) }
+    .rodata : ALIGN(4096) {
+        _srodata = .;
+        *(.rodata .rodata.*)
+    }
     .data : ALIGN(4096) {
         _sdata = .;
         *(.data .data.*)

@@ -47,6 +47,7 @@ SECTIONS
     } :text
     .note.pvh : AT(ADDR(.note.pvh) - KTEXT) { KEEP(*(.note.pvh)) } :text :note
     .rodata : AT(ADDR(.rodata) - KTEXT) ALIGN(4096) {
+        _srodata = .;
         *(.rodata .rodata.*)
         /* 手当てで書きかえるところ (cpuvuln.rs の patch) */
         . = ALIGN(8);
