@@ -9537,8 +9537,9 @@ pub fn ext_segment(sockets: &mut SocketSet<'_>, ip: &IpRepr, t: &TcpRepr) -> Tcp
         return TcpDoor::Drop;
     }
     let full = syn && half >= EXT_HALF.min(s.max_backlog.max(1) as usize);
-    let sock = if mode == 2 && syn || full { None } else { ext_socket(&s) };
-    let Some(mut sock) = sock else {
+    // ソケットは大きいので、写さずに、表に入れてから決める (スタック: test/framesize.py)
+    let made = if mode == 2 && syn || full { None } else { ext_socket(&s).map(|t| sockets.add(t)) };
+    let Some(h) = made else {
         if !syn || mode == 0 {
             counts.drops += 1;
             return TcpDoor::Drop;
@@ -9549,6 +9550,7 @@ pub fn ext_segment(sockets: &mut SocketSet<'_>, ip: &IpRepr, t: &TcpRepr) -> Tcp
         s.cookie_at = now.max(1);
         return TcpDoor::Cookie(syncookie::make(local, remote, t, EXT_RX.min(0xffff) as u16, tcp::Socket::aios_window_shift(ext_rx_max(&s))));
     };
+    let sock = sockets.get_mut::<tcp::Socket>(h);
     match came {
         Some(h) => {
             if t.timestamp.is_some() {
@@ -9559,11 +9561,11 @@ pub fn ext_segment(sockets: &mut SocketSet<'_>, ip: &IpRepr, t: &TcpRepr) -> Tcp
         None => {
             sock.set_timeout(Some(smoltcp::time::Duration::from_secs(SYNACK_SECS)));
             if sock.listen(IpListenEndpoint { addr: Some(local.addr), port: local.port }).is_err() {
+                drop(sockets.remove(h));
                 return TcpDoor::Drop;
             }
         }
     }
-    let h = sockets.add(sock);
     s.ext_listen.get_or_insert_default().push(h);
     TcpDoor::Socket(h)
 }
