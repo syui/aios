@@ -46,6 +46,7 @@ mod state;
 mod summary;
 mod threads;
 mod trace;
+#[path = "../../../user/src/lib/unwind.rs"]
 mod unwind;
 
 use aish_plugin::Ty::*;

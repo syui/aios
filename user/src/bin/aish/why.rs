@@ -11,12 +11,19 @@ use std::time::{Duration, Instant};
 
 /// 前にしくじったジョブ: (プロセス, 始まった時刻)
 static mut LAST: Option<(Vec<i32>, Instant)> = None;
+/// AI が使っている (aish --mcp)
+static AI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// aish 自身 (fork した子でなく)
 static SHELL: AtomicI32 = AtomicI32::new(0);
 
 /// aish が始まった (Shell::new)
 pub fn set_shell(pid: i32) {
     SHELL.store(pid, Ordering::Relaxed);
+}
+
+/// aish --mcp ではじまった
+pub fn set_ai() {
+    AI.store(true, Ordering::Relaxed);
 }
 
 /// /proc/ai/why の、pids のもの (pids が空ならみな) で、since からあとのもの。新しい順
@@ -44,10 +51,14 @@ fn line(e: &serde_json::Value) -> String {
 }
 
 fn dim(text: &str) {
+    dim_as("why", text);
+}
+
+fn dim_as(what: &str, text: &str) {
     if unsafe { libc::isatty(2) } == 1 {
-        eprintln!("\x1b[90maish: why: {}\x1b[0m", text);
+        eprintln!("\x1b[90maish: {}: {}\x1b[0m", what, text);
     } else {
-        eprintln!("aish: why: {}", text);
+        eprintln!("aish: {}: {}", what, text);
     }
 }
 
@@ -113,10 +124,18 @@ pub fn after_job(pids: &[i32], start: Instant, status: i32, cmd: &str) {
 }
 
 /// 前のジョブの子がシグナルで死んだ: 1 行で知らせる (bash と同じ。パイプラインのとちゅうのものも: cargo build | tail で
-/// cargo が落ちても、終わりの番号は 0 で、何も出なかった)。人か相手が止めたもの (INT、TERM) と PIPE はのぞく
-pub fn killed(sig: i32, cmd: &str) {
-    if !matches!(sig, libc::SIGINT | libc::SIGTERM | libc::SIGPIPE) {
-        eprintln!("{}: {}: {}", crate::shell_name(), crate::jobs::state_text(crate::jobs::JobState::Done(128 + sig)), cmd);
+/// cargo が落ちても、終わりの番号は 0 で、何も出なかった)。人か相手が止めたもの (INT、TERM) と PIPE はのぞく。
+/// フォールトや abort なら、対話か AI のときは、なぜ、どこで落ちたかも 1 行 (aios crash: カーネルが覚えている)
+pub fn killed(pid: i32, sig: i32, cmd: &str) {
+    if matches!(sig, libc::SIGINT | libc::SIGTERM | libc::SIGPIPE) {
+        return;
+    }
+    eprintln!("{}: {}: {}", crate::shell_name(), crate::jobs::state_text(crate::jobs::JobState::Done(128 + sig)), cmd);
+    if matches!(sig, 4..=8 | libc::SIGSEGV | libc::SIGSYS) && (crate::jobs::interactive() || AI.load(Ordering::Relaxed)) && !quiet(cmd) && std::path::Path::new("/proc/ai/crash").exists()
+        && let Ok(o) = std::process::Command::new("/usr/bin/aios").args(["crash", "--brief", "-p", &pid.to_string()]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output()
+        && let Some(l) = String::from_utf8_lossy(&o.stdout).lines().next()
+    {
+        dim_as("crash", &format!("{} (more: aios crash -p {})", l, pid));
     }
 }
 

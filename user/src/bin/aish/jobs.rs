@@ -234,7 +234,7 @@ fn until_done(idx: usize, wait: Option<bool>) -> Result<i32, i32> {
         };
         if r > 0 {
             if libc::WIFSIGNALED(st) {
-                crate::why::killed(libc::WTERMSIG(st), &jobs()[idx].cmd);
+                crate::why::killed(pid, libc::WTERMSIG(st), &jobs()[idx].cmd);
             }
             record(r, st);
         } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {

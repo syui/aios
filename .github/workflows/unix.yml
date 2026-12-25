@@ -322,6 +322,8 @@ jobs:
           python3 test/vm.py run 'fetch http://10.0.2.2:8000/image-guard.sh > /tmp/ig.sh && sh /tmp/ig.sh' -t 180 || st=$?
           # カーネルの C のテスト (test/vm-ctests.sh。clone3、execve、getdents、landlock、seccomp、namespace など)
           python3 test/vm.py run 'fetch http://10.0.2.2:8000/vm-ctests.sh > /tmp/vm-ctests.sh && sh /tmp/vm-ctests.sh run' -t 1200 || st=$?
+          # 落ちたプログラムの記録 (test/crash.sh: aios crash)
+          python3 test/vm.py run 'fetch http://10.0.2.2:8000/crash.sh > /tmp/crash.sh && sh /tmp/crash.sh' -t 300 || st=$?
           # Linux と答えあわせ (test/sysdiff-ci.sh): ext4 と tmpfs の 800 case を動かし、test/sysdiff/ の Linux の答えとくらべる
           if python3 test/vm.py run 'fetch http://10.0.2.2:8000/sysdiff-ci.sh > /tmp/sd.sh && sh /tmp/sd.sh run' -t 1200; then
             sh test/sysdiff-ci.sh compare || st=1
