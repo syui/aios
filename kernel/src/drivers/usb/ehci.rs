@@ -226,6 +226,8 @@ struct Qh {
     tds: VecDeque<Td>,
     /// open_intr の受けるところ (1 ページ)
     buf: Option<*mut u8>,
+    /// その長さ (usb::intr_len)
+    blen: usize,
     xacts: u32,
     /// ハブの TT を片づけてもらっている (CLEAR_TT_BUFFER の数。終わるまで輪にもどさない: Linux の clearing_tt)
     clearing: u32,
@@ -585,6 +587,9 @@ impl Hc {
             let (op, at) = (self.op, now(self.op));
             if self.cmd & CMD_PSE != 0 {
                 wait_until(10, || (now(op).wrapping_sub(at) & (FRAMES - 1)) >= 2);
+            } else {
+                // さいごの端点だった: フレームの表が止まるまで
+                wait_until(20, || self.status() & (STS_PSS | STS_HALT) != STS_PSS);
             }
         } else if let Some(k) = self.ring.iter().position(|b| b.va == hw.va) {
             self.ring.remove(k);
@@ -712,7 +717,7 @@ impl Hc {
         hw.w(QH_INFO2, slot.map_or(0, |s| s.smask | s.cmask << 8) | hub << 16 | port << 23 | mult << 30);
         hw.w(QH_NEXT, tail.pa);
         hw.w(QH_ALT, T);
-        let q = Qh { hw, ep, mps, slot, linked: false, tail, tds: VecDeque::new(), buf: None, xacts: 0, clearing: 0 };
+        let q = Qh { hw, ep, mps, slot, linked: false, tail, tds: VecDeque::new(), buf: None, blen: 0, xacts: 0, clearing: 0 };
         self.devs[d].eps.push(q);
         let e = self.devs[d].eps.len() - 1;
         self.link(d, e);
@@ -1185,12 +1190,13 @@ impl Hcd for Hc {
         self.buf
     }
 
-    fn open_intr(&mut self, id: u32, ep: u8, mps: u32, interval: u8) -> Result<(), &'static str> {
+    fn open_intr(&mut self, id: u32, ep: u8, mps: u32, interval: u8, len: usize) -> Result<(), &'static str> {
         let d = self.at(id).ok_or("no device")?;
         let buf = crate::kalloc::alloc_low().ok_or("no memory")?;
         match self.open(d, ep, 3, mps, interval) {
             Ok(e) => {
-                self.devs[d].eps[e].buf = Some(buf);
+                let q = &mut self.devs[d].eps[e];
+                (q.buf, q.blen) = (Some(buf), crate::usb::intr_len(q.mps, len));
                 Ok(())
             }
             Err(e) => {
@@ -1205,7 +1211,7 @@ impl Hcd for Hc {
         let Some(e) = self.devs[d].eps.iter().position(|q| q.ep == ep && q.buf.is_some()) else { return };
         let q = &self.devs[d].eps[e];
         if let Some(buf) = q.buf.filter(|_| q.tds.is_empty()) {
-            let seg = [(v2p(buf as usize) as u64, q.mps as usize)];
+            let seg = [(v2p(buf as usize) as u64, q.blen)];
             let _ = self.push(d, e, Done::Intr, None, true, &seg, false);
         }
     }

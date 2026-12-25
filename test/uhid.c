@@ -31,6 +31,9 @@ static const uint8_t RD[] = {
     0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x03, 0x15, 0x00, 0x26, 0xff, 0x03, 0x19, 0x00, 0x2a, 0xff, 0x03, 0x75, 0x10, 0x95, 0x01, 0x81, 0x00, 0xc0,
 };
 
+// コントローラーの report 0x31 (77 バイト)
+static const uint8_t PAD[] = {0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x31, 0x06, 0x00, 0xff, 0x09, 0x31, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x4d, 0x81, 0x02, 0xc0};
+
 static int put(int fd, struct uhid_event *e) {
     return write(fd, e, sizeof *e) < 0 ? -errno : 0;
 }
@@ -89,7 +92,7 @@ static int find(const char *want) {
     return -1;
 }
 
-// 溜まっているイベントを "種類:番号:値 " のならびに (MSC_SCAN ははぶく。SYN_REPORT は |)
+// 溜まっているイベントを "種類:番号:値 " のならびに (MSC_SCAN ははぶく。SYN_REPORT は |、値が 1 なら /)
 static char *events(int fd) {
     static char s[4096];
     struct input_event e;
@@ -99,7 +102,7 @@ static char *events(int fd) {
         if (e.type == EV_MSC)
             continue;
         if (e.type == EV_SYN)
-            o += sprintf(o, "|");
+            o += sprintf(o, e.value ? "/" : "|");
         else
             o += sprintf(o, "%x:%x:%d ", e.type, e.code, e.value);
     }
@@ -107,6 +110,14 @@ static char *events(int fd) {
 }
 
 #define SAME(fd, want) do { char *s = events(fd); OK(!strcmp(s, want), "got \"%s\" want \"%s\"", s, want); } while (0)
+
+// Linux の hid-generic は、マウスと、キーボード (と音量) を、べつの入力の装置に分ける (HID_QUIRK_INPUT_PER_APP)。aios は 1 つ
+static int part(const char *name, int whole) {
+    int n = num, fd = find(name);
+    if (fd < 0)
+        num = n;
+    return fd < 0 ? dup(whole) : fd;
+}
 
 static uint32_t crc(uint8_t seed, const uint8_t *d, int n) {
     uint32_t c = ~0u;
@@ -210,12 +221,50 @@ static void mouse(void) {
     SAME(fd, "1:114:1 |");
     input(u, (uint8_t[]){2}, 1);
     SAME(fd, "1:114:0 |");
+    int mouse = num, fk = part("Test Mouse Keyboard", fd);
     input(u, (uint8_t[]){3, 0xe9, 0}, 3);
     input(u, (uint8_t[]){3, 0, 0}, 3);
-    SAME(fd, "1:73:1 |1:73:0 |");
+    SAME(fk, "1:73:1 |1:73:0 |");
     input(u, (uint8_t[]){1, 2, 4, 0, 0, 0, 0, 0}, 8);
     input(u, (uint8_t[]){1, 0, 0, 0, 0, 0, 0, 0}, 8);
-    SAME(fd, "1:2a:1 1:1e:1 |1:2a:0 1:1e:0 |");
+    SAME(fk, "1:2a:1 1:1e:1 |1:2a:0 1:1e:0 |");
+    // 止める (/sys の inhibited) と、押したままのキーは放したことになり、そのあとのイベントは来ない
+    char path[64];
+    sprintf(path, "/sys/class/input/event%d/device/inhibited", num);
+    int inh = open(path, O_RDWR);
+    sprintf(path, "/dev/input/event%d", num);
+    int fd2 = open(path, O_RDWR | O_NONBLOCK);
+    OK(inh >= 0 && fd2 >= 0, "%s: %s", path, strerror(errno));
+    input(u, (uint8_t[]){1, 2, 4, 0, 0, 0, 0, 0}, 8);
+    SAME(fk, "1:2a:1 1:1e:1 |");
+    OK(write(inh, "1", 1) == 1, "inhibit: %s", strerror(errno));
+    SAME(fk, "1:1e:0 1:2a:0 /");
+    input(u, (uint8_t[]){1, 2, 4, 5, 0, 0, 0, 0}, 8);
+    struct input_event key[2] = {{.type = EV_KEY, .code = KEY_Z, .value = 1}, {.type = EV_SYN}}, up[2] = {{.type = EV_KEY, .code = KEY_Z}, {.type = EV_SYN}};
+    OK(write(fk, key, sizeof key) == sizeof key, "write while inhibited: %s", strerror(errno));
+    SAME(fk, "");
+    OK(write(inh, "0", 1) == 1, "uninhibit: %s", strerror(errno));
+    input(u, (uint8_t[]){1, 0, 0, 0, 0, 0, 0, 0}, 8);
+    SAME(fk, "");
+    // evdev に書いたイベントも出る。ほかの fd がつかんでいる (EVIOCGRAB) あいだは、だれの書いたものも、つかんでいる fd にだけ
+    OK(write(fk, key, sizeof key) == sizeof key && write(fk, up, sizeof up) == sizeof up, "write: %s", strerror(errno));
+    SAME(fk, "1:2c:1 |1:2c:0 |");
+    events(fd2);
+    OK(ioctl(fd2, EVIOCGRAB, 1) == 0, "EVIOCGRAB: %s", strerror(errno));
+    OK(write(fk, key, sizeof key) == sizeof key && write(fk, up, sizeof up) == sizeof up, "write while grabbed: %s", strerror(errno));
+    SAME(fk, "");
+    SAME(fd2, "1:2c:1 |1:2c:0 |");
+    OK(write(fd2, key, sizeof key) == sizeof key && write(fd2, up, sizeof up) == sizeof up, "write by the grabber: %s", strerror(errno));
+    SAME(fk, "");
+    SAME(fd2, "1:2c:1 |1:2c:0 |");
+    close(fd2);
+    close(inh);
+    close(fk);
+    num = mouse;
+    // Linux は止めると装置を閉じて (UHID_CLOSE)、もどすと開く
+    struct pollfd more = {u, POLLIN, 0};
+    while (poll(&more, 1, 100) > 0)
+        read(u, &e, sizeof e);
     // 知らない番号の report は捨てる
     input(u, (uint8_t[]){9, 1, 2, 3}, 4);
     SAME(fd, "");
@@ -236,7 +285,7 @@ static void mouse(void) {
 
 static void dualsense(void) {
     int u = open("/dev/uhid", O_RDWR);
-    OK(create(u, "Test Pad", 0x54c, 0xce6, 0x100, RD, sizeof RD) == 0, "create");
+    OK(create(u, "Test Pad", 0x54c, 0xce6, 0x100, PAD, sizeof PAD) == 0, "create");
     OK(get(u)->type == UHID_START, "START");
     OK(get(u)->type == UHID_OPEN, "OPEN");
     feature(u, 0x09, 20);

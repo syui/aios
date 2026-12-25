@@ -667,11 +667,12 @@ impl UsbFile {
                 if alt != 0 {
                     return Err(-EOPNOTSUPP);
                 }
+                // 答えを待つあいだに抜かれると cd はなくなるので、先に
+                let eps: Vec<u8> = walk(cd).filter(|(at, b)| at.0 as u32 == ifnum && b[1] == 5 && b.len() >= 7).map(|(_, b)| b[2]).collect();
                 match self.request([0x01, 11, 0, 0, ifnum as u8, 0, 0, 0]) {
                     Err(e) if e != -EPIPE || alts.len() > 1 => return Err(e),
                     _ => {}
                 }
-                let eps: Vec<u8> = walk(cd).filter(|(at, b)| at.0 as u32 == ifnum && b[1] == 5 && b.len() >= 7).map(|(_, b)| b[2]).collect();
                 crate::usb::close_eps(self.b, self.d, &eps);
                 Ok(0)
             }
@@ -684,8 +685,8 @@ impl UsbFile {
                     return Err(-EBUSY);
                 }
                 if cd.len() > 5 && c == cd[5] as i32 {
-                    self.request([0x00, 9, c as u8, 0, 0, 0, 0, 0])?;
                     let eps: Vec<u8> = walk(cd).filter(|(_, b)| b[1] == 5 && b.len() >= 7).map(|(_, b)| b[2]).collect();
+                    self.request([0x00, 9, c as u8, 0, 0, 0, 0, 0])?;
                     crate::usb::close_eps(self.b, self.d, &eps);
                     return Ok(0);
                 }

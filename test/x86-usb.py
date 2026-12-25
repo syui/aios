@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# EHCI (USB 2.0 のコントローラ: kernel/src/drivers/usb/ehci.rs) が QEMU の x86_64 の PC で動くか: python3 test/x86-usb.py BUSYBOX [ehci] [tree] [dead]
+# EHCI (USB 2.0 のコントローラ: kernel/src/drivers/usb/ehci.rs) が QEMU の x86_64 の PC で動くか: python3 test/x86-usb.py BUSYBOX [ehci] [tree] [dead] [stuck]
 #   BUSYBOX は静的な x86_64 のもの。カーネルはここでビルドする (AIOS_KERNEL に ELF があればそれを)。/dev/kvm が使えれば KVM で
 #   ehci  companion (UHCI) のある EHCI 2 つに、HS のキーボード、マウスとストレージ: 打った字と動きが /dev/input に、ストレージの
 #         読み書き、抜き差し (読んでいる途中でも)、じかにさした FS の装置は companion へ
@@ -8,7 +8,8 @@
 #         番地、S-mask と C-mask がつないだ形と合うかを見張って ttcheck: の行に書く
 #   dead  つながっているのに何をきいても答えない装置が、ハブの下とルートのポートに: ほかの仕事 (test/usbgap.c) を止めない、
 #         modprobe が待ちすぎない、となりの装置は使える。EHCI と xHCI で。AIOS_QEMU に test/qemu-dead.patch も。zig (build/zig か ZIG) が要る
-#   書かなければ、AIOS_QEMU がなければ ehci、あれば ehci と tree (usb-dead があれば dead も)。しくじった数を終了コードで
+#   stuck xHCI のコマンドがいつまでも終わらない (AIOS_QEMU に test/qemu-stuck.patch も): 取りやめて出しなおし、どの装置も使える
+#   書かなければ、AIOS_QEMU がなければ ehci、あれば ehci と tree (パッチがあれば dead と stuck も)。しくじった数を終了コードで
 import glob
 import os
 import re
@@ -61,6 +62,15 @@ echo "aios-module usbhid" > /tmp/usbhid.ko; a=$(up); insmod /tmp/usbhid.ko; echo
 wait; echo "stopped: $(cat /tmp/g) ms"; devs at
 usbgap 10 > /tmp/g & sleep 0.5; echo "@MON device_add usb-dead,bus=h.0,port=4DEAD"; sleep 1; echo "@MON device_add usb-kbd,id=k2,bus=KBUS"
 wait; echo "stopped again: $(cat /tmp/g) ms"; devs back
+echo "x86-usb: done"; poweroff -f
+"""
+STUCK = r"""#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc p /proc; mount -t sysfs s /sys; mount -t tmpfs t /tmp
+devs() { for d in /sys/bus/usb/devices/*; do [ -e $d/idVendor ] && echo "$1: ${d##*/} $(cat $d/speed) $(cat $d/product)"; done; }
+echo "aios-module usbhid" > /tmp/usbhid.ko; insmod /tmp/usbhid.ko; sleep 8; devs at
+echo "@MON device_add usb-kbd,id=k2,bus=KBUS"; sleep 3; devs back
 echo "x86-usb: done"; poweroff -f
 """
 EHCI = ["-device", "ich9-usb-ehci2,id=a,addr=0x1a.7,multifunction=on", "-device", "ich9-usb-uhci4,masterbus=a.0,firstport=0,addr=0x1a.0,multifunction=on",
@@ -144,6 +154,7 @@ def main():
     if not how:
         dead = "usb-dead" in subprocess.run([QEMU, "-device", "help"], capture_output=True, text=True).stdout
         how = ["ehci"] + ["tree"] * bool(os.environ.get("AIOS_QEMU")) + ["dead"] * dead
+        how += ["stuck"] * ("stuck=" in subprocess.run([QEMU, "-device", "qemu-xhci,help"], capture_output=True, text=True).stdout)
     os.makedirs(out, exist_ok=True)
     elf, bad = kernel(), 0
 
@@ -198,6 +209,14 @@ def main():
             n = len(re.findall(r"port [\d.]+: (?:SET_ADDRESS failed|no device descriptor)", log))
             print("%s %s: gave up after %d tries (6)" % ("ok" if n == 6 else "FAIL", hc, n))
             bad += n != 6
+    if "stuck" in how:
+        # Enable Slot (9)、Address Device (11)、Configure Endpoint (12) が 1 度ずつ
+        for n, what in ((9, "Enable Slot"), (11, "Address Device"), (12, "Configure Endpoint")):
+            args = ["-device", "qemu-xhci,id=h,p2=8,p3=8,stuck=%d" % (256 + n), "-device", "usb-kbd,bus=h.0,port=1", "-device", "usb-mouse,bus=h.0,port=2"]
+            log = run(elf, sys.argv[1], "stuck-%d" % n, "h.0,port=3", args, STUCK)
+            check("xhci: %s never finishes once" % what, log,
+                  ["xhci: a command did not finish: aborting it", "at: 1-1 480 QEMU USB Keyboard", "at: 1-2 480 QEMU USB Mouse", "back: 1-3 480 QEMU USB Keyboard", "x86-usb: done"],
+                  ["panic:", "the controller does not answer", "the controller is dead"])
     print("x86-usb: %d failed" % bad)
     return min(bad, 125)
 

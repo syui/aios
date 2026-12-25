@@ -1037,7 +1037,7 @@ pub fn ioctl(f: &DrmFile, nr: u32, a: &mut [u8]) -> Result<(), i64> {
             if len == 0 || len > i32::MAX as usize - 64 {
                 return Err(-EINVAL);
             }
-            let mut b = vec![0u8; len];
+            let mut b = crate::heap::try_vec(len, false)?;
             copy_in(le64(a, 0), &mut b)?;
             let id = k.new_id();
             k.blobs.insert(id, Blob { owner: f.id(), keep: false, data: b.into() });
