@@ -832,6 +832,11 @@ pub fn turn() -> usize {
     SERVING.load(Ordering::Relaxed)
 }
 
+/// 持っているロックを、ほかの CPU が待っているか
+pub fn waited() -> bool {
+    NEXT.load(Ordering::Relaxed) != SERVING.load(Ordering::Relaxed).wrapping_add(1)
+}
+
 /// この CPU がロックを持っているか
 // [lockless]
 pub fn holding() -> bool {

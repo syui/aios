@@ -364,7 +364,7 @@ pub fn page_held(id: (usize, u64), index: usize) -> bool {
     PRIV.lock().pages.get(&key).is_some_and(|p| !p.idle()) || shared_file().contains_key(&key)
 }
 
-/// 新しく写すとき (mmap): ファイルの off から len を写し、そこに終わりのページがあって写しの表にあれば、終わりの先
+/// 新しく写すとき (mmap): ファイルの off から len を写し、そこに終わりのページがあって写したことがあれば、終わりの先
 /// (同じページの中) を 0 にする (ほかの人が写しで書いたごみが見えない。その人の写しにも映る)。書き出すとき
 /// (WriteJob::run) とあわせて、いつ写しても終わりの先は 0: aios がえらんだちがい (mmap-eof-zero)。
 /// Linux は終わりの先に書いたものがページキャッシュに残り、あとの写しに見える (mmap(2) の BUGS)
@@ -373,11 +373,16 @@ pub fn zero_eof_tail(ino: &InodeRef, off: usize, len: usize) {
     if size % PGSIZE == 0 || size < off || size >= off.saturating_add(len) {
         return;
     }
-    if let Some(c) = shared_file().get(&file_key(ino, size))
-        && !c.hole
-    {
-        let n = size % PGSIZE;
-        unsafe { core::ptr::write_bytes(c.page.add(n), 0, PGSIZE - n) };
+    let n = size % PGSIZE;
+    let zero = |page: *mut u8| unsafe { core::ptr::write_bytes(page.add(n), 0, PGSIZE - n) };
+    if !ino.mapped_writeback() {
+        // 共有メモリ (tmpfs) は写しの表を通らない (Vma::shmem): ファイルのページがあれば、それ
+        if let Ok(Some(page)) = crate::proc::noio(|| ino.page_frame(pg_down(size), false)) {
+            zero(page);
+            kalloc::put(page);
+        }
+    } else if let Some(c) = shared_file().get(&file_key(ino, size)).filter(|c| !c.hole) {
+        zero(c.page);
     }
 }
 
@@ -1672,8 +1677,9 @@ pub struct Vma {
     pub acct: bool,
     /// MAP_NORESERVE か MAP_DROPPABLE で写した (VM_NORESERVE: あとで書けるようにしても数えない)
     pub noreserve: bool,
-    /// 共有の無名の写しの約束 (fork した子や、分けた領域と同じもの)
-    pub share: Option<alloc::rc::Rc<crate::commit::Shared>>,
+    /// 共有で写した tmpfs のファイル (memfd、System V の共有メモリ、共有の無名も): 書き戻すところがなく、ページはいつも
+    /// ファイルシステムのものなので、写しの表 (SHARED_FILE) を通さずに写す (PTE_SHMEM)。fork した子は、さわったときに写す
+    pub shmem: bool,
     /// 先読みの知らせ (MADV_RANDOM で RA_RANDOM: VM_RAND_READ、MADV_SEQUENTIAL で RA_SEQ: VM_SEQ_READ、MADV_NORMAL で 0)
     pub ra: u8,
     /// static-PIE の再配置 (reloc.rs): これのあるページは、ファイルから写すときに書きかえて、自分のものにする
@@ -2335,7 +2341,7 @@ fn is_swap(e: u64) -> bool {
     e & PTE_VALID == 0 && e & PTE_SWAP != 0
 }
 
-/// PTE の種類の印 (CPU が見ないビット) だけ。0 は無名、PTE_FILE はページキャッシュのページ、PTE_SHMEM は共有の無名、両方は
+/// PTE の種類の印 (CPU が見ないビット) だけ。0 は無名、PTE_FILE はページキャッシュのページ、PTE_SHMEM は共有メモリ (Vma::shmem)、両方は
 /// カーネルのページ (フレームバッファ、vDSO: 数えない)。作りなおすときに残す
 const PTE_KIND: u64 = PTE_FILE | PTE_SHMEM;
 
@@ -2361,6 +2367,31 @@ fn rss_kind(e: u64) -> Option<usize> {
         PTE_FILE => Some(RSS_FILE),
         PTE_SHMEM => Some(RSS_SHMEM),
         _ => None,
+    }
+}
+
+/// PTE e (s から始まる領域 v の va) のページの (ファイルのページか、いくつの写しにあるか、書いてあるか)。写しの数は、参照から、
+/// 写しの表とページキャッシュとファイルシステムの持つぶんを引いたもの
+fn page_use(v: &Vma, s: usize, va: usize, e: u64) -> (bool, u64, bool) {
+    let page = page_of(e);
+    let refs = kalloc::refs(page) as u64;
+    match (e & PTE_KIND, &v.back) {
+        (PTE_SHMEM, _) => (true, refs.saturating_sub(1).max(1), true),
+        (PTE_FILE, Backing::File { ino, off, .. }) => {
+            let key = file_key(ino, off + (va - s));
+            let (mut held, mut fs, mut dirty) = (0, false, writable(e));
+            if let Some(c) = shared_file().get(&key).filter(|c| c.page == page) {
+                held += 1;
+                fs |= !c.hole && !c.own;
+                dirty |= c.dirty;
+            }
+            if let Some(p) = PRIV.lock().pages.get(&key).filter(|p| p.page == page) {
+                held += 1;
+                fs |= p.owned;
+            }
+            (true, refs.saturating_sub(held + fs as u64).max(1), dirty)
+        }
+        _ => (false, refs.max(1), true),
     }
 }
 
@@ -3040,9 +3071,9 @@ impl PageTable {
         let noreserve = commit == Commit::NoReserve && crate::commit::noreserve();
         let acct = !shared && !noreserve && (commit == Commit::Force || prot & PROT_WRITE != 0 && commit != Commit::Skip);
         let pages = (end - start) / PGSIZE;
-        let share = shared && !noreserve && matches!(back, Backing::Anon);
+        let anon = shared && matches!(back, Backing::Anon);
         // 外すものの分は、先に引く (Linux の __mmap_region)
-        if (acct || share) && !self.commit_ok(pages) {
+        if (acct || anon && !noreserve) && !self.commit_ok(pages) {
             let old: usize = self.vmas_in(start, end).filter(|(_, v)| v.acct).map(|(&s, v)| (v.end.min(end) - s.max(start)) / PGSIZE).sum();
             if pages > old && !self.commit_ok(pages - old) {
                 return None;
@@ -3058,17 +3089,17 @@ impl PageTable {
         let prot = if nowrite { prot & !PROT_WRITE } else { prot };
         self.note(b'm', start, end, prot);
         self.last_end = end;
-        self.vmas.insert(start, Vma { end, prot, shared, back, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite, acct, noreserve, share: share.then(|| alloc::rc::Rc::new(crate::commit::Shared::new(pages))), ra: 0, fix: None });
+        // 共有の無名は、名前のない tmpfs のファイル (Linux の shmem_zero_setup)。ページは、さわったときに
+        let (back, name) = if anon {
+            let ino = crate::tmpfs::shared_anon(end - start, !noreserve);
+            (Backing::File { ver: file_ver(&ino), ino, off: 0, fend: usize::MAX }, Some("dev/zero (deleted)".into()))
+        } else {
+            (back, None)
+        };
+        let shmem = shared && matches!(&back, Backing::File { ino, .. } if !ino.mapped_writeback());
+        self.vmas.insert(start, Vma { end, prot, shared, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite, acct, noreserve, shmem, ra: 0, fix: None });
         if acct {
             self.charge(pages as isize);
-        }
-        // 共有の無名メモリは、fork のあとも同じページを指すように今作る
-        if shared && matches!(self.vmas[&start].back, Backing::Anon) {
-            let mut va = start;
-            while va < end {
-                self.fault_page(va, false, true).ok()?;
-                va += PGSIZE;
-            }
         }
         Some(())
     }
@@ -3135,13 +3166,14 @@ impl PageTable {
         drop(held);
     }
 
-    /// [start, end) のページを捨てる (領域は残す。次に触れたら作りなおす: MADV_DONTNEED)
+    /// [start, end) のページを捨てる (領域は残す。次に触れたら作りなおす: MADV_DONTNEED)。共有のものは、中身が残るので、
+    /// tmpfs のページを写しから外すだけ
     pub fn discard(&mut self, start: usize, end: usize) {
         let _m = self.mutating();
         self.update_hiwater();
         let mut shared = Vec::new();
         for (&s, v) in self.vmas_in(start, end) {
-            if v.shared {
+            if v.shared && !v.shmem {
                 shared.push((s.max(start), v.end.min(end)));
             }
         }
@@ -3219,7 +3251,7 @@ impl PageTable {
             let areas: Vec<(usize, usize, InodeRef, usize)> = self
                 .vmas
                 .range(start..end)
-                .filter(|(_, v)| v.shared)
+                .filter(|(_, v)| v.shared && !v.shmem)
                 .filter_map(|(&s, v)| match &v.back {
                     Backing::File { ino, off, .. } => Some((s, v.end, ino.clone(), *off)),
                     _ => None,
@@ -3262,7 +3294,7 @@ impl PageTable {
                     }
                 }
                 _ => {
-                    self.vmas.insert(old_end, Vma { end: new_end, prot: PROT_RW, shared: false, back: Backing::Anon, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct: true, noreserve: false, share: None, ra: 0, fix: None });
+                    self.vmas.insert(old_end, Vma { end: new_end, prot: PROT_RW, shared: false, back: Backing::Anon, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct: true, noreserve: false, shmem: false, ra: 0, fix: None });
                     self.charge(pages as isize);
                 }
             }
@@ -3468,8 +3500,7 @@ impl PageTable {
     }
 
     /// /proc/PID/smaps (Linux の fs/proc/task_mmu.c の show_smap と同じ形): maps の行のあとに、領域のページの数を kB で。
-    /// 何人で写しているか (mapcount) は kalloc の参照の数 (ファイルのページは、ページキャッシュ (shared_file) の 1 を
-    /// 引く)。2 以上なら Shared、1 なら Private。Pss は 1 ページを写している数で割ったもの (Linux と同じく 12 ビットの端数を
+    /// 何人で写しているか (mapcount) は kalloc の参照の数から (page_use)。2 以上なら Shared、1 なら Private。Pss は 1 ページを写している数で割ったもの (Linux と同じく 12 ビットの端数を
     /// もって足す)。dirty は、無名のページ (と、ファイルを写した領域で COW したページ) はいつも、ファイルのページは
     /// キャッシュの dirty か書ける PTE。Referenced は PTE の AF。スワップに出したものは Swap と SwapPss。
     /// ページを持たないもの (/dev/fb0 などの Pages: Linux の VM_PFNMAP) は 0。透明な大きいページ、KSM、hugetlb、mlock、
@@ -3477,15 +3508,15 @@ impl PageTable {
     /// 書いた無名のページの Shared_Dirty を見て (arm64 の古いカーネルのバグを調べる)、読めなければ起きない
     /// /proc/PID/smaps_rollup (Linux の show_smaps_rollup): はじめの領域のはじめから終わりの領域の終わりまでを 1 行目
     /// (---p 00000000 00:00 0 と [rollup])、smaps の数をみな足したもの。Pss は無名 / ファイル / 共有メモリに分ける
-    /// (aios はページキャッシュにないものを無名、あるものをファイル。共有メモリの分はない)
     pub fn smaps_rollup_text(&self) -> alloc::string::String {
         use core::fmt::Write;
         let (first, last) = match (self.vmas.keys().next(), self.vmas.values().last()) {
             (Some(&s), Some(v)) => (s, v.end),
             _ => return alloc::string::String::new(),
         };
-        // (rss, sc, sd, pc, pd, rf, anon, swap) はバイト、(pss, pss_dirty, pss_anon, pss_file, pss_locked) は 12 ビットの端数つき
-        let mut t = [0u64; 13];
+        // (rss, sc, sd, pc, pd, rf, anon, swap) はバイト、(pss, pss_dirty, pss_anon, pss_file, pss_locked, pss_shmem) は 12 ビットの
+        // 端数つき
+        let mut t = [0u64; 14];
         for (&s, v) in &self.vmas {
             if matches!(v.back, Backing::Pages { .. }) {
                 continue;
@@ -3497,18 +3528,9 @@ impl PageTable {
                     t[7] += pg;
                     return;
                 }
-                let page = page_of(e);
-                let cached = match &v.back {
-                    Backing::File { ino, off, .. } => shared_file().get(&file_key(ino, off + (va - s))).filter(|c| c.page == page).map(|c| c.dirty),
-                    _ => None,
-                };
-                let refs = kalloc::refs(page) as u64;
-                let (mapcount, dirty) = match cached {
-                    Some(d) => (refs.saturating_sub(1).max(1), d || writable(e)),
-                    None => (refs.max(1), true),
-                };
+                let (file, mapcount, dirty) = page_use(v, s, va, e);
                 t[0] += pg;
-                if cached.is_none() {
+                if !file {
                     t[6] += pg;
                 }
                 if e & PTE_AF != 0 {
@@ -3519,7 +3541,7 @@ impl PageTable {
                 if dirty {
                     t[9] += share;
                 }
-                t[if cached.is_none() { 10 } else { 11 }] += share;
+                t[if !file { 10 } else if v.shmem { 13 } else { 11 }] += share;
                 if v.locked {
                     t[12] += share;
                 }
@@ -3543,7 +3565,7 @@ impl PageTable {
             ("Pss_Dirty:", t[9] >> 22),
             ("Pss_Anon:", t[10] >> 22),
             ("Pss_File:", t[11] >> 22),
-            ("Pss_Shmem:", 0),
+            ("Pss_Shmem:", t[13] >> 22),
             ("Shared_Clean:", kb(t[1])),
             ("Shared_Dirty:", kb(t[2])),
             ("Private_Clean:", kb(t[3])),
@@ -3625,7 +3647,7 @@ impl PageTable {
     }
 
     /// /proc/PID/pagemap の 1 ページの 8 バイト (Linux の pte_to_pagemap_entry): 63 present、62 swapped、61 file (ページ
-    /// キャッシュのページか共有の無名)、56 exclusive (写しているのが 1 つだけ)、PFN は show_pfn のときだけ (CAP_SYS_ADMIN)
+    /// キャッシュのページか共有メモリ)、56 exclusive (写しているのが 1 つだけ)、PFN は show_pfn のときだけ (CAP_SYS_ADMIN)
     pub fn pagemap_entry(&self, va: usize, show_pfn: bool) -> u64 {
         let Some((s, v)) = self.find(va) else { return 0 };
         if matches!(v.back, Backing::Pages { .. }) {
@@ -3639,20 +3661,11 @@ impl PageTable {
                 out = 1 << 62;
                 return;
             }
-            let page = page_of(e);
-            let cached = match &v.back {
-                Backing::File { ino, off, .. } => shared_file().get(&file_key(ino, off + (va - s))).is_some_and(|c| c.page == page),
-                _ => false,
-            };
-            let refs = kalloc::refs(page) as u64;
-            let mapcount = if cached { refs.saturating_sub(1) } else { refs };
+            let (file, mapcount, _) = page_use(v, s, va, e);
             out = 1 << 63;
             // ファイルのページ: ページキャッシュのものか、ファイルの領域でまだ写していない (書けない PTE の) もの (aios は
-            // ページキャッシュを持たないファイル (tmpfs) の私有の写しを、はじめから自分のページに読む)
-            let file_page = cached || (matches!(v.back, Backing::File { .. }) && !writable(e));
-            // ページキャッシュにないファイルのページ (tmpfs のもの) も、ファイルシステムが 1 つ持っている
-            let mapcount = if file_page && !cached { refs.saturating_sub(1).max(1) } else { mapcount };
-            if file_page || v.shared {
+            // ページで持たないファイルの私有の写しを、はじめから自分のページに読む)
+            if file || v.shared || (matches!(v.back, Backing::File { .. }) && !writable(e)) {
                 out |= 1 << 61;
             }
             if mapcount == 1 {
@@ -3696,18 +3709,9 @@ impl PageTable {
                         swap += pg;
                         return;
                     }
-                    let page = page_of(e);
-                    let cached = match &v.back {
-                        Backing::File { ino, off, .. } => shared_file().get(&file_key(ino, off + (va - s))).filter(|c| c.page == page).map(|c| c.dirty),
-                        _ => None,
-                    };
-                    let refs = kalloc::refs(page) as u64;
-                    let (mapcount, dirty) = match cached {
-                        Some(d) => (refs.saturating_sub(1).max(1), d || writable(e)),
-                        None => (refs.max(1), true),
-                    };
+                    let (file, mapcount, dirty) = page_use(v, s, va, e);
                     rss += pg;
-                    if cached.is_none() {
+                    if !file {
                         anon += pg;
                     }
                     if e & PTE_AF != 0 {
@@ -4058,6 +4062,35 @@ impl PageTable {
         }
     }
 
+    /// 共有メモリのフォルトの fault-around: まど (around) のうち、もうあるページだけを (穴のページは作らない)
+    fn map_around_shmem(&mut self, start: usize, ino: &InodeRef, off: usize, prot: u8, page_va: usize, pte: *mut u64) {
+        let Some((_, v)) = self.find(page_va) else { return };
+        let (lo, hi) = around(start, v.end, usize::MAX, page_va);
+        let size = pg_up(ino.meta().size as usize);
+        let mut n = 0;
+        for va in (lo..hi).step_by(PGSIZE) {
+            let foff = off + (va - start);
+            if foff >= size {
+                break;
+            }
+            // 同じ PTE の表の中 (まどは表をまたがない)
+            let p = unsafe { pte.offset((va as isize - page_va as isize) / PGSIZE as isize) };
+            if va == page_va || unsafe { *p } != 0 {
+                continue;
+            }
+            let Ok(Some(page)) = crate::proc::noio(|| ino.page_frame(foff, false)) else { continue };
+            if prot & PROT_EXEC != 0 {
+                sync_icache(page as usize, PGSIZE);
+            }
+            unsafe { *p = make_pte(v2p(page as usize) as u64, prot, false) | PTE_SHMEM };
+            n += 1;
+        }
+        if n > 0 {
+            self.rss[RSS_SHMEM].fetch_add(n as isize, Ordering::Relaxed);
+            FAULT_KIND[10].0.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
     /// va のページを用意する。write なら自分だけのものにして書けるように。
     /// force はカーネルが書く (exec で読み取り専用の領域に読み込む): 権限は変えずに自分だけのものに
     fn fault_page(&mut self, va: usize, write: bool, force: bool) -> Result<(), FaultErr> {
@@ -4138,7 +4171,7 @@ impl PageTable {
         let _m = self.mutating();
         *kind = 1;
         let (start, v) = self.find(va).ok_or(FaultErr::NoMap)?;
-        let (prot, shared, back) = (v.prot, v.shared, v.back.clone());
+        let (prot, shared, shmem, back) = (v.prot, v.shared, v.shmem, v.back.clone());
         let fault_ra = match &back {
             Backing::File { off, .. } => v.fault_ra(start, *off),
             _ => crate::vfs::FaultRa::default(),
@@ -4157,6 +4190,37 @@ impl PageTable {
             _ => None,
         };
         let size_of = |ino: &InodeRef| ver.map_or_else(|| ino.meta().size, |v| v.1) as usize;
+        if let (true, Backing::File { ino, off, .. }) = (shmem, &back) {
+            // 共有メモリ: tmpfs のページそのものを、はじめから prot のとおりに (Linux の shmem_fault: 書いた印はいらない。
+            // 更新時刻は、書くフォルトでだけ進む: fault_dirty_shared_page)
+            *kind = 2;
+            let foff = off + (page_va - start);
+            let page = if has_page(e) {
+                page_of(e)
+            } else {
+                if foff >= pg_up(size_of(ino)) {
+                    return Err(FaultErr::Bus);
+                }
+                const ENOMEM: i64 = 12;
+                match ino.page_frame(foff, true) {
+                    Ok(Some(p)) => p,
+                    Err(e) if e == -ENOMEM => return Err(FaultErr::NoMem),
+                    _ => return Err(FaultErr::Bus),
+                }
+            };
+            if prot & PROT_EXEC != 0 {
+                sync_icache(page as usize, PGSIZE);
+            }
+            if write {
+                let _ = ino.page_written(foff, true);
+            }
+            self.set_pte(pte, e, make_pte(v2p(page as usize) as u64, prot, false) | PTE_SHMEM);
+            flush_changed(self.root_pa(), page_va, e);
+            if !has_page(e) {
+                self.map_around_shmem(start, ino, *off, prot, page_va, pte);
+            }
+            return Ok(());
+        }
         if let (true, Backing::File { ino, off, fend, .. }) = (shared, &back) {
             // MAP_SHARED のファイル: ファイルのページそのもの (1 枚) をみんなで。書くときに印をつける
             *kind = 2;
@@ -4349,7 +4413,7 @@ impl PageTable {
                     sync_icache(page as usize, PGSIZE);
                 }
             }
-            self.set_pte(pte, e, make_pte(v2p(page as usize) as u64, prot, false) | if shared { PTE_SHMEM } else { 0 });
+            self.set_pte(pte, e, make_pte(v2p(page as usize) as u64, prot, false));
         } else if write || force {
             let old = page_of(e);
             if !shared && sharers(old) > 1 {
@@ -5037,7 +5101,7 @@ impl PageTable {
                 self.note(b'm', va, end, prot);
                 self.last_end = end;
                 self.named += name.is_some() as u64;
-                self.vmas.insert(va, Vma { end, prot, shared: false, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct, noreserve, share: None, ra: 0, fix: None });
+                self.vmas.insert(va, Vma { end, prot, shared: false, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct, noreserve, shmem: false, ra: 0, fix: None });
                 if acct {
                     self.charge((len / PGSIZE) as isize);
                 }
@@ -5201,10 +5265,10 @@ impl PageTable {
     }
 
     /// 領域ごとの (先頭, 終わり, prot, 共有か) (fork が PTE を写すときに見るもの)。fork でこわす領域 (wipe) は入れない:
-    /// 子は 0 のページから
+    /// 子は 0 のページから。共有メモリ (shmem) も: 子は、さわったときに写す (Linux の vma_needs_copy)
     // [lockless]
     fn areas(&self) -> Vec<(usize, usize, u8, bool)> {
-        self.vmas.iter().filter(|(_, v)| !v.wipe && !v.dontcopy).map(|(&s, v)| (s, v.end, v.prot, v.shared)).collect()
+        self.vmas.iter().filter(|(_, v)| !v.wipe && !v.dontcopy && !v.shmem).map(|(&s, v)| (s, v.end, v.prot, v.shared)).collect()
     }
 
     /// fork した子に渡す領域 (MADV_DONTFORK のものはのぞく)。mlock は受けつがない (Linux の dup_mmap も VM_LOCKED と
@@ -5225,7 +5289,7 @@ impl PageTable {
     /// /proc/PID/status と statm の数 (Linux の task_mem。ページの数): [RssAnon, RssFile, RssShmem, VmData, VmStk, VmExe,
     /// VmLib, VmPTE, VmSwap, ファイルの写しの (はじめ, 終わり) は別に]。stack をふくむ領域が VmStk、私有で書けるほかの領域が
     /// VmData、実行できて書けない領域のうち exe (動かしているプログラムのパス) のものが VmExe、ほかが VmLib (vDSO も)。
-    /// RssFile はページキャッシュのページを写しているもの、RssShmem は MAP_SHARED の無名、ほかは RssAnon (数えておいたもの:
+    /// RssFile はページキャッシュのページを写しているもの、RssShmem は共有メモリ (Vma::shmem)、ほかは RssAnon (数えておいたもの:
     /// recount)。カーネルと装置のページは数えない (Linux の VM_PFNMAP)。VmPTE は根より下のテーブルのページ
     pub fn status_mem(&self, stack: usize, exe: &str) -> [usize; 9] {
         let mut m = [self.rss_of(RSS_ANON), self.rss_of(RSS_FILE), self.rss_of(RSS_SHMEM), 0, 0, 0, 0, 0, self.rss_of(RSS_SWAP)];
@@ -5706,7 +5770,7 @@ impl PageTable {
     pub fn reclaim_file(&mut self, want: usize) -> (bool, usize) {
         let _m = self.mutating();
         let hand = self.fclock;
-        let file = |v: &Vma| matches!(v.back, Backing::File { .. }) && !v.locked;
+        let file = |v: &Vma| matches!(v.back, Backing::File { .. }) && !v.locked && !v.shmem;
         // ファイルを写した領域を、針のところから一周 (領域の先頭, 見はじめ, 終わり)
         let mut ranges = Vec::new();
         for (&s, v) in &self.vmas {

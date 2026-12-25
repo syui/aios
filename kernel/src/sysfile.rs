@@ -1114,9 +1114,8 @@ pub fn sync_file_range(fd: u64, off: i64, n: i64, flags: u64) -> R {
     Ok(0)
 }
 
-/// iovec を写す (Linux の iovec_from_user と __import_iovec): 多すぎるか、長さが負なら EINVAL、入れ物がユーザーの番地から
-/// はみ出せば EFAULT。みなで MAX_RW_COUNT まで (その先は切る)
-pub fn iovecs(iov: usize, cnt: usize) -> Result<Vec<(usize, usize)>, i64> {
+/// iovec を写す (Linux の iovec_from_user): 多すぎるか、長さが負なら EINVAL
+pub fn iovec_from_user(iov: usize, cnt: usize) -> Result<Vec<(usize, usize)>, i64> {
     if cnt > 1024 {
         return Err(crate::why::inval());
     }
@@ -1130,6 +1129,12 @@ pub fn iovecs(iov: usize, cnt: usize) -> Result<Vec<(usize, usize)>, i64> {
         }
         v.push((base, len));
     }
+    Ok(v)
+}
+
+/// 自分の入れ物の iovec (Linux の __import_iovec): ユーザーの番地からはみ出せば EFAULT。みなで MAX_RW_COUNT まで (その先は切る)
+pub fn iovecs(iov: usize, cnt: usize) -> Result<Vec<(usize, usize)>, i64> {
+    let mut v = iovec_from_user(iov, cnt)?;
     let mut room = MAX_RW_COUNT;
     for (base, len) in v.iter_mut() {
         // 1 つだけなら、切ってから番地を見る (import_ubuf)
@@ -3071,6 +3076,17 @@ pub fn fallocate(fd: u64, mode: u64, off: i64, len: i64) -> R {
     ino.ready(if mode & (PUNCH_HOLE | ZERO_RANGE) != 0 { vfs::Soon::Punch(from, n) } else { vfs::Soon::Write(Some(from), n) });
     ino.fallocate(mode, off as u64, len as u64, &|| vfs::drop_privs(&ino))?;
     Ok(0)
+}
+
+/// 写しているファイルの off から len を穴に (MADV_REMOVE。Linux の madvise_remove の vfs_fallocate)
+pub fn punch(ino: &InodeRef, off: usize, len: usize) -> Result<(), i64> {
+    const PUNCH_HOLE_KEEP_SIZE: u32 = 0x03;
+    // 足すだけのもの (chattr +a) と変えられないもの (+i)
+    if ino.guard_flags() & 0x30 != 0 {
+        return Err(-vfs::EPERM);
+    }
+    ino.ready(vfs::Soon::Punch(off, len));
+    ino.fallocate(PUNCH_HOLE_KEEP_SIZE, off as u64, len as u64, &|| vfs::drop_privs(ino))
 }
 
 pub fn truncate(pathp: usize, len: i64) -> R {

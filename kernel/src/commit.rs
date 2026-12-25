@@ -1,5 +1,5 @@
 // メモリの約束 (Linux の mm/util.c の __vm_enough_memory と vm_committed_as): ページは触れたときに作るので、mmap のときには、あとで
-// 要るかもしれないページの数だけを数えておく。私有で書ける写し (Vma::acct: Linux の VM_ACCOUNT)、共有の無名の写し (Vma::share。最後の
+// 要るかもしれないページの数だけを数えておく。私有で書ける写し (Vma::acct: Linux の VM_ACCOUNT)、共有の無名の写し (tmpfs::Pages::paid。最後の
 // 写しが消えるまで、はじめの大きさ)、tmpfs のページの合計が /proc/meminfo の Committed_AS
 //
 //   /proc/sys/vm/overcommit_memory   0 (既定) 1 度に RAM とスワップの合計をこえるものだけ断る
@@ -32,7 +32,7 @@ pub fn add(n: isize) {
     }
 }
 
-/// 共有の無名の写しの約束 (Linux の shmem_acct_size)。fork や分けたものは同じものを持ち、最後の 1 つが消えたら返す
+/// 共有の無名の写しの約束 (Linux の shmem_acct_size)。中身のファイル (tmpfs::shared_anon) が持ち、最後の写しが外れたら返す
 pub struct Shared(usize);
 
 impl Shared {

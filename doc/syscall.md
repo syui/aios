@@ -342,6 +342,8 @@ MAP_SHARED、SHM_RDONLY の shmat は、あとから mprotect で書けるよう
 - process_madvise と process_mrelease (Linux 5.10 と 5.15): ほかのプロセスには、こわさない知らせ (WILLNEED、COLD、PAGEOUT、
   COLLAPSE) だけを CAP_SYS_NICE で。process_mrelease は終わりかけなら 0 (aios はスレッドが終わるときにすぐ返す)。
   test/procmadv.c は Linux と 5 行同じ
+- process_vm_readv と process_vm_writev (procvm.rs): ほかのプロセスのメモリを、止めずに写す。してよいかは ptrace の ATTACH と
+  同じ。test/procvm.c は Linux と 41 個同じ (root でも)
 - remap_file_pages: Linux 4.0 からと同じく mmap でまねる (MAP_SHARED のファイルの領域を、ファイルの pgoff から MAP_FIXED と
   同じ道で写しなおす)。test/remapfp.c は tmpfs と ext4 で Linux と 14 行同じ
 
