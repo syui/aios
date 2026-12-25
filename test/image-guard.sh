@@ -25,7 +25,7 @@ ln -s aish r/bin/sh
 NG=${NETGATE:-}
 [ -n "$NG" ] || { fetch http://10.0.2.2:8000/bin/netgate -o netgate > /dev/null 2>&1 && NG=$D/netgate; }
 [ -n "$NG" ] && cp "$NG" r/bin/netgate && chmod 755 r/bin/netgate
-for c in cat cut dd df echo head id ls sleep stat tail touch wc chroot hostname printf true cp chmod tr; do ln -s coreutils r/bin/$c; done
+for c in cat cut dd df echo head id ls sleep stat tail touch wc chroot hostname printf true cp chmod tr test; do ln -s coreutils r/bin/$c; done
 echo 'app:x:1000:1000::/home/app:/bin/sh' > r/etc/passwd
 mkdir -p r/home/app
 tar -C r -cf layer.tar bin data etc home
@@ -106,6 +106,58 @@ if [ -n "$NG" ]; then
   p noport run -p 80 $I true
   kill $box $box2 $srv
   wait $box $box2 $srv 2>/dev/null
+
+  # aibox compose: 名前でつながる、待つ順、healthcheck、起こしなおし、env_file、ログ、止める順
+  mkdir c
+  printf 'SECRET=s3 cret # said\nWHO="$NAME-x"\n' > c/secret.env
+  echo "NAME=me" > c/.env
+  cat > c/compose.yml <<EOF
+x-all: &all
+  image: $D/l
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  init: true
+services:
+  db:
+    <<: *all
+    command: sh -c 'touch /tmp/up; exec netgate serve 5432 rows'
+    healthcheck: {test: "test -e /tmp/up", interval: 300ms, retries: 20}
+    volumes: [./data:/data, kept:/kept]
+  web:
+    <<: *all
+    environment: [GREETING=hello]
+    env_file: ./secret.env
+    command: ["sh", "-c", "netgate say db 5432; netgate say other 5432; echo \$\$GREETING \$\$SECRET \$\$WHO; hostname; echo x > /data/y; ls /proc/1/fd /proc/self/fd | wc -w; exec netgate serve 80 page"]
+    volumes: [./data:/data]
+    ports: ["127.0.0.1:7103:80"]
+    depends_on: {db: {condition: service_healthy}}
+  flaky:
+    <<: *all
+    restart: on-failure:2
+    command: sh -c 'exit 3'
+  other:
+    <<: *all
+    networks: [away]
+    command: netgate serve 5432 private
+networks: {away: }
+EOF
+  C="$A compose -p guard -f c/compose.yml"
+  p c-up $C up -d
+  sleep 2
+  p c-page r/bin/netgate say 127.0.0.1 7103
+  p c-ps $C ps
+  p c-again $C up -d
+  grep -l 's3 cret' /proc/[0-9]*/cmdline > c-leak.out 2>/dev/null
+  p c-down $C down
+  p c-logs $C logs web
+  p c-flaky $C logs flaky
+  p c-gone $C ps
+  p c-closed r/bin/netgate say 127.0.0.1 7103
+  printf 'services: {a: {image: x, privileged: true}}\n' > c/bad.yml
+  p c-bad $A compose -f c/bad.yml config
+  C="$A compose -p guard2 -f c/once.yml"
+  printf 'services:\n  a: {image: %s, command: sh -c "exit 4"}\n  b: {image: %s, command: "true", depends_on: {a: {condition: service_completed_successfully}}}\n' $D/l $D/l > c/once.yml
+  p c-once $C up
   p closed r/bin/netgate say 127.0.0.1 7100
 fi
 wait
@@ -145,6 +197,18 @@ if [ -n "$NG" ]; then
   t net-none "$(o none)" "$(printf 'Network unreachable\nrc 1')"
   t bad-publish "$(tail -1 noport.out)" "rc 2"
   t publish-ends "$(o closed)" "$(printf 'Connection refused\nrc 1')"
+  t compose-up "$(o c-up)$(o c-page)" "$(printf 'rc 0page\nrc 0')"
+  t compose-names "$(cut -d '|' -f 2- c-logs.out | head -4)" "$(printf ' rows\n unknown host\n hello s3 cret me-x\n web')"
+  t compose-no-fds "$(cut -d '|' -f 2- c-logs.out | sed -n 5p | tr -d " ")" 9
+  t compose-ps "$(tr -s ' ' < c-ps.out | grep -E '^(db|web|flaky) ' | cut -d ' ' -f 1-3 | sed 's/ [0-9]*s$//')" "$(printf 'db running (healthy)\nflaky exited (3)\nweb running')"
+  t compose-restart "$(grep -c 'exited with code 3' c-flaky.out)" 3
+  t compose-twice "$(grep -c 'already running' c-again.out)$(tail -1 c-again.out)" "1rc 1"
+  t compose-no-secret-in-args "$(o c-leak)" ""
+  t compose-volumes "$(cat c/data/y)" x
+  t compose-down "$(o c-down)$(tail -1 c-gone.out)$(tail -1 c-closed.out)" "rc 0rc 1rc 1"
+  t compose-stops "$(grep -c 'exited with code 143' c-logs.out)" 1
+  t compose-refuses "$(o c-bad)" "$(printf 'aibox compose: services.a.privileged: aibox gives no capabilities\nrc 1')"
+  t compose-failed "$(grep -c 'b: a exited with code 4; stopping' c-once.out)$(tail -1 c-once.out)" "1rc 1"
 else
   echo "skip the network (no netgate)"
 fi
@@ -157,6 +221,7 @@ done
 t nothing-left "$left" 0
 
 ap image rm localhost/image-guard:1 >/dev/null 2>&1
+rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}"/ai.syui.os/compose/guard "${XDG_DATA_HOME:-$HOME/.local/share}"/ai.syui.os/compose/guard2
 cd / && rm -rf "$D"
 echo "image-guard: $n, $fail failed"
 [ "$fail" = 0 ]

@@ -7,6 +7,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 const SOL_AIOS: i32 = 0xa105;
 const GATE_PORT: i32 = 1;
 const GATE_OUT: i32 = 2;
+const GATE_NET: i32 = 3;
 
 #[derive(Clone, Copy, PartialEq, Default)]
 pub enum Mode {
@@ -27,6 +28,9 @@ pub struct Net {
     pub link: Vec<(Ipv4Addr, u16, u16)>,
     /// 番地、prefix の長さ、ポート (0 はどれでも)
     pub allow: Vec<(Ipv4Addr, u8, u16)>,
+    /// compose のもの: この NET の戸口と番地、つながるほかのサービスの戸口と番地
+    pub door: Option<(OwnedFd, Ipv4Addr)>,
+    pub peers: Vec<(OwnedFd, Ipv4Addr)>,
 }
 
 /// [IP:]HOST:PORT (docker の -p と同じ順: 外、中)
@@ -105,8 +109,16 @@ impl Net {
         }
         self.allow.iter().for_each(|&(ip, len, port)| rule(2, ip, port, 0, len));
         self.link.iter().for_each(|&(ip, port, inner)| rule(3, ip, port, inner, 0));
+        // 戸口の fd は、ポート 2 つのところに
+        self.peers.iter().for_each(|(d, ip)| rule(5, *ip, d.as_raw_fd() as u16, (d.as_raw_fd() >> 16) as u16, 0));
+        if let Some((_, ip)) = &self.door {
+            rule(6, *ip, 0, 0, 0);
+        }
         let old = |e: std::io::Error| if e.raw_os_error() == Some(libc::ENOPROTOOPT) { "this kernel is too old (update aikernel, or --net host)".to_string() } else { e.to_string() };
         set(&socks[0], GATE_OUT, &rules).map_err(|e| format!("network: {}", old(e)))?;
+        if let Some((d, _)) = &self.door {
+            set(d, GATE_NET, &[]).map_err(|e| format!("network: {}", old(e)))?;
+        }
         for (&(ip, port, inner), s) in self.publish.iter().zip(&socks[1..]) {
             set(s, GATE_PORT, &(inner as u32).to_le_bytes()).map_err(|e| format!("-p {}:{}:{}: {}", ip, port, inner, old(e)))?;
         }

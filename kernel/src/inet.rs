@@ -429,6 +429,8 @@ pub struct Inet {
     ext_listen: Option<Vec<SocketHandle>>,
     /// 分けた NET の、このポートにわたした口 (gate.rs の GATE_PORT)
     gate: Option<(u64, u16)>,
+    /// 戸口になっている NET (gate.rs の GATE_NET)
+    gate_net: Option<u64>,
     /// listen: SYN cookie をさいごに出した時刻 (起動からの ns。0 はまだ)
     cookie_at: u64,
     /// fstat に見せるもの (Linux の sockfs の inode)
@@ -771,6 +773,7 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         ext: None,
         ext_listen: None,
         gate: None,
+        gate_net: None,
         cookie_at: 0,
         ino: crate::unix::new_ino(),
         uid,
@@ -879,7 +882,7 @@ fn eth() -> u32 {
 /// aios の中のアドレスか (Linux の RTN_LOCAL: 127.0.0.0/8 と、分けていない NET の eth0 のアドレス)。分けた NET の
 /// 127.0.0.0/8 は、lo を一度 UP にして番地ができてから
 fn is_local(a: u32, netns: u64) -> bool {
-    (a >> 24 == 127 && crate::ns::lo_state(netns).has_v4()) || (netns == 0 && net::is_eth_addr(a))
+    (a >> 24 == 127 && crate::ns::lo_state(netns).has_v4()) || if netns == 0 { net::is_eth_addr(a) } else { crate::gate::me(netns) == Some(a) }
 }
 
 fn is_multicast(a: u32) -> bool {
@@ -912,6 +915,10 @@ fn route(netns: u64, daddr: u32, saddr: u32) -> Result<(u32, u32, bool), i64> {
     if netns == 0 && net::is_eth_addr(daddr) {
         // local の道の prefsrc (secondary の番地へは primary から)
         return Ok((daddr, if saddr != 0 { saddr } else { net::src4(daddr) }, true));
+    }
+    // 分けた NET の、自分の番地と、つながっているほかの NET の番地
+    if netns != 0 && (crate::gate::me(netns) == Some(daddr) || crate::gate::peer(netns, daddr).is_some()) {
+        return Ok((daddr, if saddr != 0 { saddr } else { crate::gate::seen_as(netns) }, true));
     }
     // 分けた NET からは、あけた口だけ (gate.rs。ポートは ext_connect と ext_udp_send が見る)
     if (netns != 0 && !crate::gate::may_send(netns, daddr, None)) || net::get().is_none() || eth() == 0 {
@@ -1190,9 +1197,14 @@ fn gate_of(netns: u64, port: u16) -> Option<InetRef> {
 }
 
 /// 中どうしのつなぎで、その NET にはだれも listen していないとき: 外の口なら分けた NET の中のものへ、分けた NET の 127.0.0.1 の
-/// つないだ口 (--link) なら外のものへ (それが、ほかの分けた NET にわたした口でもよい)
+/// つないだ口 (--link) なら外のものへ (それが、ほかの分けた NET にわたした口でもよい)、つながっているほかの NET の番地なら
+/// その中のものへ
 fn gate_listener(netns: u64, daddr: u32, dport: u16) -> Option<InetRef> {
     let lo = crate::netlink::LO_INDEX;
+    if let Some(door) = crate::gate::peer(netns, daddr) {
+        let net = door?.try_borrow().ok()?.gate_net?;
+        return lookup_listener(net, crate::gate::me(net).unwrap_or(daddr), dport, lo);
+    }
     let (addr, port) = if netns == 0 {
         (daddr, dport)
     } else if daddr >> 24 == 127 {
@@ -1214,7 +1226,18 @@ fn gate_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
         return Err(-EPERM);
     }
     match opt {
-        crate::gate::GATE_OUT => crate::gate::set_out(netns, val)?,
+        crate::gate::GATE_OUT => crate::gate::set_out(netns, val, |fd| {
+            let f = crate::socket::inet(fd as u64)?;
+            let ok = f.try_borrow().is_ok_and(|s| s.net == 0 && s.tcp && s.family == AF_INET);
+            if ok { Ok(Rc::downgrade(&f)) } else { Err(crate::why::inval()) }
+        })?,
+        crate::gate::GATE_NET => {
+            let mut s = u.borrow_mut();
+            if !s.tcp || s.family != AF_INET || s.num != 0 || s.state != St::Close {
+                return Err(crate::why::inval());
+            }
+            s.gate_net = Some(netns);
+        }
         crate::gate::GATE_PORT if val.len() >= 4 => {
             let inner = u16::try_from(u32::from_le_bytes(val[..4].try_into().unwrap())).ok().filter(|&p| p != 0).ok_or_else(|| crate::why::inval())?;
             let mut s = u.borrow_mut();
@@ -2182,6 +2205,8 @@ fn syn(u: &InetRef, in_call: bool) {
     let c = {
         let l = l.borrow();
         let c = new_sock_as(true, l.protocol, l.uid, l.gid, l.net);
+        // NET をまたいだものは、127.0.0.1 からには見せない (gate.rs)
+        let (from, to) = if l.net == netns { (saddr, daddr) } else { (crate::gate::seen_as(netns), if l.net == 0 { daddr } else { crate::gate::seen_as(l.net) }) };
         {
             let mut x = c.borrow_mut();
             // accept されるまで fd はないが、閉じたもの (SOCK_DEAD) ではない
@@ -2232,21 +2257,21 @@ fn syn(u: &InetRef, in_call: bool) {
             x.minttl = l.minttl;
             x.uid = l.uid;
             x.gid = l.gid;
-            x.rcv_saddr = daddr;
-            x.saddr = daddr;
+            x.rcv_saddr = to;
+            x.saddr = to;
             // SOCK_BINDPORT_LOCK は写さない (sk_clone_lock: 子は bind でポートを決めたものではない。閉じればポートを
             // 手放し、ss の autobound のフィルター (INET_DIAG_BC_AUTO) にも入る)
             x.lock_addr = l.lock_addr;
             x.lock_port = false;
-            x.daddr = saddr;
+            x.daddr = from;
             x.dport = sport;
             // AF_INET6 で待つものの子は AF_INET6 (IPv4 のつながりなら名前は写した番地)。IPv6 の設定も引きつぐ
             x.family = l.family;
             x.v6only = l.v6only;
             x.v6 = v6;
-            x.rcv6 = if v6 { daddr6 } else { mapped(daddr) };
+            x.rcv6 = if v6 { daddr6 } else { mapped(to) };
             x.saddr6 = x.rcv6;
-            x.daddr6 = if v6 { saddr6 } else { mapped(saddr) };
+            x.daddr6 = if v6 { saddr6 } else { mapped(from) };
             x.hops6 = l.hops6;
             x.mc_hops6 = l.mc_hops6;
             x.mc_loop6 = l.mc_loop6;

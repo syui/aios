@@ -188,7 +188,9 @@ ap image pull NAME... / ap image ls / ap image rm NAME...                       
   家が空なら tmpfs、`-b HOST:PATH[:ro]`。PID、UTS (ホスト名は image の名前)、IPC、NET も分ける (下の「ネットワーク」)。
   書けるのは /tmp、/dev、家、`-b` だけ (landlock。根は EROFS)。seccomp はいつもの DEFAULT_DENY に
   Docker の既定が止めるものも (下の「守り」)。環境は image の Env と PATH・HOME・HOSTNAME・TERM、`-e K[=V]`。
-  `-u USER[:GROUP]`、`--entrypoint CMD`。終わりの番号とシグナルは中のものと同じ (SIGTERM なら 143)
+  `-u USER[:GROUP]`、`--entrypoint CMD` (docker と同じで、image の Cmd も消す)、`--workdir`、`--hostname`、`--stop-signal`。
+  終わりの番号とシグナルは中のものと同じ (SIGTERM なら 143)。aibox への SIGTERM は、image の StopSignal にして渡す。外の
+  aibox が開いていた口は、中へは渡らない
 - 使うカーネルのもの (ユーザーの namespace の中の chroot、ファイルの bind マウント、tmpfs の持ち主、chroot の中の
   unshare(CLONE_NEWUSER) は EPERM、書く口の open の errno の順、landlock の中の chroot): `test/ldiff.sh container` が
   Linux 7.4 と 54 行まるごと同じ。動かしているあいだも、外のプロセスの大きなロックなしの open と作る・消すはそのまま
@@ -219,7 +221,42 @@ aibox --net host --image APP                      # 分けない
 - 決めるのは起こすときの 1 度だけで、中からは広げられない
 - 中では、cap がなくても 1024 より下のポートを listen できる (docker と同じ)
 - 出るものも入るものも、この機械のファイアウォール (nftables) を通る
+- つながった相手には、127.0.0.1 からでなく 172.17.0.2 (外からのものは 172.17.0.1) から来たように見える: 「この機械の中からなら
+  パスワードを聞かない」もの (redis の protected-mode、PostgreSQL の `127.0.0.1 trust`) が、image を本人とまちがえない
 - まだ: UDP の `-p`、IPv6 (どちらも todo の image-net-rest)。`ss` には、`-p` の口が出ない
+
+### compose.yml (aibox compose)
+
+docker の compose.yml を、書きなおさずに動かす。docker も root もいらない (user/src/lib/compose.rs、composeup.rs、yaml.rs)。
+
+```sh
+aibox compose up                    # いまのところの compose.yml (と compose.override.yml)。Ctrl-C で止まる
+aibox compose up -d                 # うしろで。みな起きたら (depends_on の condition も見て) もどる
+aibox compose -f deploy.yml -f hardening.yml -p at up -d
+aibox compose ps                    # 動いているか、healthcheck、起こしなおした回数、口
+aibox compose logs -f -n 100 web    # 出力
+aibox compose config                # 読めるかを見て、サービスごとの aibox のコマンドを出す (環境は名前だけ)
+aibox compose down
+```
+
+- 見はり役のプロセスが 1 つ (実メモリ 1.6 MB)。サービスは 1 つずつが `aibox --image` で、下の「守り」がみなつく。
+  PostgreSQL と redis と node の束 (x86_64 の実機、2026-12-25): `up -d` が healthcheck まで待って 1.1 秒、`down` が 0.16 秒
+- サービスどうしは、同じ `networks` にいれば名前 (サービスの名前、`hostname`、`container_name`、`aliases`) でつながる。
+  NET はサービスごとに分かれ、中継もブリッジもなく、カーネルの口でじかに (doc/net.md の「分けた NET の口」)。
+  127.0.0.1 だけで listen しているものにはとどかない。名前は中の /etc/hosts にある (UDP はまだ)。
+  外からは `ports` だけ。LAN や、この機械のほかのサービスへは `x-aios: {allow: ["192.168.1.20:9000"], link: ["5432:5432"]}`
+- 起こす順は `depends_on` (service_started、service_healthy、service_completed_successfully)、止める順はその逆。止めるのは image の
+  StopSignal (`stop_signal`) で、`stop_grace_period` (10 秒) をすぎたら SIGKILL
+- `restart` は docker と同じ (0.1 秒から倍に、60 秒まで。10 秒より長く動けばはじめから)。`healthcheck` は書いてなければ image のもの。
+  中の小さな 1 番 (`--init` と同じもの) が、サービスと同じ守りの中で動かす
+- 出力は `~/.local/share/ai.syui.os/compose/PROJECT/NAME.log` (`logging` の max-size と max-file で回す。言わなければ 10 MB を 2 つ)。
+  名前のついた `volumes` も、そこの volumes/ に
+- `environment` と `env_file` (docker compose と同じ読みかた) は、memfd で渡す: コマンドの引数は、だれにでも見えるので
+- できないことは、だまって飛ばさずに断る: `privileged`、`devices`、`cap_add`、`network_mode: service:X`、UDP の `ports`、知らないキー。
+  image は作らない (`build` のあるものは、置き場になければ断る。registry の同じ名前のものを、まちがえて動かさないように)
+- docker とちがうところ: 根は `read_only` と書かなくても読むだけ。中の人は 1 人だけ (root で起きてから chown や gosu で
+  変わる image は、`user:` で言う: 公式の postgres なら `user: "70:70"`)。`up` をもう一度しても、変わったところだけ起こしなおすことはしない
+- 起動のときに動かすなら、service の unit の ExecStart に (`User=ai`、`ExecStart=/usr/bin/aibox compose -f /home/ai/web/compose.yml up`)
 
 ### 守り
 
@@ -239,8 +276,8 @@ docker/compose.yml に書いてある守りが、`aibox --image` では何も言
 | `ulimits` | `--ulimit nofile=1024[:HARD]` | core だけ 0 |
 | `init: true` | `--init` | なし (CMD が中の 1 番) |
 | `ports` | `-p [IP:]HOST:PORT` | 外からは入れない |
-| `networks` | `--link`、`--allow`、`--net` | 分ける。インターネットへは出られ、この機械のサービスと LAN にはとどかない |
-| `healthcheck`、`restart` | aios の service の unit で | |
+| `networks` | `--link`、`--allow`、`--net` (compose なら名前で) | 分ける。インターネットへは出られ、この機械のサービスと LAN にはとどかない |
+| `healthcheck`、`restart`、`depends_on` | `aibox compose` (上) | |
 
 - メモリとプロセスと CPU の上限は、aiosd (root のサービス) が cgroup v2 の入れもの `/sys/fs/cgroup/box-UID-N` で
   つける (user/src/lib/cage.rs)。頼めるのはだれでも、自分のプロセスを、しぼるほうにだけ。aibox が終われば (`kill -9` でも)

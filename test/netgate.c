@@ -1,11 +1,13 @@
 // 分けた NET の口 (kernel/src/gate.rs。aibox --image の -p、--link、--allow): aios だけのもの (setsockopt の SOL_AIOS)
 //   外の 127.0.0.1 の口から中の listen へ、中の 127.0.0.1 の口から外の listen へ、ほかの分けた NET の中へ。頼んでいないところ
 //   (外のほかのサービス、この機械の番地、LAN) へは出られず、中からは広げられない。
+//   compose のように、分けた NET どうしが番地でつながる (戸口: GATE_NET)。またいだ相手には 127.0.0.1 からに見えない。
 //   netgate serve PORT WORD は来たものに WORD を返しつづけ、netgate say IP PORT は返ってきたものかエラーを出す (test/image-guard.sh の
 //   image の中で)
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <netdb.h>
 #include <net/if.h>
 #include <poll.h>
 #include <sched.h>
@@ -19,10 +21,10 @@
 #include <unistd.h>
 
 #define SOL_AIOS 0xa105
-enum { GATE_PORT = 1, GATE_OUT = 2 };
-struct rule { unsigned kind, addr; unsigned short port, inner; unsigned char prefix, pad[3]; };
+enum { GATE_PORT = 1, GATE_OUT = 2, GATE_NET = 3 };
+struct rule { unsigned kind, addr; union { struct { unsigned short port, inner; }; int door; }; unsigned char prefix, pad[3]; };
 
-static int fails;
+static int fails, tcp_out = -1;
 static void check(const char *what, long got, long want) {
     if (got == want) { printf("ok %s\n", what); return; }
     printf("FAIL %s: %ld (want %ld)\n", what, got, want);
@@ -40,6 +42,8 @@ static int bound(unsigned ip, int *port, int listening) {
     int s = tcp();
     struct sockaddr_in a = at(ip, *port);
     socklen_t n = sizeof a;
+    int on = 1;
+    if (listening) setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
     if (bind(s, (void *)&a, n) || (listening && listen(s, 8)) || getsockname(s, (void *)&a, &n)) { perror("bind"); exit(2); }
     *port = ntohs(a.sin_port);
     return s;
@@ -114,6 +118,90 @@ static long says(unsigned ip, int port, const char *word) {
     return n > 0 && !strcmp(b, word) ? 0 : -1;
 }
 
+// 2 つのサービスの束 (aibox compose up のように): 番地 me で、door を戸口に、相手 peer の戸口は theirs
+static void member(int door, unsigned me, int theirs, unsigned peer) {
+    enter();
+    struct rule r[] = { { 4 }, { 6, me }, { 5, peer, .door = theirs } };
+    if (setsockopt(door, SOL_AIOS, GATE_NET, 0, 0) || gate_out(tcp_out, r, 3)) _exit(9);
+}
+
+// peer の番地でつないで来た相手の番地を返しつづける子 (5432 はどこからでも、5433 は 127.0.0.1 だけ)
+static pid_t database(int door, unsigned me, int theirs, unsigned peer) {
+    int p[2];
+    if (pipe(p)) exit(2);
+    pid_t k = fork();
+    if (k < 0) { perror("fork"); exit(2); }
+    if (k == 0) {
+        member(door, me, theirs, peer);
+        int a = 5432, b = 5433, l = bound(INADDR_ANY, &a, 1);
+        bound(INADDR_LOOPBACK, &b, 1);
+        (void)!write(p[1], "", 1);
+        for (;;) {
+            struct sockaddr_in from, mine;
+            socklen_t n = sizeof from, m = sizeof mine;
+            char w[64];
+            int c = accept(l, (void *)&from, &n);
+            if (c < 0 || getsockname(c, (void *)&mine, &m)) _exit(1);
+            int len = sprintf(w, "%s ", inet_ntoa(from.sin_addr));
+            len += sprintf(w + len, "%s", inet_ntoa(mine.sin_addr));
+            (void)!write(c, w, len);
+            close(c);
+        }
+    }
+    char x;
+    close(p[1]);
+    check("a service with an address", read(p[0], &x, 1), 1);
+    close(p[0]);
+    return k;
+}
+
+static void peers(void) {
+    unsigned web = 0xac1f0002, db = 0xac1f0003;
+    int dw = tcp(), dd = tcp();
+    pid_t k = database(dd, db, dw, web);
+    int go[2], done[2];
+    if (pipe(go) || pipe(done)) exit(2);
+    fflush(stdout);
+    pid_t w = fork();
+    if (w < 0) { perror("fork"); exit(2); }
+    if (w == 0) {
+        fails = 0;
+        member(dw, web, dd, db);
+        char x;
+        check("a service of the same project, and who it sees", says(db, 5432, "172.31.0.2 172.31.0.3"), 0);
+        check("what it keeps on 127.0.0.1", dial(db, 5433, 0), ECONNREFUSED);
+        check("a port nobody listens on", dial(db, 80, 0), ECONNREFUSED);
+        check("its ports are not ours", dial(INADDR_LOOPBACK, 5432, 0), ECONNREFUSED);
+        check("an address of nobody", dial(0xac1f0004, 5432, 0), ENETUNREACH);
+        int port = 80, l = bound(web, &port, 1);
+        check("our own address", dial(web, 80, 0), 0);
+        close(l);
+        (void)!write(done[1], "", 1);
+        (void)!read(go[0], &x, 1);
+        check("while it is down", dial(db, 5432, 0), ECONNREFUSED);
+        (void)!write(done[1], "", 1);
+        (void)!read(go[0], &x, 1);
+        check("after it started again", says(db, 5432, "172.31.0.2 172.31.0.3"), 0);
+        _exit(fails);
+    }
+    char x;
+    (void)!read(done[0], &x, 1);
+    kill(k, SIGKILL);
+    waitpid(k, 0, 0);
+    (void)!write(go[1], "", 1);
+    (void)!read(done[0], &x, 1);
+    k = database(dd, db, dw, web);
+    (void)!write(go[1], "", 1);
+    int st;
+    waitpid(w, &st, 0);
+    fails += WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+    check("the addresses are not outside", dial(db, 5432, 0) != 0, 1);
+    kill(k, SIGKILL);
+    waitpid(k, 0, 0);
+    close(dw);
+    close(dd);
+}
+
 static void stop(pid_t k) {
     if (k > 0) { kill(k, SIGKILL); waitpid(k, 0, 0); }
 }
@@ -131,7 +219,10 @@ int main(int argc, char **argv) {
     }
     if (argc == 4 && !strcmp(argv[1], "say")) {
         char b[64] = "";
-        int c, e = dial(ntohl(inet_addr(argv[2])), atoi(argv[3]), &c);
+        // 名前なら /etc/hosts から (compose のサービス)
+        struct hostent *h = gethostbyname(argv[2]);
+        if (!h) { printf("unknown host\n"); return 1; }
+        int c, e = dial(ntohl(*(unsigned *)h->h_addr), atoi(argv[3]), &c);
         if (!e && read(c, b, sizeof b - 1) < 0) e = errno;
         printf("%s\n", e ? strerror(e) : b);
         return e != 0;
@@ -148,6 +239,9 @@ int main(int argc, char **argv) {
     }
     check("the option is not for the first network", gate_port(tcp(), 80), ENOPROTOOPT);
 
+    tcp_out = tcp();
+    peers();
+
     // 受ける: 外の口 a → 中の 80
     int pa = 0, a = bound(INADDR_ANY, &pa, 0);
     pid_t ka = server(a, 8080, "inside");
@@ -158,6 +252,29 @@ int main(int argc, char **argv) {
     struct sockaddr_in same = at(INADDR_ANY, pa);
     check("the port is taken", bind(b, (void *)&same, sizeof same) ? errno : 0, EADDRINUSE);
     close(b);
+
+    {
+        int pw = 0, w = bound(lo, &pw, 0), dw = tcp(), dd = tcp();
+        pid_t k = fork();
+        if (k < 0) { perror("fork"); return 2; }
+        if (k == 0) {
+            member(dd, 0xac1f0003, dw, 0xac1f0002);
+            unsigned in = 5432;
+            int p = 5432, l = bound(INADDR_ANY, &p, 1);
+            if (gate_port(w, in)) _exit(9);
+            struct sockaddr_in from;
+            socklen_t n = sizeof from;
+            int c = accept(l, (void *)&from, &n);
+            (void)!write(c, inet_ntoa(from.sin_addr), strlen(inet_ntoa(from.sin_addr)));
+            _exit(0);
+        }
+        long e = ECONNREFUSED;
+        for (int i = 0; i < 200 && e == ECONNREFUSED; i++, usleep(10000)) e = says(lo, pw, "172.17.0.1");
+        check("127.0.0.1 outside is not 127.0.0.1 inside", e, 0);
+        kill(k, SIGKILL);
+        waitpid(k, 0, 0);
+        close(w); close(dw); close(dd);
+    }
 
     // 127.0.0.1 だけの口は、機械の番地からは受けない
     int pl = 0, l = bound(lo, &pl, 0);
