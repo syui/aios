@@ -17,7 +17,8 @@
 1. **把握 (get)** ✅: `aios get [PATH]` で状態の木を読む。読むだけなので aiosd なしで、呼んだプロセスの中で集める。
    `aios health` (と aish-sys の `health`) は、そこから「どこがおかしいか」の見たて: AI がまず見るところ
 2. **操作 (do)** ✅: aiosd (root で動くサービス) が `/run/aiosd.sock` で受ける。だれが呼んだかは SO_PEERCRED で見る
-   (読むのはだれでも、変えるのは root と wheel)。したことは `/var/log/aiosd.log` に残す
+   (読むのはだれでも、変えるのは root と wheel)。したことは `/var/log/aiosd.log` に残す。
+   パッケージは ap が自分でも記録し (`/var/log/aipkg.log`)、`ap undo` (`aios do pkg undo`) で 1 回ぶんを前の版に戻せる
 3. **設定 (apply)** ✅: `/etc/aios.json` (望む状態) と状態の木をくらべて (`aios diff`)、ちがうところだけ直す (`aios apply`)。
    apply のたびに前の設定とパッケージの版を `/var/lib/aios/history/` に残し、`aios rollback` で戻せる
 4. **改造 (src / build)** ✅: aios のソースを `/usr/src/aios` に置き、カーネルやパッケージをビルドして入れる。

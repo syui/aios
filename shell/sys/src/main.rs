@@ -74,9 +74,9 @@ const GET: &[Arg] = &[
 const DO: &[Arg] = &[
     arg("op", Str, "service / pkg / power / apply (/etc/aios.json のとおりにそろえる) / rollback (ひとつ前の apply に戻す) / confirm (confirm つきで入れたファイアウォールでよいとする: しなければ前の決まりにもどる) / ping").req(),
     arg("confirm", Int, "apply のとき: ファイアウォール (aios.json の firewall) を変えるなら、この秒 (10 から 3600) のうちに op confirm がなければ前の決まりにもどす。ssh ごしに決まりを変えるときは、つけて、つながりを確かめてから confirm"),
-    arg("action", Str, "service: start stop restart enable disable。pkg: install remove upgrade refresh。power: reboot poweroff"),
+    arg("action", Str, "service: start stop restart enable disable。pkg: install remove upgrade refresh undo (ap のした 1 回ぶんを前の版に戻す)。power: reboot poweroff"),
     arg("name", Str, "service の名前 (sshd など)"),
-    arg("names", Strs, "pkg install / remove のパッケージ"),
+    arg("names", Strs, "pkg install / remove のパッケージ。undo では回の番号 (get log.pkg の run。なければいちばん新しい回) と、その回のうち戻すパッケージ (なければぜんぶ)"),
 ];
 const DIFF: &[Arg] = &[];
 const TUNE: &[Arg] = &[
@@ -181,7 +181,7 @@ fn main() {
         tools: &[
             Tool { name: "health", desc: "いまの見たて (aios health --json): サービスのしくじり、ディスクとメモリの足りなさ、BKL の取りわすれ、カーネルのヒープと oom、ディスクを待って固まったスレッド、試している新しいカーネル、ファイアウォールの確かめ待ち、apply のしくじり、新しい版のあるパッケージ。1 つずつ status (ok / info / warn / crit)、what、hint (次に使う道具)。まずここを見る", args: NONE, ro: true },
             Tool { name: "get", desc: "aios の状態の木 (aios get --json と同じ)。health host kernel mem disk proc service pkg net user boot log。path で一部だけ", args: GET, ro: true },
-            Tool { name: "do", desc: "aiosd (root) に頼んで aios を変える: サービスの start/stop/restart/enable/disable、パッケージの install/remove/upgrade/refresh、reboot/poweroff、apply / rollback (/etc/aios.json)、confirm (confirm つきの apply で入れたファイアウォールを残す)。root と wheel の人だけ。したことは /var/log/aiosd.log に残る", args: DO, ro: false },
+            Tool { name: "do", desc: "aiosd (root) に頼んで aios を変える: サービスの start/stop/restart/enable/disable、パッケージの install/remove/upgrade/refresh と undo (いちばん新しい回か names に書いた回の番号のぶんを、前の版に戻す。回は get log.pkg)、reboot/poweroff、apply / rollback (/etc/aios.json)、confirm (confirm つきの apply で入れたファイアウォールを残す)。root と wheel の人だけ。したことは /var/log/aiosd.log に残る", args: DO, ro: false },
             Tool { name: "diff", desc: "/etc/aios.json (望む状態) といまのちがいと、そろえる手順 (aios diff。動かさない)。そろえるのは do の apply", args: DIFF, ro: true },
             Tool { name: "tune", desc: "sysctl の値を順に変えて cmd を n 回ずつ動かし、かかった時間のまんなか (ms) でくらべる (aios tune。root で。終わったら元の値に戻す)。apply でいちばん速かった値を /etc/aios.json に書いて apply。50 秒をこえそうなら run の bg で sudo aios tune NAME=V1,V2 -- CMD", args: TUNE, ro: false },
             Tool { name: "sys", desc: "aios のまとめ: カーネル、起きてからの時間、CPU、メモリ、スワップ、ディスク、CPU を使っているプロセス、BKL、カーネルの新しいメッセージ", args: NONE, ro: true },

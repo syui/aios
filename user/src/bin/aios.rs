@@ -7,7 +7,7 @@
 //                              PATH は点でつなぐ (kernel.cpus、service.sshd.active)。ふだんは PATH = 値 の行
 //   aios do OP ...  [--json]   aiosd (root で動く) に頼んで変える。root と wheel の人だけ:
 //                                service start|stop|restart|enable|disable NAME
-//                                pkg install|remove NAME... / pkg upgrade / pkg refresh
+//                                pkg install|remove NAME... / pkg upgrade / pkg refresh / pkg undo [RUN] [NAME...]
 //                                reboot / poweroff / ping
 //   aios diff                  /etc/aios.json (望む状態) といまのちがいと、そろえる手順 (読むだけ)
 //   aios apply                 /etc/aios.json のとおりにそろえる (aiosd に頼む)
@@ -121,7 +121,7 @@ fn usage(code: i32) -> ! {
     eprintln!("       aios get [PATH] [--json]   状態の木 ({})", state::ROOTS.join(" "));
     eprintln!("       aios top [N]               CPU をいちばん使っているプロセス N 個 (aios get proc を CPU の順に)");
     eprintln!("       aios do service start|stop|restart|enable|disable NAME");
-    eprintln!("       aios do pkg install|remove NAME... | pkg upgrade | pkg refresh");
+    eprintln!("       aios do pkg install|remove NAME... | pkg upgrade | pkg refresh | pkg undo [RUN] [NAME...]");
     eprintln!("       aios do reboot | poweroff | ping   (aiosd に頼む。root と wheel の人だけ)");
     eprintln!("       aios diff | apply [--confirm N] | confirm | rollback | history [N] | config   (/etc/aios.json)");
     eprintln!("       aios src | build kernel | install kernel [IMAGE|PACKAGE] | install kernel --revert   (改造)");

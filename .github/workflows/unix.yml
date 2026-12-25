@@ -245,6 +245,8 @@ jobs:
           AISH=user/target/aarch64-unknown-linux-musl/release/aish user/target/aarch64-unknown-linux-musl/release/aish test/ainotify.sh desktop/target/aarch64-unknown-linux-musl/release/ainotify shell/target/aarch64-unknown-linux-musl/release
           # ap の依存の決めかたと、パスワードの sha512-crypt が OpenSSL と同じ答えか
           (cd user && cargo test --release --locked --target aarch64-unknown-linux-musl --bin aipkg --bin su --bin aibox)
+          # ap log と ap undo (chroot の中で本物の ap を動かすので root で)
+          sudo python3 test/apundo.py user/target/aarch64-unknown-linux-musl/release
           # プラグインのユニットテスト (SDK のツールの引数の形、aish-fix のエラーの数えかた、aish-pkg の版くらべ、aish-vm の lockbench の読みかた、aish-sys のまとめかた、aish-local の答えのほどきかたなど)
           (cd shell && cargo test --release -p aish-plugin -p aish-near -p aish-edit -p aish-fetch -p aish-git -p aish-vim -p aish-term -p aish-desk -p aish-notify -p aish-fix -p aish-pkg -p aish-vm -p aish-sys -p aish-local)
 

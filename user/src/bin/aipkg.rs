@@ -14,6 +14,8 @@
 //   -S --needed で、同じ版が入っているものは飛ばす。-Qq -Qlq -Quq は名前だけ。--help で一覧
 //   知らないオプションは、なにもせずに断る (pacman と同じ)。入れはじめたら、出力の読み手がいなくなっても (ap -Syu | head)
 //   続けて、Ctrl-C や切れた端末では、いま入れているパッケージを入れおわってから止まる
+//   aipkg log [--all] [--json] [RUN|NAME]   ap がしたこと (いつ、だれが、どの版からどの版へ: lib/pkglog.rs)
+//   aipkg undo [-n] [RUN] [NAME...]         1 回ぶんを前の版に戻す (lib/undo.rs)
 //   aipkg image [--conf FILE] [-o OUT] DEF.json   パッケージから最小の container image (OCI) を作る (src/lib/oci.rs)
 //   aipkg image pull NAME... / ls / rm NAME...      registry の image を置き場 (~/.cache/ai.syui.os/images) に (aibox --image が動かす)
 //
@@ -58,8 +60,12 @@ mod trial;
 mod oci;
 #[path = "../lib/ocistore.rs"]
 mod ocistore;
+#[path = "../lib/pkglog.rs"]
+mod pkglog;
 #[path = "../lib/place.rs"]
 mod place;
+#[path = "../lib/undo.rs"]
+mod undo;
 
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -228,30 +234,34 @@ fn dep_name(dep: &str) -> &str {
     dep.split(['<', '>', '=']).next().unwrap_or(dep)
 }
 
+/// .PKGINFO の名前と desc の名前
+const PKGINFO_KEYS: &[(&str, &str)] = &[
+    ("pkgname", "NAME"),
+    ("pkgbase", "BASE"),
+    ("pkgver", "VERSION"),
+    ("pkgdesc", "DESC"),
+    ("url", "URL"),
+    ("builddate", "BUILDDATE"),
+    ("packager", "PACKAGER"),
+    ("size", "SIZE"),
+    ("arch", "ARCH"),
+    ("license", "LICENSE"),
+    ("depend", "DEPENDS"),
+    ("optdepend", "OPTDEPENDS"),
+    ("provides", "PROVIDES"),
+    ("conflict", "CONFLICTS"),
+    ("replaces", "REPLACES"),
+    ("backup", "BACKUP"),
+    // ap が入っているファイルから作ったものだけ (undo.rs): 中身のない、いまのままにしておく設定。「パス<TAB>もとの sha256」
+    ("keep", "KEEP"),
+];
+
 /// .PKGINFO (key = value) を desc の形に
 fn parse_pkginfo(s: &str) -> Desc {
-    let map = [
-        ("pkgname", "NAME"),
-        ("pkgbase", "BASE"),
-        ("pkgver", "VERSION"),
-        ("pkgdesc", "DESC"),
-        ("url", "URL"),
-        ("builddate", "BUILDDATE"),
-        ("packager", "PACKAGER"),
-        ("size", "SIZE"),
-        ("arch", "ARCH"),
-        ("license", "LICENSE"),
-        ("depend", "DEPENDS"),
-        ("optdepend", "OPTDEPENDS"),
-        ("provides", "PROVIDES"),
-        ("conflict", "CONFLICTS"),
-        ("replaces", "REPLACES"),
-        ("backup", "BACKUP"),
-    ];
     let mut d = Desc::new();
     for line in s.lines() {
         let Some((k, v)) = line.split_once(" = ") else { continue };
-        if let Some((_, key)) = map.iter().find(|(pk, _)| *pk == k.trim()) {
+        if let Some((_, key)) = PKGINFO_KEYS.iter().find(|(pk, _)| *pk == k.trim()) {
             d.entry(key.to_string()).or_default().push(v.trim().to_string());
         }
     }
@@ -607,20 +617,6 @@ fn local_dir(name: &str, ver: &str) -> String {
     format!("{}/local/{}-{}", DBPATH, name, ver)
 }
 
-/// 書きかえるあいだの錠 (終わるまで持つ): 2 つの ap が同時に入れると、どちらのファイルか、だれの依存かがくずれる。pacman と
-/// 同じく待たない (.INSTALL の中の ap が、自分を待って止まらないように)。落ちても、カーネルが外す
-fn lock_db() -> fs::File {
-    let at = format!("{}/lock", DBPATH);
-    let f = fs::create_dir_all(DBPATH).and_then(|_| fs::OpenOptions::new().create(true).append(true).open(&at)).unwrap_or_else(|e| die(format!("{}: {}", at, e)));
-    if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&f), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        die(match io::Error::last_os_error() {
-            e if e.kind() == io::ErrorKind::WouldBlock => "another aipkg is running. try again when it is done".to_string(),
-            e => format!("{}: {}", at, e),
-        });
-    }
-    f
-}
-
 /// local のディレクトリの名前 (NAME-VERSION-RELEASE) の NAME
 fn local_name(dir: &str) -> Option<&str> {
     Some(dir.rsplit_once('-')?.0.rsplit_once('-')?.0)
@@ -649,8 +645,8 @@ fn installed() -> BTreeMap<String, (Desc, Vec<String>)> {
 
 /// パッケージを入れる。中身は 1 回だけ読む (先頭の .PKGINFO を読んでから、ファイルを順に展開する)。
 /// ほかのパッケージのファイルとぶつかったら、ここで作ったファイルを消して止まる。later: このあと新しくするもの。
-/// その古い版のファイルとなら、ぶつかっても引きつぐ (新しい版にもまだあれば、それを入れるときに止まる)
-fn install(path: &str, explicit: bool, later: &[String]) {
+/// その古い版のファイルとなら、ぶつかっても引きつぐ (新しい版にもまだあれば、それを入れるときに止まる)。sum: わかっている sha256
+fn install(path: &str, explicit: bool, later: &[String], sum: Option<&str>) {
     let _whole = Whole::new();
     let size = fs::metadata(path).map_or(0, |m| m.len());
     let read = std::cell::Cell::new(0u64);
@@ -686,6 +682,8 @@ fn install(path: &str, explicit: bool, later: &[String]) {
     let mut taken: Vec<(String, String)> = vec![];
     // .INSTALL (post_install などの関数)
     let mut script: Option<String> = None;
+    // 上げる前の版のファイル (ap undo のため)
+    let mut kept: Option<(String, String)> = None;
     let fail = |created: &[String], msg: String| -> ! {
         // メーターの行のあとに出す
         if unsafe { libc::isatty(1) } == 1 {
@@ -719,7 +717,7 @@ fn install(path: &str, explicit: bool, later: &[String]) {
                     stop_if_broken(&info, &db, &after);
                     println!(":: replacing {} with {}", replaced.join(", "), name);
                     remove_with(&replaced, false);
-                    return install(path, explicit, later);
+                    return install(path, explicit, later, sum);
                 }
                 // conflicts: いっしょに入れられないもの (どちらに書いてあっても)。広げはじめる前に止める
                 if let Some((c, _)) = db.iter().find(|(o, (od, _))| **o != name && named_in(&info, "CONFLICTS", od)) {
@@ -736,6 +734,9 @@ fn install(path: &str, explicit: bool, later: &[String]) {
                             owners.insert(f.as_str(), other.as_str());
                         }
                     }
+                }
+                if let Some((od, of)) = old.filter(|(od, _)| get(od, "VERSION") != ver) {
+                    kept = undo::keep_old(od, of);
                 }
                 let label = match old {
                     Some((od, _)) => format!("upgrading {} ({} -> {})", name, get(od, "VERSION"), ver),
@@ -862,8 +863,25 @@ fn install(path: &str, explicit: bool, later: &[String]) {
         }
     }
     drop(ar);
-    let Some(Ready { info, name, ver, old, mut meter, .. }) = ready else { die(format!("{}: no .PKGINFO in package", path)) };
+    let Some(Ready { info, name, ver, old, owners, mut meter, .. }) = ready else { die(format!("{}: no .PKGINFO in package", path)) };
     meter.finish(size);
+    // 中身のない設定 (undo.rs の写し): いまあるものをそのまま持つ
+    for k in list(&info, "KEEP") {
+        let (f, hash) = k.split_once('\t').unwrap_or((k, ""));
+        if f.split('/').any(|c| c == "..") || files.iter().any(|x| x == f) {
+            continue;
+        }
+        if let Some(other) = owners.get(f) {
+            if !later.iter().any(|l| l == other) {
+                continue;
+            }
+            taken.push((other.to_string(), f.to_string()));
+        }
+        files.push(f.to_string());
+        if !hash.is_empty() {
+            new_backup.push(k.clone());
+        }
+    }
 
     for other in taken.iter().map(|(o, _)| o).collect::<BTreeSet<_>>() {
         let (od, of) = &db[other];
@@ -873,7 +891,15 @@ fn install(path: &str, explicit: bool, later: &[String]) {
 
     let old_ver = old.map(|(od, _)| get(od, "VERSION").to_string());
     let mut desc = info.clone();
+    desc.remove("KEEP");
     desc.insert("INSTALLDATE".into(), vec![now().to_string()]);
+    // どのファイルから入れたか (次に上げるとき、置き場のものと同じかを見る)
+    if let Some(h) = sum.map(String::from).or_else(|| sha256_file(path).ok()) {
+        desc.insert("SHA256SUM".into(), vec![h]);
+    }
+    if let Some(f) = path.strip_prefix(CACHE).and_then(|f| f.strip_prefix('/')).filter(|f| !f.contains('/')) {
+        desc.insert("FILENAME".into(), vec![f.into()]);
+    }
     // BACKUP は「パス<TAB>入れたときの sha256」で覚えておく (次の更新と削除で比べる)
     if !new_backup.is_empty() {
         desc.insert("BACKUP".into(), new_backup);
@@ -883,7 +909,7 @@ fn install(path: &str, explicit: bool, later: &[String]) {
         None if explicit => "0".into(),
         None => "1".into(),
     };
-    desc.insert("REASON".into(), vec![reason]);
+    desc.insert("REASON".into(), vec![reason.clone()]);
     let dir = local_dir(&name, &ver);
     fs::create_dir_all(&dir).unwrap_or_else(|e| die(format!("{}: {}", dir, e)));
     let put = |f: &str, data: &str| write_file(&format!("{}/{}", dir, f), data.as_bytes(), 0o644).unwrap_or_else(|e| die(format!("{}/{}: {}", dir, f, e)));
@@ -919,6 +945,7 @@ fn install(path: &str, explicit: bool, later: &[String]) {
     if files.iter().any(|f| f.contains(".so")) {
         LIBS_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    undo::record(pkglog::Change { pkg: name.clone(), from: old_ver.clone(), to: Some(ver.clone()), file: kept, reason });
     // 新しい版の aios.conf を置いたあとで (options をそこから写す)
     if trying {
         start_trial();
@@ -956,8 +983,8 @@ fn run_script(script: &str, func: &str, args: &[&str]) {
     println!(":: running {}", func);
     let run = format!(". \"$0\"; {} \"$@\"", func);
     let st = match zsh {
-        Some(z) => std::process::Command::new(z).arg("-c").arg(format!("emulate -R sh\n{}", run)).arg(script).args(args).current_dir("/").status(),
-        None => std::process::Command::new("/bin/sh").arg("-c").arg(run).arg(script).args(args).current_dir("/").status(),
+        Some(z) => std::process::Command::new(z).arg("-c").arg(format!("emulate -R sh\n{}", run)).arg(script).args(args).current_dir("/").env("AIPKG_LOCKED", "1").status(),
+        None => std::process::Command::new("/bin/sh").arg("-c").arg(run).arg(script).args(args).current_dir("/").env("AIPKG_LOCKED", "1").status(),
     };
     if !st.is_ok_and(|s| s.success()) {
         println!("warning: {} of {} failed", func, script);
@@ -1064,11 +1091,15 @@ fn remove_files<'a>(files: impl Iterator<Item = &'a String>) {
     }
 }
 
-/// -Sc / -Scc: 取ってきたファイルを消す。all でなければ、いま入っている版のものは残す (入れなおすときに取りにいかないように)。
+/// -Sc / -Scc: 取ってきたファイルを消す。all でなければ、いま入っている版のもの (入れなおすときに取りにいかないように) と、
+/// つぎの ap undo が使うものは残す。
 /// pacman とちがって聞かない (-S も聞かない)。消しても、いるときにまた取ってくるだけ
 fn clean_cache(all: bool) {
     let name = |d: &Desc| format!("{}-{}-", get(d, "NAME"), get(d, "VERSION"));
-    let keep: Vec<String> = if all { vec![] } else { installed().values().map(|(d, _)| name(d)).collect() };
+    let mut keep: Vec<String> = if all { vec![] } else { installed().values().map(|(d, _)| name(d)).collect() };
+    if !all {
+        keep.extend(undo::needed_files());
+    }
     let (mut n, mut size) = (0, 0);
     for e in fs::read_dir(CACHE).into_iter().flatten().flatten() {
         let Ok(m) = e.metadata() else { continue };
@@ -1133,6 +1164,8 @@ fn remove_with(names: &[String], check_deps: bool) {
             }
         }
         println!("removing {} ({})", name, get(d, "VERSION"));
+        // 頼まれて外すもの (check_deps) は、置き場にあればそれを覚えるだけ。ほかのものに置きかわるもの (と ap undo) は写しも
+        let kept = if check_deps { undo::have_old(d) } else { undo::keep_old(d, files) };
         // 手で変えた設定ファイルは .pacsave として残す
         for (path, hash) in backups(d) {
             save_edited(&path, &hash);
@@ -1154,6 +1187,7 @@ fn remove_with(names: &[String], check_deps: bool) {
             trial::cancel();
         }
         let _ = fs::remove_dir_all(local_dir(name, ver));
+        undo::record(pkglog::Change { pkg: name.clone(), from: Some(ver.into()), to: None, file: kept, reason: get(d, "REASON").into() });
         if let Some(text) = saved {
             // /tmp には置かない (決まった名前なので、だれかが先に作っておける)
             let tmp = format!("{}/{}.post_remove", DBPATH, name);
@@ -1502,7 +1536,8 @@ fn sync_install(repos: &[Repo], targets: &[String], explicit: &[String]) {
             println!(":: replacing {} with {}", old.join(", "), n);
             remove_with(&old, false);
         }
-        install(&path, explicit.contains(n) || old.iter().any(|o| db.get(o).is_some_and(|(od, _)| get(od, "REASON") != "1")), &order[k + 1..]);
+        let named = explicit.contains(n) || old.iter().any(|o| db.get(o).is_some_and(|(od, _)| get(od, "REASON") != "1"));
+        install(&path, named, &order[k + 1..], Some(want).filter(|w| !w.is_empty()));
         if fs::metadata(&path).is_ok_and(|m| m.len() > CACHE_MAX) {
             let _ = fs::remove_file(&path);
         }
@@ -1627,6 +1662,8 @@ const USAGE: &str = "usage: ap OPERATION [--needed] [--noconfirm] [NAME...]
   -Qo FILE  -Qu     which package owns a file / what can be upgraded
   -Qe  -Qd  -Qdt    installed by name / as a dependency / and not needed any more
      q (-Qq -Ssq)   names only
+  log [RUN|NAME]    what ap changed, and when (--help)
+  undo [-n] [RUN] [NAME...]   put back what the last run (or RUN) changed (--help)
   image [--conf FILE] [-o OUT] DEF.json | image pull|ls|rm NAME
 There is no question before installing (--noconfirm is accepted and changes nothing).";
 
@@ -1681,6 +1718,14 @@ fn main() {
         oci::main(&args[1..]);
         return;
     }
+    match args.first().map(String::as_str) {
+        Some("log") => return undo::log(&args[1..], &read_conf()),
+        Some("undo") => {
+            undo::undo(&args[1..], &read_conf());
+            return finish();
+        }
+        _ => {}
+    }
     let Parsed { flags, targets, needed } = match parse_args(&args) {
         Ok(p) => p,
         Err(None) => {
@@ -1702,7 +1747,7 @@ fn main() {
     // 読み手のいないパイプに書いたら、ほかのコマンドと同じように静かに終わる。書きかえるときは、終わらずに続ける
     // (ap -Syu | head で、入れかけのまま終わっていた)
     unsafe { libc::signal(libc::SIGPIPE, if writes { libc::SIG_IGN } else { libc::SIG_DFL }) };
-    let _lock = writes.then(lock_db);
+    let _lock = if writes { undo::lock() } else { None };
     let repos = read_conf();
 
     if flags.contains(&'S') && flags.contains(&'c') {
@@ -1759,7 +1804,7 @@ fn main() {
             sync_install(&repos, &first, &[]);
         }
         for t in &targets {
-            install(t, true, &[]);
+            install(t, true, &[], None);
         }
         // 入れたもの (新しい base など) の依存の依存が、まだ足りなければ
         let missing = missing_deps();
@@ -1857,8 +1902,13 @@ fn main() {
             }
         }
     }
+    finish();
+}
+
+fn finish() {
     reload_units();
     ldconfig();
+    undo::tell();
     tell_trial();
     // 取ってこられなかったデータベースがあれば、ほかのことはしても、終わりの番号で知らせる
     if NOT_UPDATED.load(std::sync::atomic::Ordering::Relaxed) {

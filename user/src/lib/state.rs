@@ -9,6 +9,9 @@ pub const ROOTS: [&str; 12] = ["health", "host", "kernel", "mem", "disk", "proc"
 
 #[path = "heat.rs"]
 mod heat;
+#[path = "pkglog.rs"]
+#[allow(dead_code)]
+mod pkglog;
 
 fn read(path: &str) -> Option<String> {
     fs::read_to_string(path).ok()
@@ -468,7 +471,7 @@ fn aiosd_log() -> Vec<Value> {
     read(AIOSD_LOG).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
-/// aiosd の新しい記録と、apply の記録 (/var/lib/aios/history) の一覧
+/// aiosd の新しい記録と、apply の記録 (/var/lib/aios/history) と、ap の記録 (回ごと) の一覧
 fn log() -> Value {
     let all = aiosd_log();
     // pid は呼んだプロセス (配列の名前に pid を使わないように caller に)
@@ -490,7 +493,9 @@ fn log() -> Value {
         .unwrap_or_default();
     hist.sort_by_key(|h| h.0);
     let apply: Vec<Value> = hist.into_iter().rev().take(LOG_TAIL).rev().map(|h| h.1).collect();
-    json!({ "aiosd": aiosd, "apply": apply })
+    let runs = pkglog::read();
+    let pkg: Vec<Value> = runs[runs.len().saturating_sub(LOG_TAIL)..].iter().map(|r| r.json()).collect();
+    json!({ "aiosd": aiosd, "apply": apply, "pkg": pkg })
 }
 
 // ---- health ----
@@ -561,7 +566,14 @@ fn health() -> Value {
     cs.push(if failed.is_empty() {
         check("service", "ok", format!("{} units, none failed", svc.as_array().map_or(0, |a| a.len())), "")
     } else {
-        check("service", "crit", format!("failed: {}", failed.join(" ")), "systemctl status NAME; journalctl -u NAME (aish: log)")
+        // 1 日のうちにパッケージが変わっていれば、それも言う (わけかもしれない)
+        let hint = "systemctl status NAME; journalctl -u NAME (aish: log)";
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let hint = match pkglog::read().last().filter(|r| r.t + 86400 > t) {
+            Some(r) => format!("{}; packages changed {} min ago: ap log {} (back: sudo ap undo {})", hint, t.saturating_sub(r.t) / 60, r.n, r.n),
+            None => hint.into(),
+        };
+        check("service", "crit", format!("failed: {}", failed.join(" ")), &hint)
     });
 
     // ディスク: 9 割で warn、98% で crit
