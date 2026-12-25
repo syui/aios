@@ -71,6 +71,8 @@ enum Node {
     /// /proc/PID/cgroup (cgroup1.rs と cgroup.rs の proc_text)
     Cgroup(u32),
     SelfLink,
+    /// /proc/thread-self (Linux の proc_setup_thread_self: PID/task/TID)
+    ThreadSelf,
     Mounts,
     Uptime,
     Meminfo,
@@ -325,6 +327,7 @@ impl ProcInode {
         match self.node {
             Node::Root => 1,
             Node::SelfLink => 2,
+            Node::ThreadSelf => 0x7e,
             Node::Cgroups => 61,
             Node::Filesystems => 62,
             Node::Cgroup(p) => (p as u64) << 16 | 0x75,
@@ -1029,6 +1032,7 @@ fn state_char(p: &Proc) -> char {
         return 'T';
     }
     match p.state {
+        _ if p.left => 'Z',
         State::Running | State::Runnable => 'R',
         // SIGKILL でだけ起きる眠り (sleep_killable: Linux の TASK_KILLABLE は TASK_UNINTERRUPTIBLE をふくむ) も D
         State::Sleeping if p.nointr || p.killable => 'D',
@@ -1442,7 +1446,7 @@ impl Inode for ProcInode {
             // だれでも開けるが、書けるのは自分のものだけ (write_at)。prev は読むだけ
             Node::Attr(_, _, k) if ATTRS[k as usize] != "prev" => S_IFREG | 0o666,
             Node::NsLink(..) => S_IFLNK | 0o777,
-            Node::SelfLink | Node::NetLink | Node::Cwd(_) | Node::RootLink(_) | Node::Exe(_) => S_IFLNK | 0o777,
+            Node::SelfLink | Node::ThreadSelf | Node::NetLink | Node::Cwd(_) | Node::RootLink(_) | Node::Exe(_) => S_IFLNK | 0o777,
             Node::Auxv(_) | Node::Syscall(_) | Node::Mountstats(_) | Node::Pagemap(_) => S_IFREG | 0o400,
             Node::Mem(_) => S_IFREG | 0o600,
             Node::MapFilesDir(_) => S_IFDIR | 0o500,
@@ -1823,6 +1827,10 @@ impl Inode for ProcInode {
         }
         match self.node {
             Node::SelfLink => Ok(format!("{}", crate::ns::local_or_0(proc::current().tgid))),
+            Node::ThreadSelf => {
+                let p = proc::current();
+                Ok(format!("{}/task/{}", crate::ns::local_or_0(p.tgid), crate::ns::local_or_0(p.pid)))
+            }
             Node::NetLink => Ok("self/net".into()),
             Node::MapFile(pid, s, e) => {
                 let l = leader(pid)?;
@@ -1866,6 +1874,7 @@ impl Inode for ProcInode {
         let num = name.parse::<u32>().ok();
         let node = match (self.node, name) {
             (Node::Root, "self") => Node::SelfLink,
+            (Node::Root, "thread-self") => Node::ThreadSelf,
             (Node::Root, "cgroups") => Node::Cgroups,
             (Node::Root, "filesystems") => Node::Filesystems,
             (Node::Root, "mounts") => Node::Mounts,
@@ -2033,6 +2042,7 @@ impl Inode for ProcInode {
         match self.node {
             Node::Root => {
                 add("self".into(), Node::SelfLink);
+                add("thread-self".into(), Node::ThreadSelf);
                 add("cgroups".into(), Node::Cgroups);
                 add("filesystems".into(), Node::Filesystems);
                 add("mounts".into(), Node::Mounts);

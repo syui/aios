@@ -685,6 +685,10 @@ pub struct Proc {
     pub sig_info: [SigInfo; NSIG],
     /// sigsuspend で一時的に変える前のマスク
     pub saved_mask: Option<u64>,
+    /// 代表だけ: プロセスに来て、預かったスレッドがブロックしたままかもしれないもの (signal::claim)
+    pub sig_held: u64,
+    /// 代表だけ: 先に終わって (sys_exit)、のこりのスレッドが終わるのを待っている (Linux のゾンビの代表)
+    pub left: bool,
     /// rt_sigtimedwait で待っているシグナル (ブロックされていても起こす)
     pub sigwait: u64,
     pub altstack: AltStack,
@@ -1010,6 +1014,8 @@ impl Proc {
         sig_shared_info: None,
         sig_more: Vec::new(),
         saved_mask: None,
+        sig_held: 0,
+        left: false,
         sigwait: 0,
         altstack: AltStack::NONE,
         pgid: 0,
@@ -2980,8 +2986,13 @@ fn clear_child_tid(p: &mut Proc) {
     }
 }
 
-/// いまのスレッドだけを終える。代表スレッドならプロセスの終了になる
-pub fn exit(code: i32) -> ! {
+/// いまのスレッドだけを終える (sys_exit)。代表で、ほかのスレッドがいれば、プロセスはつづく (leave)。戻るのは、待つあいだに
+/// ほかのスレッドが execve して、代表がそのプログラムになるときだけ (check_killed)
+pub fn exit(code: i32) {
+    let p = current();
+    if !p.thread && !p.killed && p.group_exit.is_none() && threads_alive(p.tgid) && leave(exited(code)) {
+        return;
+    }
     exit_status(exited(code))
 }
 
@@ -2997,6 +3008,38 @@ fn exit_files(p: &mut Proc) {
     p.files = None;
     crate::smp::set_user_files(0);
 }
+/// 代表が先に終わる (main の pthread_exit): スレッドとしての片づけをして、のこりのスレッドがみな終わるまで待つ。プロセスの
+/// もの (子の並び、rlimit、タイマー) を持っているので、Linux のようにゾンビにはならずに眠る (/proc では Z)。execve した
+/// スレッドがいれば true
+fn leave(status: i32) -> bool {
+    let p = current();
+    if p.ptracer != 0 && p.pt_opts & 0x40 != 0 {
+        crate::signal::ptrace_event(6, status as u64);
+        current().pt_opts &= !0x40;
+    }
+    let p = current();
+    crate::futex::exit_robust_list();
+    clear_child_tid(p);
+    crate::futex::exit(p.pid);
+    vfork_done(p);
+    // シグナルはのこりのスレッドが受ける
+    p.sig_mask = !0;
+    crate::signal::retarget(p, false);
+    p.left = true;
+    enter_frozen(p);
+    while !p.killed && threads_alive(p.tgid) {
+        let _ = sleep_killable(left_chan(p));
+    }
+    p.left = false;
+    leave_frozen(p, true);
+    p.exec_takeover.is_some()
+}
+
+/// 先に終わった代表 l が眠る channel (vfork_chan ともちがう)
+fn left_chan(l: &Proc) -> usize {
+    l as *const Proc as usize + 4
+}
+
 
 /// perf (perf.rs: なくてもよい部分) に知らせること: fork した子 (inherit で数える相手に)、スレッドの終わり (数を
 /// まとめる)、exec (enable_on_exec)、prctl の PR_TASK_PERF_EVENTS_DISABLE / ENABLE
@@ -3199,7 +3242,11 @@ fn exit_status(status: i32) -> ! {
             }
             l.ru_dead.add(&ru);
             // プロセスに来て預かっていたシグナルは代表に (Linux の shared_pending はプロセスのもの)
-            crate::signal::hand_over(p, l);
+            crate::signal::retarget(p, true);
+            // 代表が先に終わっていて、これが最後のスレッドなら、プロセスの終わりの値はこれの (Linux の synchronize_group_exit)
+            if l.left && l.group_exit.is_none() && l.exec_takeover.is_none() && !live().any(|q| q.thread && q.tgid == p.tgid && q.pid != p.pid && !matches!(q.state, State::Unused | State::Zombie)) {
+                l.group_exit = Some(status);
+            }
         }
         let p = current();
         exit_files(p);
@@ -3207,16 +3254,22 @@ fn exit_status(status: i32) -> ! {
         p.state = State::Zombie;
         // cgroup から出た (最後の 1 つなら cgroup.events の populated が 0 に)
         cgroup_changed(p.cgroup);
-        // 代表が先に終わっていて、これが最後のスレッドなら、代表の終わりをいま親に (threads_alive)
-        if let Some(l) = find_leader_any(p.tgid).filter(|l| l.state == State::Zombie)
+        // 代表が先に終わっていて、これが最後のスレッドなら、代表の終わりをいま親に (threads_alive)。のこりを待っている代表
+        // (leave) なら、起こして終わらせる
+        if let Some(l) = find_leader_any(p.tgid).filter(|l| l.left || l.state == State::Zombie)
             && !threads_alive(p.tgid)
         {
-            notify_exit(l);
+            if l.state == State::Zombie {
+                notify_exit(l);
+            } else {
+                wakeup(left_chan(l));
+            }
         }
         sched();
         unreachable!("zombie thread ran");
     }
     // 代表スレッド: 残りのスレッドも止める
+        crate::ns::one_gone(p);
     for t in p.siblings() {
         kill_proc(t);
     }
@@ -3247,6 +3300,7 @@ fn exit_status(status: i32) -> ! {
     crate::vm::deactivate();
     if let Some(m) = p.mm.as_ref().filter(|m| m.private()) {
         m.get().pt.release_deferred();
+    crate::ns::wait_gone(p);
     }
     p.mm = None;
     crate::smp::set_user_pt(0);
@@ -3267,6 +3321,7 @@ fn exit_status(status: i32) -> ! {
 }
 
 /// tgid のプロセスに、まだ終わっていない (ゾンビでない) スレッドが代表のほかにいるか (Linux の !thread_group_empty)。
+    crate::ns::one_gone(p);
 /// ディスクを待っているスレッドは、SIGKILL のあとも待ち終わるまで終われず、ファイルとアドレス空間 (GPU のメモリも) を
 /// 持っている。代表が先に終わっても、それがいなくなるまでは、親に終わったと知らせず、wait でも片づけさせない (Linux の
 /// delay_group_leader)。前はすぐ知らせていたので、aiwm を起こしなおしたとき、前のゲームが GPU のメモリを持ったまま
@@ -3452,12 +3507,23 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     child.pgid = parent.pgid;
     child.sid = parent.sid;
     if !thread {
+    // 上で眠っているあいだに SIGKILL が来ていれば、生まれない (Linux の copy_process の fatal_signal_pending)。ここから子が
+    // みなに見えるまでは眠らない (見えないうちに来た SIGKILL や freeze や tracer の終わりを、子が受けそこなわないように)
+    if current().killed {
+        return Err(-EINTR);
+    }
+    // PID の namespace: スレッドは親と同じ、プロセスは親がこれから作る子のもの (unshare / CLONE_NEWPID)。1 番が終わったものなら
+    // ENOMEM (Linux の alloc_pid)
+    let pid_ns = if thread { parent.pid_ns.clone() } else { cred.ns.pid.clone().or_else(|| parent.pid_ns.clone()) };
+    let vpid = match &pid_ns {
+        Some(ns) => Some(ns.alloc().ok_or(-ENOMEM)?),
+        None => None,
+    };
         child.altstack = parent.altstack;
     }
-    // PID の namespace: スレッドは親と同じ、プロセスは親がこれから作る子のもの (unshare / CLONE_NEWPID)
-    child.pid_ns = if thread { parent.pid_ns.clone() } else { cred.ns.pid.clone().or_else(|| parent.pid_ns.clone()) };
-    if let Some(ns) = &child.pid_ns {
-        child.vpid = ns.alloc();
+    child.pid_ns = pid_ns;
+    if let Some(v) = vpid {
+        child.vpid = v;
     }
     child.ns_init = if thread { parent.ns_init } else { child.vpid == 1 };
     child.cred = cred;
@@ -3537,11 +3603,6 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         ctf.set_sp(stack as u64);
     }
     let tid = child.pid;
-    if flags & CLONE_PARENT_SETTID != 0 {
-        // 親から見た番号 (clone の返す値と同じ。PID の namespace の中なら中の番号)
-        let seen = crate::ns::child_seen(child);
-        parent.pt().copy_out(ptid, &seen.to_le_bytes());
-    }
     if flags & CLONE_CHILD_SETTID != 0 {
         child.set_child_tid = ctid;
     }
@@ -3592,6 +3653,15 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         }
         // SIGKILL でだけ起きる眠りで待つ (Linux の wait_for_vfork_done の TASK_KILLABLE。ps の D)。ほかのシグナルと
         // PTRACE_INTERRUPT と cgroup.freeze は、子がアドレス空間を離れてから受ける。待つあいだは凍ったものと数える
+    if flags & CLONE_PARENT_SETTID != 0 {
+        // 親から見た番号 (clone の返す値と同じ。PID の namespace の中なら中の番号)。書くあいだに眠ることがあるので、子は
+        // 起こされない眠りで (Linux の TASK_NEW: みなに見えて、走りだすのは書いたあと)
+        let seen = crate::ns::child_seen(child);
+        child.nointr = true;
+        child.state = State::Sleeping;
+        parent.pt().copy_out(ptid, &seen.to_le_bytes());
+        child.nointr = false;
+    }
         // (cgroup_enter_frozen: 凍らせた cgroup で子が凍っても、親が待ちつづけて frozen が 1 にならないことがない)。
         // 前はふつうの眠りで、届いたシグナルがあるとゆずりながら回りつづけ、子が凍ると大きなロックの番を進めずに機械ごと止まった
         let me = current().pid;
@@ -3648,6 +3718,8 @@ pub fn execve_target(t: exec::Target, argv: &[Vec<u8>], envp: &[Vec<u8>]) -> Res
     }
     finish_exec(p, img, &comm);
     // ptrace されていれば (SEIZE でなく、PTRACE_O_TRACEEXEC でもなければ) 自分に SIGTRAP (Linux の ptrace_event の
+            // ブロックするシグナルは execve したスレッドのもの
+            l.sig_mask = p.sig_mask;
     // 古い形の exec の知らせ)
     let p = current();
     if p.ptracer != 0 && p.pt_opts & crate::signal::PTRACE_O_TRACEEXEC != 0 {

@@ -320,6 +320,13 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
   thread_group_exited)。最後のスレッドが終わったときに知らせる (proc::threads_alive と notify_exit)。待っているスレッドは
   ファイルとアドレス空間 (GPU のメモリも) をまだ持っているので、親が終わったと思って次を始めないように。
   test/flushwait.py の reap がたしかめる
+- 代表スレッドだけが終わったら (main が pthread_exit)、ほかのスレッドはつづき、/proc/PID/status は Z になる。最後に終わった
+  スレッドの値がプロセスの終わりの値 (test/deadleader.c)
+- プロセスあてのシグナルは、受けられるどのスレッドでも受ける: あとからマスクを外したスレッドも、sigwait と signalfd も。受けた
+  スレッドが受けずに終われば、ほかのスレッドへ渡す (retarget_shared_pending。signal::retarget と claim)。sigpending は
+  スレッドのものとプロセスのものの和
+- 待つ時間 (timespec) の負の秒や 10 億からの ns は、ppoll、pselect6、epoll_pwait2、rt_sigtimedwait、timer_settime のどれでも
+  EINVAL (test/badtimeout.c)
 - setpgid: 負の pgid は先に EINVAL、ちがうセッションの子は EPERM、exec したあとの子は EACCES、ほかのセッションの
   グループへは EPERM
 - wait4 / waitid の知らない options は EINVAL (waitid の負の P_PGID も)。WSTOPPED / WCONTINUED だけで待つときはゾンビを相手
@@ -331,6 +338,9 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
 - PID の namespace の 1 番 (SIGNAL_UNKILLABLE): 受けると言っていない (SIG_DFL の) シグナルは届かない。KILL と STOP は、中から
   送られたものだけ届かない (外からと、カーネルからのものは届く)。フォールトでは終わる (force_sig_info_to_task)。
   pause と rt_sigsuspend は、ハンドラを呼ばなければやり直す (ERESTARTNOHAND)。test/pidnsinit.c
+- PID の namespace の 1 番が終わったら、その中で fork と clone は ENOMEM。1 番がゾンビになるのは、中のほかのものがみな終わって
+  から (zap_pid_ns_processes。ns::wait_gone)。Linux は中のものが回収されるまで待つが、aios は終わるまで: 外から入ったもの
+  (setns) の親がいつまでも wait しなくても、1 番の終わりは止まらない。test/deadns.c
 - ユーザーに戻る前に、受けられるシグナルをみな受ける (exit_to_user_mode_loop が do_signal をくり返す): ハンドラの
   わくを重ね (番号の大きいものが先に動く)、ふつうなら終わらせるもの (SIGTERM) があればハンドラを動かさずに終わる。
   止めてためてから SIGCONT でも、マスクを外したときや sigsuspend でも (test/sigpend.c)

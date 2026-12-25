@@ -379,7 +379,10 @@ fn call(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> R {
         GETPRIORITY => sys_getpriority(a[0] as i32, a[1] as i32),
         SETPRIORITY => sys_setpriority(a[0] as i32, a[1] as i32, a[2] as i32),
 
-        EXIT => proc::exit(a[0] as i32 & 0xff),
+        EXIT => {
+            proc::exit(a[0] as i32 & 0xff);
+            Ok(0)
+        }
         EXIT_GROUP => proc::exit_group(a[0] as i32 & 0xff),
         UNSHARE => proc::unshare(a[0]),
         CLONE => sys_clone(a[0], a[1] as usize, a[2] as usize, a[3], a[4] as usize).map(|t| crate::ns::to_local(t).unwrap_or(t) as i64),
