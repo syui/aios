@@ -17,6 +17,9 @@ ALLOW = {
     "srso_alias_safe_ret": (1, "予測を決めた ret"),
 }
 
+# 命令ではなくデータ: カーネルの頭の PE ヘッダー (boot.rs)。大きさの数字が、たまたま ret (0xc3) に見えることがある
+DATA = ("_start", "pe_header", "opt_header", "opt_end")
+
 
 def objdump():
     root = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
@@ -35,7 +38,7 @@ def main():
             fn = m.group(1)
             continue
         m = re.match(r"^\s*[0-9a-f]+:\s+(\S.*)$", l)
-        if not m:
+        if not m or fn in DATA:
             continue
         n += 1
         i = re.sub(r"^(notrack|bnd|rep|repz)\s+", "", m.group(1).split("#")[0].strip())
