@@ -240,6 +240,14 @@ static void step(void) {
   check("step: int1", go(c, PTRACE_CONT, 0), SIGTRAP);
   check("step: int1 code", code(c), 1);
   check("step: int1 dr6", peek(c, DR(6)), NONE);
+  // 戻り先を決めるのは CPU (VM の中なら KVM) で、カーネルではない。int1 の上のままなら、1 つ進めて続ける (そのままでは、同じ int1 で
+  // もう 1 度止まる)
+  long on = rip(c);
+  errno = 0;
+  if ((ptrace(PTRACE_PEEKTEXT, c, on, 0) & 0xff) == 0xf1 && !errno) {
+    printf("  note step: int1: the CPU left rip on the instruction\n");
+    poke(c, offsetof(struct user_regs_struct, rip), on + 1);
+  }
   check("step: end", go(c, PTRACE_CONT, 0), 1003);
 }
 
