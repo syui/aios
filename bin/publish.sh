@@ -49,7 +49,8 @@ RUNS
 fi
 # CI のいまの step と、前に通った run でのその step の長さ (1 分に 1 度、変わったら 1 行: ship が publish のログの
 # 終わりを見せるので、どこで待っているか、いつもより長いか (止まっていないか) がわかる。2026-11-22 に VM test が
-# panic で止まり、GitHub を見にいくまでわからなかった)
+# panic で止まり、GitHub を見にいくまでわからなかった)。同じ名前の step がほかの job にもある (Boot test は x86_64 で 200 秒、
+# Release で 40 秒) ので、job ごとにくらべる
 step_times() {
   python3 -c '
 import json, sys
@@ -58,7 +59,7 @@ t = lambda s: datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
 for j in json.load(sys.stdin).get("jobs", []):
     for st in j.get("steps", []):
         if st.get("started_at") and st.get("completed_at"):
-            print("%s\t%d" % (st["name"], t(st["completed_at"]) - t(st["started_at"])))'
+            print("%s: %s\t%d" % (j["name"], st["name"], t(st["completed_at"]) - t(st["started_at"])))'
 }
 step_now() {
   python3 -c '
@@ -66,14 +67,18 @@ import json, sys, time
 from datetime import datetime
 usual = dict(l.rsplit("\t", 1) for l in sys.argv[1].splitlines() if "\t" in l)
 m = lambda s: "%dm" % (s // 60) if s >= 60 else "%ds" % s
+now = []
 for j in json.load(sys.stdin).get("jobs", []):
     for st in j.get("steps", []):
         if st.get("status") == "in_progress" and st.get("started_at"):
             took = time.time() - datetime.fromisoformat(st["started_at"].replace("Z", "+00:00")).timestamp()
-            u = int(usual[st["name"]]) if st["name"] in usual else None
+            name = "%s: %s" % (j["name"], st["name"])
+            u = int(usual[name]) if name in usual else None
             slow = u is not None and took > 1.5 * u + 120
-            print("ci: step \"%s\" for %s%s%s" % (st["name"], m(int(took)), " (usually %s)" % m(u) if u is not None else "", "; slow: stuck? look at the run" if slow else ""))
-            sys.exit(0)' "$1"
+            now.append((slow, "ci: step \"%s\" for %s%s%s" % (name, m(int(took)), " (usually %s)" % m(u) if u is not None else "", "; slow: stuck? look at the run" if slow else "")))
+# いくつかの job が並んで動いていれば、いつもより長いものを先に、1 つだけ
+if now:
+    print(max(now, key=lambda x: x[0])[1])' "$1"
 }
 if [ -n "$run" ]; then
   prev=$(curl -fsS "$api/actions/workflows/unix.yml/runs?branch=main&status=success&per_page=1" 2>/dev/null | json 'd["workflow_runs"][0]["id"] if d["workflow_runs"] else ""' 2>/dev/null) || prev=
