@@ -867,27 +867,27 @@ fn add_pts(dev: &std::path::Path) {
 
 /// IMAGE を置き場 (かディレクトリ) の manifest の記述に: (どこにあるか, 記述, 名前)
 fn find_image(arg: &str) -> (ocistore::Layout, serde_json::Value, String) {
-    find_or_pull(arg, true)
+    find_or_pull(arg, true).unwrap_or_else(|e| fail(e))
 }
 
-fn find_or_pull(arg: &str, pull: bool) -> (ocistore::Layout, serde_json::Value, String) {
+fn find_or_pull(arg: &str, pull: bool) -> Result<(ocistore::Layout, serde_json::Value, String), String> {
     let p = std::path::Path::new(arg);
     // パスは / ./ ../ で始まるか .tar で終わるもの (ほかは名前: 置き場か registry)
     let path = arg.starts_with('/') || arg.starts_with("./") || arg.starts_with("../") || arg.ends_with(".tar");
     if path && !p.exists() {
-        fail(format!("{}: no such file or directory", arg));
+        return Err(format!("{}: no such file or directory", arg));
     }
     if path && p.is_dir() {
         let l = ocistore::Layout { dir: p.to_path_buf() };
-        let d = ocistore::pick(&l.index()).unwrap_or_else(|| fail(format!("{}: no image in index.json", arg)));
+        let d = ocistore::pick(&l.index()).ok_or_else(|| format!("{}: no image in index.json", arg))?;
         let name = p.file_name().map_or("image".into(), |n| n.to_string_lossy().to_string());
-        return (l, d, name);
+        return Ok((l, d, name));
     }
     let st = ocistore::store();
     if path {
-        let got = ocistore::import_archive(p, &st).unwrap_or_else(|e| fail(format!("{}: {}", arg, e)));
-        let (name, d) = got.into_iter().next().unwrap_or_else(|| fail(format!("{}: no image", arg)));
-        return (st, d, name);
+        let got = ocistore::import_archive(p, &st).map_err(|e| format!("{}: {}", arg, e))?;
+        let (name, d) = got.into_iter().next().ok_or_else(|| format!("{}: no image", arg))?;
+        return Ok((st, d, name));
     }
     let r = ocistore::Ref::parse(arg);
     let mut names = vec![arg.to_string(), r.full()];
@@ -896,32 +896,32 @@ fn find_or_pull(arg: &str, pull: bool) -> (ocistore::Layout, serde_json::Value, 
     }
     for _ in 0..2 {
         if let Some((n, d)) = names.iter().find_map(|n| st.find(n).map(|d| (n.clone(), d))) {
-            return (st, d, n);
+            return Ok((st, d, n));
         }
         if !pull {
-            fail(format!("{}: no such image here (aibox does not build images: ap image, or docker build and docker save)", arg));
+            return Err(format!("{}: no such image here (aibox does not build images: ap image, or docker build and docker save)", arg));
         }
         // 置き場になければ registry から (ap image pull)
         let ok = std::process::Command::new("aipkg").args(["image", "pull", arg]).status().is_ok_and(|s| s.success());
         if !ok {
-            fail(format!("{}: cannot pull", arg));
+            return Err(format!("{}: cannot pull", arg));
         }
     }
-    fail(format!("{}: not found", arg))
+    Err(format!("{}: not found", arg))
 }
 
 /// image を置き場に出して、根をひろげる (名前、manifest の sha256、config、根)
-fn open_image(arg: &str, pull: bool) -> (String, String, serde_json::Value, std::path::PathBuf) {
-    let (layout, desc, name) = find_or_pull(arg, pull);
-    let (m, md) = ocistore::manifest(&layout, &desc).unwrap_or_else(|e| fail(format!("{}: {}", name, e)));
-    let cfg = m["config"]["digest"].as_str().and_then(|d| layout.read_json(d).ok()).unwrap_or_else(|| fail(format!("{}: no config", name)));
-    let root = ocistore::rootfs(&layout, &m, &md, &cfg, &mut |s| eprintln!("aibox: {}: {}", name, s)).unwrap_or_else(|e| fail(format!("{}: {}", name, e)));
-    (name, md, cfg, root)
+fn open_image(arg: &str, pull: bool) -> Result<(String, String, serde_json::Value, std::path::PathBuf), String> {
+    let (layout, desc, name) = find_or_pull(arg, pull)?;
+    let (m, md) = ocistore::manifest(&layout, &desc).map_err(|e| format!("{}: {}", name, e))?;
+    let cfg = m["config"]["digest"].as_str().and_then(|d| layout.read_json(d).ok()).ok_or_else(|| format!("{}: no config", name))?;
+    let root = ocistore::rootfs(&layout, &m, &md, &cfg, &mut |s| eprintln!("aibox: {}: {}", name, s)).map_err(|e| format!("{}: {}", name, e))?;
+    Ok((name, md, cfg, root))
 }
 
 fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], kill: &[u32], verbose: bool) -> ! {
     use std::os::unix::fs::PermissionsExt;
-    let (name, md, cfg, root) = open_image(o.image.as_deref().unwrap(), true);
+    let (name, md, cfg, root) = open_image(o.image.as_deref().unwrap(), true).unwrap_or_else(|e| fail(e));
     let c = &cfg["config"];
     let strs = |v: &serde_json::Value| -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default() };
 

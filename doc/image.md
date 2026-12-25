@@ -232,6 +232,7 @@ docker の compose.yml を、書きなおさずに動かす。docker も root �
 ```sh
 aibox compose up                    # いまのところの compose.yml (と compose.override.yml)。Ctrl-C で止まる
 aibox compose up -d                 # うしろで。みな起きたら (depends_on の condition も見て) もどる
+                                    # 動いているあいだにもう一度すると、変わったサービスだけ起こしなおす
 aibox compose -f deploy.yml -f hardening.yml -p at up -d
 aibox compose ps                    # 動いているか、healthcheck、起こしなおした回数、口
 aibox compose logs -f -n 100 web    # 出力
@@ -249,16 +250,21 @@ aibox compose down
   外からは `ports` だけ。LAN や、この機械のほかのサービスへは `x-aios: {allow: ["192.168.1.20:9000"], link: ["5432:5432"]}`
 - 起こす順は `depends_on` (service_started、service_healthy、service_completed_successfully)、止める順はその逆。止めるのは image の
   StopSignal (`stop_signal`) で、`stop_grace_period` (10 秒) をすぎたら SIGKILL
+- もう一度の `up -d` は、いまのファイルと環境で読みなおし、新しいサービスを足し、変わったもの (image を取りなおしたものも) を止めて
+  起こし、止まっていたものを起こす。ほかは動いたまま。`restart`、`depends_on`、`stop_grace_period`、`logging` だけの変わりなら、
+  起こしなおさずに入れかわる。読めない、image がないなどなら、何も変えずに断る。ファイルからなくなったものは、そのまま動く
+  (`--remove-orphans` で止める)。動いたままのものは、あとから足したサービスへは、起こしなおすまでとどかない (出てよいところは、
+  起こすときに決まり、あとで広げられない): どれがそうかを言う。はじめの `up` のあとは、1 つがしくじっても、ほかは止めない
 - `restart` は docker と同じ (0.1 秒から倍に、60 秒まで。10 秒より長く動けばはじめから)。`healthcheck` は書いてなければ image のもの。
   サービスはいつも小さな 1 番 (`--init` と同じもの) の下で動き、healthcheck と `exec` のコマンドは、その 1 番が、サービスと同じ守り
   (cap なし、seccomp、landlock、上限) の中で動かす。`init: false` と書けば、コマンドが 1 番になる (exec はできない)
 - 出力は `~/.local/share/ai.syui.os/compose/PROJECT/NAME.log` (`logging` の max-size と max-file で回す。言わなければ 10 MB を 2 つ)。
-  名前のついた `volumes` も、そこの volumes/ に
+  名前のついた `volumes` も、そこの volumes/ に (作るときに、image のそのパスの中身を写す。`nocopy` なら写さない)
 - `environment` と `env_file` (docker compose と同じ読みかた) は、memfd で渡す: コマンドの引数は、だれにでも見えるので
 - できないことは、だまって飛ばさずに断る: `privileged`、`devices`、`cap_add`、`network_mode: service:X`、UDP の `ports`、知らないキー。
   image は作らない (`build` のあるものは、置き場になければ断る。registry の同じ名前のものを、まちがえて動かさないように)
 - docker とちがうところ: 根は `read_only` と書かなくても読むだけ。中の人は 1 人だけ (root で起きてから chown や gosu で
-  変わる image は、`user:` で言う: 公式の postgres なら `user: "70:70"`)。`up` をもう一度しても、変わったところだけ起こしなおすことはしない
+  変わる image は、`user:` で言う: 公式の postgres なら `user: "70:70"`)
 - 起動のときに動かすなら、service の unit の ExecStart に (`User=ai`、`ExecStart=/usr/bin/aibox compose -f /home/ai/web/compose.yml up`)
 
 ### 守り

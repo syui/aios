@@ -169,10 +169,30 @@ EOF
   sleep 1
   p c-page2 r/bin/netgate say 127.0.0.1 7103
   for f in /proc/[0-9]*/cmdline; do tr '\0' ' ' < $f 2>/dev/null; echo; done | grep -c '^sleep 96' > c-left.out
+  # もう一度の up -d: web は変わり、extra は新しく (volume に image の /bin の中身)、flaky はなくなり、db は動いたまま
+  $C exec -T db touch /tmp/same
+  p c-same $C up -d
+  sed -e 's/exec netgate serve 80 page/netgate say extra 5433; exec netgate serve 80 new/' -e '/^  flaky:/,/^    command:/d' \
+    -e 's/^    depends_on: .*/    depends_on: {db: {condition: service_healthy}, extra: {condition: service_started}}/' c/compose.yml > c/next.yml
+  cat > c/more.yml <<EOF
+services:
+  extra: {image: $D/l, command: netgate serve 5433 more, volumes: ["bin:/bin:ro"]}
+EOF
+  O=$C
+  C="$A compose -p guard -f c/next.yml -f c/more.yml"
+  p c-change $C up -d
+  sleep 1
+  p c-page3 r/bin/netgate say 127.0.0.1 7103
+  p c-kept $C exec -T db ls /tmp/same
+  p c-orphans $C up -d --remove-orphans
+  p c-ps2 $C ps
+  printf 'services: {extra: {image: %s/none}}\n' $D > c/more.yml
+  p c-wrong $C up -d
+  p c-page4 r/bin/netgate say 127.0.0.1 7103
   grep -l 's3 cret' /proc/[0-9]*/cmdline > c-leak.out 2>/dev/null
-  p c-down $C down
-  p c-logs $C logs web
-  p c-flaky $C logs flaky
+  p c-down $O down
+  p c-logs $O logs web
+  p c-flaky $O logs flaky
   p c-gone $C ps
   p c-closed r/bin/netgate say 127.0.0.1 7103
   printf 'services: {a: {image: x, privileged: true}}\n' > c/bad.yml
@@ -225,12 +245,16 @@ if [ -n "$NG" ]; then
   t compose-names "$(cut -d '|' -f 2- c-logs.out | head -4)" "$(printf ' rows\n unknown host\n hello s3 cret me-x\n web')"
   t compose-no-fds "$(cut -d '|' -f 2- c-logs.out | sed -n 5p | tr -d " ")" 10
   t compose-ps "$(tr -s ' ' < c-ps.out | grep -E '^(db|web|flaky) ' | cut -d ' ' -f 1-3 | sed 's/ [0-9]*s$//')" "$(printf 'db running (healthy)\nflaky exited (3)\nweb running')"
-  t compose-restart "$(grep -c 'exited with code 3' c-flaky.out)" 3
-  t compose-twice "$(grep -c 'already running' c-again.out)$(tail -1 c-again.out)" "1rc 1"
+  t compose-restart "$(sed -n 's/.*exited with code //p' c-flaky.out | head -3)" "$(printf '3, starting again in 100ms\n3, starting again in 200ms\n3')"
+  t compose-same "$(grep -v 'flaky: was not running' c-again.out)$(grep -v flaky c-same.out)" "rc 0rc 0"
+  t compose-change "$(o c-change)" "$(printf 'aibox compose: extra: new\naibox compose: web: changed\naibox compose: flaky: not in the file any more, and left as it is (--remove-orphans stops it)\naibox compose: db: cannot reach extra until it starts again (aibox compose restart db)\nrc 0')"
+  t compose-changed "$(o c-page3)$(o c-kept)" "$(printf 'new\nrc 0/tmp/same\nrc 0')"
+  t compose-orphans "$(tail -1 c-orphans.out)$(grep -c flaky c-ps2.out)$(grep -c running c-ps2.out)" "rc 004"
+  t compose-wrong "$(tail -1 c-wrong.out)$(o c-page4)" "$(printf 'rc 1new\nrc 0')"
   t compose-no-secret-in-args "$(o c-leak)" ""
   t compose-volumes "$(cat c/data/y)" x
   t compose-down "$(o c-down)$(tail -1 c-gone.out)$(tail -1 c-closed.out)" "rc 0rc 1rc 1"
-  t compose-stops "$(grep -c 'exited with code 143' c-logs.out)" 2
+  t compose-stops "$(grep -c 'exited with code 143' c-logs.out)" 3
   t compose-exec "$(o c-exec)" "$(printf 'ping\n1000\ndb\nrc 9')"
   t compose-no-args "$(o c-args)" "$(printf 'aibox-init\nrc 0')"
   t compose-exec-stopped "$(tail -1 c-noexec.out)" "rc 125"
