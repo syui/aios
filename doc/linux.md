@@ -104,7 +104,7 @@ Linux は nobody、aios は ai で動くので、uid や pid の番号を出す�
 (ふるまいのちがいではない):
 
 - aios だけの行を出すもの: ns、mnt、uname、userns、pathcache、dentsfast
-- 回数、CPU の数、速さ、版を出すもの: openrace、cwdrace、statc、pci、cputime、append、appendbench、trunc、chosen
+- 回数、CPU の数、速さ、版を出すもの: openrace、cwdrace、gaterace、statc、pci、cputime、append、appendbench、trunc、chosen
 - 引数なしでは手本でしくじるもの: clone3、futex、madvfree (手本は 1 CPU)、dad6 (`--net` がいる)、cpuvuln (`LINUX_CPU` がいる)
 - 手本の設定にないもの: sysnos、features。affinity は手本を 4 CPU にすれば同じ (`LINUX_SMP=4 test/ldiff.sh --fresh affinity`)
 

@@ -31,6 +31,9 @@ find_key() {
     echo "gpg の鍵の束に秘密鍵がありません (gpg --import してください)" >&2
     return 1
   fi
+  # じっさいに署名できる鍵 (主鍵か副鍵)。クラウドには主鍵の秘密がなく (sec#)、副鍵だけがある。db の署名は鍵を名ざしでする
+  # (dbsig.sh) ので、これをわたす。信じる鍵 (bin/aios-db.gpg) のものかは dbsig.sh が見る
+  key=$(printf '%s\n' "$list" | awk -F: '/^(sec|ssb):/ {ok = $15 != "#" && $12 ~ /s/ && $2 !~ /[re]/} /^fpr:/ && ok {print $10; exit}')
 }
 
 identity() {
@@ -107,7 +110,7 @@ case "$1" in
       old=$(g rev-parse -q --verify "$base:$arch/$1/aios.db" || true)
       sig=$(g rev-parse -q --verify "$base:$arch/$1/aios.db.sig" || true)
       if [ "$new" != "$old" ] || [ -z "$sig" ]; then
-        bin/dbsig.sh sign "repo/$arch/$1/aios.db" "$arch/$1" "$fpr" > "$tmp/sig"
+        bin/dbsig.sh sign "repo/$arch/$1/aios.db" "$arch/$1" "${key:-$fpr}" > "$tmp/sig"
         sig=$(g hash-object -w "$tmp/sig")
       fi
       g update-index --add --cacheinfo "100644,$sig,$arch/$1/aios.db.sig"

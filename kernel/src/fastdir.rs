@@ -245,7 +245,8 @@ pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], ino: u64, flags: u64, 
     let path = core::str::from_utf8(key).ok()?;
     let dir = crate::statc::parent_dir(me, parent, base)?;
     // 開くのも fd に置くのも ext4 のロックの中で (ふつうの道の unlink は、ひとりで持つそのロックの中で、棚と表のものから
-    // 印を落とす: file::shelf_forget)
+    // 印を落とす: file::shelf_forget)。fd を置くときに通る門は、ext4 のロックより先に (順は proc::Gate)
+    let _gate = file::gate_wait(me.files.as_ref()?);
     let _e = crate::smp::fs_lock_shared();
     if !still(epoch) {
         return None;

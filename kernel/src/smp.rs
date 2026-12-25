@@ -531,6 +531,7 @@ pub fn fs_shared_here() -> bool {
 }
 
 /// いまのスレッドが、ファイルシステムのロックをひとりで持っている
+// [lockless]
 pub fn fs_owned_here() -> bool {
     FS_OWNER.load(Ordering::Relaxed) == fs_me()
 }

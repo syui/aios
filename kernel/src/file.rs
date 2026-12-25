@@ -743,8 +743,8 @@ fn place_locked(fds: &mut [Option<proc::Fd>], shelf: &Shelf, slot: Slot, file: F
 }
 
 /// 門に入る (ほかのスレッドと表を分けているとき)。表を変えている人 (大きなロックの中の close、dup2 など。すぐ終わる) が
-/// いれば、終わるのを待つ (とっておいた fd に置くのは、やめられない)
-fn gate_wait(files: &proc::Shared<proc::Files>) -> Option<crate::proc::GateRead<'_>> {
+/// いれば、終わるのを待つ (とっておいた fd に置くのは、やめられない)。ext4 のロックを持って呼んではいけない (proc::Gate)
+pub fn gate_wait(files: &proc::Shared<proc::Files>) -> Option<crate::proc::GateRead<'_>> {
     if files.private() {
         return None;
     }
@@ -756,10 +756,10 @@ fn gate_wait(files: &proc::Shared<proc::Files>) -> Option<crate::proc::GateRead<
     }
 }
 
-/// 大きなロックなしの open (fastdir::fast_open) が新しく開いたファイルを、とっておいた fd に置く。fd を返す
+/// 大きなロックなしの open (fastdir::fast_open) が新しく開いたファイルを、とっておいた fd に置く。fd を返す。呼ぶ人は、
+/// この表の門 (gate_wait) の中にいる
 pub fn place(slot: Slot, file: FileRef, cloexec: bool) -> usize {
     let files = unsafe { &*slot.files };
-    let _g = gate_wait(files);
     let t = files.get();
     let _l = t.shelf.0.lock();
     place_locked(&mut t.fds, &t.shelf, slot, file, cloexec)
