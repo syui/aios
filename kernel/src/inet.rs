@@ -1917,6 +1917,9 @@ pub fn listen(u: &InetRef, backlog: u64) -> R {
 /// FIN_WAIT2 / TIME_WAIT なら終わり) で表に入れなおす。どれでもなければ表から出す
 fn arm(u: &InetRef) {
     let mut s = u.borrow_mut();
+    if s.state == St::Close {
+        held_drop(&mut s);
+    }
     let mut at = match s.state {
         St::SynSent => s.syn_next,
         St::TimeWait | St::FinWait2 if s.dead => s.expires,
@@ -3097,6 +3100,7 @@ fn tcp_done(u: &InetRef) {
         s.shutdown = BOTH;
         s.peer = None;
         s.syn_next = 0;
+        held_drop(&mut s);
         (s.dead, s.lock_port)
     };
     if !lock_port {
@@ -3255,7 +3259,11 @@ fn tcp_disconnect(u: &InetRef) -> Result<(), i64> {
     }
     if old != St::Close {
         unhash(&mut u.borrow_mut());
-        u.borrow_mut().state = St::Close;
+        {
+            let mut s = u.borrow_mut();
+            s.state = St::Close;
+            held_drop(&mut s);
+        }
         if !lock_port {
             put_port(u);
         }
@@ -3781,6 +3789,16 @@ fn fw_data(u: &InetRef, seq: u32, seg: &[u8], urg: bool) -> bool {
         tcp_reset(u);
     }
     false
+}
+
+/// 送りなおしを待つものと、おくらせている ACK をすてる (つながりが終わった: 前は時計だけがのこり、tick が同じものを
+/// くりかえして機械ごと止まった。つなぎなおしたら、前のつながりのものを送りもした)
+fn held_drop(s: &mut Inet) {
+    s.fw_hold = VecDeque::new();
+    s.fw_next = 0;
+    s.fw_tries = 0;
+    s.fw_fin = false;
+    s.ack_due = 0;
 }
 
 /// 落ちた segment を送りなおしの列に (はじめのものなら時計をかける)
