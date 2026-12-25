@@ -11,6 +11,8 @@ pub const ROOTS: [&str; 12] = ["health", "host", "kernel", "mem", "disk", "proc"
 mod heat;
 #[path = "crash.rs"]
 pub mod crash;
+#[path = "events.rs"]
+pub mod events;
 #[path = "pkglog.rs"]
 #[allow(dead_code)]
 pub mod pkglog;
@@ -473,7 +475,7 @@ fn aiosd_log() -> Vec<Value> {
     read(AIOSD_LOG).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
-/// aiosd の新しい記録と、apply の記録 (/var/lib/aios/history) と、ap の記録 (回ごと) の一覧
+/// 起きたことの 1 本 (events.rs)、aiosd の新しい記録と、apply の記録 (/var/lib/aios/history) と、ap の記録 (回ごと) の一覧
 fn log() -> Value {
     let all = aiosd_log();
     // pid は呼んだプロセス (配列の名前に pid を使わないように caller に)
@@ -500,7 +502,8 @@ fn log() -> Value {
     let all = crash::saved();
     let short = |r: &Value| json!({ "n": r["n"], "t": r["t"], "name": r["name"], "pid": r["pid"], "uid": r["uid"], "service": r["service"], "signal": crash::signal_name(r["signal"].as_i64().unwrap_or(0)), "why": r["why"], "in": crash::culprit(r).map(crash::frame) });
     let crashes: Vec<Value> = all[all.len().saturating_sub(LOG_TAIL)..].iter().map(short).collect();
-    json!({ "aiosd": aiosd, "apply": apply, "pkg": pkg, "crash": crashes })
+    let all = events::all();
+    json!({ "events": all[all.len().saturating_sub(LOG_TAIL)..], "aiosd": aiosd, "apply": apply, "pkg": pkg, "crash": crashes })
 }
 
 // ---- health ----
@@ -567,19 +570,34 @@ fn health() -> Value {
 
     // サービス: しくじったもの
     let svc = services();
-    let failed: Vec<String> = svc.as_array().into_iter().flatten().filter(|s| s["active"] == "failed").filter_map(|s| s["name"].as_str().map(String::from)).collect();
+    let init = events::init_log();
+    let failed: Vec<String> = svc
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| Some((s["name"].as_str()?, s["active"].as_str()?)))
+        .filter(|(n, a)| events::state(&init, &crate::unit::full_name(n), a) == "failed")
+        .map(|(n, _)| n.to_string())
+        .collect();
     cs.push(if failed.is_empty() {
         check("service", "ok", format!("{} units, none failed", svc.as_array().map_or(0, |a| a.len())), "")
     } else {
-        // 1 日のうちにパッケージが変わっていれば、それも言う (わけかもしれない)
-        let hint = "systemctl status NAME; journalctl -u NAME (aish: log)";
+        // いつから、どうしくじっていて、その前に何が変わったか。1 日のうちにパッケージが変わっていれば、それも (わけかもしれない)
+        let units = crate::unit::load_all();
+        let told: Vec<String> = failed.iter().map(|n| units.get(&crate::unit::full_name(n)).map_or(n.clone(), |u| events::why_line(&events::why(u, "failed")))).collect();
+        let hint = &format!("aios why {} (aish: events, with why); journalctl -u {}", failed[0], failed[0]);
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let hint = match pkglog::read().last().filter(|r| r.t + 86400 > t) {
             Some(r) => format!("{}; packages changed {} min ago: ap log {} (back: sudo ap undo {})", hint, t.saturating_sub(r.t) / 60, r.n, r.n),
-            None => hint.into(),
+            None => hint.clone(),
         };
-        check("service", "crit", format!("failed: {}", failed.join(" ")), &hint)
+        check("service", "crit", format!("failed: {}", told.join(". ")), &hint)
     });
+
+    // この起動の前に、電源を切る手順なしで止まっていた (1 日のうち)
+    if let Some((t, what)) = events::unclean().filter(|u| u.0 + 86400 > crash::now()) {
+        cs.push(check("down", "info", format!("this boot began at {}; {}", pkglog::time(t), what), "aios log --until boot"));
+    }
 
     // 落ちたプログラム (1 日のうち): サービスなら warn、ほかは info (試しているものが落ちるのは、よくある)
     let since = crash::now().saturating_sub(86400);

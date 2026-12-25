@@ -31,6 +31,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -175,7 +176,7 @@ static void shared(const char *name, int v6, int raw) {
     m.msg_control = big;
     m.msg_controllen = 1 << 30;
     snprintf(what, sizeof what, "%s: 1 GiB of control data", name);
-    is(what, R(sendmsg(fd, &m, 0)), -ENOBUFS);
+    is(what, R(syscall(SYS_sendmsg, fd, &m, 0)), -ENOBUFS); // musl の sendmsg は大きな control を自分で断る
     munmap(big, 1 << 30);
 
     if (v6) {

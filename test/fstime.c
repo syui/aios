@@ -1,7 +1,8 @@
 // ファイルの時刻の細かさ: 同じ秒のうちに 2 度書いても mtime がちがう (make と cargo は、これで作りなおすかを決める)。
 // Linux の ext4 と tmpfs は tick の細かさ (current_time)、utimensat は ns まで持つ。引数のディレクトリごとに
 // (既定 /tmp。ext4 は @home で):
-//   steps     30 ms あけて 10 度書く (足す、その場で書きかえる、MAP_SHARED): mtime と ctime が毎回進む
+//   steps     30 ms あけて 10 度書く (足す、その場で書きかえる、MAP_SHARED): mtime と ctime が毎回進む (tmpfs の写しは書き出しが
+//             なく、時刻が進むのは、写してからはじめて書くときだけなので、毎回写しなおす)
 //   order     30 ms あけて作った 2 つのファイルとディレクトリの時刻が、作った順
 //   fast      同じところを 300 ms 書きつづける (aios は大きなロックなしの pwrite): 終わりの mtime が 50 ms とおくれない
 //   keep      utimensat の ns が、そのまま残る (2038 年と 2106 年より先も)。キャッシュを捨てて (root なら) 読みなおしても
@@ -19,6 +20,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -76,6 +78,8 @@ int main(int argc, char **argv) {
         if (write(fd, buf, sizeof buf) < 0)
             perror("write");
         char *m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        struct statfs fs;
+        int tmpfs = fstatfs(fd, &fs) == 0 && fs.f_type == 0x01021994;
         const char *how[] = {"steps-append", "steps-inplace", "steps-mmap"};
         for (int h = 0; h < 3; h++) {
             int bad = 0;
@@ -85,7 +89,11 @@ int main(int argc, char **argv) {
                 if (h == 0 ? pwrite(fd, buf, 100, st(a).st_size) < 0 : h == 1 ? pwrite(fd, buf, 100, 7) < 0 : 0)
                     perror("pwrite");
                 if (h == 2) {
-                    m[i]++;
+                    if (tmpfs) {
+                        munmap(m, 4096);
+                        m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                    }
+                    m[i] = i + 1; // 読まない: 読むフォルトで写ると、書いてもフォルトにならない
                     msync(m, 4096, MS_SYNC);
                 }
                 struct stat s = st(a);

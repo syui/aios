@@ -66,6 +66,8 @@ has "a service that keeps falling" "$(aios crash crashsvc)" "service crashsvc" "
 [ "$(grep -l '"name":"crashsvc"' /var/log/crash/*.json | wc -l)" = 1 ]
 say $? "one record for them all" "$(ls /var/log/crash)"
 has "health warns" "$(aios health)" "warn  crash" "the last service: crashsvc"
+# サービスのしくじりのわけ (aios why) は、落ちたところまで言う
+has "aios why says where" "$(aios why crashsvc)" "killed by SIGSEGV" "inner+" "[aios crash "
 sudo -n rm -f /etc/systemd/system/crashsvc.service /usr/bin/crashsvc
 sudo -n systemctl daemon-reload
 # ほかの人には見えない

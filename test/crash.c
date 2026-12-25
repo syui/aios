@@ -59,13 +59,16 @@ __attribute__((noinline)) static int deep(int n) {
 static void quiet(int s) { _exit(s ? 7 : 0); }
 
 static void *null(void *a) {
+    char room[1000]; // (musl のスレッドのスタックは、sp のすぐ上で終わる)
+    __asm__ volatile("" : : "r"(room) : "memory");
     *(volatile int *)0x10 = 1;
     return a;
 }
 
 static void die(const char *how) {
     if (!strcmp(how, "null")) null(0);
-    if (!strcmp(how, "call0")) ((void (*volatile)(void))0)();
+    void (*volatile nowhere)(void) = 0; // (じかに 0 を呼ぶと、clang は起きないこととして消す)
+    if (!strcmp(how, "call0")) nowhere();
     if (!strcmp(how, "abort")) abort();
     if (!strcmp(how, "private")) prctl(PR_SET_DUMPABLE, 0), null(0);
     if (!strcmp(how, "gone")) {
