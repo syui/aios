@@ -3138,6 +3138,22 @@ pub fn wakeup(chan: usize) -> usize {
     wake_chan(chan, |_| true)
 }
 
+/// chan で眠っているものを 1 つだけ起こす (さいごに眠ったもの。Linux の __add_wait_queue_exclusive と wake_up)。起こしたか
+pub fn wakeup_one(chan: usize) -> bool {
+    let first = core::cell::Cell::new(true);
+    wake_chan(chan, |_| first.replace(false)) > 0
+}
+
+/// 1 つだけ起こされる (wakeup_one) ところで眠った答え r: シグナルや時間切れでも、いっしょに起こされているかもしれないので、もう
+/// 1 度見てからもどるように、そのエラーを Ok(Some) で返す。殺されたなら、次の人を起こす
+pub fn one_of(chan: usize, r: Result<(), i64>) -> Result<Option<i64>, i64> {
+    if r.is_err() && current().killed {
+        wakeup_one(chan);
+        return r.map(|_| None);
+    }
+    Ok(r.err())
+}
+
 /// chan で眠っているもののうち f に合うものを起こす (chan の並びだけを見る)
 fn wake_chan(chan: usize, f: impl Fn(&Proc) -> bool) -> usize {
     wake_list(wq_of(chan), |p| &mut p.wq, |p| p.chan == chan && f(p))
@@ -3237,15 +3253,16 @@ pub fn poll_woken_at(key: usize) -> u64 {
     WAKE_SEQ[wake_slot(key)].load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// key (パイプや端末など) が変わった: それを見張って poll で眠っているものだけを起こす
-pub fn poll_wake(key: usize) {
+/// key (パイプや端末など) が変わった: それを見張って poll で眠っているものだけを起こす。poll で眠るものがいたか
+pub fn poll_wake(key: usize) -> bool {
     let n = WAKE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
     WAKE_SEQ[wake_slot(key)].store(n, core::sync::atomic::Ordering::Relaxed);
     let chan = poll_chan();
-    wake_chan(chan, |p| p.poll_keys.as_ref().is_none_or(|k| k.contains(&key)));
+    let woke = wake_chan(chan, |p| p.poll_keys.as_ref().is_none_or(|k| k.contains(&key))) > 0;
     if let Some(f) = POLL_HOOK.val() {
         f(key, n);
     }
+    woke
 }
 
 /// poll_wake を聞くもの (epoll の見張り: main.rs が epoll.rs の rang を置く)。key と、その順の数

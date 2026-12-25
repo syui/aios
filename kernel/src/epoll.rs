@@ -70,6 +70,8 @@ struct Hot {
     list: RefCell<Vec<(u64, Rc<Sub>)>>,
     /// この epoll を poll で見張る人か、poll の印でも眠る人 (slow がある) がいた。もどさない
     polled: Cell<bool>,
+    /// epoll_wait で眠っているスレッドの数
+    waiters: Cell<u32>,
 }
 
 impl Hot {
@@ -78,11 +80,21 @@ impl Hot {
         self as *const Hot as usize
     }
 
-    fn wake(&self) {
+    /// 知らせることができた: epoll_wait で眠るものを 1 つ (Linux の wake_up(&ep->wq)。のこりがあれば、起きたものが次を
+    /// 起こす: pwait) と、poll で見張るものを起こす。だれか起きたか
+    fn wake(&self) -> bool {
+        let one = self.wake_next();
+        self.polled.get() && proc::poll_wake(self.key()) || one
+    }
+
+    fn wake_next(&self) -> bool {
+        self.waiters.get() != 0 && proc::wakeup_one(self.key())
+    }
+
+    /// 待ちかたが変わる (待つたびに見るものが、ふえたかへった): みな起こして、眠りなおさせる
+    fn wake_all(&self) {
         proc::wakeup(self.key());
-        if self.polled.get() {
-            proc::poll_wake(self.key());
-        }
+        self.wake();
     }
 }
 
@@ -92,6 +104,10 @@ struct Sub {
     fd: i32,
     /// 待つできごとがある (ONESHOT で止められていない)
     on: Cell<bool>,
+    /// EPOLLEXCLUSIVE なら、待つできごと (読み、書き。どちらもなければ EPOLLERR)。0 は、いつも起こすもの
+    only: u32,
+    /// 同じ印の見張りの中の順: EPOLLEXCLUSIVE は、ほかのもののあとに、入れた順で (Linux の add_wait_queue_exclusive)
+    order: usize,
     /// hot.list にいる
     queued: Cell<bool>,
     /// Epoll::check: 知らせなしで変わっているのをはじめに見た時刻 (0 はない)
@@ -99,7 +115,7 @@ struct Sub {
     missed: Cell<u64>,
 }
 
-/// 見張りの表: (poll の印、Sub の場所) → Sub
+/// 見張りの表: (poll の印、Sub::order) → Sub
 static WATCH: Bkl<BTreeMap<(usize, usize), Rc<Sub>>> = Bkl::new(BTreeMap::new());
 
 /// 相手の印につないだ見張り。落とすと外れる
@@ -111,9 +127,17 @@ struct Watch {
 
 impl Watch {
     /// f が、変わったら必ず知らせるものなら見張る
-    fn new(hot: &Rc<Hot>, fd: i32, f: &FileRef) -> Option<Watch> {
+    fn new(hot: &Rc<Hot>, fd: i32, f: &FileRef, events: u32) -> Option<Watch> {
+        static ORDER: Bkl<usize> = Bkl::new(0);
         let keys = keys_of(f)?;
-        let sub = Rc::new(Sub { hot: hot.clone(), fd, on: Cell::new(true), queued: Cell::new(false), #[cfg(aios_yield)] missed: Cell::new(0) });
+        let only = match events & (EPOLLIN | EPOLLOUT) {
+            _ if events & EPOLLEXCLUSIVE == 0 => 0,
+            0 => EPOLLERR,
+            e => e,
+        };
+        *ORDER.get() += 1;
+        let order = *ORDER.get() | if only != 0 { 1 << (usize::BITS - 1) } else { 0 };
+        let sub = Rc::new(Sub { hot: hot.clone(), fd, on: Cell::new(true), only, order, queued: Cell::new(false), #[cfg(aios_yield)] missed: Cell::new(0) });
         let mut w = Watch { sub, keys: [0; 2] };
         w.follow(keys);
         Some(w)
@@ -124,7 +148,7 @@ impl Watch {
         if keys == self.keys {
             return;
         }
-        let me = Rc::as_ptr(&self.sub) as usize;
+        let me = self.sub.order;
         for k in self.keys.into_iter().filter(|&k| k != 0) {
             WATCH.get().remove(&(k, me));
         }
@@ -160,17 +184,22 @@ pub fn watched_by(f: &file::OpenFile, chan: usize) -> Option<Vec<i32>> {
     (b.hot.key() == chan).then(|| b.entries.keys().copied().collect())
 }
 
-/// key のものが変わった (proc::poll_wake から。n はその順の数): 見張っている epoll の列に入れて、待つ人を起こす
+/// key のものが変わった (proc::poll_wake から。n はその順の数): 見張っている epoll の列に入れて、待つ人を起こす。EPOLLEXCLUSIVE の
+/// ものは、眠っていた人が起きたら、そこまで (Linux の __wake_up_common)。あとのものは知らないまま。どのできごとが起きたかは
+/// ここでは分からないので、読みを待つものと書きを待つものを、それぞれ 1 つ
 pub fn rang(key: usize, n: u64) {
-    let mut from = 0;
+    let (mut from, mut woke) = (0, 0);
     while let Some((&(_, at), s)) = WATCH.get().range((key, from)..=(key, usize::MAX)).next() {
         from = at + 1;
+        if !s.on.get() || s.only != 0 && s.only & !woke == 0 {
+            continue;
+        }
         let s = s.clone();
-        if s.on.get() {
-            if !s.queued.replace(true) {
-                s.hot.list.borrow_mut().push((n, s.clone()));
-            }
-            s.hot.wake();
+        if !s.queued.replace(true) {
+            s.hot.list.borrow_mut().push((n, s.clone()));
+        }
+        if s.hot.wake() {
+            woke |= s.only;
         }
     }
 }
@@ -457,7 +486,8 @@ impl Epoll {
         let t = crate::timer::uptime_ns();
         for (fd, e) in &self.entries {
             let (Some(w), Some(f)) = (&e.watch, e.file.upgrade()) else { continue };
-            if e.rd != 0 || !e.on() {
+            // (EPOLLEXCLUSIVE は、ほかの人が起きれば知らされない)
+            if e.rd != 0 || !e.on() || w.sub.only != 0 {
                 continue;
             }
             let ready = e.look(&f).0;
@@ -615,8 +645,7 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
         return Err(crate::why::inval());
     }
     // EPOLLEXCLUSIVE (Linux の do_epoll_ctl): 入れるときだけ (MOD は EINVAL)。epoll は入れられず (入れ子の exclusive は
-    // ない)、いっしょに使えるのは EXCLUSIVE_OK の印だけ。起こすのは Linux では 1 つ以上で、aios は待つものをみな起こす (todo の
-    // epoll-exclusive)
+    // ない)、いっしょに使えるのは EXCLUSIVE_OK の印だけ
     if op != EPOLL_CTL_DEL && events & EPOLLEXCLUSIVE != 0 && (op == EPOLL_CTL_MOD || target_ep.is_some() || events & !EXCLUSIVE_OK != 0) {
         return Err(crate::why::inval());
     }
@@ -638,6 +667,7 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
     let mut ep = ep.borrow_mut();
     let fd = fd as i32;
     // 同じ番号に別のファイルが入っていたら、古い登録は消えたものとみなす
+    let was_slow = ep.slow.contains(&fd);
     let stale = ep.entries.get(&fd).is_some_and(|e| !e.file.upgrade().is_some_and(|f| Rc::ptr_eq(&f, &target)));
     if stale {
         ep.remove(fd);
@@ -652,7 +682,7 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
             file::no_reuse(&target);
             let fs = target.borrow().fs_poll().map(|i| FsEntry::new(&i));
             ep.sweep();
-            let watch = Watch::new(&ep.hot, fd, &target);
+            let watch = Watch::new(&ep.hot, fd, &target, events);
             if watch.is_none() {
                 ep.slow.insert(fd);
             }
@@ -684,6 +714,7 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
         }
         _ => return Err(crate::why::inval()),
     }
+    let slow = was_slow || ep.slow.contains(&fd);
     drop(ep);
     // ファイルシステムに聞くもの (FUSE) は、入れたときと変えたときに聞く (Linux の ep_insert と ep_modify の ep_item_poll。
     // 眠るので、借りずに)
@@ -693,9 +724,13 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
         set_fs_mask(&ep_rc, fd, &ino, m, true);
     }
     let _ = EPOLLPRI;
-    // この epoll で眠っているものを起こしなおす (見張るものが変わった)
+    // この epoll で眠っているものを起こす: もう知らせることがあるときだけ (Linux の ep_insert と ep_modify)
     let hot = ep_rc.borrow().hot.clone();
-    hot.wake();
+    if slow {
+        hot.wake_all();
+    } else if ready_now {
+        hot.wake();
+    }
     Ok(0)
 }
 
@@ -710,11 +745,21 @@ pub fn pwait(epfd: i64, events: usize, max: i64, timeout_ns: Option<u64>) -> Res
     let ep = epoll_in(&f).ok_or_else(crate::why::inval)?;
     // 期限は起動からの ns (proc::sleep_until_ns: tick の境めでなく、そのときに起きる)
     let deadline = timeout_ns.map(proc::timeout_at);
+    let hot = ep.borrow().hot.clone();
+    let mut signal = None;
     loop {
-        ask_fs(&ep);
+        if signal.is_none() {
+            ask_fs(&ep);
+        }
         let got = {
             let _p = crate::prof::span("epoll:collect");
-            ep.borrow_mut().collect(max as usize, true)
+            let mut b = ep.borrow_mut();
+            let got = b.collect(max as usize, true);
+            // 起こされるのは 1 つなので、のこりがあれば次を起こす (Linux の ep_done_scan)
+            if !b.ready.is_empty() || !hot.list.borrow().is_empty() {
+                hot.wake_next();
+            }
+            got
         };
         if !got.is_empty() {
             let mut buf = alloc::vec![0u8; got.len() * EVENT_SIZE];
@@ -724,6 +769,9 @@ pub fn pwait(epfd: i64, events: usize, max: i64, timeout_ns: Option<u64>) -> Res
             }
             proc::current().pt().copy_out(events, &buf).ok_or(-EFAULT)?;
             return Ok(got.len() as i64);
+        }
+        if let Some(e) = signal {
+            return Err(e);
         }
         if deadline.is_some_and(|d| crate::timer::uptime_ns() >= d) {
             return Ok(0);
@@ -735,14 +783,18 @@ pub fn pwait(epfd: i64, events: usize, max: i64, timeout_ns: Option<u64>) -> Res
         // 知らせてくれるものだけなら、この epoll の channel で眠る。待つたびに見るものがあれば、その印でも (印のわからないもの
         // があれば、何でも起こしてもらう)。借りたまま眠らないように、印は先に
         let _p = crate::prof::span("epoll:sleep");
-        let (chan, keys) = {
+        let keys = {
             let b = ep.borrow();
-            (b.hot.key(), if b.slow.is_empty() { None } else { Some(b.keys()) })
+            if b.slow.is_empty() { None } else { Some(b.keys()) }
         };
-        match keys {
-            Some(keys) => proc::poll_sleep_ns(keys, deadline.unwrap_or(0))?,
-            None => proc::sleep_until_ns(chan, deadline.unwrap_or(0))?,
+        hot.waiters.update(|n| n + 1);
+        let woke = match keys {
+            Some(keys) => proc::poll_sleep_ns(keys, deadline.unwrap_or(0)),
+            None => proc::sleep_until_ns(hot.key(), deadline.unwrap_or(0)),
         };
+        hot.waiters.update(|n| n - 1);
+        // シグナルといっしょに起こされていることもあるので、先に集める (Linux の ep_poll)
+        signal = proc::one_of(hot.key(), woke.map(drop))?;
     }
 }
 

@@ -434,6 +434,19 @@ fn notify(u: &UnixRef) {
     proc::poll_wake(key(u));
 }
 
+/// listen しているもの l につながりが 1 つ来た: accept で眠るものを 1 つ (Linux の accept は exclusive に待つ) と、poll で見張る
+/// ものを起こす
+fn arrived(l: &UnixRef) {
+    l.borrow_mut().generation += 1;
+    proc::wakeup_one(key(l));
+    proc::poll_wake(key(l));
+}
+
+/// listen しているもの l の行列が空くのを、connect が待つところ (Linux の peer_wait)
+fn room(l: &UnixRef) -> usize {
+    key(l) + 1
+}
+
 /// いまのプロセスの (pid, euid, egid, tid) (SO_PEERCRED: Linux の cred_to_ucred は euid)
 /// いまのプロセスの補助グループ (SO_PEERGROUPS: Linux は peer_cred の group_info)
 fn my_groups() -> Vec<u32> {
@@ -848,6 +861,7 @@ pub fn listen(u: &UnixRef, backlog: u32) -> R {
         s.peergroups = my_groups();
     }
     notify(u);
+    proc::wakeup(room(u));
     Ok(0)
 }
 
@@ -889,7 +903,7 @@ pub fn connect(f: &FileRef, u: &UnixRef, a: &[u8]) -> R {
                 return Err(-EAGAIN);
             }
             let timeo = u.borrow().sndtimeo;
-            wait(key(&other), timeo, &mut end)?;
+            wait(room(&other), timeo, &mut end)?;
             continue;
         }
         match u.borrow().state {
@@ -940,7 +954,7 @@ fn join(u: &UnixRef, other: &UnixRef, typ: u8) {
         s.peer = Some(e.clone());
     }
     other.borrow_mut().embryos.push_back(e);
-    notify(other);
+    arrived(other);
     notify(u);
 }
 
@@ -1009,7 +1023,7 @@ fn disconnected(u: &UnixRef, old: &UnixRef) {
 /// 待たないなら EAGAIN、読むのをやめていれば EINVAL)
 pub fn accept(f: &FileRef, u: &UnixRef) -> Result<UnixRef, i64> {
     let nonblock = f.borrow().flags & file::O_NONBLOCK != 0;
-    let mut end = None;
+    let (mut end, mut stop) = (None, None);
     loop {
         {
             let mut s = u.borrow_mut();
@@ -1032,8 +1046,11 @@ pub fn accept(f: &FileRef, u: &UnixRef) -> Result<UnixRef, i64> {
                     es.listener = None;
                     es.ll = crate::cred::current().sandbox.clone();
                 }
-                notify(u);
+                proc::wakeup(room(u));
                 return Ok(e);
+            }
+            if let Some(e) = stop {
+                return Err(e);
             }
             if nonblock {
                 return Err(-EAGAIN);
@@ -1043,7 +1060,7 @@ pub fn accept(f: &FileRef, u: &UnixRef) -> Result<UnixRef, i64> {
             }
         }
         let timeo = u.borrow().rcvtimeo;
-        wait(key(u), timeo, &mut end)?;
+        stop = proc::one_of(key(u), wait(key(u), timeo, &mut end))?;
     }
 }
 
@@ -2142,6 +2159,7 @@ pub fn shutdown(u: &UnixRef, how: u64) -> R {
         (s.peer.clone(), s.typ)
     };
     notify(u);
+    proc::wakeup(room(u));
     if let Some(p) = peer {
         if typ == SOCK_STREAM || typ == SOCK_SEQPACKET {
             let mut pm = 0;
@@ -2406,6 +2424,7 @@ fn release_sock(u: &UnixRef, embryo: bool) {
         for e in embryos {
             release_sock(&e, true);
         }
+        proc::wakeup(room(u));
     }
     notify(u);
 }

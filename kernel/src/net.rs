@@ -1480,12 +1480,14 @@ pub fn get() -> Option<&'static mut Net> {
 pub struct Wake {
     key: usize,
     count: core::cell::Cell<u64>,
+    /// listen しているもの: つながり 1 つで起こすのは、accept で眠るもの 1 つ
+    pub one: core::cell::Cell<bool>,
 }
 
 impl Wake {
     /// key は待つ人が眠る channel (0 なら、この口だけのもの)
     pub fn new(key: usize) -> Rc<Wake> {
-        Rc::new(Wake { key, count: core::cell::Cell::new(0) })
+        Rc::new(Wake { key, count: core::cell::Cell::new(0), one: core::cell::Cell::new(false) })
     }
 
     pub fn key(&self) -> usize {
@@ -1500,7 +1502,11 @@ impl Wake {
 
     pub fn ring(&self) {
         self.count.set(self.count.get() + 1);
-        proc::wakeup(self.key());
+        if self.one.get() {
+            proc::wakeup_one(self.key());
+        } else {
+            proc::wakeup(self.key());
+        }
         proc::poll_wake(self.key());
     }
 }

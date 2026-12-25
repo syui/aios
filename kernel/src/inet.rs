@@ -569,6 +569,14 @@ fn notify(u: &InetRef) {
     proc::poll_wake(key(u));
 }
 
+/// listen しているもの l につながりが 1 つ来た: accept で眠るものを 1 つ (Linux の inet_csk_wait_for_connect は exclusive に待つ)
+/// と、poll で見張るものを起こす
+fn arrived(l: &InetRef) {
+    l.borrow_mut().generation += 1;
+    proc::wakeup_one(key(l));
+    proc::poll_wake(key(l));
+}
+
 /// 外との口の知らせ (net::Wake): TCP は自分の印で起こすもの。同じポートの UDP はみなで 1 つ (届いたものを分けあう)
 fn wake_of(u: &InetRef) -> Rc<net::Wake> {
     let (tcp, k) = {
@@ -2425,7 +2433,7 @@ fn syn(u: &InetRef, in_call: bool) {
         ct_seg(u, crate::nfhook::ACK);
     }
     l.borrow_mut().acceptq.push_back(c);
-    notify(&l);
+    arrived(&l);
     // O_ASYNC: listen のものに POLL_IN (Linux の tcp_child_process の sk_data_ready)、つないだものに POLL_OUT (Linux の
     // tcp_rcv_synsent_state_process)
     wake_async(&l, crate::fasync::POLL_IN);
@@ -2981,7 +2989,7 @@ pub fn accept(f: &FileRef, u: &InetRef) -> Result<InetRef, i64> {
     if !u.borrow().tcp {
         return Err(-EOPNOTSUPP);
     }
-    let mut end = None;
+    let (mut end, mut stop) = (None, None);
     loop {
         ext_accept(u);
         let (st, c, timeo) = {
@@ -2999,13 +3007,15 @@ pub fn accept(f: &FileRef, u: &InetRef) -> Result<InetRef, i64> {
                 x.ss = Ss::Connected;
             }
             drop_orphan(&c);
-            notify(u);
             return Ok(c);
+        }
+        if let Some(e) = stop {
+            return Err(e);
         }
         if nonblock {
             return Err(-EAGAIN);
         }
-        wait(key(u), timeo, 0, &mut end)?;
+        stop = proc::one_of(key(u), wait(key(u), timeo, 0, &mut end))?;
     }
 }
 
@@ -3389,6 +3399,9 @@ fn tcp_disconnect(u: &InetRef) -> Result<(), i64> {
 /// listen をやめる (Linux の inet_csk_listen_stop): accept されていない子はつながりを切る (相手に RST)
 fn listen_stop(u: &InetRef) {
     reuse_detach(u);
+    if let Some(w) = &u.borrow().wake {
+        w.one.set(false);
+    }
     let q: Vec<InetRef> = u.borrow_mut().acceptq.drain(..).collect();
     for c in q {
         let _ = tcp_disconnect(&c);
@@ -9713,6 +9726,7 @@ pub fn ext_segment(sockets: &mut SocketSet<'_>, ip: &IpRepr, t: &TcpRepr) -> Tcp
         return TcpDoor::Cookie(syncookie::make(local, remote, t, EXT_RX.min(0xffff) as u16, tcp::Socket::aios_window_shift(ext_rx_max(&s))));
     };
     let wake = s.wake.get_or_insert_with(|| net::Wake::new(key(&u))).clone();
+    wake.one.set(true);
     net::belongs(h, Some(wake));
     let sock = sockets.get_mut::<tcp::Socket>(h);
     match came {
@@ -9846,11 +9860,8 @@ fn ext_child(u: &InetRef, h: SocketHandle) {
     net::belongs(h, Some(wake_of(&c)));
     let port = u.borrow().num;
     hash_port(&c, port);
-    {
-        let mut s = u.borrow_mut();
-        s.acceptq.push_back(c);
-    }
-    notify(u);
+    // (知らせるのは、つながったときに net::Wake が。ここは、起こされて見に来た人が通る)
+    u.borrow_mut().acceptq.push_back(c);
 }
 
 /// AF_INET の TCP と UDP のソケットの fd の中身 (file::Kind::Ops。Linux の socket_file_ops と inet_stream_ops)
