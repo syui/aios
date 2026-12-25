@@ -29,7 +29,8 @@ SigQ、SigPnd、ShdPnd、SigBlk、SigIgn、SigCgt。test/sigstatus.c は Linux �
 ### signalfd と sigqueue
 
 signalfd.rs (extra)。signalfd4 で、ブロックしたシグナルを fd から struct signalfd_siginfo (128 バイト) として読む (欄は
-signalfd_copyinfo と同じく si_code で決める。POSIX タイマーは ssi_overrun も)。read はまとめて読み、なければ待つ (O_NONBLOCK
+signalfd_copyinfo と同じく si_code で決める。POSIX タイマーは ssi_overrun も)。読むのは、読むスレッドに来たものと、プロセスに
+来たもの (どのスレッドに預けたものでも)。read はまとめて読み、なければ待つ (O_NONBLOCK
 なら EAGAIN)。poll と epoll は、待つスレッドに mask のシグナルが来ていれば読める (ブロックしたまま来たシグナルは send_thread が
 poll_wake で起こす)。signalfd の fd をわたすと mask を変える。fdinfo は sigmask。PostgreSQL 17 / 18 はラッチ (epoll) で SIGURG
 をこれで待つ。rt_sigqueueinfo と rt_tgsigqueueinfo (値つきのシグナル。カーネルの si_code を名のれるのは自分へだけ) も。
@@ -183,6 +184,12 @@ pidfd.rs (core)。aios の pid は使いまわさない (NEXT_PID がふえる�
 - pidfd_getfd: 相手の fd を写して close-on-exec で受けとる。ptrace で ATTACH できる相手だけ (「dumpable と /proc/PID の持ち主」)
 - CLONE_PIDFD (clone、clone3): pidfd は子を作る前に取って書く (proc::clone)。fd がいっぱい (EMFILE) か書けない場所 (EFAULT)
   なら子を作らない。vfork でも、子が走る前に親から見える
+- clone3 だけの印 (Linux 7.1 から。`test/clone3flags.c`): CLONE_AUTOREAP の子は、終わるとひとりでに片づき、親には SIGCHLD も wait も
+  来ない (終わりは pidfd で待つ)。CLONE_NNP は子だけ no_new_privs に。CLONE_PIDFD_AUTOKILL は、作ったときの pidfd (dup や fork で
+  ふえたものも) がみな閉じると、その子を SIGKILL する (親が落ちても残らない。CLONE_AUTOREAP といっしょに。CLONE_NNP でなければ
+  CAP_SYS_ADMIN)。CLONE_EMPTY_MNTNS と unshare の UNSHARE_EMPTY_MNTNS は、根のマウントだけのマウントの namespace に (cwd と根も /)。
+  CLONE_CLEAR_SIGHAND はハンドラを既定に。知らない印は EINVAL (前は受けて何もしなかったので、使えるかを試すプログラムが
+  まちがえた)。set_tid はない (EINVAL: aios の pid は使いまわさない)
 - waitid の P_PIDFD: O_NONBLOCK (PIDFD_NONBLOCK) の pidfd は、まだなら EAGAIN (WNOHANG をつけていれば 0)。si_uid は子の実 uid
 - PIDFD_GET_INFO (大きさは 64、72、80、88 の版): 番号 (pid、tgid、ppid)、資格情報、CGROUPID、頼まれれば COREDUMP と
   SUPPORTED_MASK。片づけられたあとは EXIT だけ (exit_code は wait の status で、それまでに pidfd を開いていたものにだけ覚える)。
@@ -500,6 +507,30 @@ NSFS_MAGIC)。setns は Linux の nsproxy.c と同じ順: nsfs の口ならそ�
 pid、net の順)。入るには持ち主のユーザーの namespace の CAP_SYS_ADMIN (aios は uts、ipc、net、pid にも持ち主を持たせた)。mnt は
 CAP_SYS_CHROOT も要り、入ると cwd と root はその /。pid はいまのものか、その下のものだけ。みな入れられたときだけ変える
 (nsset)。まだないもの: ipc に入るときの SEM_UNDO の後始末 (exit_sem)。test/setns.c は Linux と 16 行、root では 19 行同じ。
+
+### PID の namespace
+
+ns.rs の Pid (Linux の struct pid_namespace)。入れ子にでき (32 段まで。こえれば ENOSPC)、プロセスは、いる namespace とその外のそれぞれの
+段に番号を持つ (いちばん内が Proc の vpid、途中が vpids、はじめのところが pid)。どの番号も、見る人の namespace の番号にする
+(ns::nr_in: Linux の task_pid_nr_ns)。/proc/PID/status の NSpid と NStgid と NSpgid と NSsid、pidfd の fdinfo は、見る人の段からの
+番号をみな並べる。/proc に出るのは、読む人の namespace から見えるもの (todo の proc-pidns)。
+
+- 1 番 (child reaper): はじめに作った子。みなし子は、同じ namespace の中のいちばん近い PR_SET_CHILD_SUBREAPER の先祖か、1 番が
+  ひきとる (外の subreaper へは行かない: find_new_reaper)
+- 1 番は、ハンドラのないシグナルでは終わらず、止まらない (SIGNAL_UNKILLABLE)。中からは SIGKILL も届かない。外側の namespace の人と
+  カーネルからの SIGKILL と SIGSTOP は届く。逃げられないもの (フォールト、seccomp の TRAP) が来れば、守りは外れて終わる
+  (force_sig_info_to_task)。はじめのところの init (1) も同じで、SIGKILL と SIGSTOP はだれからも届かない
+- 1 番が終わると (zap_pid_ns): もう中にはプロセスを作れず (fork は ENOMEM)、中のものをみな SIGKILL し、みないなくなってから、親に
+  終わりを知らせる (wait が返ったら、中にはだれもいない)。前はシグナルを送るだけで、待たなかった
+- unshare と clone の CLONE_NEWPID、setns は、これから作る子から。もう変えていて自分のものとちがえば、もう 1 度の unshare とスレッドは
+  EINVAL。setns で入れるのは自分のところか、その内だけ (外へは EINVAL)
+- 中の reboot(2) は、その namespace の持ち主の CAP_SYS_BOOT で、1 番を終わらせる: 親には RESTART なら SIGHUP、POWER_OFF と HALT なら
+  SIGINT で終わったように見える (reboot_pid_ns)
+- kill(-1) は、見えるもののうち自分と 1 番のほかみなに。だれも許されなくても、だれかいれば 0
+- 外から setns で入った人の子は、その人が wait するまで片づかないが、1 番の終わりは、それが終わる (ゾンビになる) まで待つだけ (Linux は
+  片づくまで待つ。doc/linux.md)。待っている 1 番は、もうメモリとファイルを手放している (OOM は選ばない)
+
+test/pidnslife.c は Linux と同じ。
 
 ### listns と nsfs の ioctl
 

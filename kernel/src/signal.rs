@@ -109,6 +109,16 @@ pub fn copy_table(t: &Shared<SigTable>) -> Shared<SigTable> {
     Shared::new(*t.get())
 }
 
+/// 無視しているもののほかは既定にした写し (Linux の flush_signal_handlers: exec と CLONE_CLEAR_SIGHAND。sa_flags と sa_mask は
+/// みな消える)
+pub fn flushed_table(t: &Shared<SigTable>) -> Shared<SigTable> {
+    let mut table = *t.get();
+    for a in table.iter_mut() {
+        *a = SigAction { handler: if a.handler == SIG_IGN { SIG_IGN } else { SIG_DFL }, ..SigAction::DFL };
+    }
+    Shared::new(table)
+}
+
 /// ためておくシグナルの付帯情報 (siginfo のうち使うもの)
 #[derive(Clone, Copy)]
 pub struct SigInfo {
@@ -260,7 +270,7 @@ fn ignored(p: &Proc, sig: i32) -> bool {
 /// PID の namespace の 1 番に届かないシグナルか (Linux の SIGNAL_UNKILLABLE): 受けると言っていないもの。KILL と STOP は、中から送られた
 /// ものだけ (外からと、カーネルからのものは届く)。中のものが、入れものの 1 番を止めて、みなを終わらせることのないように
 fn shielded(t: &Proc, sig: i32, info: &SigInfo) -> bool {
-    if !t.ns_init || action(t, sig).handler != SIG_DFL {
+    if !crate::ns::unkillable(t) || action(t, sig).handler != SIG_DFL {
         return false;
     }
     if bit(sig) & UNBLOCKABLE == 0 {
@@ -272,9 +282,9 @@ fn shielded(t: &Proc, sig: i32, info: &SigInfo) -> bool {
 }
 
 /// かならず受けさせるもの (フォールトなど) で終わる 1 番は、もう守らない (Linux の force_sig_info_to_task)
-fn unshield(t: &mut Proc, sig: i32) {
-    if t.ns_init && t.ptracer == 0 && action(t, sig).handler == SIG_DFL {
-        t.ns_init = false;
+fn unshield(t: &Proc, sig: i32) {
+    if t.ptracer == 0 && action(t, sig).handler == SIG_DFL {
+        crate::ns::make_killable(t);
     }
 }
 
@@ -290,7 +300,7 @@ pub fn fatal_pending(p: &Proc) -> bool {
     if p.ptracer != 0 {
         return pend & bit(SIGKILL) != 0;
     }
-    (1..NSIG as i32).any(|s| pend & bit(s) != 0 && action(p, s).handler == SIG_DFL && matches!(default_action(s), Default::Terminate) && (!p.ns_init || s == SIGKILL))
+    (1..NSIG as i32).any(|s| pend & bit(s) != 0 && action(p, s).handler == SIG_DFL && matches!(default_action(s), Default::Terminate) && (s == SIGKILL || !crate::ns::unkillable(p)))
 }
 
 /// いま受け取れるシグナルがあるか (sleep を中断する)。cgroup.freeze で凍らせるように言われたものも (Linux の
@@ -769,14 +779,14 @@ pub fn send_group(tgid: u32, sig: i32, info: SigInfo) -> Result<(), i64> {
     Ok(())
 }
 
-/// 終わった子のことを親 (代表スレッド) に SIGCHLD で知らせる。代表がブロックしていない無視されるシグナル (ハンドラの
+/// 終わった子のことを親 (代表スレッド) に sig (ふつうは SIGCHLD) で知らせる。代表がブロックしていない無視されるシグナル (ハンドラの
 /// ない SIGCHLD はふつうこれ) なら、send_group も代表を選んで捨てるので、スレッドを集めずに捨てる (子が終わるたびに)
-pub fn send_chld(parent: &Proc, info: SigInfo) {
-    let b = bit(SIGCHLD);
-    if parent.state != proc::State::Zombie && parent.sig_mask & b == 0 && ignored(parent, SIGCHLD) && parent.ptracer == 0 {
+pub fn send_chld(parent: &Proc, sig: i32, info: SigInfo) {
+    let b = bit(sig);
+    if parent.state != proc::State::Zombie && parent.sig_mask & b == 0 && ignored(parent, sig) && parent.ptracer == 0 {
         return;
     }
-    let _ = send_group(parent.tgid, SIGCHLD, info);
+    let _ = send_group(parent.tgid, sig, info);
 }
 
 /// 送り主が送ってよいか (Linux の check_kill_permission: uid が合うか CAP_KILL、でなければ EPERM。それから
@@ -874,6 +884,13 @@ fn continue_group(tgid: u32) {
     l.cont_report = true;
     proc::wakeup(proc::stop_chan(l));
     notify_parent(tgid, CLD_CONTINUED, SIGCONT);
+}
+
+/// SIGCHLD を無視することに (PID の namespace の 1 番が終わるところ: 中のものがひとりでに片づくように)
+pub fn ignore_chld(p: &Proc) {
+    if let Some(t) = p.sigacts.as_ref() {
+        t.get()[SIGCHLD as usize].handler = SIG_IGN;
+    }
 }
 
 /// SIGCHLD を無視していれば、子はゾンビにならずに消える
@@ -1047,7 +1064,7 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
         match a.handler {
             SIG_IGN => continue,
             // ブロックしているあいだに来たものと、tracer の入れたもの
-            SIG_DFL if p.ns_init && bit(sig) & UNBLOCKABLE == 0 => continue,
+            SIG_DFL if bit(sig) & UNBLOCKABLE == 0 && crate::ns::unkillable(p) => continue,
             SIG_DFL => match default_action(sig) {
                 Default::Ignore => continue,
                 Default::Terminate => {
@@ -1530,8 +1547,9 @@ pub fn kill(pid: i64, sig: i32) -> R {
     } else if pid == 0 {
         proc::leaders_in_pgrp_any(proc::current().pgid)
     } else if pid == -1 {
-        // PID の namespace の中からは、中のものだけ
-        proc::all_leaders().into_iter().filter(|&t| t != 1 && t != proc::current().tgid && crate::ns::to_local(t).is_some()).collect()
+        // 自分から見えるもの (PID の namespace の中からは、中のものだけ) のうち、自分と 1 番のほかみな
+        let me = proc::current();
+        proc::live().filter(|t| t.is_leader() && t.tgid != me.tgid && crate::ns::nr_in(t, &me.pid_ns).is_some_and(|n| n > 1)).map(|t| t.tgid).collect()
     } else {
         proc::leaders_in_pgrp_any((-pid) as u32)
     };
@@ -1551,7 +1569,8 @@ pub fn kill(pid: i64, sig: i32) -> R {
         }
         sent += 1;
     }
-    if sent > 0 {
+    // -1 は、だれかいれば、みな許しがなくても 0 (Linux の kill_something_info)
+    if sent > 0 || (pid == -1 && denied.is_some()) {
         Ok(0)
     } else if let Some(e) = denied {
         Err(e)

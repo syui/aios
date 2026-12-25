@@ -135,7 +135,7 @@ pub fn may_dip() -> bool {
 /// フォルトしたものが、小さなもの (シェル) まで殺していた
 fn dying() -> Option<u32> {
     let v = VICTIM.load(Relaxed);
-    (v != 0 && (crate::proc::find_where(|p| p.tgid == v).is_some() || crate::vm::releasing())).then_some(v)
+    (v != 0 && (crate::proc::find_where(|p| p.tgid == v && !p.zapping).is_some() || crate::vm::releasing())).then_some(v)
 }
 
 /// 全部のページ (Linux の totalram_pages + total_swap_pages)
@@ -144,10 +144,10 @@ fn total_pages() -> i64 {
 }
 
 /// Linux の oom_badness: 持っているページに oom_score_adj × 全部のページ / 1000 を足す。init とカーネルのスレッド、
-/// -1000 のものは選ばない (None)。(Linux はスワップに出したページとページ表の分も足す: aios は持っているページだけ)
+/// -1000 のもの、もうメモリを手放したもの (PID の namespace の 1 番の終わり) は選ばない (None)。(Linux はスワップに出したページとページ表の分も足す: aios は持っているページだけ)
 fn badness(p: &crate::proc::Proc, total: i64) -> Option<(i64, usize)> {
     let adj = crate::proc::oom_adj(p).0;
-    if p.tgid == 1 || p.kthread || adj == -1000 {
+    if p.tgid == 1 || p.kthread || p.zapping || adj == -1000 {
         return None;
     }
     let mm = p.mm.as_ref()?;

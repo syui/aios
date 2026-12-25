@@ -269,9 +269,19 @@ const NET_STUBS: [(&str, &str); 13] = [
     ("netstat", ""),
 ];
 
-/// プロセス pid のスレッド tid (終わったものはなし)
+/// プロセス pid のスレッド。代表は、終わっていても回収されるまで (Linux の nr_threads と proc_task_readdir)
+fn threads(pid: u32) -> Vec<&'static mut Proc> {
+    proc::live().filter(|t| t.tgid == pid && (t.state != State::Zombie || t.is_leader())).collect()
+}
+
+/// 終わって回収されていないもの (ゾンビ)。アドレス空間とファイルはもうない
+fn is_zombie(pid: u32) -> bool {
+    leader_any(pid).is_ok_and(|p| p.state == State::Zombie)
+}
+
+/// プロセス pid のスレッド tid (代表でなければ、終わったものはなし)
 fn thread(pid: u32, tid: u32) -> Result<&'static mut Proc, i64> {
-    proc::threads_of(pid).into_iter().find(|t| t.pid == tid).ok_or(-ENOENT)
+    threads(pid).into_iter().find(|t| t.pid == tid).ok_or(-ENOENT)
 }
 
 fn leader(pid: u32) -> Result<&'static mut Proc, i64> {
@@ -486,6 +496,9 @@ impl ProcInode {
     /// ファイルの中身
     fn content(&self) -> Result<String, i64> {
         Ok(match self.node {
+            // 終わって回収されていないもの (ゾンビ): アドレス空間から作るものは空か 0
+            Node::Cmdline(p) | Node::Maps(p) | Node::Smaps(p) | Node::CoredumpFilter(p) | Node::Timers(p) if is_zombie(p) => String::new(),
+            Node::Statm(p) if is_zombie(p) => "0 0 0 0 0 0 0\n".into(),
             Node::Mounts => crate::vfs::mounts_text(),
             Node::Cgroups => crate::cgroup::proc_cgroups().into(),
             // mount(2) で使える種類: tmpfs と、置いた順の proc、sysfs ... (ブロック装置の上のもの (fuseblk) は nodev なし)
@@ -649,16 +662,7 @@ impl ProcInode {
                 aa_ptrace(pid, false)?;
                 stacks_text(leader(pid)?.tgid)
             }
-            Node::Status(pid) => {
-                let p = leader_any(pid)?;
-                let ths = proc::threads_of(p.tgid);
-                let threads = ths.len();
-                // プロセスに来たもの (Linux の shared_pending) は、どのスレッドが持っていてもまとめて ShdPnd に
-                let shared = ths.iter().fold(0, |a, t| a | t.sig_shared);
-                let queued = ths.iter().map(|t| t.sig_pending.count_ones() + t.sig_shared.count_ones() + t.sig_more.len() as u32).sum::<u32>();
-                let sig = crate::signal::status_text(p, shared, queued);
-                status_text(p, threads, &sig)
-            }
+            Node::Status(pid) => status_of(leader_any(pid)?),
             Node::Cmdline(pid) => {
                 let p = leader(pid)?;
                 match p.mm_get().and_then(|m| user_bytes(&m, m.get().args.0, m.get().args.1)) {
@@ -745,7 +749,7 @@ impl ProcInode {
             // lock_trace (ptrace の ATTACH: できなければ EPERM)
             Node::Personality(pid) => {
                 aa_ptrace(pid, false)?;
-                format!("{:08x}\n", leader(pid)?.personality)
+                format!("{:08x}\n", leader_any(pid)?.personality)
             }
             // 自分 (代表スレッド) でなければ CAP_SYS_NICE (proc_pid_timerslack_ns_show)
             Node::TimerSlack(pid) => {
@@ -766,11 +770,11 @@ impl ProcInode {
             Node::Auxv(_) => String::new(),
             Node::Syscall(pid) => {
                 aa_ptrace(pid, false)?;
-                syscall_text(leader(pid)?)
+                syscall_text(leader_any(pid)?)
             }
-            Node::Io(pid) => io_text(pid, leader(pid)?, false)?,
-            Node::Schedstat(pid) => schedstat_text(leader(pid)?),
-            Node::Wchan(pid) => wchan_text(pid, leader(pid)?),
+            Node::Io(pid) => io_text(pid, leader_any(pid)?, false)?,
+            Node::Schedstat(pid) => schedstat_text(leader_any(pid)?),
+            Node::Wchan(pid) => wchan_text(pid, leader_any(pid)?),
             Node::CoredumpFilter(pid) => format!("{:08x}\n", leader(pid)?.mm().coredump_filter),
             Node::Timers(pid) => timers_text(leader(pid)?),
             Node::Sched(pid) => sched_text(leader_any(pid)?),
@@ -792,8 +796,8 @@ impl ProcInode {
             Node::TimensOffsets(_) => format!("{:<10} {:>10} {:>9}\n{:<10} {:>10} {:>9}\n", "monotonic", 0, 0, "boottime", 0, 0),
             Node::ClearRefs(_) => return Err(crate::why::inval()),
             // 改行なし (Linux の proc_loginuid_read と proc_sessionid_read)
-            Node::LoginUid(pid) => format!("{}", crate::ns::show_uid_raw(leader(pid)?.cred.loginuid)),
-            Node::SessionId(pid) => format!("{}", leader(pid)?.cred.sessionid),
+            Node::LoginUid(pid) => format!("{}", crate::ns::show_uid_raw(leader_any(pid)?.cred.loginuid)),
+            Node::SessionId(pid) => format!("{}", leader_any(pid)?.cred.sessionid),
             Node::PidMounts(pid) => crate::vfs::mounts_text_of(leader(pid)?.cred.ns.mnt.clone()),
             // そのプロセスの namespace の表を、そのプロセスの chroot の根から
             Node::MountInfo(pid) => {
@@ -809,14 +813,7 @@ impl ProcInode {
                         let line = stat_line(t, false);
                         format!("{}{}", crate::ns::local_or_0(tid), &line[line.find(' ').unwrap_or(0)..])
                     }
-                    1 => format!(
-                        "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\n",
-                        t.comm(),
-                        state_name(t),
-                        crate::ns::local_or_0(t.tgid),
-                        crate::ns::local_or_0(tid),
-                        crate::ns::local_or_0(t.ppid)
-                    ),
+                    1 => status_of(t),
                     2 => format!("{}\n", t.comm()),
                     3 => {
                         aa_ptrace(pid, false)?;
@@ -842,10 +839,10 @@ impl ProcInode {
                     }
                 }
             }
-            Node::IdMap(pid, 2) => crate::ns::setgroups_text(&leader(pid)?.cred.ns.user).into(),
-            Node::IdMap(pid, 3) => crate::ns::projid_text(&leader(pid)?.cred.ns.user),
-            Node::Attr(pid, _, k) => crate::apparmor::attr_read(&leader(pid)?.cred, ATTRS[k as usize])?,
-            Node::IdMap(pid, k) => crate::ns::map_text(&leader(pid)?.cred.ns.user, k == 1),
+            Node::IdMap(pid, 2) => crate::ns::setgroups_text(&leader_any(pid)?.cred.ns.user).into(),
+            Node::IdMap(pid, 3) => crate::ns::projid_text(&leader_any(pid)?.cred.ns.user),
+            Node::Attr(pid, _, k) => crate::apparmor::attr_read(&leader_any(pid)?.cred, ATTRS[k as usize])?,
+            Node::IdMap(pid, k) => crate::ns::map_text(&leader_any(pid)?.cred.ns.user, k == 1),
             _ => return Err(-EISDIR),
         })
     }
@@ -884,6 +881,9 @@ fn map_file_name(name: &str) -> Option<(usize, usize)> {
 /// /proc/PID/syscall (Linux の proc_pid_syscall): 走れるもの (自分でない) は running。システムコールの中なら番号と引数 6 つ
 /// (はじめのものは入ったときの x0) と sp と pc、ほかの入り方なら -1 と sp と pc
 fn syscall_text(t: &mut Proc) -> String {
+    if t.state == State::Zombie || proc::parked(t) {
+        return "-1 0x0 0x0\n".into();
+    }
     let me = proc::current().pid == t.pid;
     if !me && matches!(t.state, State::Runnable | State::Running) {
         return "running\n".into();
@@ -944,7 +944,7 @@ fn wchan_text(pid: u32, t: &Proc) -> String {
 /// /proc/PID/sched (Linux の proc_sched_show_task と同じ名前と形: 名前は 45 の左寄せ、数は 21、時間は ms の小数 6 けた)。
 /// aios が数えていない平均 (se.avg.*) は 0、重みは nice 0 のもの、slice は Linux の既定 (0.7 ms × (1 + log2 CPU))
 fn sched_text(p: &Proc) -> String {
-    let mut s = format!("{} ({}, #threads: {})\n", p.comm(), crate::ns::local_or_0(p.pid), proc::threads_of(p.tgid).len());
+    let mut s = format!("{} ({}, #threads: {})\n", p.comm(), crate::ns::local_or_0(p.pid), threads(p.tgid).len());
     s += "-------------------------------------------------------------------\n";
     let ns = |n: &str, v: u64| format!("{:<45}:{:>14}.{:06}\n", n, v / 1_000_000, v % 1_000_000);
     let int = |n: &str, v: i64| format!("{:<45}:{:>21}\n", n, v);
@@ -1078,7 +1078,7 @@ fn state_char(p: &Proc) -> char {
     match p.state {
         State::Running | State::Runnable => 'R',
         // SIGKILL でだけ起きる眠り (sleep_killable: Linux の TASK_KILLABLE は TASK_UNINTERRUPTIBLE をふくむ) も D
-        State::Sleeping if p.nointr || p.killable => 'D',
+        State::Sleeping if (p.nointr || p.killable) && !p.zapping => 'D',
         State::Sleeping => 'S',
         State::Zombie => 'Z',
         State::Unused => 'X',
@@ -1109,12 +1109,21 @@ impl ProcInode {
             // task、fd、fdinfo、map_files、ns、attr、net と、スレッドの fd、fdinfo、ns、attr、net
             Node::Pid(_) => 7,
             Node::Task(..) => 5,
-            Node::TaskDir(pid) => proc::threads_of(pid).len(),
+            Node::TaskDir(pid) => threads(pid).len(),
             // attr は中に LSM のディレクトリがあっても 2 (proc_pident_instantiate)
             _ => 0,
         };
         2 + sub as u32
     }
+}
+
+/// スレッド t の status (/proc/PID/status は代表のもの、task/TID/status はそのスレッドのもの)
+fn status_of(t: &Proc) -> String {
+    let ths = threads(t.tgid);
+    // プロセスに来たもの (Linux の shared_pending) は、どのスレッドが持っていてもまとめて ShdPnd に
+    let shared = ths.iter().fold(0, |a, t| a | t.sig_shared);
+    let queued = ths.iter().map(|t| t.sig_pending.count_ones() + t.sig_shared.count_ones() + t.sig_more.len() as u32).sum::<u32>();
+    status_text(t, ths.len(), &crate::signal::status_text(t, shared, queued))
 }
 
 /// /proc/PID/stat (Linux の fs/proc/array.c と同じ 52 項目)
@@ -1132,14 +1141,7 @@ fn status_text(p: &Proc, threads: usize, sig: &str) -> String {
     }
     let groups: Vec<String> = c.groups.iter().map(|&g| format!("{}", crate::ns::show_gid(g))).collect();
     // NStgid などは、見ている人の PID の namespace から、そのプロセスの namespace まで
-    let nested = p.pid_ns.is_some() && proc::current().pid_ns.is_none();
-    let ns_ids = |g: u32| {
-        let mut s = format!("{}", crate::ns::local_or_0(g));
-        if nested && let Some(t) = proc::find_any(g) {
-            s += &format!("\t{}", t.vpid);
-        }
-        s
-    };
+    let ns_ids = |g: u32| crate::ns::numbers(g, p);
     let (vsize, rss_pages, locked, sm, peak, hwm) = match &p.mm {
         Some(m) => {
             let mm = m.get();
@@ -1223,7 +1225,7 @@ fn mem_of(p: &Proc) -> (usize, usize) {
 /// ユーザーとカーネルで走った時間、cutime と cstime は回収した子の (tick = 1/100 秒)
 fn stat_line(p: &Proc, whole: bool) -> String {
     let (tty_nr, tpgid) = crate::tty::of_session(p.sid).map_or((0, -1), |(rdev, pg)| (rdev, crate::ns::local_or_0(pg) as i64));
-    let threads = proc::threads_of(p.tgid).len();
+    let threads = threads(p.tgid).len();
     let (u, sy) = proc::user_sys_ns(p, !whole);
     let (cu, cs) = crate::syscall::children_user_sys(p.tgid);
     // ページフォルトの数: そのスレッドか (whole なら) スレッドグループの分と、回収した子の分 (Linux の do_task_stat)
@@ -1281,7 +1283,7 @@ fn stat_line(p: &Proc, whole: bool) -> String {
             33 => format!("{}", ign),
             34 => format!("{}", cgt),
             35 => format!("{}", wchan as u8),
-            38 => format!("{}", if p.pid != p.tgid { -1 } else { 17 }),
+            38 => format!("{}", if p.pid != p.tgid { -1 } else { p.exit_signal as i32 }),
             39 => format!("{}", p.cpu),
             40 => format!("{}", p.rt_priority),
             41 => format!("{}", p.policy),
@@ -1336,13 +1338,13 @@ fn ns_id(c: &crate::cred::Cred, kind: &str) -> u64 {
 /// PTRACE_MODE_FSCREDS (proc_fd_access_allowed、mm_access、ns の口、fdinfo、lock_trace) で見てよいか (cred::ptrace_may_access。
 /// read なら READ、でなければ ATTACH)。だめなら Err (呼ぶ側が EACCES か EPERM に)
 fn ptrace_may(pid: u32, read: bool) -> Result<(), ()> {
-    let p = leader(pid).map_err(|_| ())?;
+    let p = leader_any(pid).map_err(|_| ())?;
     if crate::cred::ptrace_may_access(p, !read, true) { Ok(()) } else { Err(()) }
 }
 
 /// ptrace_may の答えを errno に: read は EACCES、ATTACH (lock_trace) は EPERM
 fn aa_ptrace(pid: u32, read: bool) -> Result<(), i64> {
-    leader(pid)?;
+    leader_any(pid)?;
     ptrace_may(pid, read).map_err(|_| if read { -EACCES } else { -EPERM })
 }
 
@@ -1406,6 +1408,15 @@ impl Inode for ProcInode {
 
     fn permission(&self, m: &Meta, _cred: &crate::cred::Cred, want: u32) -> Option<Result<(), i64>> {
         let c = crate::cred::current();
+        // ゾンビ: アドレス空間を見るものは ESRCH (mm_access)、マウントの表は EINVAL (mounts_open_common)、maps は空のもの
+        if self.pid().is_some_and(is_zombie) {
+            match self.node {
+                Node::Environ(_) | Node::Auxv(_) | Node::Pagemap(_) | Node::Mem(_) | Node::SmapsRollup(_) => return Some(c.check(m, want).and(Err(-3))),
+                Node::PidMounts(_) | Node::MountInfo(_) | Node::Mountstats(_) => return Some(c.check(m, want).and(Err(crate::why::inval()))),
+                Node::Maps(_) | Node::Smaps(_) => return Some(c.check(m, want)),
+                _ => {}
+            }
+        }
         match self.node {
             // /proc/PID/fd: mode で入れなくても、自分のプロセスなら (Linux の proc_fd_permission: dumpable でなくなって
             // root のものになっても、自分の fd は見られる)
@@ -1554,7 +1565,7 @@ impl Inode for ProcInode {
             // 自分の UTS の namespace の中から見ると、その namespace の root のもの (Linux が net の sysctl を、netns の
             // ユーザーの namespace の root のものに見せるのと同じ: set_ownership)
             Node::Sys(i) if crate::sysctl::TABLE[i as usize].uts_scoped() => crate::ns::uts_owner(),
-            _ => match self.pid().and_then(|p| leader(p).ok()) {
+            _ => match self.pid().and_then(|p| leader_any(p).ok()) {
                 Some(p) if mode == S_IFDIR | 0o555 || crate::pidfd::dumpable(p) == 1 => (p.cred.euid, p.cred.egid),
                 _ => (0, 0),
             },
@@ -1933,8 +1944,9 @@ impl Inode for ProcInode {
             }
             Node::Fd(pid, n) => fd_target(pid, n),
             Node::NsLink(pid, k) => {
-                let l = leader(pid)?;
+                // pid は片づけられるまで (Linux の task_active_pid_ns は struct pid から)
                 let kind = NS_KINDS[k as usize];
+                let l = if kind == "pid" { leader_any(pid)? } else { leader(pid)? };
                 // pid はそのプロセスのもの (cred にはこれから作る子のものがある)。pid_for_children の名前も pid:[N]
                 let id = if kind == "pid" { l.pid_ns.as_ref().map_or(crate::ns::INIT_PID, |n| n.id) } else { ns_id(&l.cred, kind) };
                 Ok(format!("{}:[{}]", if kind == "pid_for_children" { "pid" } else { kind }, id))
@@ -2157,7 +2169,8 @@ impl Inode for ProcInode {
                     add("ai".into(), Node::AiDir);
                 }
                 add("sys".into(), Node::SysDir(0, 0));
-                for p in proc::all_leader_procs() {
+                // 終わって回収されていないもの (ゾンビ) も (Linux の proc_pid_readdir)
+                for p in proc::live().filter(|p| p.is_leader()) {
                     if let Some(l) = crate::ns::to_local(p.tgid) {
                         add(format!("{}", l), Node::Pid(p.tgid));
                     }
@@ -2278,6 +2291,7 @@ impl Inode for ProcInode {
                 add("cgroup".into(), Node::Cgroup(p));
             }
             // ptrace で読める人だけ (proc_map_files_readdir: EACCES)
+            Node::MapFilesDir(p) | Node::FdDir(p) | Node::FdInfoDir(p) if is_zombie(p) => {}
             Node::MapFilesDir(p) => {
                 aa_ptrace(p, true)?;
                 let l = leader(p)?;
@@ -2296,8 +2310,8 @@ impl Inode for ProcInode {
                 }
             }
             Node::TaskDir(p) => {
-                leader(p)?;
-                for t in proc::threads_of(p).iter().map(|t| t.pid).collect::<Vec<_>>() {
+                leader_any(p)?;
+                for t in threads(p).iter().map(|t| t.pid).collect::<Vec<_>>() {
                     add(format!("{}", crate::ns::local_or_0(t)), Node::Task(p, t));
                 }
             }

@@ -2902,6 +2902,8 @@ const CLONE_DETACHED: u64 = 0x40_0000;
 /// kernel_clone: 同じ場所に書く CLONE_PARENT_SETTID と、CLONE_DETACHED とはいっしょにできない: EINVAL)。
 /// Go の os/exec はこれで子を作って waitid(P_PIDFD) で待つ (前は pidfd を書かず、Go は pidfd を使わない道にしていた)
 fn sys_clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize) -> Result<u32, i64> {
+    // flags は 32 ビット (上は clone3 だけ)
+    let flags = flags as u32 as u64;
     if flags & CLONE_PIDFD == 0 {
         return proc::clone(flags, stack, ptid, tls, ctid, None, None);
     }
@@ -2921,6 +2923,8 @@ fn sys_clone3(uargs: usize, size: usize) -> Result<u32, i64> {
     const E2BIG: i64 = 7;
     const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
     const CLONE_THREAD: u64 = 0x1_0000;
+    const CLONE_PARENT: u64 = 0x8000;
+    const CLONE_SIGHAND: u64 = 0x800;
     // 版 0 は 64 バイト (tls まで)。知らない後ろのものは 0 でなければならない (Linux と同じ)
     if size < 64 {
         return Err(crate::why::inval());
@@ -2940,13 +2944,21 @@ fn sys_clone3(uargs: usize, size: usize) -> Result<u32, i64> {
         return Err(crate::why::inval());
     }
     let (flags, exit_signal, stack, stack_size, tls) = (f(0), f(4), f(5) as usize, f(6) as usize, f(7));
-    if flags & 0xff != 0 || exit_signal > 64 {
+    // 知らない印 (Linux の clone3_args_valid)。使えないものを EINVAL で知らせる (前は受けて、何もしなかった)
+    const NEW: u64 = proc::CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP | proc::CLONE_AUTOREAP | proc::CLONE_NNP | proc::CLONE_PIDFD_AUTOKILL | proc::CLONE_EMPTY_MNTNS;
+    if flags & !(0xffff_ffff | NEW) != 0 || flags & (0xff | CLONE_DETACHED) != 0 || exit_signal > 64 {
+        return Err(crate::why::inval());
+    }
+    if flags & CLONE_SIGHAND != 0 && flags & proc::CLONE_CLEAR_SIGHAND != 0 {
+        return Err(crate::why::inval());
+    }
+    if flags & (CLONE_THREAD | CLONE_PARENT) != 0 && exit_signal != 0 {
         return Err(crate::why::inval());
     }
     if flags & CLONE_INTO_CGROUP != 0 && (f(10) > i32::MAX as u64 || size < 88) {
         return Err(crate::why::inval());
     }
-    if flags & CLONE_PIDFD != 0 && (flags & CLONE_DETACHED != 0 || (flags & CLONE_PARENT_SETTID != 0 && f(1) == f(3))) {
+    if flags & CLONE_PIDFD != 0 && flags & CLONE_PARENT_SETTID != 0 && f(1) == f(3) {
         return Err(crate::why::inval());
     }
     if (stack == 0) != (stack_size == 0) {
@@ -3047,12 +3059,14 @@ fn sys_execveat(dirfd: i64, path: usize, argv: usize, envp: usize, flags: u64) -
 }
 
 fn sys_wait4(pid: i64, status: usize, options: u64, rusage: usize) -> R {
+    // options は int (__WCLONE は上のビットなので、64 ビットに符号をのばして来る)
+    let options = options as u32 as u64;
     // Linux の kernel_wait4: 知らない options は EINVAL (WNOHANG、WUNTRACED、WCONTINUED、__WNOTHREAD、__WCLONE、__WALL だけ)
     const ALLOWED: u64 = 1 | 2 | 8 | 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
     if options & !ALLOWED != 0 {
         return Err(crate::why::inval());
     }
-    let (pid, xstatus) = proc::wait(pid, (options & (1 | 2 | 8)) | proc::WEXITED)?;
+    let (pid, xstatus) = proc::wait(pid, (options & (1 | 2 | 8 | proc::WCLONE | proc::WALL)) | proc::WEXITED)?;
     if status != 0 && pid != 0 {
         out(status, &xstatus.to_le_bytes())?;
     }
@@ -3172,6 +3186,7 @@ fn sys_waitid(idtype: u64, id: i64, info: usize, options: u64, rusage: usize) ->
     const WSTOPPED: u64 = 2;
     const WEXITED: u64 = 4;
     const WCONTINUED: u64 = 8;
+    let options = options as u32 as u64;
     // Linux の kernel_waitid の順: 知らない options、WEXITED / WSTOPPED / WCONTINUED のどれもない、idtype と id
     const ALLOWED: u64 = WNOHANG | WSTOPPED | WEXITED | WCONTINUED | proc::WNOWAIT | 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
     if options & !ALLOWED != 0 {
@@ -3195,7 +3210,7 @@ fn sys_waitid(idtype: u64, id: i64, info: usize, options: u64, rusage: usize) ->
     };
     // wait4 の WUNTRACED は WSTOPPED と同じ値
     let hang = if nonblock { WNOHANG } else { 0 };
-    let (cpid, st) = proc::wait(pid, options & (WNOHANG | WSTOPPED | WEXITED | WCONTINUED | proc::WNOWAIT) | hang)?;
+    let (cpid, st) = proc::wait(pid, options & (WNOHANG | WSTOPPED | WEXITED | WCONTINUED | proc::WNOWAIT | proc::WCLONE | proc::WALL) | hang)?;
     // 待たない pidfd で、まだなら EAGAIN (WNOHANG をつけていれば 0)
     if cpid == 0 && nonblock && options & WNOHANG == 0 {
         return Err(-11);
@@ -3248,7 +3263,10 @@ pub fn before_reboot(f: fn()) {
 
 /// 電源を切る / 再起動する (PSCI)
 fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
-    if !proc::current().cred.capable(cred::CAP_SYS_BOOT) {
+    // PID の namespace の中なら、その持ち主のユーザーの namespace の CAP_SYS_BOOT で、そこの 1 番だけを終わらせる
+    let ns = proc::current().pid_ns.clone();
+    let c = &proc::current().cred;
+    if !ns.as_ref().map_or_else(|| c.capable(cred::CAP_SYS_BOOT), |v| crate::ns::ns_capable(c, v.owner, cred::CAP_SYS_BOOT)) {
         return Err(-(cred::EPERM));
     }
     const MAGIC1: u32 = 0xfee1_dead;
@@ -3264,6 +3282,11 @@ fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
         CMD_RESTART => false,
         _ => return Err(crate::why::inval()),
     };
+    if let Some(v) = ns {
+        crate::ns::reboot(&v, if off { signal::SIGINT } else { crate::tty::SIGHUP });
+        drop(v);
+        return proc::exit(0);
+    }
     for h in &BEFORE_REBOOT {
         let f = h.load(Ordering::Acquire);
         if f != 0 {

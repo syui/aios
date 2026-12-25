@@ -57,7 +57,7 @@ const VLNEXT: usize = 15;
 const VEOL2: usize = 16;
 const NCCS: usize = 19;
 
-const SIGHUP: i32 = 1;
+pub const SIGHUP: i32 = 1;
 
 /// 入力をためておける量
 const INQ: usize = 4096;

@@ -1227,13 +1227,17 @@ pub fn sb_readonly(fs: usize) -> bool {
 
 /// いまの表を写した新しい namespace (unshare / clone の CLONE_NEWNS)。写したマウントは新しい番号 (Linux の copy_tree)。
 /// 持ち主のユーザーの namespace がもとの表とちがうか、特権のない人 (no_new_privs) が作るなら、受けついだマウントの nodev、
-/// nosuid、noexec、読むだけ、atime は、中では外せない (Linux の copy_mnt_ns の lock_mnt_tree)
-pub fn new_mnt_ns(id: u64, owner: u64) -> Rc<MountNs> {
+/// nosuid、noexec、読むだけ、atime は、中では外せない (Linux の copy_mnt_ns の lock_mnt_tree)。empty なら根のマウントだけ
+/// (UNSHARE_EMPTY_MNTNS)
+pub fn new_mnt_ns(id: u64, owner: u64, empty: bool) -> Rc<MountNs> {
     let from = current_mnt();
     let lock = owner != from.owner || !global_admin();
     // 根のマウントから番号をつける (Linux の copy_tree: 根がいちばん小さい。listmount は番号の順)
     let root_id = new_mnt_id();
     let mut list = from.list.borrow().clone();
+    if empty {
+        list.clear();
+    }
     let old: Vec<u32> = list.iter().map(|m| m.id).collect();
     for m in list.iter_mut() {
         m.id = new_mnt_id();

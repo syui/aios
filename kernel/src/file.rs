@@ -721,6 +721,8 @@ pub struct Dirents {
 
 /// pidfd の印 (Linux の PIDFD_THREAD = O_EXCL): そのスレッドを指す pidfd (open のときだけの印なので、ほかのファイルには残らない)
 pub const PIDFD_THREAD: u32 = 0o200;
+/// pidfd の印 (Linux の PIDFD_AUTOKILL = O_TRUNC): 最後に閉じると、そのプロセスを SIGKILL (clone3 の CLONE_PIDFD_AUTOKILL だけ)
+pub const PIDFD_AUTOKILL: u32 = 0o1000;
 
 pub fn new(kind: Kind, flags: u32) -> FileRef {
     let mut hsm = false;
@@ -2641,7 +2643,13 @@ impl Drop for OpenFile {
         }
         match &self.kind {
             Kind::Ops(o) => o.release(),
-            Kind::PidFd(pid) => crate::pidfd::closed(*pid),
+            Kind::PidFd(pid) => {
+                if self.flags & PIDFD_AUTOKILL != 0 {
+                    let info = crate::signal::SigInfo::from(crate::signal::SI_KERNEL);
+                    let _ = crate::signal::send_group(*pid, crate::signal::SIGKILL, info);
+                }
+                crate::pidfd::closed(*pid);
+            }
             Kind::Inode(ino, path) => {
                 if !self.nonotify && OPEN_WATCHED.load(Relaxed) != 0 {
                     let ev = if self.writable() { crate::vfs::notify::IN_CLOSE_WRITE } else { crate::vfs::notify::IN_CLOSE_NOWRITE };

@@ -3809,7 +3809,7 @@ fn kill(id: u64) {
     let ids = subtree(id);
     let tgids: Vec<u32> = proc::live().filter(|p| p.state != State::Unused && p.state != State::Zombie && !p.kthread && p.is_leader() && ids.contains(&p.cgroup)).map(|p| p.tgid).collect();
     for t in tgids {
-        let _ = crate::signal::send_group(t, crate::signal::SIGKILL, crate::signal::SigInfo::from(crate::signal::SI_KERNEL));
+        let _ = crate::signal::send_group(t, crate::signal::SIGKILL, crate::signal::SigInfo::from(crate::signal::SI_USER));
     }
 }
 

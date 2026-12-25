@@ -140,8 +140,8 @@ fn attach(t: &'static mut Proc, seize: bool, addr: usize, data: usize) -> R {
     if seize {
         check_options(data as u64)?;
     }
-    // カーネルのスレッド、自分のスレッドグループ、もうつながっているものは EPERM
-    if t.kthread || t.tgid == me.tgid || t.ptracer != 0 || !cred::ptrace_may_access(t, true, false) {
+    // カーネルのスレッド、自分のスレッドグループ、もうつながっているもの、先に終わった代表は EPERM
+    if t.kthread || t.tgid == me.tgid || t.ptracer != 0 || proc::parked(t) || !cred::ptrace_may_access(t, true, false) {
         return Err(-EPERM);
     }
     t.ptracer = me.tgid;

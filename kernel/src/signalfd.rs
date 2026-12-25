@@ -1,4 +1,4 @@
-// signalfd (signalfd4)。ブロックしたシグナルを fd から読む (Linux の fs/signalfd.c)。read で、読むスレッドに来ている
+// signalfd (signalfd4)。ブロックしたシグナルを fd から読む (Linux の fs/signalfd.c)。read で、読むスレッドかプロセスに来ている
 // mask のシグナルを 1 つずつとり出し、struct signalfd_siginfo (128 バイト) にする (ハンドラは動かない)。なければ待つ
 // (O_NONBLOCK なら EAGAIN)。poll / epoll は、待つスレッドに mask のシグナルが来ていれば読める。ブロックしたまま
 // シグナルが来たら、signal.rs の send_thread がそのプロセスのチャンネル (signal::fd_chan) を起こす。
@@ -85,8 +85,8 @@ impl file::FileOps for SignalFile {
 }
 
 /// signalfd4(fd, mask, sizemask, flags): fd が -1 なら新しく作り、signalfd の fd ならその mask を変える (flags は
-/// 見ない)。SIGKILL と SIGSTOP は mask から落とす (Linux と同じ)。読むのは、読むスレッドに来ているものだけ (Linux は
-/// プロセスに来たもの (shared_pending) も読むが、aios はプロセスに送ったものもどれかのスレッドに来る)
+/// 見ない)。SIGKILL と SIGSTOP は mask から落とす (Linux と同じ)。読むのは、読むスレッドに来たものと、プロセスに来たもの
+/// (ほかのスレッドに預けてあっても: signal::gather)
 fn signalfd4(fd: i64, mask: usize, size: usize, flags: u64) -> Result<i64, i64> {
     // Linux と同じ順: 大きさ、mask を読む、flags
     if size != 8 {

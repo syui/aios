@@ -275,7 +275,7 @@ getppid 1 回の中身 (サイクル。入口と出口のアセンブリに時�
   フィルタを動かさない。引数で決めるもの、断るもの、記録するものは、ふつうの道で毎回聞く
 - **ユーザーの namespace**: 番号の写し (ns::Maps) は 1 度だけ書ける Once なので、ロックなしで読む。getuid などと stat の持ち主は
   中の番号に読みかえて返す
-- **PID の namespace**: getpid と gettid は中の番号 (Proc::vpid)。getppid、getpgid、getsid はふつうの道へ
+- **PID の namespace**: getpid と gettid はいちばん内の番号 (Proc::vpid)。getppid、getpgid、getsid はふつうの道へ
 - **マウントの namespace**: 下の statc の表は、パスに namespace の番号を足したものが鍵 (vfs::mnt_tag: 部屋の /etc と外の /etc は
   べつのもの)。マウント先か (vfs::is_mount_at) は、namespace ごとの写し (vfs::View: seqlock、64 こまで。多ければふつうの道) を見る
 - **読むだけのマウント**: 表の答えは、着いたところのマウント (vfs::mount_word: 番号、書けないか、その根か) も持つ。作る・消す・

@@ -878,6 +878,15 @@ pub struct Proc {
     pub timer_next_id: i32,
     /// 親が SIGCHLD を無視しているので、終わったらすぐ片付ける
     autoreap: bool,
+    /// 終わったときに親へ送るシグナル (clone の flags の下の 8 ビット。0 はなし、ふつうは SIGCHLD)。SIGCHLD でなければ、
+    /// wait には __WCLONE か __WALL がいる。exec するか、親が終われば SIGCHLD に
+    pub exit_signal: u8,
+    /// 終わったらひとりでに片づき、親に何も知らせない (clone3 の CLONE_AUTOREAP: Linux の signal->autoreap。exec しても)
+    self_reap: bool,
+    /// execve するたびに進む番号と、作られたときの親の番号 (Linux の self_exec_id と parent_exec_id)。親が execve した
+    /// あとは、SIGCHLD でない終わりのシグナルは送らない (setuid のプログラムになった親に、好きなシグナルを送れないように)
+    exec_id: u32,
+    parent_exec: u32,
     /// ユーザーとグループ
     pub cred: crate::cred::Cred,
     /// cred の seccomp と landlock の層 (sandbox) があるかの印 (CRED_SECCOMP、CRED_SANDBOX)。この 2 つはほかのスレッドが
@@ -997,6 +1006,8 @@ pub struct Proc {
     pub flush_sleep: u32,
     /// シグナルでは起こさない眠りの中 (sleep_nointr: ディスクの要求の終わりを待つ。Linux の TASK_UNINTERRUPTIBLE、ps の D)
     pub nointr: bool,
+    /// PID の namespace の 1 番が、中のものがみないなくなるのを待っている (zap_pid_ns)。もうメモリもファイルも手放した
+    pub zapping: bool,
     /// SIGKILL でだけ起きる眠りの中 (sleep_killable: seccomp の WAIT_KILLABLE_RECV。Linux の TASK_KILLABLE)
     pub killable: bool,
     /// ディスクを読まない区間 (preadv2 の RWF_NOWAIT): キャッシュになければ EAGAIN (extfs の with_block)
@@ -1021,8 +1032,8 @@ pub struct Proc {
     /// PID の namespace (ns.rs。None ははじめのもの) と、その中の番号
     pub pid_ns: Option<alloc::rc::Rc<crate::ns::Pid>>,
     pub vpid: u32,
-    /// PID の namespace の 1 番 (のスレッド): 受けると言っていないシグナルは届かない (Linux の SIGNAL_UNKILLABLE。signal.rs の shielded)
-    pub ns_init: bool,
+    /// 外側の段の番号 (外から 2 つめの段から順に: いちばん外は pid、いちばん内は vpid。入れ子でなければ空)
+    pub vpids: Vec<u32>,
     pub chan: usize,
     /// 最後に呼んだシステムコールの番号と最初の 2 つの引数 (/proc/threads で見る)
     pub last_sys: (u64, u64, u64),
@@ -1153,6 +1164,10 @@ impl Proc {
         timers: Vec::new(),
         timer_next_id: 0,
         autoreap: false,
+        exec_id: 0,
+        parent_exec: 0,
+        exit_signal: crate::signal::SIGCHLD as u8,
+        self_reap: false,
         cred: crate::cred::Cred::ROOT,
         cred_work: core::sync::atomic::AtomicU8::new(0),
         seccomp_allow: [const { core::sync::atomic::AtomicU64::new(0) }; 8],
@@ -1205,12 +1220,13 @@ impl Proc {
         start: 0,
         pid_ns: None,
         vpid: 0,
-        ns_init: false,
+        vpids: Vec::new(),
         recent: 0,
         nrun: 0,
         slept_at: 0,
         io_sleep: 0,
         nointr: false,
+        zapping: false,
         killable: false,
         flush_sleep: 0,
         noio: 0,
@@ -1933,6 +1949,25 @@ fn kid_unlink(child: usize) {
     ps[child].sib = Sib::NONE;
 }
 
+/// p の子をひきとる人 (Linux の find_new_reaper): 同じ PID の namespace の中で、いちばん近い CHILD_SUBREAPER の先祖 (生きている
+/// もの)、なければその namespace の 1 番 (はじめからあるところなら init)
+fn new_reaper(p: &Proc) -> u32 {
+    let mut a = p.ppid;
+    for _ in 0..NPROC {
+        if a <= 1 {
+            break;
+        }
+        // 外の namespace へは出ない (外から setns で入った人の子だけが、外に親を持つ)
+        let Some(l) = find_leader(a).filter(|l| crate::ns::same_pid_ns(&l.pid_ns, &p.pid_ns)) else { break };
+        if l.child_subreaper && l.group_exit.is_none() && !l.killed {
+            return l.tgid;
+        }
+        a = l.ppid;
+    }
+    // 1 番そのものの子は、終わるときに片づけた (zap_pid_ns)
+    p.pid_ns.as_ref().map(|v| v.init()).filter(|&i| i != p.tgid).unwrap_or(1)
+}
+
 /// me (スロット) の子をみな、いちばん近い CHILD_SUBREAPER の先祖 (生きているもの)、なければ init にわたす (Linux の
 /// forget_original_parent と find_new_reaper): その子の並びの末尾へ同じ順で。子のスレッドの ppid も (getppid。Linux は
 /// 子のスレッドみなの real_parent を変える)。PDEATHSIG をつけている子のスレッドには、そのプロセスにシグナルを (Linux と
@@ -1947,28 +1982,7 @@ fn reparent_kids(me: usize) {
     }
     ps[me].kids = (NONE, NONE);
     let tgid = ps[me].tgid;
-    // PID の namespace の中なら、その 1 番 (Linux の pid_ns->child_reaper。その 1 番が終わるときは外の 1 番)。subreaper も中のもの
-    let ns = &ps[me].pid_ns;
-    let init = match ns {
-        Some(_) if ps[me].vpid != 1 => find_where(|p| !p.thread && p.vpid == 1 && crate::ns::same_pid_ns(&p.pid_ns, ns)).map_or(1, |p| p.tgid),
-        _ => 1,
-    };
-    let mut reaper = init;
-    let mut a = ps[me].ppid;
-    for _ in 0..NPROC {
-        if a <= 1 || a == init {
-            break;
-        }
-        let Some(l) = find_leader(a) else { break };
-        if init != 1 && !crate::ns::same_pid_ns(&l.pid_ns, ns) {
-            break;
-        }
-        if l.child_subreaper && l.group_exit.is_none() && !l.killed {
-            reaper = l.tgid;
-            break;
-        }
-        a = l.ppid;
-    }
+    let reaper = new_reaper(&ps[me]);
     let (me_uid, me_tgid) = (ps[me].cred.uid, tgid);
     let mut deaths = Vec::new();
     for c in live() {
@@ -1990,12 +2004,17 @@ fn reparent_kids(me: usize) {
         let c = i as usize;
         let next = ps[c].sib.next;
         ps[c].sib = Sib::NONE;
+        ps[c].exit_signal = crate::signal::SIGCHLD as u8;
         if let Some(init) = init {
             kid_link(init, c);
-            if procs()[c].state == State::Zombie && !procs()[c].autoreap {
+            if procs()[c].state == State::Zombie && !procs()[c].autoreap && !threads_alive(procs()[c].tgid) {
                 zombie = true;
-                if !crate::signal::parent_reaps_automatically(&procs()[init]) {
-                    sigchld(&procs()[c], &procs()[init]);
+                // ひきとる人が SIGCHLD を無視していれば、すぐ片づける (Linux の reparent_leader)。ptrace されているものは、
+                // tracer が見てから
+                if !crate::signal::parent_reaps_automatically(&procs()[init]) && !procs()[c].self_reap {
+                    sigchld(&procs()[c], &procs()[init], crate::signal::SIGCHLD);
+                } else if procs()[c].ptracer == 0 {
+                    free_slot(&mut procs()[c]);
                 }
             }
         }
@@ -2006,11 +2025,19 @@ fn reparent_kids(me: usize) {
     }
 }
 
-/// 終わった子 c のことを親 (代表スレッド) に SIGCHLD で知らせる
-fn sigchld(c: &Proc, parent: &Proc) {
+/// 終わった子 c のことを親 (代表スレッド) に知らせるシグナル (clone で決めたもの、ふつうは SIGCHLD。0 はなし)
+fn exit_signal(c: &Proc, parent: &Proc) -> i32 {
+    if c.parent_exec != parent.exec_id { crate::signal::SIGCHLD } else { c.exit_signal as i32 }
+}
+
+/// 終わった子 c のことを親 (代表スレッド) に sig で知らせる
+fn sigchld(c: &Proc, parent: &Proc, sig: i32) {
+    if !(1..=64).contains(&sig) {
+        return;
+    }
     let (code, st) = if c.xstatus & 0x7f != 0 { (crate::signal::CLD_KILLED, c.xstatus & 0x7f) } else { (crate::signal::CLD_EXITED, (c.xstatus >> 8) & 0xff) };
     let info = SigInfo { code, pid: c.pid, uid: c.cred.uid, status: st, ..SigInfo::ZERO };
-    crate::signal::send_chld(parent, info);
+    crate::signal::send_chld(parent, sig, info);
 }
 
 /// いまのスレッドを、chan (と期限があれば TIMED) の並びに入れる (Sleeping にしてから、sched の前に)
@@ -2373,11 +2400,11 @@ pub fn user_init() {
 /// 戻らない。アドレス空間は空、fd はない。シグナルは受けない (signal::send_thread。Linux の kthread と同じく、送れても
 /// 何も起きない)。親はいない (ppid 0: init の wait には出てこない。Linux では kthreadd の子)
 pub fn kthread(name: &[u8], main: extern "C" fn() -> !) -> Option<u32> {
-    let pt = PageTable::new()?;
+    let mm = empty_mm()?;
     let p = alloc_proc().ok()?;
     p.kthread = true;
-    p.mm = Some(Mm::shared(Mm { id: mm_id(), pt, heap_start: 0, brk: 0, start_stack: 0, vdso: 0, mmap_next: crate::aslr::MMAP, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, user_ns: crate::ns::INIT_USER, auxv: Vec::new(), thp_disable: false, def_lock: 0, membarrier: AtomicU32::new(0), peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }));
-    p.files = Some(Shared::new(Files { fds: Vec::new(), low: Seen::default(), cwd: String::new(), cwd_ino: None, cwd_seen: Seen::default(), root: String::new(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false }));
+    p.mm = Some(mm);
+    p.files = Some(empty_files());
     p.sigacts = Some(crate::signal::new_table());
     p.set_comm(name);
     p.context.set_entry(main as usize);
@@ -2517,7 +2544,7 @@ pub fn nr_running() -> usize {
 /// シグナルでは起こさない眠り (ディスクの要求の終わりを待つ: sleep_nointr。ps の D) のスレッドの数 (/proc/stat の
 /// procs_blocked)
 pub fn nr_blocked() -> usize {
-    live().filter(|p| p.state == State::Sleeping && p.nointr).count()
+    live().filter(|p| p.state == State::Sleeping && p.nointr && !p.zapping).count()
 }
 
 fn calc_load() {
@@ -3448,7 +3475,6 @@ fn exit_status(status: i32) -> ! {
     exit_begin(status);
     let p = current();
     if !p.thread {
-        crate::ns::init_exited(p);
         ptrace_exit(p.tgid);
     }
     exit_mm_release(p);
@@ -3481,7 +3507,7 @@ fn exit_status(status: i32) -> ! {
         if p.ptracer != 0 {
             match tracer_of(p).filter(|t| !crate::signal::parent_reaps_automatically(t)) {
                 Some(t) => {
-                    sigchld(p, t);
+                    sigchld(p, t, crate::signal::SIGCHLD);
                     wakeup(t as *mut Proc as usize);
                 }
                 None => p.ptracer = 0,
@@ -3497,7 +3523,6 @@ fn exit_status(status: i32) -> ! {
             crate::smp::set_user_pt(0);
         }
         p.state = State::Zombie;
-        crate::ns::one_gone(p);
         // cgroup から出た (最後の 1 つなら cgroup.events の populated が 0 に)
         cgroup_changed(p.cgroup);
         thread_gone(p.tgid);
@@ -3515,15 +3540,18 @@ fn exit_status(status: i32) -> ! {
     if p.tgid == 1 {
         panic!("init exited with status {}", status);
     }
+    // PID の namespace の 1 番の子は、さいごにいっしょに終わる (zap_pid_ns)
+    let ns_init = crate::ns::init_of(p).cloned();
     let _p = crate::debug::span("proc:exit_kids");
-    reparent_kids(slot_of(p));
+    if ns_init.is_none() {
+        reparent_kids(slot_of(p));
+    }
     drop(_p);
     let _p = crate::debug::span("proc:exit_files");
     exit_files(p);
     crate::file::release_deferred(true);
     p.timers.clear();
     drop(_p);
-    crate::ns::wait_gone(p);
     // アドレス空間はここで捨てる (Linux の exit_mm と同じ)。前は親が wait するまでゾンビが持っていたので、OOM で
     // 殺したものが終わっても、親が片付けるまでメモリが戻らず、そのあいだに次のものまで殺していた。ゾンビの
     // /proc/PID/stat と status の大きさは 0 になる (Linux と同じ)。外してから捨てる (exec と同じ。もうユーザーの
@@ -3540,11 +3568,13 @@ fn exit_status(status: i32) -> ! {
     p.mm = None;
     crate::smp::set_user_pt(0);
     drop(_p);
+    if let Some(v) = ns_init {
+        zap_pid_ns(p, &v);
+    }
     let _p = crate::debug::span("proc:exit_notify");
     p.xstatus = p.group_exit.unwrap_or(status);
     uncharge_kstack(p);
     p.state = State::Zombie;
-    crate::ns::one_gone(p);
     cgroup_changed(p.cgroup);
     // 親に知らせるのは、ほかのスレッドがみな終わってから (Linux の exit_notify の thread_group_empty)。残っていれば、
     // 最後に終わるスレッドが知らせる
@@ -3554,6 +3584,68 @@ fn exit_status(status: i32) -> ! {
     drop(_p);
     sched();
     unreachable!("zombie ran");
+}
+
+/// PID の namespace v の 1 番 p が終わる (Linux の zap_pid_ns_processes): 中には、もうプロセスを作れなくし、のこりをみな SIGKILL で
+/// 終わらせ、みな終わるまで待つ。1 番が wait で返ったときには、中のものはだれも動いていない。aios がえらんだちがい: 外から setns で
+/// 入った人の子のゾンビは待たない (Linux はその親が wait するまで待つので、しないと 1 番も終われない)。前はシグナルを送るだけで待たず、親が片づけたあとも中のプロセスが動いていることがあった
+fn zap_pid_ns(p: &mut Proc, v: &alloc::rc::Rc<crate::ns::Pid>) {
+    // 眠って待つあいだ、/proc などがアドレス空間と fd の表を見ても止まらないように、空のものを
+    p.files = Some(empty_files());
+    p.mm = empty_mm();
+    if p.mm.is_none() {
+        // メモリがない: 待たずに SIGKILL だけ
+        p.files = None;
+    }
+    let wait = p.mm.is_some();
+    p.zapping = true;
+    while wait && threads_alive(p.tgid) {
+        sleep_nointr(park_chan(p));
+    }
+    v.close();
+    crate::signal::ignore_chld(p);
+    let inside = Some(v.clone());
+    let others = || live().filter(|q| q.tgid != p.tgid && crate::ns::nr_in(q, &inside).is_some());
+    for tgid in others().filter(|q| q.is_leader() && q.state != State::Zombie).map(|q| q.tgid).collect::<Vec<_>>() {
+        kill_group(tgid, crate::signal::SIGKILL);
+    }
+    while wait {
+        // もう終わっていた子 (これから終わるものは、SIGCHLD を無視しているのでひとりでに片づく)
+        let dead: Vec<u32> = children_of(p);
+        for c in dead {
+            if let Some(c) = find_any(c).filter(|c| c.state == State::Zombie && c.ptracer == 0 && !threads_alive(c.tgid)) {
+                free_slot(c);
+            }
+        }
+        if others().all(|q| q.state == State::Zombie) {
+            break;
+        }
+        sleep_nointr(p as *const Proc as usize);
+    }
+    if v.reboot() != 0 {
+        p.group_exit = Some(v.reboot());
+    }
+    crate::vm::deactivate();
+    crate::smp::set_user_pt(0);
+    (p.mm, p.files) = (None, None);
+}
+
+/// wait で待っている (か、PID の namespace がからになるのを待っている) プロセス tgid を起こす
+pub fn wake_parent(tgid: u32) {
+    if let Some(p) = find(tgid) {
+        wakeup(p as *mut Proc as usize);
+    }
+}
+
+/// 空のアドレス空間 (カーネルのスレッドと、終わるところで待つもの)
+fn empty_mm() -> Option<Shared<Mm>> {
+    let pt = PageTable::new()?;
+    Some(Mm::shared(Mm { id: mm_id(), pt, heap_start: 0, brk: 0, start_stack: 0, vdso: 0, mmap_next: crate::aslr::MMAP, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, user_ns: crate::ns::INIT_USER, auxv: Vec::new(), thp_disable: false, def_lock: 0, membarrier: AtomicU32::new(0), peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }))
+}
+
+/// 空の fd の表
+fn empty_files() -> Shared<Files> {
+    Shared::new(Files { fds: Vec::new(), low: Seen::default(), cwd: String::new(), cwd_ino: None, cwd_seen: Seen::default(), root: String::new(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false })
 }
 
 /// tgid のプロセスに、まだ終わっていない (ゾンビでない) スレッドが代表のほかにいるか (Linux の !thread_group_empty)。
@@ -3589,7 +3681,7 @@ fn notify_exit(p: &mut Proc) {
     // tracer が受けとってから (か離してから)、親に知らせる (Linux の exit_notify は tsk->parent (tracer) だけに。wait)
     if p.ptracer != 0 && p.ptracer != p.ppid {
         if let Some(t) = tracer_of(p) {
-            sigchld(p, t);
+            sigchld(p, t, crate::signal::SIGCHLD);
             wakeup(t as *mut Proc as usize);
             return;
         }
@@ -3601,10 +3693,11 @@ fn notify_exit(p: &mut Proc) {
         s => Some(&mut procs()[s as usize]),
     };
     if let Some(parent) = parent {
-        if crate::signal::parent_reaps_automatically(parent) {
+        let sig = exit_signal(p, parent);
+        if p.ptracer == 0 && (p.self_reap || sig == crate::signal::SIGCHLD && crate::signal::parent_reaps_automatically(parent)) {
             p.autoreap = true;
         } else {
-            sigchld(p, parent);
+            sigchld(p, parent, sig);
         }
         wakeup(parent as *mut Proc as usize);
     }
@@ -3714,6 +3807,16 @@ pub const CLONE_VM: u64 = 0x0000_0100;
 const CLONE_FILES: u64 = 0x0000_0400;
 pub const CLONE_VFORK: u64 = 0x0000_4000;
 const CLONE_SIGHAND: u64 = 0x0000_0800;
+/// 親を、いまのプロセスの親と同じに (兄弟を作る)
+const CLONE_PARENT: u64 = 0x0000_8000;
+const CLONE_FS: u64 = 0x0000_0200;
+/// ここから clone3 だけのもの: ハンドラを既定に戻した子、ひとりでに片づく子、no_new_privs の子、pidfd を閉じると終わる子、
+/// 根のマウントだけのマウントの namespace
+pub const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
+pub const CLONE_AUTOREAP: u64 = 1 << 34;
+pub const CLONE_NNP: u64 = 1 << 35;
+pub const CLONE_PIDFD_AUTOKILL: u64 = 1 << 36;
+pub const CLONE_EMPTY_MNTNS: u64 = 1 << 37;
 const CLONE_THREAD: u64 = 0x0001_0000;
 const CLONE_SETTLS: u64 = 0x0008_0000;
 const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
@@ -3724,12 +3827,19 @@ const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 /// unshare: 自分のものを分ける。CLONE_NEW* (ns.rs) と CLONE_FILES (ファイルの表)。CLONE_FS、CLONE_SYSVSEM は
 /// もう分かれているので何もしない
 pub fn unshare(flags: u64) -> Result<i64, i64> {
-    const CLONE_FS: u64 = 0x0000_0200;
     const CLONE_SYSVSEM: u64 = 0x0004_0000;
-    if flags & !(crate::ns::SUPPORTED | CLONE_FILES | CLONE_FS | CLONE_SYSVSEM) != 0 {
+    /// 根のマウントだけのマウントの namespace に (clone の CLONE_PARENT_SETTID と同じ値)
+    const UNSHARE_EMPTY_MNTNS: u64 = 0x0010_0000;
+    if flags & !(crate::ns::SUPPORTED | CLONE_FILES | CLONE_FS | CLONE_SYSVSEM | UNSHARE_EMPTY_MNTNS) != 0 {
         return Err(-22);
     }
     let p = current();
+    let empty = flags & UNSHARE_EMPTY_MNTNS != 0;
+    let flags = if empty { flags | crate::ns::CLONE_NEWNS | CLONE_EMPTY_MNTNS } else { flags };
+    // cwd と根を / にするので、fd の表 (cwd と根もここ) をほかと分けていてはだめ (setns と同じ)
+    if empty && flags & CLONE_FILES == 0 && !p.files.as_ref().is_some_and(|f| f.private()) {
+        return Err(crate::why::inval());
+    }
     // しくじったら何も変えない (ユーザーの namespace だけ作って、ほかで EPERM のときも)
     let mut cred = p.cred.clone();
     crate::ns::renew(&mut cred, flags)?;
@@ -3740,7 +3850,16 @@ pub fn unshare(flags: u64) -> Result<i64, i64> {
         crate::smp::set_user_files(f.id());
         p.files = Some(f);
     }
+    if empty {
+        p.files().set_root(String::new());
+        p.files().set_cwd("/".into());
+    }
     Ok(0)
+}
+
+/// p のプロセスの終わりのシグナル (代表のもの)
+fn leader_exit_signal(p: &Proc) -> u8 {
+    find(p.tgid).map_or(p.exit_signal, |l| l.exit_signal)
 }
 
 /// cgroup は clone3 の CLONE_INTO_CGROUP の行き先 (cgroup.rs がたしかめた番号と、そこが凍っているか。None なら親と同じ)
@@ -3752,8 +3871,47 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         return Err(crate::why::inval());
     }
     let parent = current();
+    // 根と cwd を、ちがう namespace のものと分けることはできない
+    let flags = if flags & CLONE_EMPTY_MNTNS != 0 { flags | crate::ns::CLONE_NEWNS } else { flags };
+    if flags & CLONE_FS != 0 && flags & (crate::ns::CLONE_NEWNS | crate::ns::CLONE_NEWUSER) != 0 {
+        return Err(crate::why::inval());
+    }
+    // スレッドはシグナルのハンドラも、ハンドラを分けるものはメモリも分ける
+    if (thread && flags & CLONE_SIGHAND == 0) || (flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0) {
+        return Err(crate::why::inval());
+    }
     // CLONE_NEW*: 子の namespace を新しく (ns.rs。スレッドには作れない)
     if thread && flags & crate::ns::SUPPORTED != 0 {
+        return Err(crate::why::inval());
+    }
+    // init と PID の namespace の 1 番の兄弟は作れない (木が 2 つになる: Linux の copy_process の SIGNAL_UNKILLABLE)
+    if flags & CLONE_PARENT != 0 && crate::ns::unkillable(parent) {
+        return Err(crate::why::inval());
+    }
+    // これから作る子の PID の namespace が自分のとちがえば、スレッドは作れない
+    if thread && !crate::ns::same_pid_ns(&parent.cred.ns.pid, &parent.pid_ns) {
+        return Err(crate::why::inval());
+    }
+    let sibling = flags & CLONE_PARENT != 0;
+    let has = |f: u64| flags & f != 0;
+    // ひとりでに片づくものは、親に知らせるシグナルを持たず、自分の兄弟も作れない (片づく人がいない)
+    if has(CLONE_AUTOREAP) && (thread || sibling || has(0xff)) || sibling && find(parent.tgid).is_some_and(|l| l.self_reap) {
+        return Err(crate::why::inval());
+    }
+    if has(CLONE_NNP) && thread {
+        return Err(crate::why::inval());
+    }
+    // pidfd を閉じると終わるもの: 特権を増やせない子 (CLONE_NNP) でなければ、CAP_SYS_ADMIN で
+    if has(CLONE_PIDFD_AUTOKILL) {
+        if pidfd.is_none() || !has(CLONE_AUTOREAP) || thread {
+            return Err(crate::why::inval());
+        }
+        if !has(CLONE_NNP) && !crate::ns::ns_capable(&parent.cred, parent.cred.ns.user_id(), crate::cred::CAP_SYS_ADMIN) {
+            return Err(-1);
+        }
+    }
+    // cwd と根を / にするので、fd の表 (cwd と根もここ) を分けるものとはいっしょにできない
+    if has(CLONE_EMPTY_MNTNS) && has(CLONE_FILES) {
         return Err(crate::why::inval());
     }
     let mut cred = parent.cred.clone();
@@ -3772,6 +3930,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
             return Err(-EAGAIN);
         }
     }
+    crate::ns::may_fork(&cred.ns.pid)?;
     // cgroup の pids.max (子の入る cgroup から上。こえれば EAGAIN: 重いもの (ページ表の写し) を作る前に)
     if let Some(f) = *FORK_HOOK.get() {
         f(cgroup.map_or(parent.cgroup, |c| c.0))?;
@@ -3795,14 +3954,19 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         parent.files.clone().unwrap()
     } else {
         let _p = crate::debug::span("proc:fork_files");
-        Shared::new(parent.files().clone())
+        let mut f = parent.files().clone();
+        if has(CLONE_EMPTY_MNTNS) {
+            (f.root, f.cwd, f.cwd_ino) = (String::new(), "/".into(), None);
+            f.cwd_seen.set(0);
+        }
+        Shared::new(f)
     };
     // pidfd は子を作る前に (Linux の copy_process の pidfd_prepare と put_user): fd がいっぱい (EMFILE) か、書けない場所
     // (EFAULT) なら子を作らない。番号は子ができてから入れる。表とメモリは写したあとなので、子のほうには見えない
     // (CLONE_FILES、CLONE_VM なら同じもの)
     let pidfd = match pidfd {
         Some(at) => {
-            let f = crate::file::new(crate::file::Kind::PidFd(0), crate::file::O_RDWR | if thread { crate::file::PIDFD_THREAD } else { 0 });
+            let f = crate::file::new(crate::file::Kind::PidFd(0), crate::file::O_RDWR | if thread { crate::file::PIDFD_THREAD } else { 0 } | if has(CLONE_PIDFD_AUTOKILL) { crate::file::PIDFD_AUTOKILL } else { 0 });
             let fd = parent.files().add(f.clone(), true, 0).ok_or(-24)?;
             if parent.pt().copy_out(at, &(fd as i32).to_le_bytes()).is_none() {
                 parent.files().set(fd, None);
@@ -3813,22 +3977,17 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         None => None,
     };
     let _p = crate::debug::span("proc:fork_slot");
-    // PID の namespace: スレッドは親と同じ、プロセスは親がこれから作る子のもの (unshare / CLONE_NEWPID)
-    let pid_ns = if thread { parent.pid_ns.clone() } else { cred.ns.pid.clone().or_else(|| parent.pid_ns.clone()) };
     let born = || {
         // 上で眠っているあいだに SIGKILL が来ていれば、生まれない (Linux の copy_process の fatal_signal_pending)。ここから子が
         // みなに見えるまでは眠らない (見えないうちに来た SIGKILL や freeze や tracer の終わりを、子が受けそこなわないように)
         if current().killed {
             return Err(-EINTR);
         }
-        // 1 番が終わった namespace なら ENOMEM (Linux の alloc_pid)
-        let vpid = match &pid_ns {
-            Some(ns) => Some(ns.alloc().ok_or(-ENOMEM)?),
-            None => None,
-        };
-        Ok((alloc_proc()?, vpid))
+        // 1 番が終わった PID の namespace なら ENOMEM (Linux の alloc_pid)
+        crate::ns::may_fork(&cred.ns.pid)?;
+        alloc_proc()
     };
-    let (child, vpid) = match born() {
+    let child = match born() {
         Ok(c) => c,
         Err(e) => {
             if let Some((fd, _)) = pidfd {
@@ -3846,7 +4005,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     child.sigacts = if flags & CLONE_SIGHAND != 0 {
         parent.sigacts.clone()
     } else {
-        parent.sigacts.as_ref().map(|t| crate::signal::copy_table(t))
+        parent.sigacts.as_ref().map(|t| if has(CLONE_CLEAR_SIGHAND) { crate::signal::flushed_table(t) } else { crate::signal::copy_table(t) })
     };
     child.sig_mask = parent.sig_mask;
     child.pgid = parent.pgid;
@@ -3854,12 +4013,12 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     if !thread {
         child.altstack = parent.altstack;
     }
-    child.pid_ns = pid_ns;
-    if let Some(v) = vpid {
-        child.vpid = v;
-    }
-    child.ns_init = if thread { parent.ns_init } else { child.vpid == 1 };
+    // PID の namespace: 親がこれから作る子のもの (unshare / CLONE_NEWPID。スレッドなら自分のと同じ)
+    child.thread = thread;
+    crate::ns::number(child, cred.ns.pid.clone());
     child.cred = cred;
+    child.cred.no_new_privs |= has(CLONE_NNP);
+    child.self_reap = has(CLONE_AUTOREAP);
     child.sync_cred_work();
     child.comm = parent.comm;
     child.spec_ssb = parent.spec_ssb;
@@ -3907,14 +4066,15 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     }
     child.timer_slack_ns = parent.timer_slack_ns;
     child.default_slack_ns = parent.timer_slack_ns;
-    child.thread = thread;
+    child.exec_id = parent.exec_id;
+    (child.parent_exec, child.exit_signal) = if sibling { (parent.parent_exec, leader_exit_signal(parent)) } else { (parent.exec_id, (flags & 0xff) as u8) };
     if thread {
         child.tgid = parent.tgid;
         child.ppid = parent.ppid;
     } else {
-        child.ppid = parent.tgid;
+        child.ppid = if sibling { parent.ppid } else { parent.tgid };
         // 子の並びは代表スレッドに
-        let leader = if parent.thread { find(parent.tgid).map(|l| slot_of(l)) } else { Some(slot_of(parent)) };
+        let leader = if sibling || parent.thread { find(child.ppid).map(|l| slot_of(l)) } else { Some(slot_of(parent)) };
         if let Some(l) = leader {
             kid_link(l, slot_of(child));
         }
@@ -4116,6 +4276,9 @@ fn finish_exec(p: &mut Proc, mut img: Image, comm: &str) {
     p.cred.cap_amb = img.caps.amb;
     p.cred.securebits &= !crate::cred::SECBIT_KEEP_CAPS;
     p.set_comm(comm.as_bytes());
+    // 終わりのシグナルは SIGCHLD に (Linux の de_thread)。子の終わりのシグナルも、このあとは SIGCHLD (exit_signal)
+    p.exit_signal = crate::signal::SIGCHLD as u8;
+    p.exec_id = p.exec_id.wrapping_add(1);
     crate::security::audit_proctitle_free(p);
     // 他のスレッドは消える
     for t in p.siblings() {
@@ -4123,13 +4286,7 @@ fn finish_exec(p: &mut Proc, mut img: Image, comm: &str) {
     }
     // 呼ばれるハンドラは既定に戻す (無視はそのまま)。他のスレッドとは切り離す
     if let Some(t) = p.sigacts.as_ref() {
-        let mut table = *t.get();
-        for a in table.iter_mut() {
-            if a.handler != crate::signal::SIG_IGN {
-                *a = crate::signal::SigAction::DFL;
-            }
-        }
-        p.sigacts = Some(Shared::new(table));
+        p.sigacts = Some(crate::signal::flushed_table(t));
     }
     p.altstack = AltStack::NONE;
     p.timers.clear();
@@ -4209,6 +4366,9 @@ const WCONTINUED: u64 = 8;
 pub const WNOWAIT: u64 = 0x100_0000;
 /// 終わった子を知らせる (wait4 はいつも。waitid は WEXITED のときだけ)
 pub const WEXITED: u64 = 4;
+/// 終わりのシグナル (clone の flags) が SIGCHLD でない子だけ (__WCLONE) と、どちらも (__WALL)
+pub const WCLONE: u64 = 0x8000_0000;
+pub const WALL: u64 = 0x4000_0000;
 
 /// 子の終了 (と WUNTRACED なら停止、WCONTINUED なら再開) を待つ。(pid, status) を返す。
 /// pid: > 0 はその子、0 は同じプロセスグループ、-1 はどれでも、< -1 はグループ -pid
@@ -4239,6 +4399,11 @@ pub fn wait(pid: i64, options: u64) -> Result<(u32, i32), i64> {
                 p => c.pgid as i64 == -p,
             };
             if !wanted {
+                continue;
+            }
+            // 終わりのシグナルが SIGCHLD でない子は __WCLONE でだけ、SIGCHLD の子は __WCLONE でないときだけ、__WALL ならどちら
+            // も (自分が ptrace しているものも: Linux の eligible_child)
+            if options & WALL == 0 && c.ptracer != my_tgid && (c.exit_signal as i32 != crate::signal::SIGCHLD) != (options & WCLONE != 0) {
                 continue;
             }
             // 終わった子 (ゾンビ) は、WEXITED で待つときだけ待つ相手 (WSTOPPED / WCONTINUED だけなら、ほかにいなければ ECHILD:
@@ -4781,7 +4946,7 @@ pub fn count_live(f: impl Fn(&crate::cred::Cred) -> bool) -> usize {
 
 /// 終わったもの (ゾンビ) も
 pub fn find_any(pid: u32) -> Option<&'static mut Proc> {
-    live().find(|p| p.state != State::Unused && p.pid == pid)
+    by_pid(pid)
 }
 
 pub fn find_where(f: impl Fn(&Proc) -> bool) -> Option<&'static mut Proc> {
@@ -4794,10 +4959,6 @@ pub fn find_thread(tid: u32) -> Option<&'static mut Proc> {
 
 pub fn find_leader(tgid: u32) -> Option<&'static mut Proc> {
     by_pid(tgid).filter(|p| p.state != State::Zombie && !p.thread)
-}
-
-pub fn all_leaders() -> Vec<u32> {
-    live().filter(|p| p.state != State::Unused && p.state != State::Zombie && !p.thread).map(|p| p.tgid).collect()
 }
 
 pub fn all_leader_procs() -> Vec<&'static mut Proc> {
