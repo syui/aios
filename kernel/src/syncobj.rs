@@ -54,7 +54,7 @@ const QUERY_LAST_SUBMITTED: u32 = 1;
 /// EXECBUFFER の in の syncobj: 出したあと空にする (VIRTGPU_EXECBUF_SYNCOBJ_RESET)
 const EXEC_RESET: u32 = 1;
 /// kmalloc のいちばん大きいもの (4 KiB のページで MAX_PAGE_ORDER 10: 4 MiB)。ハンドルの表がこれをこえれば ENOMEM
-const KMALLOC_MAX: usize = 4 << 20;
+pub const KMALLOC_MAX: usize = 4 << 20;
 /// WAIT_FOR_SUBMIT で 1 つの fence を待つ長さ (DRM_SYNCOBJ_WAIT_FOR_SUBMIT_TIMEOUT: 5 秒)
 const SUBMIT_TIMEOUT_NS: u64 = 5_000_000_000;
 

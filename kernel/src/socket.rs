@@ -2510,7 +2510,7 @@ fn read_msghdr(va: usize) -> Result<MsgHdr, i64> {
 }
 
 /// sendmsg の名前と付帯データ (Linux の ___sys_sendmsg: msghdr、名前 (長さ < 0 は EINVAL、128 まで)、iovec、付帯データ
-/// (INT_MAX まで))
+/// (INT_MAX より長いか、optmem_max に入らなければ ENOBUFS))
 fn send_parts(m: &MsgHdr) -> Result<(Option<Vec<u8>>, Vec<u8>), i64> {
     let pt = proc::current().pt();
     let mut l = [0u8; 4];
@@ -2523,8 +2523,13 @@ fn send_parts(m: &MsgHdr) -> Result<(Option<Vec<u8>>, Vec<u8>), i64> {
     if m.controllen > i32::MAX as usize {
         return Err(-ENOBUFS);
     }
-    let mut ctl = vec![0u8; if m.control != 0 { m.controllen } else { 0 }];
-    if !ctl.is_empty() {
+    let n = if m.control != 0 { m.controllen } else { 0 };
+    // optmem_max (131072) に入るだけ (sock_kmalloc)
+    if n >= 131072 {
+        return Err(-ENOBUFS);
+    }
+    let mut ctl = vec![0u8; n];
+    if n != 0 {
         pt.copy_in(&mut ctl, m.control).ok_or(-EFAULT)?;
     }
     Ok((to, ctl))
@@ -2563,6 +2568,10 @@ pub fn sendmsg(fd: u64, msg: usize, flags: u64) -> R {
                 aa_sk(&Sock::Smol(s.clone()), "sendmsg", crate::apparmor::MAY_SEND, InetOp::Remote(to.as_deref()))?;
             }
             let to = namelen.map(|n| smol_dst(&s.borrow(), m.name, n)).transpose()?;
+            // raw_sendmsg と ping_common_sendmsg は 65535 バイトまで。言われた長さのまま持つ前に
+            if total > 0xffff {
+                return Err(-EMSGSIZE);
+            }
             let mut data = Vec::new();
             for (base, len) in &m.iov {
                 let start = data.len();

@@ -1322,8 +1322,16 @@ impl FileOps for FuseDev {
                 return Err(-9);
             }
             let c = self.conn().ok_or(-EPERM)?;
-            let total: usize = iov.iter().map(|v| v.1).sum();
-            let mut tmp = alloc::vec![0u8; total];
+            let total = iov.iter().fold(0usize, |a, v| a.saturating_add(v.1));
+            // 頭 (はじめの iovec にある) の長さが、わたされた長さとちがえば、写す前に (Linux の fuse_dev_do_write)
+            if let Some(&(base, _)) = iov.first().filter(|v| v.1 >= 4) {
+                let mut l = [0u8; 4];
+                crate::proc::get_user(base, &mut l)?;
+                if u32::from_le_bytes(l) as usize != total {
+                    return Err(crate::why::inval());
+                }
+            }
+            let mut tmp = crate::heap::try_vec(total, false)?;
             let mut done = 0;
             for &(base, len) in iov {
                 crate::proc::get_user(base, &mut tmp[done..done + len])?;

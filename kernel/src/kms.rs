@@ -254,6 +254,8 @@ pub struct Fb {
     pub data: Box<dyn Any>,
 }
 
+const BLOB_MAX: usize = 1 << 20;
+
 /// 中身だけのもの (Linux の drm_property_blob)
 struct Blob {
     /// 作ったファイル (0 はカーネルのもの)
@@ -1036,6 +1038,10 @@ pub fn ioctl(f: &DrmFile, nr: u32, a: &mut [u8]) -> Result<(), i64> {
             let len = le32(a, 8) as usize;
             if len == 0 || len > i32::MAX as usize - 64 {
                 return Err(-EINVAL);
+            }
+            // 大きいものは断る (Linux は kvzalloc が取れるだけ。使うのはガンマの表などの数十 KiB まで)
+            if len > BLOB_MAX {
+                return Err(-ENOMEM);
             }
             let mut b = vec![0u8; len];
             copy_in(le64(a, 0), &mut b)?;
