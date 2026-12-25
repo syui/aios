@@ -31,6 +31,7 @@ use alloc::rc::Rc;
 use alloc::sync::{Arc, Weak};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 const EPERM: i64 = 1;
 const ESRCH: i64 = 3;
@@ -49,6 +50,7 @@ const EADDRINUSE: i64 = 98;
 const ECONNRESET: i64 = 104;
 const EISCONN: i64 = 106;
 const ENOTCONN: i64 = 107;
+const ETOOMANYREFS: i64 = 109;
 const ECONNREFUSED: i64 = 111;
 
 pub const SOCK_STREAM: u8 = 1;
@@ -129,24 +131,35 @@ struct Msg {
     truesize: usize,
     /// MSG_PEEK で見た長さ 0 のもの (SO_PEEK_OFF で次は飛ばす: Linux の skb->peeked)
     peeked: bool,
-    /// fds のうち AF_UNIX のソケットの数 (INFLIGHT に足したもの)
-    unix: usize,
+    /// fds を送った人の uid (FLYING に足したもの)
+    user: u32,
     /// 送ったときの時刻 (受ける口が SO_TIMESTAMP* のとき: Linux の __net_timestamp。0 は受けるときの時刻)
     tstamp: u64,
 }
 
 impl Msg {
-    fn new(data: Vec<u8>, fds: Vec<FileRef>, cred: Option<Cred>, sender: &UnixRef, truesize: usize) -> Msg {
-        let unix = fds.iter().filter(|f| f.borrow().kind.ops_ref::<UnixFile>().is_some()).count();
-        *INFLIGHT.get() += unix;
-        Msg { id: next_id(), data, used: 0, fds, cred, sender: Some(sender.clone()), truesize, peeked: false, unix, tstamp: 0 }
+    /// to は受ける口 (このあと、その行列に入れる)
+    fn new(data: Vec<u8>, fds: Vec<FileRef>, cred: Option<Cred>, sender: &UnixRef, to: &UnixRef, truesize: usize) -> Msg {
+        let user = crate::cred::current().uid;
+        if !fds.is_empty() {
+            *FLYING.get().entry(user).or_insert(0) += fds.len();
+            let mut unix = false;
+            each_unix(&fds, |_, t| {
+                t.flying.fetch_add(1, Ordering::Relaxed);
+                unix = true;
+            });
+            if unix {
+                sent_to(to);
+            }
+        }
+        Msg { id: next_id(), data, used: 0, fds, cred, sender: Some(sender.clone()), truesize, peeked: false, user, tstamp: 0 }
     }
 
-    /// fd も資格情報もない stream のバイト (fast_rw)。INFLIGHT にさわらない
+    /// fd も資格情報もない stream のバイト (fast_rw)。大きなロックの中のものにさわらない
     // [lockless]
     fn plain(data: Vec<u8>, sender: &UnixRef, truesize: usize) -> Msg {
         // lockless-ok: UnixRef は Arc (数は atomic)。fd も cred も持たない
-        Msg { id: next_id(), data, used: 0, fds: Vec::new(), cred: None, sender: Some(sender.clone()), truesize, peeked: false, unix: 0, tstamp: 0 }
+        Msg { id: next_id(), data, used: 0, fds: Vec::new(), cred: None, sender: Some(sender.clone()), truesize, peeked: false, user: 0, tstamp: 0 }
     }
 
     fn len(&self) -> usize {
@@ -155,20 +168,28 @@ impl Msg {
 
     /// 受けた fd を取りだす (もう送られている途中ではない)
     fn take_fds(&mut self) -> Vec<FileRef> {
-        *INFLIGHT.get() -= self.unix;
-        self.unix = 0;
-        core::mem::take(&mut self.fds)
+        let fds = core::mem::take(&mut self.fds);
+        if !fds.is_empty() {
+            each_unix(&fds, |_, t| {
+                t.flying.fetch_sub(1, Ordering::Relaxed);
+            });
+            let all = FLYING.get();
+            if let Some(n) = all.get_mut(&self.user) {
+                *n -= fds.len();
+                if *n == 0 {
+                    all.remove(&self.user);
+                }
+            }
+        }
+        fds
     }
 }
 
 impl Drop for Msg {
     fn drop(&mut self) {
-        // 大きなロックなしで落とすもの (fast_rw: fd はない) は INFLIGHT にさわらない (0 を引くのも書きもどしになる)
-        if self.unix > 0 {
-            *INFLIGHT.get() -= self.unix;
-        }
+        // 大きなロックなしで落とすもの (fast_rw) には fd がない
         if !self.fds.is_empty() {
-            put_fds(core::mem::take(&mut self.fds));
+            put_fds(self.take_fds());
         }
     }
 }
@@ -243,6 +264,8 @@ pub struct Unix {
     /// ソケットの fd がある (accept されるまでの、つないできた口にはない: Linux の sk_socket)。ないものに送るものには
     /// いつも資格情報をつける
     has_file: bool,
+    /// accept を待っている口なら、listen しているもの (行列の中の fd は、それが持っているのと同じ: Linux の unix_sock の listener)
+    listener: Option<Weak<UnixCell>>,
     /// 抽象名前空間を分ける NET (作ったときの)
     net: u64,
     /// SO_BINDTODEVICE / SO_BINDTOIFINDEX でむすんだ口 (sk_bound_dev_if: AF_UNIX では使わず、読み書きだけ)
@@ -295,6 +318,8 @@ pub struct UnixCell {
     inner: crate::spinlock::SpinLock<Unix>,
     /// O_ASYNC の表にいる (fasync.rs): 知らせるのはふつうの道で (ロックなしの道は、相手のロックを取らずにこれを見る)
     pub fasync: core::sync::atomic::AtomicBool,
+    /// この口の fd が、まだ受けとられていないメッセージの中にいくつあるか (大きなロックの中で変える)
+    flying: AtomicUsize,
 }
 
 pub struct UnixGuard<'a> {
@@ -304,7 +329,7 @@ pub struct UnixGuard<'a> {
 
 impl UnixCell {
     fn new(u: Unix) -> Self {
-        Self { owner: core::sync::atomic::AtomicUsize::new(0), inner: crate::spinlock::SpinLock::new(u), fasync: core::sync::atomic::AtomicBool::new(false) }
+        Self { owner: core::sync::atomic::AtomicUsize::new(0), inner: crate::spinlock::SpinLock::new(u), fasync: core::sync::atomic::AtomicBool::new(false), flying: AtomicUsize::new(0) }
     }
 
     pub fn borrow_mut(&self) -> UnixGuard<'_> {
@@ -350,8 +375,12 @@ static ABSTRACT: Bkl<BTreeMap<(u64, u8, Vec<u8>), Weak<UnixCell>>> = Bkl::new(BT
 static BSD: Bkl<BTreeMap<(usize, u64), Weak<UnixCell>>> = Bkl::new(BTreeMap::new());
 static NEXT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 static NEXT_INO: Bkl<u64> = Bkl::new(1);
-/// メッセージの中にある (送られている途中の) AF_UNIX のソケットの fd の数。0 なら gc はしない
-static INFLIGHT: Bkl<usize> = Bkl::new(0);
+/// 送った人 (uid) ごとの、まだ受けとられていない fd の数 (Linux の user->unix_inflight)
+static FLYING: Bkl<BTreeMap<u32, usize>> = Bkl::new(BTreeMap::new());
+/// メッセージの中のソケットに、輪があるかもしれない (Linux の unix_graph_state)。なければ gc はしない
+static CYCLIC: Bkl<bool> = Bkl::new(false);
+/// 次に gc をしてよい時刻 (gc_check)
+static GC_AFTER: Bkl<u64> = Bkl::new(0);
 /// ソケットの fd が閉じた・ソケットを閉じた (システムコールの終わりに gc を見る)
 static GC_WANTED: Bkl<bool> = Bkl::new(false);
 /// すべてのソケット (gc がメッセージの中の fd をたどる)。消えたものは gc と new_sock で掃く
@@ -477,6 +506,7 @@ fn new_sock(typ: u8) -> UnixRef {
         rcvtimeo: 0,
         sndtimeo: 0,
         has_file: true,
+        listener: None,
         net: crate::ns::net().unwrap_or(0),
         dev_if: 0,
         sk: crate::socket::SkOpts::new(),
@@ -895,6 +925,7 @@ fn join(u: &UnixRef, other: &UnixRef, typ: u8) {
         es.passcred_thread = o.passcred_thread;
         es.passrights = o.passrights;
         es.has_file = false;
+        es.listener = Some(Arc::downgrade(other));
         es.ll = None;
         es.net = o.net;
         es.label = o.label.clone();
@@ -998,6 +1029,7 @@ pub fn accept(f: &FileRef, u: &UnixRef) -> Result<UnixRef, i64> {
                 {
                     let mut es = e.borrow_mut();
                     es.has_file = true;
+                    es.listener = None;
                     es.ll = crate::cred::current().sandbox.clone();
                 }
                 notify(u);
@@ -1263,7 +1295,7 @@ fn stream_send(u: &UnixRef, it: &mut Iter, len: usize, to: Option<&[u8]>, scm: S
         }
         let size = stream_chunk(u.borrow().sndbuf, len - sent);
         let c = add_creds(cred, u, &other);
-        let r = it.take(size).and_then(|data| deliver(u, &other, data, core::mem::take(&mut fds), c, stream_truesize(size), false));
+        let r = may_fly(&fds).and_then(|_| it.take(size)).and_then(|data| deliver(u, &other, data, core::mem::take(&mut fds), c, stream_truesize(size), false));
         if let Err(e) = r {
             if e == -EPIPE && sent == 0 {
                 sigpipe(flags);
@@ -1277,6 +1309,7 @@ fn stream_send(u: &UnixRef, it: &mut Iter, len: usize, to: Option<&[u8]>, scm: S
         // 終わりの 1 バイトは MSG_OOB (Linux の queue_oob。こちらの EPIPE は SIGPIPE なし)
         let r = wait_wmem(u, nonblock).and_then(|_| {
             let c = add_creds(cred, u, &other);
+            may_fly(&fds)?;
             let data = it.take(1)?;
             deliver(u, &other, data, core::mem::take(&mut fds), c, stream_truesize(1), true)
         });
@@ -1309,7 +1342,7 @@ fn deliver(u: &UnixRef, other: &UnixRef, data: Vec<u8>, fds: Vec<FileRef>, cred:
         return Err(e);
     }
     let n = data.len();
-    let m = Msg::new(data, fds, cred, u, truesize);
+    let m = Msg::new(data, fds, cred, u, other, truesize);
     let id = m.id;
     {
         let mut o = other.borrow_mut();
@@ -1343,8 +1376,9 @@ fn dgram_send(u: &UnixRef, it: &mut Iter, len: usize, to: Option<&[u8]>, scm: Sc
         return Err(-EMSGSIZE);
     }
     wait_wmem(u, nonblock)?;
-    let mut data = it.take(len)?;
     let Scm { fds, cred } = scm;
+    may_fly(&fds)?;
+    let mut data = it.take(len)?;
     let (typ, net) = {
         let s = u.borrow();
         (s.typ, s.net)
@@ -1417,7 +1451,7 @@ fn dgram_send(u: &UnixRef, it: &mut Iter, len: usize, to: Option<&[u8]>, scm: Sc
         break;
     }
     let ts = dgram_truesize(len);
-    let mut m = Msg::new(data, fds, cred, u, ts);
+    let mut m = Msg::new(data, fds, cred, u, &other, ts);
     {
         let mut o = other.borrow_mut();
         // 受ける口が SO_TIMESTAMP* なら、送ったときの時刻 (Linux の unix_dgram_sendmsg の __net_timestamp)
@@ -2145,93 +2179,150 @@ pub fn closed() {
     *GC_WANTED.get() = true;
 }
 
-/// システムコールの終わり (と、プロセスが終わって fd の表を落としたとき: force) に: 送られている途中のソケットが
-/// あれば gc
+/// fds を送ってよいか: その人の送った、まだ受けとられていない fd が RLIMIT_NOFILE をこえていれば、力のある人のほかは
+/// ETOOMANYREFS (Linux の too_many_unix_fds)
+fn may_fly(fds: &[FileRef]) -> Result<(), i64> {
+    if fds.is_empty() {
+        return Ok(());
+    }
+    let c = crate::cred::current();
+    let n = FLYING.get().get(&c.uid).copied().unwrap_or(0);
+    if n > proc::current().files().nofile && !c.capable(crate::cred::CAP_SYS_RESOURCE) && !c.capable(crate::cred::CAP_SYS_ADMIN) {
+        return Err(-ETOOMANYREFS);
+    }
+    Ok(())
+}
+
+/// fds のうち AF_UNIX のソケットを f に
+fn each_unix(fds: &[FileRef], mut f: impl FnMut(&FileRef, &UnixRef)) {
+    for x in fds {
+        let t = x.borrow().kind.ops_ref::<UnixFile>().map(|t| t.0.clone());
+        if let Some(t) = t {
+            f(x, &t);
+        }
+    }
+}
+
+/// ソケットの fd を to へ送る (Linux の unix_update_graph): 輪ができるのは、受ける口 (accept を待っている口なら、listen して
+/// いるもの) も、送られている途中のときだけ
+fn sent_to(to: &UnixRef) {
+    let l = to.borrow().listener.as_ref().and_then(|l| l.upgrade());
+    if l.as_ref().unwrap_or(to).flying.load(Ordering::Relaxed) > 0 {
+        *CYCLIC.get() = true;
+    }
+}
+
+/// これより多くのソケットを見る gc は、続けてはしない
+const GC_MANY: usize = 1024;
+
+/// システムコールの終わり (と、プロセスが終わって fd の表を落としたとき: force) に: ソケットを閉じていて、メッセージの中の
+/// ソケットに輪があるかもしれなければ gc。前は、送られている途中のソケットが 1 つでもあれば、閉じるたびにぜんぶの
+/// ソケットを見た (口を口で送ってつないだ 3000 この鎖で、大きなロックを 50 秒)
 #[inline]
 pub fn gc_check(force: bool) {
     let wanted = GC_WANTED.get();
     if !(*wanted || force) {
         return;
     }
-    *wanted = false;
-    if *INFLIGHT.get() == 0 {
+    if !*CYCLIC.get() {
+        *wanted = false;
         return;
     }
-    gc();
+    gc_due();
+}
+
+/// 生きている輪があるあいだは、閉じるたびに見ることになる。ソケットが多ければ、かかった時間の 8 倍あけてから (それまでは、
+/// あとのシステムコールの終わりにまた見る)
+#[cold]
+fn gc_due() {
+    *GC_WANTED.get() = true;
+    let t0 = crate::timer::uptime_ns();
+    if t0 < *GC_AFTER.get() {
+        return;
+    }
+    *GC_WANTED.get() = false;
+    let n = gc();
+    *CYCLIC.get() = cyclic();
+    if n > GC_MANY {
+        let t1 = crate::timer::uptime_ns();
+        *GC_AFTER.get() = t1 + (t1 - t0) * 8;
+    }
+}
+
+/// s の行列 (listen しているものなら、まだ accept されていない口の行列も: Linux の scan_children) にある AF_UNIX の fd
+fn held(s: &UnixRef, mut f: impl FnMut(&FileRef, &UnixRef)) {
+    let b = s.borrow();
+    for m in &b.q {
+        each_unix(&m.fds, &mut f);
+    }
+    for e in &b.embryos {
+        for m in &e.borrow().q {
+            each_unix(&m.fds, &mut f);
+        }
+    }
+}
+
+/// メッセージの中のソケットに、輪がのこっているか: だれの行列にもないものから順に外していって、外れないものがあるか
+fn cyclic() -> bool {
+    let socks: BTreeMap<usize, UnixRef> = ALL.get().iter().filter_map(|w| w.upgrade()).filter(|s| s.flying.load(Ordering::Relaxed) > 0).map(|s| (key(&s), s)).collect();
+    let mut from: BTreeMap<usize, usize> = socks.keys().map(|&k| (k, 0)).collect();
+    for s in socks.values() {
+        held(s, |_, t| *from.entry(key(t)).or_insert(0) += 1);
+    }
+    let mut free: Vec<usize> = from.iter().filter(|(_, n)| **n == 0).map(|(&k, _)| k).collect();
+    let mut left = from.len();
+    while let Some(k) = free.pop() {
+        left -= 1;
+        let Some(s) = socks.get(&k) else { continue };
+        held(s, |_, t| {
+            if let Some(n) = from.get_mut(&key(t)) {
+                *n -= 1;
+                if *n == 0 {
+                    free.push(key(t));
+                }
+            }
+        });
+    }
+    left > 0
 }
 
 /// aios がえらんだちがい (unix-gc-now): ソケットの fd を閉じたシステムコールの終わりに、すぐ見る (gc_check)。Linux は
 /// ほかの AF_UNIX のソケットが閉じたときに、うしろ (kworker) で片づけるので、それまで輪の中のソケットは生きている。
 /// メッセージの中にしかない (どの fd の表からもたどれない) ソケットの輪を片づける: 自分の fd を自分の行列に入れた
 /// ソケットや、たがいの fd を持ちあうもの。ソケットの fd (OpenFile) の参照がみなメッセージの中のもの (候補) で、
-/// 候補でないソケットの行列からも、そこからたどれる候補の行列からも持たれていないものの行列を捨てる。listen している
-/// ものの行列には、まだ accept されていない口の行列も入れる (Linux の scan_children)
-fn gc() {
+/// 候補でないソケットの行列からも、そこからたどれる候補の行列からも持たれていないものの行列を捨てる。見たソケットの数を返す
+fn gc() -> usize {
     let all = ALL.get();
     all.retain(|w| w.strong_count() > 0);
     *ALL_LIVE.get() = all.len();
     let socks: Vec<UnixRef> = all.iter().filter_map(|w| w.upgrade()).collect();
-    // ソケット s の行列 (と accept 待ちの口の行列) にある AF_UNIX の fd: (OpenFile の場所, その中のソケット)
-    let held = |s: &UnixRef| -> Vec<(usize, UnixRef)> {
-        let b = s.borrow();
-        let mut v = Vec::new();
-        let mut scan = |q: &VecDeque<Msg>| {
-            for m in q {
-                for f in &m.fds {
-                    if let Some(UnixFile(t)) = f.borrow().kind.ops_ref::<UnixFile>() {
-                        v.push((Rc::as_ptr(f) as usize, t.clone()));
-                    }
-                }
-            }
-        };
-        scan(&b.q);
-        for e in &b.embryos {
-            scan(&e.borrow().q);
-        }
-        v
-    };
-    // fd ごとの、メッセージの中の数と、ぜんぶの参照の数
+    // fd (OpenFile の場所) ごとの、メッセージの中の数と、ぜんぶの参照の数
     let mut refs: BTreeMap<usize, (usize, usize, UnixRef)> = BTreeMap::new();
     for s in &socks {
         if !s.borrow().has_file {
             continue;
         }
-        let b = s.borrow();
-        let mut scan = |q: &VecDeque<Msg>| {
-            for m in q {
-                for f in &m.fds {
-                    if let Some(UnixFile(t)) = f.borrow().kind.ops_ref::<UnixFile>() {
-                        let e = refs.entry(Rc::as_ptr(f) as usize).or_insert((0, Rc::strong_count(f), t.clone()));
-                        e.0 += 1;
-                    }
-                }
-            }
-        };
-        scan(&b.q);
-        for e in &b.embryos {
-            scan(&e.borrow().q);
-        }
+        held(s, |f, t| refs.entry(Rc::as_ptr(f) as usize).or_insert_with(|| (0, Rc::strong_count(f), t.clone())).0 += 1);
     }
     // 候補: 参照がみなメッセージの中のもの
     let cand: BTreeMap<usize, UnixRef> = refs.iter().filter(|(_, (n, all, _))| n == all).map(|(&k, (_, _, t))| (k, t.clone())).collect();
     if cand.is_empty() {
-        return;
+        return socks.len();
     }
     let mut from_cand: BTreeMap<usize, usize> = BTreeMap::new();
     for t in cand.values() {
-        for (k, _) in held(t) {
-            *from_cand.entry(k).or_insert(0) += 1;
-        }
+        held(t, |f, _| *from_cand.entry(Rc::as_ptr(f) as usize).or_insert(0) += 1);
     }
     // 候補でないものから持たれている候補と、そこからたどれる候補は生きている
     let mut live: Vec<usize> = cand.keys().copied().filter(|k| refs[k].0 > from_cand.get(k).copied().unwrap_or(0)).collect();
     let mut seen: alloc::collections::BTreeSet<usize> = live.iter().copied().collect();
     while let Some(k) = live.pop() {
-        for (c, _) in held(&cand[&k]) {
+        held(&cand[&k], |f, _| {
+            let c = Rc::as_ptr(f) as usize;
             if cand.contains_key(&c) && seen.insert(c) {
                 live.push(c);
             }
-        }
+        });
     }
     // のこりの候補の行列を捨てる (fd が落ち、そのソケットが閉じる)
     let mut drop_msgs: Vec<Msg> = Vec::new();
@@ -2249,8 +2340,10 @@ fn gc() {
             drop_msgs.extend(e.borrow_mut().q.drain(..));
         }
     }
+    let n = socks.len();
     drop(socks);
     free(drop_msgs);
+    n
 }
 
 /// embryo: accept されずに、listen しているものが閉じた口 (相手には ECONNRESET)

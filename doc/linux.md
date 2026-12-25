@@ -419,8 +419,11 @@ kernel/src/unix.rs (Linux の af_unix.c と同じ考え):
   いなければ POLLERR だけ)。ソケットからパイプへの splice は sock_splice_read と同じ
 - 受けとられなかった fd は、行列を捨てるときに 1 つずつ順に閉じる (put_fds。Linux の fput も、あとで順に): 口を口で送って
   つないだ長い鎖でも、カーネルのスタックを使わない。付帯データは 128 KiB まで (optmem_max: こえれば ENOBUFS)
-- 送られている途中のソケットの輪は、どの fd の表からもたどれなければ片づける (えらんだちがい unix-gc-now)。MSG_OOB を
-  読みとばしたら FIONREAD からも引く (手本のまちがい unix-oob-inq)
+- 送られている途中のソケットの輪は、どの fd の表からもたどれなければ片づける (えらんだちがい unix-gc-now)。輪ができるのは、
+  送られている途中のソケットへソケットを送ったときだけなので、そのときに印 (CYCLIC) を立て、印がなければ閉じても見てまわらない
+  (Linux の unix_graph_state と同じ考え)。前は、送られている途中のものが 1 つでもあれば、閉じるたびに大きなロックを持って
+  ぜんぶのソケットを見ていた。送った人の、まだ受けとられていない fd は RLIMIT_NOFILE まで (ETOOMANYREFS)。test/unixgc.c
+- MSG_OOB を読みとばしたら FIONREAD からも引く (手本のまちがい unix-oob-inq)
 - test/unixsock.c が、プロセスをまたぐところ (待つ読み、fd を渡す、gc など) をたしかめる (Linux と同じ答え)
 
 ### AF_INET (TCP と UDP)
