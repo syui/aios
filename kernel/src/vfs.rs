@@ -968,6 +968,9 @@ pub struct Mount {
     /// 外せない印 (Linux の MNT_LOCK_*: 特権のない人が写したマウントの namespace へ、外から受けついだもの: lock_attrs)。
     /// ATTR_ATIME があれば atime のしかたも変えられない
     locked: u32,
+    /// 同じところに重ねた、この番号のマウントの下にかくれているもの (pivot_root(".", "."): 新しい根の下のもの。もとの根が
+    /// 同じ名前にかぶさっているので、パスでは見分けられない)。なければ 0
+    below: u32,
 }
 
 impl Mount {
@@ -1225,11 +1228,15 @@ pub fn new_mnt_ns(id: u64, owner: u64) -> Rc<MountNs> {
     // 根のマウントから番号をつける (Linux の copy_tree: 根がいちばん小さい。listmount は番号の順)
     let root_id = new_mnt_id();
     let mut list = from.list.borrow().clone();
+    let old: Vec<u32> = list.iter().map(|m| m.id).collect();
     for m in list.iter_mut() {
         m.id = new_mnt_id();
         if lock {
             m.lock_attrs();
         }
+    }
+    for i in 0..list.len() {
+        list[i].below = old.iter().position(|&o| o == list[i].below).map_or(0, |k| list[k].id);
     }
     let top = from.top.borrow().clone().map(|mut m| {
         m.id = root_id;
@@ -1427,7 +1434,7 @@ fn mount_at(path: &str, fsroot: InodeRef, root_path: &str, source: &str, fstype:
     let (target, dir) = lookup("", path, true)?;
     note_attrs(attrs, &fsroot);
     let id = new_mnt_id();
-    ns.list.borrow_mut().push(Mount { id, at: dir.id(), on: Some(dir), root: fsroot, root_path: root_path.into(), source: source.into(), target, fstype: fstype.into(), ro, attrs, locked });
+    ns.list.borrow_mut().push(Mount { id, at: dir.id(), on: Some(dir), root: fsroot, root_path: root_path.into(), source: source.into(), target, fstype: fstype.into(), ro, attrs, locked, below: 0 });
     mounts_changed(&ns);
     mnt_note(&ns, id, notify::FS_MNT_ATTACH);
     Ok(())
@@ -1551,7 +1558,7 @@ pub fn remount(path: &str, attrs: u32, keep_atime: bool, sb: bool) -> Result<(),
 /// はじめの根のマウント (印を変えるまでは表にない)
 fn first_root(ns: &MountNs) -> Mount {
     let (source, fstype) = ROOT_INFO.get().clone();
-    Mount { id: ns.root_id.get(), at: (0, 0), on: None, root: ROOT.get().clone().expect("no root filesystem"), root_path: "/".into(), source, target: String::new(), fstype, ro: false, attrs: 0, locked: 0 }
+    Mount { id: ns.root_id.get(), at: (0, 0), on: None, root: ROOT.get().clone().expect("no root filesystem"), root_path: "/".into(), source, target: String::new(), fstype, ro: false, attrs: 0, locked: 0, below: 0 }
 }
 
 /// root のファイルシステムを、読むだけに / 書けるように (Linux の reconfigure_super)。読むだけにするのは、書ける口で開いた
@@ -1778,7 +1785,7 @@ fn owner(l: &[Mount], path: &str, fs: Option<usize>) -> Option<usize> {
 /// マウント i を使っているか (Linux の propagate_mount_busy の数): 下のマウントがある (あとからマウント先の中に
 /// かぶせたもの。同じところに重ねたものも) か、この namespace のプロセスがその中のものを使っている (proc::each_path_in_mnt)
 fn mount_busy(ns: &MountNs, l: &[Mount], i: usize) -> bool {
-    if l[i + 1..].iter().any(|m| under(&m.target, &l[i].target)) {
+    if l[i + 1..].iter().any(|m| under(&m.target, &l[i].target) && m.below != l[i].id) {
         return true;
     }
     let mut used = false;
@@ -1828,14 +1835,15 @@ pub fn umount(path: &str, flags: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// l の i 番めを外す (tree なら、その下のマウントごと)
+/// l の i 番めを外す (tree なら、その下のマウントごと。かくれていたもの (below) は残って、見えるようになる)
 fn take_mount(l: &mut Vec<Mount>, i: usize, tree: bool) -> Vec<Mount> {
     let first = l.remove(i);
     let mut gone = Vec::new();
+    let hidden: Vec<u32> = l.iter_mut().filter(|m| m.below == first.id).map(|m| (m.below = 0, m.id).1).collect();
     if tree {
         let mut k = i;
         while k < l.len() {
-            if under(&l[k].target, &first.target) {
+            if under(&l[k].target, &first.target) && !hidden.contains(&l[k].id) {
                 gone.push(l.remove(k));
             } else {
                 k += 1;
@@ -2163,7 +2171,7 @@ pub fn pivot_root(root: &str, new: &str, old: &str, old_dir: &InodeRef) -> Resul
                 }
                 None => {
                     let (source, fstype) = ROOT_INFO.get().clone();
-                    Mount { id, at: (0, 0), on: None, root: ROOT.get().clone().expect("no root filesystem"), root_path: "/".into(), source, target: String::new(), fstype, ro: false, attrs: 0, locked: 0 }
+                    Mount { id, at: (0, 0), on: None, root: ROOT.get().clone().expect("no root filesystem"), root_path: "/".into(), source, target: String::new(), fstype, ro: false, attrs: 0, locked: 0, below: 0 }
                 }
             }
         }
@@ -2171,6 +2179,10 @@ pub fn pivot_root(root: &str, new: &str, old: &str, old_dir: &InodeRef) -> Resul
     (rm.at, rm.on) = (old_dir.id(), Some(old_dir.clone()));
     rm.target = join_rel(root, &rel_old);
     for m in l.iter_mut() {
+        // もとの根を新しい根に重ねる (old が new そのもの) なら、新しい根の下のものは、もとの根にかくれる
+        if rel_old.is_empty() && under(&m.target, &nt) {
+            m.below = rm.id;
+        }
         m.target = map(&m.target);
     }
     nm.target = String::from(root);
@@ -2234,7 +2246,7 @@ pub fn detached_new(root: InodeRef, source: &str, fstype: &str, ro: bool, attrs:
     detached_sweep();
     note_attrs(attrs, &root);
     let id = new_mnt_id();
-    let m = Mount { id, at: (0, 0), on: None, root, root_path: "/".into(), source: source.into(), target: String::new(), fstype: fstype.into(), ro, attrs, locked: 0 };
+    let m = Mount { id, at: (0, 0), on: None, root, root_path: "/".into(), source: source.into(), target: String::new(), fstype: fstype.into(), ro, attrs, locked: 0, below: 0 };
     DETACHED.get().insert(id, Detached { mounts: alloc::vec![m], file: None });
     id
 }
@@ -2255,7 +2267,7 @@ pub fn detached_clone(path: &str, ino: InodeRef, recursive: bool) -> Result<u32,
     detached_sweep();
     let (root_path, source, fstype, attrs, ro, locked) = bind_source(path);
     let id = new_mnt_id();
-    let mut mounts = alloc::vec![Mount { id, at: (0, 0), on: None, root: ino, root_path, source, target: String::new(), fstype, ro, attrs, locked }];
+    let mut mounts = alloc::vec![Mount { id, at: (0, 0), on: None, root: ino, root_path, source, target: String::new(), fstype, ro, attrs, locked, below: 0 }];
     if recursive {
         let ns = current_mnt();
         for m in ns.list.borrow().iter().filter(|m| m.target != path && under(&m.target, path)) {

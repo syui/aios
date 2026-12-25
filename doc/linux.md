@@ -218,7 +218,7 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
 - 名前のない inode の fd (inotify、fanotify、eventfd、signalfd、timerfd、epoll、pidfd ...: Linux はみな 1 つの
   anon_inode_inode か pidfs の inode): fchmod と fchown (-1, -1 でも) は EOPNOTSUPP。futimens は、いまの時刻に
   するだけなら持ち主か書けるかを先に見て (EACCES)、ほかは EOPNOTSUPP。拡張属性は許し (user.* は読むと ENODATA、
-  書くと EPERM) を見てから EOPNOTSUPP で、一覧は空 (pidfs の trusted.* はまだ: doc/todo.json の pidfs-xattr)。
+  書くと EPERM) を見てから EOPNOTSUPP で、一覧は空 (pidfd の trusted.* はプロセスごとに持つ: pidfd.rs の ATTRS。test/pidfsxattr.c は root で Linux と 30 行同じ)。
   flock と fcntl のロックはとれて、同じ 1 つの inode のものなので、ほかの種類の fd のロックともぶつかる。inotify、
   fanotify、eventfd、signalfd、timerfd、epoll の lseek はいつも 0 (noop_llseek)。splice で読み書きできない (EINVAL。
   読むほうはパイプがあくのを先に待つ)

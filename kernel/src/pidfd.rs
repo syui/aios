@@ -13,10 +13,12 @@
 //
 // aios の pid は使いまわさない (proc の NEXT_PID がふえるだけ) ので、pidfd は番号だけを持つ (file::Kind::PidFd)。Linux の
 // struct pid の attr にあたる「片づけられたときの exit_code」は、pidfd を開いたことのある番号だけ ATTRS に置き (Linux も
-// pidfd がなかった pid には残さない)、その番号の pidfd がみな閉じたら消す
+// pidfd がなかった pid には残さない)、その番号の pidfd がみな閉じたら消す。拡張属性 (trusted.*: Linux の pidfs_attr の xattrs) も
+// そこに: ついていれば、pidfd がみな閉じても、プロセスがいるあいだは残す
 use crate::spinlock::SpinLock;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 const EPERM: i64 = 1;
 const ESRCH: i64 = 3;
@@ -54,13 +56,15 @@ struct Attr {
     refs: u32,
     /// 片づけられたときの wait の status と、いた cgroup (Linux の pidfs_exit)
     exit: Option<(i32, u64)>,
+    /// 拡張属性 (名前の順)
+    xattrs: BTreeMap<String, Vec<u8>>,
 }
 
 static ATTRS: SpinLock<BTreeMap<u32, Attr>> = SpinLock::new(BTreeMap::new());
 
 /// pid を指す pidfd を作った (syscall::pidfd_install)
 pub fn opened(pid: u32) {
-    ATTRS.lock().entry(pid).or_insert(Attr { refs: 0, exit: None }).refs += 1;
+    ATTRS.lock().entry(pid).or_insert(Attr { refs: 0, exit: None, xattrs: BTreeMap::new() }).refs += 1;
 }
 
 /// pid を指す pidfd を閉じた (OpenFile を捨てるとき)
@@ -68,7 +72,7 @@ pub fn closed(pid: u32) {
     let mut a = ATTRS.lock();
     if let Some(e) = a.get_mut(&pid) {
         e.refs -= 1;
-        if e.refs == 0 {
+        if e.refs == 0 && (e.xattrs.is_empty() || e.exit.is_some()) {
             a.remove(&pid);
         }
     }
@@ -76,9 +80,56 @@ pub fn closed(pid: u32) {
 
 /// pid のスレッドが片づけられた (proc の free_slot。status は wait の形、cgroup はいた cgroup): pidfd があれば覚える
 pub fn reaped(pid: u32, status: i32, cgroup: u64) {
-    if let Some(e) = ATTRS.lock().get_mut(&pid) {
+    let mut a = ATTRS.lock();
+    if let Some(e) = a.get_mut(&pid) {
         e.exit = Some((status, cgroup));
+        if e.refs == 0 {
+            a.remove(&pid);
+        }
     }
+}
+
+const ENODATA: i64 = 61;
+const EEXIST: i64 = 17;
+const EINVAL: i64 = 22;
+const EOPNOTSUPP: i64 = 95;
+
+/// 拡張属性の名前: pidfs の持つのは trusted.* だけ (ほかは EOPNOTSUPP、trusted. だけは EINVAL)
+fn xattr_name(name: &str) -> Result<(), i64> {
+    match name.strip_prefix("trusted.") {
+        Some("") => Err(-EINVAL),
+        Some(_) => Ok(()),
+        None => Err(-EOPNOTSUPP),
+    }
+}
+
+/// pid の拡張属性を読む (Linux の pidfs_xattr_get)
+pub fn getxattr(pid: u32, name: &str) -> Result<Vec<u8>, i64> {
+    xattr_name(name)?;
+    ATTRS.lock().get(&pid).and_then(|e| e.xattrs.get(name).cloned()).ok_or(-ENODATA)
+}
+
+/// 書く、消す (value が None。flags は XATTR_CREATE と XATTR_REPLACE: Linux の simple_xattr_set)
+pub fn setxattr(pid: u32, name: &str, value: Option<&[u8]>, flags: u32) -> Result<(), i64> {
+    xattr_name(name)?;
+    let v = value.map(|v| v.to_vec());
+    let mut a = ATTRS.lock();
+    let Some(e) = a.get_mut(&pid) else { return Err(-ENODATA) };
+    match e.xattrs.contains_key(name) {
+        true if flags & 1 != 0 => return Err(-EEXIST),
+        false if flags & 2 != 0 => return Err(-ENODATA),
+        _ => {}
+    }
+    match v {
+        Some(v) => drop(e.xattrs.insert(name.into(), v)),
+        None => drop(e.xattrs.remove(name)),
+    }
+    Ok(())
+}
+
+/// 名前の一覧 (見せてよいかは sysfile::listxattr が)
+pub fn listxattr(pid: u32) -> Vec<String> {
+    ATTRS.lock().get(&pid).map(|e| e.xattrs.keys().cloned().collect()).unwrap_or_default()
 }
 
 fn exit_of(pid: u32) -> Option<(i32, u64)> {

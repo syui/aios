@@ -4957,20 +4957,22 @@ fn xattr_security(name: &str, ino: &Xt) -> Result<(), i64> {
 enum Xt {
     Ino(InodeRef),
     Anon(vfs::Meta, Option<alloc::rc::Rc<dyn file::FileOps>>),
+    /// pidfd (Linux の pidfs の inode)
+    Pid(vfs::Meta, u32),
 }
 
 impl Xt {
     fn meta(&self) -> vfs::Meta {
         match self {
             Xt::Ino(i) => i.meta(),
-            Xt::Anon(m, _) => *m,
+            Xt::Anon(m, _) | Xt::Pid(m, _) => *m,
         }
     }
 
     fn guard_flags(&self) -> u32 {
         match self {
             Xt::Ino(i) => i.guard_flags(),
-            Xt::Anon(..) => 0,
+            _ => 0,
         }
     }
 
@@ -4981,21 +4983,21 @@ impl Xt {
     fn break_deleg(&self) -> Result<(), i64> {
         match self {
             Xt::Ino(i) => break_deleg(i),
-            Xt::Anon(..) => Ok(()),
+            _ => Ok(()),
         }
     }
 
     fn get_acl(&self, kind: usize) -> Result<Option<vfs::acl::Acl>, i64> {
         match self {
             Xt::Ino(i) => i.get_acl(kind),
-            Xt::Anon(..) => Ok(None),
+            _ => Ok(None),
         }
     }
 
     fn set_acl(&self, kind: usize, acl: Option<&vfs::acl::Acl>) -> Result<(), i64> {
         match self {
             Xt::Ino(i) => i.set_acl(kind, acl),
-            Xt::Anon(..) => Err(-vfs::EOPNOTSUPP),
+            _ => Err(-vfs::EOPNOTSUPP),
         }
     }
 
@@ -5018,6 +5020,7 @@ impl Xt {
     fn getxattr(&self, name: &str) -> Result<Vec<u8>, i64> {
         match self {
             Xt::Ino(i) => i.getxattr(name),
+            Xt::Pid(_, p) => crate::pidfd::getxattr(*p, name),
             Xt::Anon(..) => self.sock(|x, p| x.get(name, p)).unwrap_or(Err(-vfs::EOPNOTSUPP)),
         }
     }
@@ -5025,6 +5028,7 @@ impl Xt {
     fn setxattr(&self, name: &str, value: Option<&[u8]>, flags: u32) -> Result<(), i64> {
         match self {
             Xt::Ino(i) => i.setxattr(name, value, flags),
+            Xt::Pid(_, p) => crate::pidfd::setxattr(*p, name, value, flags),
             Xt::Anon(..) => self.sock(|x, _| x.set(name, value, flags)).unwrap_or(Err(-vfs::EOPNOTSUPP)),
         }
     }
@@ -5032,6 +5036,7 @@ impl Xt {
     fn listxattr(&self) -> Result<Vec<String>, i64> {
         match self {
             Xt::Ino(i) => i.listxattr(),
+            Xt::Pid(_, p) => Ok(crate::pidfd::listxattr(*p)),
             Xt::Anon(..) => Ok(self.sock(|x, _| x.names()).unwrap_or_default()),
         }
     }
@@ -5039,24 +5044,55 @@ impl Xt {
     fn getxattr_sized(&self, name: &str, size: usize) -> Option<Result<(usize, Vec<u8>), i64>> {
         match self {
             Xt::Ino(i) => i.getxattr_sized(name, size),
-            Xt::Anon(..) => None,
+            _ => None,
         }
     }
 
     fn listxattr_sized(&self, size: usize) -> Option<Result<(usize, Vec<u8>), i64>> {
         match self {
             Xt::Ino(i) => i.listxattr_sized(size),
-            Xt::Anon(..) => None,
+            _ => None,
         }
     }
 }
 
+/// 開いているものの Xt (xattr_target)
+fn xattr_file(f: &FileRef) -> Result<Xt, i64> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let mut m = vfs::Meta::default();
+    if let Some((i, _)) = f.borrow().node() {
+        return Ok(Xt::Ino(i.clone()));
+    }
+    if let Kind::PidFd(p) = f.borrow().kind {
+        let s = f.borrow().stat();
+        (m.mode, m.uid, m.gid) = (vfs::S_IFREG | s.mode & 0o7777, s.uid, s.gid);
+        return Ok(Xt::Pid(m, p));
+    }
+    let sock = match &f.borrow().kind {
+        Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => {
+            (m.mode, m.uid, m.gid) = (vfs::S_IFIFO | p.perm.load(Relaxed), p.uid.load(Relaxed), p.gid.load(Relaxed));
+            None
+        }
+        Kind::Ops(o) if let Some((uid, gid, mode)) = o.owner_mode() => {
+            (m.mode, m.uid, m.gid) = (vfs::S_IFSOCK | mode, uid, gid);
+            Some(o.clone())
+        }
+        // 名前のない inode (inotify、eventfd ...: Linux の anon_inode_inode)。xattr はないが許しは見る
+        _ if f.borrow().anon() => {
+            let s = f.borrow().stat();
+            (m.mode, m.uid, m.gid) = (s.mode, s.uid, s.gid);
+            None
+        }
+        _ => return Err(crate::why::inval()),
+    };
+    Ok(Xt::Anon(m, sock))
+}
+
 /// xattr のシステムコールの相手: fd があればそれ (O_PATH や開いていないものは EBADF。パイプとソケットと名前のない
 /// inode のほかの、inode のないものは EINVAL)、なければ dirfd と path (flags の AT_SYMLINK_NOFOLLOW と
-/// AT_EMPTY_PATH)。write なら読むだけのマウントは EROFS。書くなら、パスでたどったもののパス (先頭 / なし: 変わった
+/// AT_EMPTY_PATH。/proc/self/fd/N が inode のないものなら、その fd と同じ)。write なら読むだけのマウントは EROFS。書くなら、パスでたどったもののパス (先頭 / なし: 変わった
 /// ことの知らせ。xattr_changed) も
 fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bool) -> Result<(Xt, Option<String>), i64> {
-    use core::sync::atomic::Ordering::Relaxed;
     match fd {
         Some(fd) => {
             let f = file_of(fd)?;
@@ -5066,28 +5102,7 @@ fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bo
             if write {
                 writable_fd(fd)?;
             }
-            let mut m = vfs::Meta::default();
-            if let Some((i, _)) = f.borrow().node() {
-                return Ok((Xt::Ino(i.clone()), None));
-            }
-            let sock = match &f.borrow().kind {
-                Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => {
-                    (m.mode, m.uid, m.gid) = (vfs::S_IFIFO | p.perm.load(Relaxed), p.uid.load(Relaxed), p.gid.load(Relaxed));
-                    None
-                }
-                Kind::Ops(o) if let Some((uid, gid, mode)) = o.owner_mode() => {
-                    (m.mode, m.uid, m.gid) = (vfs::S_IFSOCK | mode, uid, gid);
-                    Some(o.clone())
-                }
-                // 名前のない inode (inotify、eventfd ...: Linux の anon_inode_inode)。xattr はないが許しは見る
-                _ if f.borrow().anon() => {
-                    let s = f.borrow().stat();
-                    (m.mode, m.uid, m.gid) = (s.mode, s.uid, s.gid);
-                    None
-                }
-                _ => return Err(crate::why::inval()),
-            };
-            Ok((Xt::Anon(m, sock), None))
+            xattr_file(&f).map(|x| (x, None))
         }
         // 書くなら、たどるのは 1 度 (Linux の filename_setxattr: たどってから mnt_want_write。2 度たどると FUSE の許しを
         // 2 度たずねる)
@@ -5099,11 +5114,20 @@ fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bo
                 let cwd = (dirfd == AT_FDCWD).then(|| proc::current().files().cwd.trim_start_matches('/').into());
                 return Ok((Xt::Ino(ino), cwd));
             }
+            if flags & AT_SYMLINK_NOFOLLOW == 0 && let Some(Ok(x)) = fd_link(dirfd, &path).map(|f| xattr_file(&f)) {
+                return Ok((x, None));
+            }
             let (p, ino) = at_full(dirfd, &path, flags)?;
             vfs::check_writable(&p)?;
             Ok((Xt::Ino(ino), Some(p)))
         }
-        None => at(dirfd, pathp, flags).map(|i| (Xt::Ino(i), None)),
+        None => {
+            let path = user_str(pathp)?;
+            if flags & AT_SYMLINK_NOFOLLOW == 0 && let Some(Ok(x)) = fd_link(dirfd, &path).map(|f| xattr_file(&f)) {
+                return Ok((x, None));
+            }
+            at_path(dirfd, &path, flags).map(|i| (Xt::Ino(i), None))
+        }
     }
 }
 

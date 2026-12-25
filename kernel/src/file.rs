@@ -2695,6 +2695,9 @@ pub struct Pipe {
     pub epolled: bool,
     /// O_ASYNC の口がある (fasync.rs の表にいる): 読み書きのたびに知らせるので、fast_rw は使わない
     pub fasync: bool,
+    /// 中身を取り除く前に写して、眠りながら書いている人がいる (splice.rs の Taking): ほかの読む人は、終わるまで待つ
+    /// (Linux は pipe->mutex を持ったまま書く。書く人は終わりに足すだけなので待たない)
+    pub taking: bool,
 }
 
 /// 大きなロックなしの read (syscall::fast): ext4 のふつうのファイルで、読むところがページキャッシュに全部あるとき。
@@ -3278,7 +3281,7 @@ impl core::ops::DerefMut for PipeGuard<'_> {
 impl Pipe {
     pub fn new() -> (Kind, Kind) {
         let q = PageQueue::new();
-        let p = Rc::new(PipeCell::new(Pipe { data: q, cap: PIPE_SIZE, readers: 1, writers: 1, r_opened: 1, w_opened: 1, generation: 0, wrote: 0, taken: 0, sleepers: 0, watchers: 0, epolled: false, fasync: false }));
+        let p = Rc::new(PipeCell::new(Pipe { data: q, cap: PIPE_SIZE, readers: 1, writers: 1, r_opened: 1, w_opened: 1, generation: 0, wrote: 0, taken: 0, sleepers: 0, watchers: 0, epolled: false, fasync: false, taking: false }));
         (Kind::PipeRead(p.clone()), Kind::PipeWrite(p))
     }
 
@@ -3367,7 +3370,7 @@ impl Pipe {
     /// 誰も開いていない FIFO 用
     pub fn empty() -> Rc<PipeCell> {
         let q = PageQueue::new();
-        Rc::new(PipeCell::new(Pipe { data: q, cap: PIPE_SIZE, readers: 0, writers: 0, r_opened: 0, w_opened: 0, generation: 0, wrote: 0, taken: 0, sleepers: 0, watchers: 0, epolled: false, fasync: false }))
+        Rc::new(PipeCell::new(Pipe { data: q, cap: PIPE_SIZE, readers: 0, writers: 0, r_opened: 0, w_opened: 0, generation: 0, wrote: 0, taken: 0, sleepers: 0, watchers: 0, epolled: false, fasync: false, taking: false }))
     }
 
     /// 大きなロックなしの read / write (syscall::fast)。パイプで、眠らずにすむときだけ。ほかは None で
@@ -3432,6 +3435,9 @@ impl Pipe {
             Ok(len as i64)
         } else {
             let mut pp = p.borrow_mut();
+            if pp.taking {
+                return Err(10);
+            }
             if pp.data.len == 0 {
                 // 空でも、書き手がいなければ終わり (0)、O_NONBLOCK なら EAGAIN: どちらも眠らず、何も変えない (Linux の
                 // pipe_read と同じ)。イベントループは起こしの印のパイプを EAGAIN まで読むので、それがみな大きなロックを
@@ -3490,6 +3496,10 @@ impl Pipe {
         let _p = crate::debug::span("file:pipe_read");
         loop {
             let mut pp = p.borrow_mut();
+            if pp.taking {
+                Pipe::sleep(p, pp)?;
+                continue;
+            }
             if pp.data.len > 0 {
                 let n = pp.data.pop(dst, !peek);
                 if !peek {

@@ -231,10 +231,7 @@ fn vmsplice_to_pipe(p: &Rc<PipeCell>, v: &[(usize, usize)], nonblock: bool) -> R
 /// いなければ 0、nonblock は EAGAIN)、入っている分を入れ物に順に写して、写せた分を読み減らす (書き手を起こす)。
 /// さわれない入れ物に来たら、それまでの分 (なければ EFAULT。中身は残る)
 fn vmsplice_to_user(p: &Rc<PipeCell>, v: &[(usize, usize)], total: usize, nonblock: bool) -> Result<usize, i64> {
-    let data = Pipe::peek_wait(p, total, nonblock)?;
-    if data.is_empty() {
-        return Ok(0);
-    }
+    let Some((data, taking)) = Pipe::take_wait(p, total, nonblock)? else { return Ok(0) };
     let mut done = 0;
     for &(base, len) in v {
         let k = len.min(data.len() - done);
@@ -252,7 +249,7 @@ fn vmsplice_to_user(p: &Rc<PipeCell>, v: &[(usize, usize)], total: usize, nonblo
     if done == 0 {
         return Err(-EFAULT);
     }
-    Pipe::discard(p, done, true)?;
+    taking.took(done);
     Ok(done)
 }
 
@@ -264,10 +261,7 @@ fn splice_pipe_to(a: &alloc::rc::Rc<file::PipeCell>, fo: &FileRef, pos: i64, len
     if matches!(fo.borrow().kind, Kind::Null) {
         return Pipe::discard(a, len, nonblock);
     }
-    let data = Pipe::peek_wait(a, len, nonblock)?;
-    if data.is_empty() {
-        return Ok(0);
-    }
+    let Some((data, taking)) = Pipe::take_wait(a, len, nonblock)? else { return Ok(0) };
     let w = match inode_path(fo) {
         Some((io, path)) => {
             const EFBIG: i64 = 27;
@@ -312,8 +306,27 @@ fn splice_pipe_to(a: &alloc::rc::Rc<file::PipeCell>, fo: &FileRef, pos: i64, len
             done
         }
     };
-    let _ = Pipe::discard(a, w, true);
+    taking.took(w);
     Ok(w)
+}
+
+/// パイプの先頭を写して (Pipe::take_wait)、まだ読み減らしていない人の印 (Pipe の taking)。落とすと、待っている人を起こす
+pub struct Taking(Rc<PipeCell>);
+
+impl Taking {
+    /// 書けた n バイトを読み減らす (taking のあいだは、終わりに足されるだけなので、先頭は写したときのまま)
+    fn took(self, n: usize) {
+        let mut pp = self.0.borrow_mut();
+        pp.data.skip(n);
+        pp.taken += n as u64;
+    }
+}
+
+impl Drop for Taking {
+    fn drop(&mut self) {
+        self.0.borrow_mut().taking = false;
+        Pipe::wake(&self.0);
+    }
 }
 
 /// 位置のないもの (端末、ソケットなど) からパイプへ (Linux の copy_splice_read): 箱があくのを待ち (読み手が
@@ -775,7 +788,7 @@ fn fast_splice(me: &proc::Proc, fd_in: u64, off_in: usize, fd_out: u64, off_out:
         (Kind::PipeRead(p), Kind::Null) if off_in == 0 => {
             let mut pp = p.borrow_mut();
             // O_ASYNC の口があれば、知らせるのはふつうの道で
-            if pp.data.len == 0 || pp.fasync {
+            if pp.data.len == 0 || pp.fasync || pp.taking {
                 return None;
             }
             let k = len.min(pp.data.len);
@@ -941,6 +954,10 @@ impl Pipe {
     pub fn discard(p: &Rc<PipeCell>, n: usize, nonblock: bool) -> Result<usize, i64> {
         loop {
             let mut pp = p.borrow_mut();
+            if pp.taking {
+                Pipe::sleep(p, pp)?;
+                continue;
+            }
             if pp.data.len > 0 {
                 let k = n.min(pp.data.len);
                 pp.data.skip(k);
@@ -960,21 +977,27 @@ impl Pipe {
     }
 
     /// splice でパイプから書くとき (Linux の splice_from_pipe_next と iter_file_splice_write): 中身が来るまで待ち
-    /// (書き手がいなければ空。nonblock は EAGAIN)、先頭から max バイトまでを読み減らさずに写す。書けた分は、あとで
-    /// discard で読み減らす
-    pub fn peek_wait(p: &Rc<PipeCell>, max: usize, nonblock: bool) -> Result<Vec<u8>, i64> {
+    /// (書き手がいなければ None。nonblock は EAGAIN)、先頭から max バイトまでを読み減らさずに写す。書けた分は、あとで
+    /// Taking::took で読み減らす。それまで、ほかの読む人は待つ
+    pub fn take_wait(p: &Rc<PipeCell>, max: usize, nonblock: bool) -> Result<Option<(Vec<u8>, Taking)>, i64> {
         loop {
             let mut pp = p.borrow_mut();
+            if pp.taking {
+                Pipe::sleep(p, pp)?;
+                continue;
+            }
             if pp.data.len > 0 {
                 let n = max.min(pp.data.len);
                 // pop が n バイトみな写す (0 で埋めない)
                 let mut v = Vec::with_capacity(n);
                 unsafe { v.set_len(n) };
                 pp.data.pop(&mut v, false);
-                return Ok(v);
+                pp.taking = true;
+                drop(pp);
+                return Ok(Some((v, Taking(p.clone()))));
             }
             if pp.writers == 0 {
-                return Ok(Vec::new());
+                return Ok(None);
             }
             if nonblock {
                 return Err(-11); // EAGAIN
@@ -993,11 +1016,13 @@ impl Pipe {
             // ipipe_prep
             loop {
                 let pa = a.borrow_mut();
-                if pa.data.len > 0 || pa.writers == 0 {
-                    break;
-                }
-                if nonblock {
-                    return Err(-EAGAIN);
+                if !pa.taking {
+                    if pa.data.len > 0 || pa.writers == 0 {
+                        break;
+                    }
+                    if nonblock {
+                        return Err(-EAGAIN);
+                    }
                 }
                 Pipe::sleep(a, pa)?;
             }
@@ -1023,6 +1048,11 @@ impl Pipe {
                 let y = b.borrow_mut();
                 (a.borrow_mut(), y)
             };
+            if pa.taking {
+                drop(pa);
+                drop(pb);
+                continue;
+            }
             let (mut done, mut left, mut freed) = (0, len, false);
             loop {
                 if pb.readers == 0 {

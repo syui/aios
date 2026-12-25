@@ -190,6 +190,9 @@ test/fchroot.c は root で Linux と 8 行同じ。
   かけらごとに足さない箱ひとつ、とちゅうでさわれなければそこまで、読み手がいなければ EPIPE と SIGPIPE)、読める口ならパイプ
   から手もとへ。待つのは SPLICE_F_NONBLOCK がないときだけで、fd の O_NONBLOCK は見ない。入れるのはそのときの写し (aios が
   えらんだちがい vmsplice-snapshot)。test/vmsplice.c は Linux と 23 行同じ
+- パイプからファイルやソケット、手もとへ (splice、vmsplice): 先頭を写して、書いてから、書けた分を読み減らす (書くのはさわれなかったり、
+  とちゅうまでだったりするので)。そのあいだ、同じパイプのほかの読む人は待つ (splice.rs の Taking: Linux は pipe->mutex を持った
+  まま書く)。大きなロックなしの read も、印を見てふつうの道へ。test/splicelock.c は 5 人で取り出して、どのバイトも 1 度だけ
 
 ### いっぱいのディスクと上限
 
@@ -561,11 +564,12 @@ may_mount (EPERM)、new_root と put_old をたどり、Linux の do_pivot_root 
 の id にかぶせる」もので、パスは文字なので、表を組みかえる: new のマウント (N) を根のマウント (R) のいたところへ、R を put_old に
 かぶせ (重ねたもの (".", ".") は R が上)、ほかのマウントのパスも、その namespace のプロセスが覚えている文字 (cwd、root、開いたもの、maps) も書きかえる (vfs::renamed と同じしくみ)。
 根が namespace の / なら、N がその namespace の根になる (vfs::MountNs の top)。bwrap や runc の pivot_root(".", ".") と
-umount2(".", MNT_DETACH) が通る。
+umount2(".", MNT_DETACH) が通る。そのとき、新しい根の下のマウント (/proc など) は、同じ名前でもとの根にかくれるので、印 (Mount の
+below) をつけ、もとの根を外すときに残す。
 
 ちがい: はじめの namespace の / からは EINVAL (aios がえらんだもの: Linux はふつうの / ならできるが、aios の大きなロックなしの道
 (statc、fastdir) は、はじめの namespace の / を ROOT と見ているので)。
-test/pivotroot.c (chroot したマウントの中) と test/pivotns.c (namespace の /) は root で Linux と 11 行、6 行同じ。
+test/pivotroot.c (chroot したマウントの中) と test/pivotns.c (namespace の /) は root で Linux と 11 行、16 行同じ。
 
 ### umount
 
