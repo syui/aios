@@ -10,6 +10,7 @@ const VOICE: &[Arg] = &[
     arg("wait", Bool, "鳴り終わるまで待つ (50 秒まで。過ぎたら speaking: true)。なければ、頼んですぐ戻る"),
     arg("stop", Bool, "鳴っているものも、待っているものも、とめる (text もあれば、とめてから話す)"),
     arg("volume", Int, "声の大きさ (0 から 100)"),
+    arg("caption", Bool, "画面の下に、声にあわせた字幕も (言った字から色がつく。なければ aivoice caption の設定のとおり)"),
     arg("face", Str, "話すあいだの表情 (joy など。体を動かすものに伝わる。知らない名前なら、なにもおきない)"),
     arg("act", Str, "話しはじめの動き (wave など。同じく)"),
     arg("by", Str, "だれの声か (字幕や体を動かすものに伝わる名前)"),
@@ -57,6 +58,9 @@ fn voice(a: &Value) -> Result<Value, String> {
     let mut with = json!({});
     for k in ["face", "act"].into_iter().filter(|k| !s(a, k).is_empty()) {
         with[k] = json!(s(a, k));
+    }
+    if let Some(c) = a["caption"].as_bool() {
+        with["caption"] = json!(c);
     }
     let (with, by) = (with.to_string(), s(a, "by"));
     if a["wait"] != true {

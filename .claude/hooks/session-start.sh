@@ -12,7 +12,7 @@ if [ ${#need[@]} -gt 0 ]; then
   apt-get install -y -q "${need[@]}" >/dev/null 2>&1 || { apt-get update -q >/dev/null 2>&1; apt-get install -y -q "${need[@]}" >/dev/null; }
 fi
 command -v meson >/dev/null || pip install -q --break-system-packages meson >/dev/null 2>&1
-rustup target add aarch64-unknown-none-softfloat aarch64-unknown-linux-musl aarch64-unknown-uefi >/dev/null 2>&1 || true
+rustup target add aarch64-unknown-none-softfloat aarch64-unknown-linux-musl aarch64-unknown-uefi x86_64-unknown-linux-musl x86_64-unknown-none x86_64-unknown-uefi >/dev/null 2>&1 || true
 [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = true ] && git fetch -q --unshallow origin || true
 bin/gitea.sh id || true
 git config --replace-all aish.ship.push HEAD:main

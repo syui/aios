@@ -147,9 +147,13 @@ begin_new_exec、task_dump_owner、__ptrace_may_access)。dumpable は持ちも�
 - /proc/PID の持ち主はそのプロセスの euid と egid で、dumpable が 1 でなければ root。なので uid を変えたあとは、自分の
   loginuid や uid_map を書けず、environ を読めない (`prctl(PR_SET_DUMPABLE, 1)` でもどる)。/proc/PID/fd は自分のプロセスなら
   入れる (proc_fd_permission)
-- ほかのプロセスの environ、maps、cwd、root、exe、fd、fdinfo、ns の口と pidfd_getfd は、自分の id が相手の 3 つの uid と gid と
-  みな同じで、相手が dumpable なときだけ (でなければ CAP_SYS_PTRACE)。それから Landlock と AppArmor の ptrace。maps、environ、
-  fdinfo/N は開くときに見る
+- ほかのプロセスの environ、maps、cwd、root、exe、fd、fdinfo、ns の口、pidfd_getfd と pidfd の ioctl、ptrace、kcmp、perf、
+  get_robust_list、setns は、自分の id が相手の 3 つの uid と gid とみな同じ (でなければ相手のユーザー namespace での
+  CAP_SYS_PTRACE)、相手が dumpable (でなければ、相手が exec したときのユーザー namespace での CAP_SYS_PTRACE)、同じユーザー
+  namespace なら相手の permitted が自分のものにふくまれる (でなければ CAP_SYS_PTRACE) ときだけ (cred.rs の ptrace_may_access)。
+  それから Landlock と AppArmor の ptrace。maps、environ、fdinfo/N は開くときに見る
+- /proc/PID の exe、cwd、root は、開くと名前をたどらずそのものに行く (Linux の magic link)。消えたものは読むと " (deleted)" が
+  つく。自分を起動しなおすプログラムは、更新のあとでも新しいものを起こすように、それをとる (user/src/lib/place.rs の me)
 - environ と stack は 0400、comm は 0644 で書ける (同じスレッドグループから)、fd/N のリンクの mode は開いた口しだい
 
 test/dumpable.c (root で) は Linux 7.4-rc1 と 82 行同じ。
@@ -182,11 +186,17 @@ pidfd.rs (core)。aios の pid は使いまわさない (NEXT_PID がふえる�
 - waitid の P_PIDFD: O_NONBLOCK (PIDFD_NONBLOCK) の pidfd は、まだなら EAGAIN (WNOHANG をつけていれば 0)。si_uid は子の実 uid
 - PIDFD_GET_INFO (大きさは 64、72、80、88 の版): 番号 (pid、tgid、ppid)、資格情報、CGROUPID、頼まれれば COREDUMP と
   SUPPORTED_MASK。片づけられたあとは EXIT だけ (exit_code は wait の status で、それまでに pidfd を開いていたものにだけ覚える)。
-  まだないもの: namespace の fd を返す PIDFD_GET_*_NAMESPACE (ENOTTY)
+- PIDFD_GET_*_NAMESPACE: 相手の namespace の fd。/proc/PID/ns と同じく相手を見てよいときだけ。time namespace はないので
+  EOPNOTSUPP
+- PIDFD_GET_EXE / CWD / ROOT (Linux 7.5): 相手のプログラム、cwd、root を O_PATH で。/proc がなくても、番号が使いまわされても
+  まちがえない
+- PIDFD_GETFD_NO_SHARED_FILES (7.5): 相手が自分と fd の表を分けていれば ELOOP。ほかの pid namespace で見えない相手は EREMOTE
+- process_mrelease: 相手が死にかけていて、同じメモリを使うほかのものも死にかけているときだけ (でなければ EINVAL)
 - /proc/PID/fdinfo/N の `Pid:` と `NSpid:` (片づけられたら -1)。systemd の pidfd_get_pid は PIDFD_GET_INFO を、なければこれを
   読む。AF_UNIX の相手の pidfd は「相手を pidfd で見る (SO_PEERPIDFD、SCM_PIDFD)」
 
 test/pidfdinfo.c (fdinfo を 13 種類の fd で、PIDFD_GET_INFO、pidfd_getfd、pidfd_send_signal) は Linux 7.4-rc1 と 176 行同じ。
+test/pidfdget.c (namespace、exe、cwd、root の fd、getfd、mrelease) は time namespace のほか、7.5 の merge window の木と同じ。
 
 ### execveat
 
@@ -356,7 +366,7 @@ MAP_SHARED、SHM_RDONLY の shmat は、あとから mprotect で書けるよう
 Linux の posix-timers と posix-cpu-timers と同じ。
 
 - CPU 時間はスレッドが走った時間を ns で足す (proc.rs の `cpu_ns`: Linux の sum_exec_runtime)。終わったスレッドの分は代表へ
-- 時計 (timer.rs の `clock_of`): REALTIME、REALTIME_COARSE、REALTIME_ALARM、TAI (UTC との差は 0) は壁、MONOTONIC、
+- 時計 (timer.rs の `clock_of`): REALTIME、REALTIME_COARSE、REALTIME_ALARM は壁、TAI は壁に ADJ_TAI の秒を足したもの、MONOTONIC、
   MONOTONIC_RAW、MONOTONIC_COARSE、BOOTTIME、BOOTTIME_ALARM は起動から、PROCESS_CPUTIME_ID と THREAD_CPUTIME_ID は自分の CPU
   時間。負のもの (`clock_getcpuclockid`、`pthread_getcpuclockid`) はその pid の CPU 時間 (スレッドの時計は同じスレッドグループ
   のものだけ)。知らない番号は EINVAL
@@ -373,11 +383,17 @@ test/cputime.c (clock_nanosleep、utime / stime、子の時間) は 7.4-rc1 と 
 Linux と同じ順と許し (CAP_SYS_TIME。合わせられるのは CLOCK_REALTIME だけ)。壁の時計は timer::REAL_OFF (起動からの時計との
 差、ns) で、set_realtime で変える。vDSO の vvar も差を 1 語で持ち、合わせればどのプロセスの vDSO もすぐ見る。adjtimex は
 Linux の ntp.c の値を覚えて答える (STA_UNSYNC、maxerror、TIME_ERROR / TIME_OK)。ADJ_SETOFFSET は時計をすぐ動かし、
-adjtime (ADJ_OFFSET_SINGLESHOT) は 1 秒に 500 µs ずつ動かす (timer::slew。tick ごとに、たったぶんだけ)。まだないもの:
-時計の進みを変えること (ADJ_FREQUENCY と ADJ_OFFSET の PLL)、TAI の差を CLOCK_TAI に足すこと、壁の時計で決めたタイマーを合わせなおすこと (clock_was_set)。
+adjtime (ADJ_OFFSET_SINGLESHOT) は 1 秒に 500 µs ずつ動かす (timer::slew。tick ごとに、たったぶんだけ)。起動が 1970 年より前に
+なる時刻は EINVAL。まだないもの: 時計の進みを変えること (ADJ_FREQUENCY と ADJ_OFFSET の PLL)。
 起動して 1 回めの tz だけの settimeofday は、RTC がその土地の時刻だったとみて時計をずらす (timekeeping_warp_clock)。init は systemd と
 同じく、/etc/adjtime の 3 行めが LOCAL なら (Windows といっしょに使う PC) それで UTC に直し、ちがえば 0 を渡しておく。
 test/settime.c は Linux と root でない形 9 行、root の形 15 行同じ (adjtime の行はあとから足したので、まだくらべていない)。
+
+時計を合わせたら、壁の時計 (と TAI) の時刻で待つものは、合わせた時計で起きる (Linux の clock_was_set): 期限を「どの時計の
+何 ns」で持ち (timer::Due、mono_of)、合わせたとき (timer::was_set) に、眠っているもの (proc::clock_was_set: clock_nanosleep、
+futex の FUTEX_CLOCK_REALTIME) と、timerfd と POSIX タイマーの期限を見なおす。長さで待つものは変わらない。timerfd の
+TFD_TIMER_CANCEL_ON_SET は、合わせられたら read と settime が ECANCELED (systemd の timer と cron はこれで決めなおす)。
+test/clockset.c は root で 26 行同じ (CLOCK_TAI の timerfd は Linux 7.5 から: 7.4 では EINVAL)。
 
 ### tick より細かい眠りとタイマ
 
@@ -437,7 +453,7 @@ Go の runtime は版の表があるつもりで読む)、`__kernel_clock_getres
 した子では 0 から (aios はメモリが足りなくても捨てない)。mmap の型 (MAP_SHARED、MAP_PRIVATE、MAP_SHARED_VALIDATE、
 MAP_DROPPABLE) のほかは EINVAL。test/vdso.c (Go と同じ読み方) は Linux 7.4 と 36 行、test/vgetrandom.c は 8 行同じ。
 
-x86_64 は版が `LINUX_2.6` で、`__vdso_clock_gettime` (時計は 0、1、4〜7、11)、`__vdso_gettimeofday`、`__vdso_time`、
+x86_64 は版が `LINUX_2.6` で、`__vdso_clock_gettime` (時計は 0、1、4〜7。TAI はシステムコールで)、`__vdso_gettimeofday`、`__vdso_time`、
 `__vdso_getcpu`、`__vdso_clock_getres` (いつもシステムコール) と、`__vdso_` のつかない WEAK の別名。`__vdso_getrandom` と
 `__vdso_sgx_enter_enclave` はない (libc は getrandom のシステムコールにする)。
 

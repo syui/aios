@@ -93,7 +93,7 @@ main に push すると、arm64 の Ubuntu ランナーでこう動くよ。
 
 ### 配る（`bin/publish.sh`、`bin/gitea.sh`）
 
-CI が通るのを待ってから git.syui.ai にミラーして、base、aikernel、aiboot を作りなおし、テストして `ai/repo` に push する。`ai/repo` へのコミットは GPG で署名する。
+CI が通るのを待ってから git.syui.ai にミラーして、base、aikernel、aiboot、aish-* のうち `ai/repo` のものが古いものを、aarch64 と x86_64 の両方で作りなおして push する。`ai/repo` へのコミットは GPG で署名する。
 
 ---
 

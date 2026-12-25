@@ -8,6 +8,8 @@
 //   inotify   IN_OPEN と IN_CLOSE_NOWRITE が、開いて閉じた回数だけ来る
 //   flock     flock したものを閉じるとロックが外れる (ほかの開いたもので取れる)
 //   posix     fcntl のロックは、同じファイルのほかの fd を閉じても外れる (子が取れる)
+//   owner     F_SETOWN と F_SETSIG は開いた口のもの: 閉じて開きなおすと、持ち主もシグナルもない
+//   lease     リースを置いたものを閉じると、リースも外れる (書く口がすぐ開く)
 //   dup       dup したものは片方を閉じても、もう片方で読める
 //   fork      子も同じパスを開ける
 //   missing   ないパスは ENOENT、作ったら開ける
@@ -22,6 +24,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -384,6 +387,30 @@ static void race(const char *dir) {
   unlink(tmp);
 }
 
+static void owned(const char *dir) {
+  const char *p = name(0, dir, "owner");
+  put(p, "x");
+  int left = 0;
+  for (int i = 0; i < 20; i++) {
+    int fd = open(p, O_RDONLY);
+    left += fcntl(fd, F_GETOWN) != 0 || fcntl(fd, F_GETSIG) != 0;
+    if (fcntl(fd, F_SETOWN, getpid()) != 0 || fcntl(fd, F_SETSIG, SIGUSR1) != 0) left += 100;
+    close(fd);
+  }
+  CHECK("owner", left == 0);
+  int bad = 0;
+  for (int i = 0; i < 20; i++) {
+    int fd = open(p, O_RDONLY);
+    bad += fcntl(fd, F_SETLEASE, F_RDLCK) != 0;
+    close(fd);
+    int w = open(p, O_WRONLY | O_NONBLOCK);
+    bad += w < 0;
+    if (w >= 0) close(w);
+  }
+  CHECK("lease", bad == 0);
+  unlink(p);
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, 0, _IOLBF, 0);
   int n = argc > 1 ? argc - 1 : 1;
@@ -393,6 +420,7 @@ int main(int argc, char **argv) {
     struct statfs sf;
     ext4 = statfs(dir, &sf) == 0 && sf.f_type == 0xEF53;
     reopen(dir);
+    owned(dir); // posixlocked より前に (POSIX のロックを置いた表は、それからは棚を使わない)
     unlinked(dir);
     renamed(dir);
     chmodded(dir);

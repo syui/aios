@@ -138,6 +138,12 @@ check('u takes the typed back at once', r['lines'] == 3, r)
 r = vim(old='}\n', new='}\n# ' + 'x' * 58 + '\n', pace=30)
 check('typing for more than a second', r.get('changed') == 1 and r['text'].endswith('x' * 58), r)
 vim(keys='u')
+t0 = time.time()
+r = vim(keys='Go# <lt>b> 月<Esc>:let b:n = 5<CR>', pace=50)
+ms = (time.time() - t0) * 1000
+check('keys at a pace, one by one', r.get('text', '').endswith('4\t# <b> 月') and r['mode'] == 'n' and 1000 < ms < 6000, (ms, r))
+check('  a command too', vim(ex='echo b:n').get('out', '').strip() == '5', r)
+vim(keys='u')
 got = []
 q = subprocess.Popen([plug], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
 th = threading.Thread(target=lambda: got.append(q.communicate('{"ev":"hello","version":2}\n' + json.dumps({'ev': 'tool', 'name': 'vim', 'args': {'old': '}\n', 'new': '}\n' + 'y' * 40 + '\n', 'pace': 40}, 'pwd': work}) + '\n')[0]))

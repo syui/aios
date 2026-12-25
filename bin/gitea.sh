@@ -6,8 +6,8 @@ host=${GITEA_URL:-https://git.syui.ai}
 user=${GITEA_USER:-ai.syui.ai}
 
 usage() {
-  echo "usage: bin/gitea.sh id | os | repo | release | mirror" >&2
-  echo "  env: GITEA_TOKEN GITEA_USER GITEA_URL GPG_SIGNER AIOS_RELEASE_REMOTE AIOS_RELEASE_SWAP AIOS_RELEASE_SIZE" >&2
+  echo "usage: bin/gitea.sh id | os | repo | pkg [-n] [KIND/]NAME... | release | mirror" >&2
+  echo "  env: GITEA_TOKEN GITEA_USER GITEA_URL AIREPO GPG_SIGNER CARCH AIOS_RELEASE_REMOTE AIOS_RELEASE_SWAP AIOS_RELEASE_SIZE" >&2
   exit 1
 }
 
@@ -168,6 +168,90 @@ case "$1" in
     git -C "$dir" reflog expire --expire=now --all
     git -C "$dir" prune --expire=now
     echo "ai/repo: pushed $(git -C "$dir" rev-parse --short "$new") (history squashed)"
+    ;;
+  pkg)
+    # 名ざしのパッケージ (repo/$CARCH/KIND/ に作ったもの。KIND がなければ rust) だけを、ai/repo のものと入れかえて送る。
+    # ほかのパッケージは手元になくてよく、取ってもこない (一覧の aios.db だけを取り、署名を確かめて、書きかえて署名しなおす)。
+    # -n なら、送らずに、変わるものを出す
+    shift
+    dry=
+    [ "$1" != -n ] || { dry=1; shift; }
+    [ $# -gt 0 ] || usage
+    arch=${CARCH:-aarch64}
+    fail() { echo "ai/repo: $*; nothing was sent" >&2; exit 1; }
+    for p in "$@"; do
+      case $p in rust/* | c/* | desktop/* | lang/*) ;; */*) fail "$p: no such kind" ;; esac
+    done
+    GPG_SIGNER=${GPG_SIGNER:-$(git config user.signingkey | tr -d '!' | grep -xE '[0-9A-Fa-f]{16,40}' || true)}
+    identity
+    # origin が ssh なら、そちらで
+    url=${AIREPO:-$(git remote get-url origin 2>/dev/null | sed -n 's|^\(git@[^:]*:ai/\)os\(\.git\)\{0,1\}$|\1repo.git|p')}
+    url=${url:-$host/ai/repo.git}
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    git -c "$(auth)" clone -q --depth 1 --filter=blob:none --no-checkout -b main "$url" "$tmp/r"
+    base=$(git -C "$tmp/r" rev-parse HEAD)
+    g() { GIT_DIR="$tmp/r/.git" GIT_INDEX_FILE="$tmp/index" git -c "$(auth)" "$@"; }
+    field() { awk -v k="%$1%" '$0 == k {getline; print; exit}' "$2"; }
+    g read-tree "$base"
+    for d in rust c desktop lang; do
+      at=$arch/$d new=$tmp/new/$d db=$tmp/db/$d
+      for p in "$@"; do
+        case $p in "$d"/*) p=${p#*/} ;; */*) continue ;; *) [ $d = rust ] || continue ;; esac
+        mkdir -p "$new" "$db"
+        n=0
+        for f in "repo/$at/$p"-[0-9]*-"$arch".pkg.tar.zst "repo/$at/$p"-[0-9]*-any.pkg.tar.zst; do
+          [ ! -f "$f" ] || { n=$((n + 1)); cp "$f" "$new/"; }
+        done
+        [ $n = 1 ] || fail "repo/$at has $n packages of $p, not 1 (build it with CARCH=$arch bin/mkpkg.sh pkg/$d/$p, and leave only the one to send)"
+      done
+      [ -d "$new" ] || continue
+      bin/mkrepo.sh "$new" > /dev/null
+      g cat-file blob "$base:$at/aios.db" > "$tmp/old"
+      g cat-file blob "$base:$at/aios.db.sig" > "$tmp/old.sig"
+      bin/dbsig.sh verify "$tmp/old" "$tmp/old.sig" "$at"
+      tar -xzf "$tmp/old" -C "$db"
+      rm -rf "$tmp/add"
+      mkdir "$tmp/add"
+      tar -xzf "$new/aios.db" -C "$tmp/add"
+      moved=
+      for a in "$tmp/add"/*/desc; do
+        n=$(field NAME "$a")
+        for o in "$db/$n"-[0-9]*/desc; do
+          [ -f "$o" ] && [ "$(field NAME "$o")" = "$n" ] || continue
+          ! cmp -s "$o" "$a" || continue 2
+          # ほかで作った新しいものを、手元の古いものに戻さない
+          [ "$(field BUILDDATE "$o")" -le "$(field BUILDDATE "$a")" ] || [ -n "$AIOS_FORCE" ] ||
+            fail "$at/$n: the one there ($(field VERSION "$o")) was built after the one here ($(field VERSION "$a")): build it again (or AIOS_FORCE=1)"
+          g update-index --force-remove "$at/$(field FILENAME "$o")"
+          rm -r "${o%/desc}"
+        done
+        mv "${a%/desc}" "$db/"
+        moved=1
+      done
+      [ -n "$moved" ] || { echo "ai/repo: $at: no change" >&2; continue; }
+      (cd "$db" && LC_ALL=C tar --numeric-owner --owner=0 --group=0 -czf "$new/aios.db.tar.gz" -- *)
+      cp "$new/aios.db.tar.gz" "$new/aios.db"
+      bin/dbsig.sh sign "$new/aios.db" "$at" "${key:-$fpr}" > "$new/aios.db.sig"
+      for f in "$new"/*; do
+        g update-index --add --cacheinfo "100644,$(g hash-object -w "$f"),$at/${f##*/}"
+      done
+      # 一覧にあるものと、置いてあるものが、ちょうど同じか
+      for o in "$db"/*/desc; do field FILENAME "$o"; done | LC_ALL=C sort > "$tmp/want"
+      g ls-files "$at/*.pkg.tar.zst" | sed 's|.*/||' | LC_ALL=C sort > "$tmp/have"
+      cmp -s "$tmp/want" "$tmp/have" || { diff "$tmp/want" "$tmp/have" >&2; fail "$at: aios.db and the packages would differ"; }
+    done
+    size=$(du -sk "$tmp/new" | cut -f1)
+    # Cloudflare は 1 度に 100 MB まで
+    [ "$size" -lt 81920 ] || fail "$((size / 1024)) MB is too much for one push: fewer packages at a time"
+    tree=$(g write-tree --missing-ok)
+    changes=$(GIT_NO_LAZY_FETCH=1 g diff-tree -r --no-renames --name-status "$base" "$tree" | sed 's/^/  /')
+    [ -n "$changes" ] || exit 0
+    printf '%s\n' "$changes"
+    [ -z "$dry" ] || { echo "ai/repo: nothing was sent (-n)"; exit 0; }
+    new=$(g -c gpg.format=openpgp -c user.name="$name" -c user.email="$mail" commit-tree -S"$fpr" -m "$arch: update packages" -m "$changes" "$tree")
+    (cd "$tmp/r" && git_push -q --force-with-lease="refs/heads/main:$base" "$url" "$new:refs/heads/main")
+    echo "ai/repo: pushed $arch $new (signed with ${key:-$fpr})"
     ;;
   release | mirror)
     api=$host/api/v1/repos/ai/os

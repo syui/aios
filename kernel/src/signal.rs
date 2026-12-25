@@ -171,7 +171,10 @@ impl AltStack {
 #[derive(Clone, Copy)]
 pub struct PosixTimer {
     pub id: i32,
-    pub realtime: bool,
+    /// 作ったときの時計と、いまの期限の時計 (壁の時計のものは、時刻 (TIMER_ABSTIME) なら壁の時計、長さなら起動からの時計:
+    /// Linux の clock_realtime と clock_monotonic の k_clock)。CPU の時計のもの (posix-cpu-timers) は tick ごとに見る
+    pub clock: crate::timer::Clock,
+    pub base: crate::timer::Clock,
     pub signo: i32,
     /// SIGEV_SIGNAL (0), SIGEV_NONE (1), SIGEV_THREAD_ID (4)
     pub notify: i32,
@@ -180,7 +183,7 @@ pub struct PosixTimer {
     /// /proc/PID/timers の ClockID (CPU の時計の CLOCK_PROCESS_CPUTIME_ID と THREAD は Linux の PROCESS_CLOCK と
     /// THREAD_CLOCK: -6 と -2)
     pub clockid: i32,
-    /// 次に鳴る時刻 (起動からの ns、0 なら止まっている) と、くり返しの間隔 (ns)。シグナルが来ていてまだ受けとられて
+    /// 次に鳴る時刻 (base の時計の ns、0 なら止まっている) と、くり返しの間隔 (ns)。シグナルが来ていてまだ受けとられて
     /// いないあいだ (queued) は、鳴った時刻のまま止まっている
     pub deadline: u64,
     pub interval: u64,
@@ -190,11 +193,6 @@ pub struct PosixTimer {
     /// 受けとったときに鳴らしなおす) と、そのシグナルの印 (SigInfo の addr。settime で変わり、古いものは捨てる)
     pub queued: bool,
     pub sig_seq: u64,
-    /// CPU の時計のタイマ (Linux の posix-cpu-timers): その時計と、鳴る CPU 時間 (ns、0 なら止まっている) と間隔 (ns)。
-    /// 見るのは tick ごと (Linux も tick ごと)
-    pub cpu: Option<crate::timer::Clock>,
-    pub cpu_deadline: u64,
-    pub cpu_interval: u64,
 }
 
 /// 落ちたプロセスの知らせ (シリアルにも出る) は 5 秒に 10 こまで (Linux の printk_ratelimit: 5 * HZ に 10)。ロボットの子のように、
@@ -736,7 +734,7 @@ pub fn send_chld(parent: &Proc, info: SigInfo) {
 /// 送り主が送ってよいか (Linux の check_kill_permission: uid が合うか CAP_KILL、でなければ EPERM。それから
 /// security_task_kill: landlock の scope (相手が層の外なら EPERM。同じスレッドグループはよい)、それから LSM のフック
 /// (AppArmor の signal の決まりで、だめなら EACCES))
-fn can_signal(target: &Proc, sig: i32) -> Result<(), i64> {
+pub fn can_signal(target: &Proc, sig: i32) -> Result<(), i64> {
     // audit が見る (auditd に送られるもの: AUDIT_SIGNAL_INFO)
     crate::security::audit_signal_info(target.tgid, sig);
     let me = proc::current();

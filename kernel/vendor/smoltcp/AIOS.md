@@ -82,8 +82,13 @@ heapless は 0.8 でなく 0.9.4 から (0.8 には RUSTSEC-2026-0574〜0582)。
   ものを捨てる)。set_host_groups で組あてを受けるようになったので
 - 外からの TCP のつながり (`src/iface/interface/tcp.rs`): 届いたセグメントは、そのつながりを持つソケットを先に、待っている
   (LISTEN の) ソケットはそのあとでさがす (待つソケットがいくつもあるとき、やりなおしの SYN を別の空いたソケットが受けないように)。
-  空いた LISTEN のソケットがなくても、aios の関数 (`set_tcp_waits`) がそのポートに listen があると言えば、SYN に RST を返さずに
-  捨てる (Linux の行列があふれたときと同じく、相手がやりなおす)
+  どのソケットのものでもないものは、aios の関数 (`set_tcp_door`: inet.rs の `ext_segment`) に聞く: RST を返す、捨てる、関数が
+  いま足したソケットにわたす、SYN cookie で答える (`TcpDoor`)
+- SYN cookies (`src/socket/tcp.rs` の `cookie_reply` と `resume`、`src/iface/interface/mod.rs` の `TcpCookie`): 足したもの。
+  `cookie_reply` は、ソケットなしで作る SYN-ACK。`resume` は、その答えの ACK が来たときに、SYN と SYN-ACK をすませた
+  (SYN-RECEIVED の) ソケットにする。番号の計算は aios の syncookie.rs。test/netdoor.py
+- timestamp のあるつながりの 1 つのセグメント (`src/socket/tcp.rs` の `payload_max`): オプションの 12 バイトを引く (Linux の
+  tcp_current_mss。もとは引かずに、MTU より大きい IP のパケットを作った)
 - TCP の再送 (`src/socket/tcp.rs`): Linux の値と RFC 6298 / 6582 の形に。待ち (RTO) は、はじめ 1 秒、測ってからは RTT に 200 ms か
   ゆれの 4 倍を足したもの、時間切れのたびに倍 (120 秒まで。もとは下限 10 ms で、3 度めまで同じ)。新しいところに ACK が来るたびに
   数えなおす (もとは送ったもの全部に ACK が来たときだけだったので、送りつづけるといつも時間切れになり、そのたびに全部を

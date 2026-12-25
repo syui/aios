@@ -1821,6 +1821,8 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
     // fanotify の開く許し (Linux の do_dentry_open の fsnotify_open_perm_and_set_mode: LSM のあと、リースをこわす前、
     // 装置や FIFO を開く前、O_TRUNC で切りつめる前)
     vfs::notify::perm(&full, &ino, vfs::notify::FS_OPEN_PERM)?;
+    // fd に置くまで、書く口・読む口があるものとして数える (リース: file::Opening)
+    let _opening = (ino.meta().mode & S_IFMT == vfs::S_IFREG).then(|| file::Opening::new(ino.id(), accmode != file::O_RDONLY));
     let kind = match ino.meta().mode & S_IFMT {
         // ディレクトリは読むだけ (O_TRUNC も書くことになる: Linux の may_open)
         vfs::S_IFDIR => {
@@ -2869,7 +2871,8 @@ pub fn truncate(pathp: usize, len: i64) -> R {
     if proc::executing(ino.id()) {
         return Err(-ETXTBSY);
     }
-    // リースをこわす (Linux の vfs_truncate の break_lease: 書く口と同じ)
+    // リースをこわす (Linux の vfs_truncate の break_lease: 書く口と同じ)。切りつめ終わるまで、書く口として数える
+    let _opening = file::Opening::new(ino.id(), true);
     if file::LEASES.load(core::sync::atomic::Ordering::Relaxed) != 0 {
         file::locks().break_lease(ino.id(), true, false)?;
     }
@@ -4170,7 +4173,8 @@ pub fn mount(srcp: usize, targetp: usize, typep: usize, flags: u64, datap: usize
         let ro = if flags & MS_RDONLY != 0 { vfs::ATTR_RDONLY } else { 0 };
         // atime のしかたを言わなければ、前のまま (Linux の path_mount)
         let keep_atime = flags & (MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME) == 0;
-        vfs::remount(&full, ms_attrs(flags) | ro, keep_atime, flags & MS_BIND == 0)?;
+        let data = if flags & MS_BIND == 0 && datap != 0 { user_str(datap)? } else { String::new() };
+        vfs::remount(&full, ms_attrs(flags) | ro, keep_atime, flags & MS_BIND == 0, &data)?;
         return Ok(0);
     }
     let (full, dir) = vfs::lookup(&cwd, &target, true)?;

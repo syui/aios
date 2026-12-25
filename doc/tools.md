@@ -199,6 +199,7 @@ Linux と同じ場所と形。書けるのは root。値の表は kernel/src/sys
 | `fs.nr_open` | 読むだけ (開けるファイルの数の上限) |
 | `fs.protected_symlinks` `fs.protected_hardlinks` `fs.protected_fifos` `fs.protected_regular` | /tmp のような、だれでも書けて sticky なところで、ほかの人のリンクをたどらない、ほかの人のファイルにハードリンクを作らない、ほかの人の FIFO とファイルを O_CREAT で開かない (Linux の Documentation/admin-guide/sysctl/fs.rst)。既定はどれも 1 (Linux のカーネルは 0 で、systemd が 1 にする) |
 | `kernel.dmesg_restrict` | 1 (既定) なら、カーネルのメッセージを読めるのは root と wheel だけ |
+| `net.ipv4.tcp_syncookies` | 外からの TCP のつながりかけがいっぱいになったら、何も覚えずに答える (SYN cookies: doc/net.md)。1 (既定) はいっぱいのときだけ、2 はいつも、0 は使わない (SYN を捨てる) |
 | `vm.max_map_count` | 1 つのプロセスのメモリの領域の数の上限 (既定 1048576。こえたら mmap などが ENOMEM) |
 | `vm.mmap_min_addr` | CAP_SYS_RAWIO のない人が MAP_FIXED などで写せる番地の下の端 (既定 65536)。番地 0 の近くにものを置けないようにする。書くのにも CAP_SYS_RAWIO がいる |
 | `vm.overcommit_memory` | メモリの約束 (mmap や brk で、まだ触れていないページ) をどこまで受けるか。0 (既定) は 1 度に RAM とスワップの合計をこえるものだけ断り、1 は断らず、2 は `/proc/meminfo` の Committed_AS が CommitLimit をこえるものを断る (ENOMEM。fork も) |
@@ -264,7 +265,8 @@ test/kernwrite.c
   は EPERM。`--deny` で足し、`--kill` のものは呼んだら止める
 - 子にも引き継がれ、外せない。中で重ねると、もっと狭くなるだけ。`sudo` (setuid) は効かない。かかっているかは
   `/proc/self/status` の `NoNewPrivs` と `Landlock` (層の数)
-- container image を動かすのは `aibox --image` (doc/image.md の「aios の上で動かす (aibox --image)」)
+- container image を動かすのは `aibox --image` (doc/image.md の「aios の上で動かす (aibox --image)」)。メモリやプロセスの
+  数の上限、cap を捨てることなど、守りはもっと強い (同じところの「守り」)
 - システムコールの番号は arch ごと (libc の SYS_*)。x86_64 では、x32 の番号で呼んだら止める
 
 ### 部屋 (aibox new)
@@ -437,8 +439,8 @@ llama.cpp) で文脈ごとたしかめて変換する。変換のサーバー、
 
 ```sh
 aios src                       # /usr/src/aios に aios のソース (なければ git clone、あれば git pull)。wheel の人が書ける
-aios build kernel              # AIOS_INITRD=none でビルドし、target/Image (起動できる形) を作る
-aios install kernel [IMAGE]    # 新しいカーネル (なければ /usr/src/aios/target/Image) を試す (aiosd)
+aios build kernel              # AIOS_INITRD=none でビルドし、target/Image (起動できる形) を作る (aarch64 だけ)
+aios install kernel [IMAGE|PACKAGE]   # 新しいカーネル (なければ /usr/src/aios/target/Image) を試す (aiosd)
 aios install kernel --revert   # 試すのをやめる (試していなければ /boot/Image と /boot/Image.prev を入れかえる)
 aios build pkg NAME|DIR [-o DIR]   # PKGBUILD からパッケージを作る (NAME は /usr/src/aios/pkg/*/NAME)
 aios install pkg FILE...       # 作ったパッケージを入れる (aiosd が aipkg -U で)
@@ -447,6 +449,10 @@ aios install pkg FILE...       # 作ったパッケージを入れる (aiosd が
 - `aios src` には git が要る (`sudo ap -S git`。aiosd が /etc/gitconfig の safe.directory に足す)
 - 前のカーネルは起動の一覧に「aios (previous kernel)」(`/boot/loader/entries/prev-aios.conf`) として出る (一覧が出るように、
   loader.conf の `timeout 0` は 3 秒にする)。aikernel のパッケージを上げると /boot/Image はパッケージのものになる
+- PACKAGE は aikernel のパッケージ (`aikernel-*.pkg.tar.zst`)。中の boot/Image を試す。`ap -Syu` の前に、だめなら戻れる形で試すとき。
+  ほかの CPU のカーネルは受けとらない (user/src/lib/image.rs)
+- x86_64 のカーネルは NVIDIA の部品とあわせて建てる。それに要る clang がまだ aios のパッケージにないので、開発のマシン (Linux か Mac) で
+  `CARCH=x86_64 bin/mkpkg.sh pkg/rust/aikernel` で作り、そのパッケージを aios に運んで試す
 
 ### 新しいカーネルを試す (boot counting)
 
@@ -470,7 +476,8 @@ aios install pkg FILE...       # 作ったパッケージを入れる (aiosd が
 たしかめるのは `test/vm-boot.sh [--new] [--sdboot]` (開発のマシン): aios.img の VM (-snapshot) に、起動するもの、読めない
 もの、止まるもの (`AIOS_TEST_HANG=1` でビルドしたカーネル) を入れて再起動し、/boot/Image がもとのままか、わけ (why) を
 見る。`--new` はこのソースの aiboot、aiosd、aios を入れてから。`--sdboot` はローダーを本物の systemd-boot (Debian 13 の
-systemd-boot-efi 257) にする。
+systemd-boot-efi 257) にする。x86_64 (UEFI の PC) では `test/mkusb.py --install [--new]`: 公開しているパッケージの USB のイメージで
+起こし、パッケージからの good、load、hang と `--revert`、受けとらないもの (ほかの CPU のカーネル、カーネルでないもの) を見る。
 
 ### パッケージを作る (aios build pkg)
 

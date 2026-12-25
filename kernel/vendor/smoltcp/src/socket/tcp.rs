@@ -633,6 +633,18 @@ pub struct Socket<'a> {
     tx_waker: WakerRegistration,
 }
 
+/// aios: what the SYN and the SYN-ACK of a connection settled (see [resume](struct.Socket.html#method.resume))
+#[derive(Debug, Clone, Copy)]
+pub struct AiosHandshake {
+    /// The sequence number of our SYN-ACK, and of the peer's SYN
+    pub seq: u32,
+    pub peer_seq: u32,
+    /// The peer's MSS, the scale of its window, and whether it takes SACK
+    pub mss: u16,
+    pub window_scale: Option<u8>,
+    pub sack: bool,
+}
+
 /// aios: receive buffer auto-tuning (Linux: tcp_rcv_rtt_measure and tcp_rcv_space_adjust). The peer can send one
 /// window per round trip, so the window has to be larger than what the application reads in one.
 #[derive(Debug)]
@@ -1011,6 +1023,11 @@ impl<'a> Socket<'a> {
         log2.saturating_sub(16) as u8
     }
 
+    /// aios: the window scale a socket with `set_rx_max(max)` offers
+    pub fn aios_window_shift(max: usize) -> u8 {
+        Self::win_shift_for(max)
+    }
+
     /// aios: let the receive buffer grow up to `max` octets (see [rx_want](#method.rx_want)). The window scale is
     /// settled in the handshake, so this has to be called before `connect` or `listen`.
     pub fn set_rx_max(&mut self, max: usize) {
@@ -1105,7 +1122,14 @@ impl<'a> Socket<'a> {
             Some(IpAddress::Ipv6(_)) => crate::wire::IPV6_HEADER_LEN,
             None => return self.remote_mss.max(1),
         };
-        (cx.ip_mtu() - ip_header_len - TCP_HEADER_LEN).min(self.remote_mss).max(1)
+        self.payload_max((cx.ip_mtu() - ip_header_len - TCP_HEADER_LEN).min(self.remote_mss))
+    }
+
+    /// aios: how much data fits in a segment of `mss` octets with the options that every segment has (RFC 6691): the
+    /// timestamp (Linux's tcp_current_mss)
+    fn payload_max(&self, mss: usize) -> usize {
+        let options = if self.tsval_generator.is_some() { 12 } else { 0 };
+        mss.saturating_sub(options).max(1)
     }
 
     /// aios: segments sent and not acknowledged (Linux's packets_out: what was sent again too)
@@ -1271,6 +1295,25 @@ impl<'a> Socket<'a> {
         self.tuple = None;
         self.set_state(State::Listen);
         Ok(())
+    }
+
+    /// aios: take a connection whose SYN and SYN-ACK this socket did not see (a SYN cookie came back): SYN-RECEIVED, as
+    /// if it had. The host sets the timestamp generator before, if the peer uses timestamps.
+    pub fn resume(&mut self, local: IpEndpoint, remote: IpEndpoint, h: AiosHandshake) {
+        self.reset();
+        self.tuple = Some(Tuple { local, remote });
+        self.local_seq_no = TcpSeqNumber(h.seq as i32);
+        self.remote_last_seq = self.local_seq_no + 1;
+        self.remote_seq_no = TcpSeqNumber(h.peer_seq as i32) + 1;
+        self.remote_last_ack = Some(self.remote_seq_no);
+        self.remote_mss = h.mss as usize;
+        self.remote_has_sack = h.sack;
+        self.remote_win_scale = h.window_scale;
+        if h.window_scale.is_none() {
+            self.remote_win_shift = 0;
+        }
+        self.remote_last_win = u16::try_from(self.rx_buffer.window()).unwrap_or(u16::MAX) >> self.remote_win_shift;
+        self.set_state(State::SynReceived);
     }
 
     /// Connect to a given endpoint.
@@ -1851,6 +1894,31 @@ impl<'a> Socket<'a> {
             reply_repr.ack_number = Some(repr.seq_number + repr.segment_len());
         }
 
+        (ip_reply_repr, reply_repr)
+    }
+
+    /// aios: the SYN-ACK of a SYN cookie. What the SYN offered is not kept anywhere: the host finds the MSS in the number
+    /// that comes back, and the scale and SACK in the timestamp, so without a timestamp there is neither (Linux's
+    /// tcp_clear_options in tcp_conn_request)
+    pub(crate) fn cookie_reply(
+        cx: &Context,
+        ip_repr: &IpRepr,
+        repr: &TcpRepr,
+        cookie: crate::iface::TcpCookie,
+    ) -> (IpRepr, TcpRepr<'static>) {
+        let (mut ip_reply_repr, mut reply_repr) = Self::reply(ip_repr, repr);
+        reply_repr.control = TcpControl::Syn;
+        reply_repr.seq_number = TcpSeqNumber(cookie.seq as i32);
+        reply_repr.ack_number = Some(repr.seq_number + 1);
+        reply_repr.window_len = cookie.window;
+        reply_repr.max_seg_size =
+            Some((cx.ip_mtu() - ip_reply_repr.header_len() - TCP_HEADER_LEN) as u16);
+        if let Some(ts) = repr.timestamp {
+            reply_repr.timestamp = Some(TcpTimestampRepr::new(cookie.tsval, ts.tsval));
+            reply_repr.sack_permitted = repr.sack_permitted;
+            reply_repr.window_scale = repr.window_scale.map(|_| cookie.window_shift);
+        }
+        ip_reply_repr.set_payload_len(reply_repr.buffer_len());
         (ip_reply_repr, reply_repr)
     }
 
@@ -2741,7 +2809,7 @@ impl<'a> Socket<'a> {
         let local_mss = cx.ip_mtu() - ip_header_len - TCP_HEADER_LEN;
 
         // The effective max segment size, taking into account our and remote's limits.
-        let effective_mss = local_mss.min(self.remote_mss);
+        let effective_mss = self.payload_max(local_mss.min(self.remote_mss));
 
         // Have we sent data that hasn't been ACKed yet?
         let data_in_flight = self.remote_last_seq != self.local_seq_no;
@@ -3098,9 +3166,10 @@ impl<'a> Socket<'a> {
                 // 1. remote window
                 // 2. MSS the remote is willing to accept, probably determined by their MTU
                 // 3. MSS we can send, determined by our MTU.
-                let mss = self
-                    .remote_mss
-                    .min(cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN);
+                let mss = self.payload_max(
+                    self.remote_mss
+                        .min(cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN),
+                );
                 // aios: and the congestion window
                 let size = win_limit.min(mss).min(self.cwnd_quota(mss.max(1)));
 

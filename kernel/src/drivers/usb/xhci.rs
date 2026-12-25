@@ -1293,10 +1293,14 @@ fn start(base: usize, irq: Option<u32>) -> Option<Hc> {
         }
         let v = r32(base + x);
         if v & 0xff == 1 {
-            w32(base + x, v | 1 << 24);
-            if !sleep_until(1000, || r32(base + x) & (1 << 16) == 0) {
-                // 返してくれない: Linux と同じく取りあげる
-                w32(base + x, r32(base + x) & !(1 << 16));
+            // BIOS が持っているときだけ、OS のものにする印を立てて待つ (Linux 7.4: いつも立てると、電源を切ったのに
+            // 起きなおす機械があった)
+            if v & (1 << 16) != 0 {
+                w32(base + x, v | 1 << 24);
+                if !sleep_until(1000, || r32(base + x) & (1 << 16) == 0) {
+                    // 返してくれない: Linux と同じく取りあげる
+                    w32(base + x, r32(base + x) & !(1 << 16));
+                }
             }
             // SMI を止める
             w32(base + x + 4, r32(base + x + 4) & !0xe01f & 0xffff_0000 | 0xe000_0000);

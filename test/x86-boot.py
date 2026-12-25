@@ -251,6 +251,9 @@ def check(name, args):
         ok = bool(line) and line.group().startswith("rand: ready (ChaCha20) from " + ("jitter" if "-rdrand" in " ".join(qemu) else ""))
         print("%s %s: %s" % ("ok" if ok else "FAIL", name, line.group() if line else "no rand line"))
         bad += not ok
+        ok = b"Checked W+X mappings: passed" in buf
+        print("%s %s: no kernel page is both writable and executable" % ("ok" if ok else "FAIL", name))
+        bad += not ok
         ok = smp == "1" or b"smp: %s cpus\n" % smp.encode() in buf
         print("%s %s: %s cpus" % ("ok" if ok else "FAIL", name, smp))
         bad += not ok

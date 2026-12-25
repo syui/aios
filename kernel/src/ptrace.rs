@@ -72,16 +72,13 @@ pub fn sys(n: u64, a: &[u64; 6]) -> R {
     }
 }
 
-/// tracer がつなげてよいか (Linux の ptrace_may_access の PTRACE_MODE_ATTACH_REALCREDS): CAP_SYS_PTRACE か、uid と gid が
-/// みな同じで dumpable なもの。LSM (landlock と AppArmor) も
-fn may_attach(t: &Proc) -> bool {
-    let (c, tc) = (cred::current(), &t.cred);
-    let ids = c.uid == tc.uid && c.uid == tc.euid && c.uid == tc.suid && c.gid == tc.gid && c.gid == tc.egid && c.gid == tc.sgid;
-    let cap = c.capable(cred::CAP_SYS_PTRACE);
-    if !(ids && crate::pidfd::dumpable(t) == 1) && !cap {
-        return false;
-    }
-    crate::landlock::check_ptrace(c.sandbox.as_ref(), tc.sandbox.as_ref()).is_ok() && crate::apparmor::may_ptrace(tc, false).is_ok()
+/// PTRACE_TRACEME: 親が自分をつなげてよいか (Linux の cap_ptrace_traceme と landlock の hook_ptrace_traceme): 同じユーザーの
+/// namespace にいて、自分の permitted の capability をみな持っているか、自分のユーザーの namespace に CAP_SYS_PTRACE を持つ
+fn may_trace_me(parent: &Proc) -> bool {
+    let (c, pc) = (cred::current(), &parent.cred);
+    let mine = c.ns.user_id();
+    (pc.ns.user_id() == mine && c.cap_prm & !pc.cap_prm == 0 || crate::ns::ns_capable(pc, mine, cred::CAP_SYS_PTRACE))
+        && crate::landlock::check_ptrace(pc.sandbox.as_ref(), c.sandbox.as_ref()).is_ok()
 }
 
 /// 自分が tracer で、(state なら) 止まっている tracee (Linux の ptrace_check_attach)。でなければ ESRCH
@@ -144,7 +141,7 @@ fn attach(t: &'static mut Proc, seize: bool, addr: usize, data: usize) -> R {
         check_options(data as u64)?;
     }
     // カーネルのスレッド、自分のスレッドグループ、もうつながっているものは EPERM
-    if t.kthread || t.tgid == me.tgid || t.ptracer != 0 || !may_attach(t) {
+    if t.kthread || t.tgid == me.tgid || t.ptracer != 0 || !cred::ptrace_may_access(t, true, false) {
         return Err(-EPERM);
     }
     t.ptracer = me.tgid;
@@ -166,7 +163,7 @@ pub fn ptrace(req: u64, pid: i32, addr: usize, data: usize) -> R {
         if me.ptracer != 0 {
             return Err(-EPERM);
         }
-        let parent = proc::find_leader(me.ppid).ok_or(-EPERM)?;
+        let parent = proc::find_leader(me.ppid).filter(|p| may_trace_me(p)).ok_or(-EPERM)?;
         me.ptracer = parent.tgid;
         me.pt_seized = false;
         me.sync_cred_work();

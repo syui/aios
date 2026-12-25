@@ -2,7 +2,7 @@
 # 出すだけのテスト (test/NAME.c) を、手本の Linux と aios の VM で動かして、出力をくらべる (答えあわせを 1 つの口で)
 #   test/ldiff.sh [--root] [--net] [--linux VER] [--fresh] [--kernel .|FILE|COMMIT] [--linux-only | --aios-only] NAME [ARG...]
 #     1. test/NAME.c を aarch64 の静的なもの (test/bin/NAME) に作る (なければ、.c のほうが新しければ)
-#     2. 手本の Linux (test/linux-vm.sh exec VER。既定は mainline) で動かす。答えは build/linux-answers/ にとっておき、
+#     2. 手本の Linux (test/linux-vm.sh exec VER。既定は latest) で動かす。答えは build/linux-answers/ にとっておき、
 #        プログラムと引数と Linux の版と test/linux.config が同じなら、もう一度は動かさない (--fresh で動かしなおす)
 #     3. いま動いている aios の VM (test/vm.py start --www test) で動かす (Linux と同時に)。--kernel なら、そのカーネル
 #        (. は作業中のソース) を作って VM を起こしなおしてから (test/vm.py start --kernel ... --snapshot --www test)
@@ -25,7 +25,7 @@
 set -e
 top=$(cd "$(dirname "$0")/.." && pwd)
 cd "$top"
-root= ver=mainline fresh= kernel= net= lonly= aonly=
+root= ver=latest fresh= kernel= net= lonly= aonly=
 while :; do
   case "$1" in
   --root) root=1; shift ;;

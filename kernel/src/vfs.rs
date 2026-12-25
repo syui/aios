@@ -1527,7 +1527,7 @@ pub fn mounted(path: &str) -> bool {
 /// path にかぶせてあるもの (いちばん上) の印を attrs (ATTR_RDONLY も) に (mount -o remount,ro。Linux の do_reconfigure_mnt と
 /// do_remount の set_mount_attributes: 前の印は残らない)。keep_atime なら atime のしかたは前のまま。sb なら
 /// ファイルシステムも読むだけに / 書けるように (Linux の順: 印を外せるか、ファイルシステム、それからマウントの印)
-pub fn remount(path: &str, attrs: u32, keep_atime: bool, sb: bool) -> Result<(), i64> {
+pub fn remount(path: &str, attrs: u32, keep_atime: bool, sb: bool, data: &str) -> Result<(), i64> {
     let ns = current_mnt();
     let ro = attrs & ATTR_RDONLY != 0;
     let want = |m: &Mount| attrs | if keep_atime { m.attrs & (ATTR_ATIME | ATTR_NODIRATIME) } else { 0 };
@@ -1548,6 +1548,10 @@ pub fn remount(path: &str, attrs: u32, keep_atime: bool, sb: bool) -> Result<(),
         m.clone().set_attrs(want(m)).map(|_| m.root.clone())
     })?;
     if sb {
+        // オプションを変えられるのは tmpfs だけ (ほかは、前から見ていない)
+        if !data.is_empty() && root.as_any().is::<crate::tmpfs::TmpInode>() {
+            crate::tmpfs::reconfigure(&root, &crate::tmpfs::parse_data(data)?)?;
+        }
         remount_sb(&root, ro)?;
     }
     with(&mut |m| m.set_attrs(want(m)).map(|_| m.root.clone()))?;
@@ -2813,8 +2817,27 @@ extern "C" fn flusher() -> ! {
 }
 
 /// マウント先ならかぶせたものの根に置きかえる
-pub fn cross(mut i: InodeRef) -> InodeRef {
-    let ns = current_mnt();
+pub fn cross(i: InodeRef) -> InodeRef {
+    cross_in(&current_mnt(), i)
+}
+
+/// マウントの namespace ns (None ははじめのもの) で、たどったあとのパス path (先頭 / なし) のディレクトリ。ほかのプロセスの
+/// 根を引くため: リンクはもうなく、通ってよいかも見ない (Linux は dentry を持っている)
+pub fn dir_in(ns: Option<&MountNs>, path: &str) -> Result<InodeRef, i64> {
+    let init = init_mnt();
+    let ns = ns.unwrap_or(&init);
+    let top = ns.top.borrow().as_ref().map(|m| m.root.clone());
+    let mut cur = cross_in(ns, top.or_else(|| ROOT.get().clone()).ok_or(-ENOENT)?);
+    for c in path.split('/').filter(|c| !c.is_empty()) {
+        cur = cross_in(ns, cur.lookup(c)?);
+    }
+    if !cur.meta().is_dir() {
+        return Err(-ENOTDIR);
+    }
+    Ok(cur)
+}
+
+fn cross_in(ns: &MountNs, mut i: InodeRef) -> InodeRef {
     let l = ns.list.borrow();
     if l.is_empty() {
         return i;
@@ -3423,7 +3446,7 @@ pub fn forget_gone(id: (usize, u64)) {
 }
 
 /// inode id を答える覚えを、どの書きかたのものでもみな捨てる。ファイルシステムがリンクを 0 にするところから
-/// (ext4 の unlink_node): 名前を変えたディレクトリの下の古いパスや、入れかえる前の名前の覚えは forget_path が
+/// (ext4 の unlink_node、tmpfs の unlink): 名前を変えたディレクトリの下の古いパスや、入れかえる前の名前の覚えは forget_path が
 /// 引かないので、inode を持ったままだと ext4 は消したファイルを orphan として残す (Linux の d_delete は、消した
 /// dentry を負にして inode を手放す)。持っている覚えがなければ表をなめない
 pub fn forget_ino(id: (usize, u64)) {

@@ -21,7 +21,8 @@
 //
 //   aibox new | shell | clone | ls | stop | rm NAME、aibox use NAME: 残る砂場 (部屋。machinectl のようなもの)。lib/room.rs
 //
-//   aibox [-b HOST:PATH[:ro]]... [-e K[=V]]... [-u USER] [--entrypoint CMD] [--uname aios|linux] [--no-net] [-n PORT]... [-v] --image IMAGE [ARG]...
+//   aibox [-b HOST:PATH[:ro]]... [-e K[=V]]... [-u USER] [--entrypoint CMD] [--uname aios|linux] [--no-net] [-n PORT]...
+//         [--tmpfs PATH[:size=SIZE,mode=MODE,exec]]... [-m SIZE] [--pids-limit N] [--cpus N] [--ulimit NAME=SOFT[:HARD]]... [--init] [-v] --image IMAGE [ARG]...
 //   container image (OCI) をそのまま動かす (docker run のかわり。root も docker もいらない)。IMAGE は
 //   ap image -o X.tar で作ったもの (OCI のアーカイブ。置き場に入れる)、OCI layout のディレクトリ (パスは / ./ ../ で
 //   始めるか .tar で終わる)、置き場の名前
@@ -33,6 +34,14 @@
 //   システムコールも同じようにしぼる。IMAGE のあとはみな ARG (docker run と同じ): image の Cmd のかわり (Entrypoint のあとに)。
 //   中の uname は linux の形 (sysname Linux、release 7.4.0-aios-...: /proc/sys/kernel/uname。image は Linux のための
 //   もので、glibc を静的につないだものは release の版を見る)。--uname aios で aios の形のまま
+//   守りはいつもつく (docker の --cap-drop ALL、no-new-privileges、--read-only、--tmpfs /tmp と同じもの): cap はみな捨て、
+//   システムコールは Docker の既定が止めるものも止め (seccomp.rs の IMAGE_DENY)、書けるところ (/tmp、/dev、家) の
+//   ファイルは動かせない (-b のところは動かせる)。--tmpfs で空の tmpfs をほかにも (/tmp と言えばその大きさなどを)。メモリ、プロセスの数、CPU の上限は aiosd が作る入れもの (cage.rs) で、
+//   -m と --pids-limit と --cpus (docker と同じ名前)。言わなければ RAM の 4 分の 3 と 2048。頼んだ上限がつけられなければ
+//   動かさない。--ulimit は nofile、nproc、core、fsize、stack、memlock、as、cpu、data (core は言わなければ 0)。
+//   --init なら中の 1 番は小さな親になる (ゾンビを片づけ、TERM などを渡す: docker run --init)
+#[path = "../lib/cage.rs"]
+mod cage;
 #[path = "../lib/landlock.rs"]
 mod landlock;
 #[path = "../lib/ocistore.rs"]
@@ -85,7 +94,7 @@ fn lo_up() {
 fn usage() -> ! {
     eprintln!("usage: aibox [-w PATH]... [-W PATH]... [-n PORT]... [--no-net] [--tmp] [--root] [--deny SYSCALL,...] [--kill SYSCALL,...] [-v] [--] CMD [ARG]...");
     eprintln!("       aibox new | shell | clone | ls | stop | rm | use | toggle ...   (rooms; a command with such a name: aibox -- ls)");
-    eprintln!("       aibox [-b HOST:PATH[:ro]]... [-e K[=V]]... [-u USER] [--entrypoint CMD] [--uname aios|linux] [--no-net] [-n PORT]... [-v] --image IMAGE [ARG]...");
+    eprintln!("       aibox [-b HOST:PATH[:ro]]... [-e K[=V]]... [-u USER] [--entrypoint CMD] [--uname aios|linux] [--no-net] [-n PORT]... [--tmpfs PATH[:size=SIZE,mode=MODE,exec]]... [-m SIZE] [--pids-limit N] [--cpus N] [--ulimit NAME=SOFT[:HARD]]... [--init] [-v] --image IMAGE [ARG]...");
     std::process::exit(2);
 }
 
@@ -144,6 +153,22 @@ fn main() {
             "--root" => {
                 host_only = true;
                 as_root = true;
+            }
+            "--init" => img.init = true,
+            o @ ("-m" | "--memory" | "--pids-limit" | "--cpus" | "--ulimit" | "--tmpfs") => {
+                i += 1;
+                let v = args.get(i).cloned().unwrap_or_else(|| usage());
+                let ok = match o {
+                    "--pids-limit" => v.parse().map(|n| img.limits.pids = Some(n)).is_ok(),
+                    "--cpus" => v.parse().map(|n| img.limits.cpus = Some(n)).is_ok(),
+                    "--tmpfs" => tmpfs_of(&v).map(|t| img.tmpfs.push(t)).is_some(),
+                    "--ulimit" => ulimit_of(&v).map(|u| img.ulimits.push(u)).is_some(),
+                    _ => cage::bytes(&v).map(|n| img.limits.memory = Some(n)).is_some(),
+                };
+                if !ok {
+                    eprintln!("aibox: {} {}: bad value", o, v);
+                    std::process::exit(2);
+                }
             }
             o @ ("--image" | "-b" | "-e" | "-u" | "--entrypoint" | "--uname") => {
                 i += 1;
@@ -333,14 +358,15 @@ fn wait_child(child: libc::pid_t) -> ! {
     }
     loop {
         let mut st = 0;
-        let r = unsafe { libc::waitpid(child, &mut st, 0) };
+        // 中の 1 番 (--init) なら、親をなくしたものも片づける
+        let r = unsafe { libc::waitpid(-1, &mut st, 0) };
         if r < 0 {
             if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
             std::process::exit(1);
         }
-        if libc::WIFEXITED(st) || libc::WIFSIGNALED(st) {
+        if r == child && (libc::WIFEXITED(st) || libc::WIFSIGNALED(st)) {
             end_as(st);
         }
     }
@@ -375,6 +401,70 @@ struct Image {
     entrypoint: Option<String>,
     /// 中の uname の形 (aios か linux。既定は linux)
     uname: Option<String>,
+    limits: cage::Limits,
+    /// (RLIMIT_*, soft, hard)
+    ulimits: Vec<(i32, u64, u64)>,
+    init: bool,
+    /// (中のパス, 動かせるか, tmpfs のオプション)
+    tmpfs: Vec<(String, bool, String)>,
+}
+
+/// --tmpfs PATH[:OPTION,...] (docker と同じ形。size、mode、exec。rw、noexec、nosuid、nodev はいつものことなので読みとばす)
+fn tmpfs_of(v: &str) -> Option<(String, bool, String)> {
+    let (p, opts) = v.split_once(':').unwrap_or((v, ""));
+    let (mut exec, mut data) = (false, vec![]);
+    for o in opts.split(',').filter(|o| !o.is_empty()) {
+        match o.split_once('=') {
+            Some(("size", n)) => data.push(format!("size={}", cage::bytes(n)?)),
+            Some(("mode", m)) if u32::from_str_radix(m, 8).is_ok_and(|m| m <= 0o1777) => data.push(o.to_string()),
+            None if o == "exec" => exec = true,
+            None if matches!(o, "rw" | "noexec" | "nosuid" | "nodev") => {}
+            _ => return None,
+        }
+    }
+    (p.starts_with('/') && p.len() > 1).then(|| (p.trim_end_matches('/').to_string(), exec, data.join(",")))
+}
+
+/// --ulimit NAME=SOFT[:HARD] (docker と同じ。-1 と unlimited は限りなし)
+fn ulimit_of(v: &str) -> Option<(i32, u64, u64)> {
+    let (n, v) = v.split_once('=')?;
+    let r = match n {
+        "nofile" => libc::RLIMIT_NOFILE,
+        "nproc" => libc::RLIMIT_NPROC,
+        "core" => libc::RLIMIT_CORE,
+        "fsize" => libc::RLIMIT_FSIZE,
+        "stack" => libc::RLIMIT_STACK,
+        "memlock" => libc::RLIMIT_MEMLOCK,
+        "as" => libc::RLIMIT_AS,
+        "cpu" => libc::RLIMIT_CPU,
+        "data" => libc::RLIMIT_DATA,
+        _ => return None,
+    };
+    let num = |s: &str| if matches!(s, "-1" | "unlimited") { Some(libc::RLIM_INFINITY) } else { s.parse().ok() };
+    let (soft, hard) = v.split_once(':').unwrap_or((v, v));
+    let (soft, hard) = (num(soft)?, num(hard)?);
+    (soft <= hard).then_some((r as i32, soft, hard))
+}
+
+/// cap をみな捨て、もう持てないように (root に見せていても、exec のあとも)
+fn drop_caps() -> std::io::Result<()> {
+    for c in 0..64 {
+        // 64 より前の、カーネルの知らない番号は EINVAL
+        if unsafe { libc::prctl(libc::PR_CAPBSET_DROP, c, 0, 0, 0) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EINVAL) {
+                return Err(e);
+            }
+            break;
+        }
+    }
+    unsafe { libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) };
+    // _LINUX_CAPABILITY_VERSION_3 と自分、effective / permitted / inheritable を 2 組
+    let (head, none) = ([0x2008_0522u32, 0], [0u32; 6]);
+    if unsafe { libc::syscall(libc::SYS_capset, head.as_ptr(), none.as_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn fail(what: impl std::fmt::Display) -> ! {
@@ -387,10 +477,15 @@ fn cstr(s: &str) -> std::ffi::CString {
 }
 
 fn mount(src: Option<&str>, target: &std::path::Path, fstype: Option<&str>, flags: libc::c_ulong) -> std::io::Result<()> {
+    mount_with(src, target, fstype, flags, "")
+}
+
+fn mount_with(src: Option<&str>, target: &std::path::Path, fstype: Option<&str>, flags: libc::c_ulong, data: &str) -> std::io::Result<()> {
     let src = src.map(cstr);
     let t = cstr(&target.display().to_string());
     let ty = fstype.map(cstr);
-    let r = unsafe { libc::mount(src.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()), t.as_ptr(), ty.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()), flags, std::ptr::null()) };
+    let data = (!data.is_empty()).then(|| cstr(data));
+    let r = unsafe { libc::mount(src.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()), t.as_ptr(), ty.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()), flags, data.as_ref().map_or(std::ptr::null(), |c| c.as_ptr().cast())) };
     if r != 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }
 
@@ -551,6 +646,19 @@ fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], ki
         eprintln!("aibox: root {}", root.display());
     }
 
+    // 上限のついた入れものに (aiosd が作る。口 held がつながっているあいだだけ)。頼まれた上限がつかなければ動かさない
+    let held = match cage::ask(&o.limits) {
+        Ok(c) => Some(c),
+        Err(e) if o.limits.asked() => fail(format!("limits: {}", e)),
+        Err(e) => {
+            // もう入れものの中なら、外の上限のまま
+            if !e.ends_with("already in a box") {
+                eprintln!("aibox: no limits on memory and processes: {}", e);
+            }
+            None
+        }
+    };
+
     // ユーザーの namespace: 外の自分を中の uid と gid に (それより先に作る。中ではマウントと chroot ができる)
     let (me, mygid) = unsafe { (libc::getuid(), libc::getgid()) };
     let userns = || -> std::io::Result<()> {
@@ -582,6 +690,21 @@ fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], ki
         }
         binds.push((h.clone(), t, p.clone(), *ro));
     }
+    // --tmpfs の場所 (なければ作る) と、いつもの /tmp
+    let mut tmpfs = o.tmpfs.clone();
+    if !tmpfs.iter().any(|t| t.0 == "/tmp") {
+        tmpfs.insert(0, ("/tmp".into(), false, String::new()));
+    }
+    let tmpfs: Vec<_> = tmpfs
+        .into_iter()
+        .map(|(p, exec, data)| {
+            let t = ocistore::path_in(&root, &p).unwrap_or_else(|| fail(format!("--tmpfs {}: bad path", p)));
+            if let Err(e) = std::fs::create_dir_all(&t) {
+                fail(format!("--tmpfs {}: {}", p, e));
+            }
+            (t, p, exec, data)
+        })
+        .collect();
     let need = |r: std::io::Result<()>, what: &str| r.unwrap_or_else(|e| fail(format!("mount {}: {}", what, e)));
     // 根を自分の上に (あとで読むだけに)
     need(mount(Some(&root.display().to_string()), &root, None, libc::MS_BIND | libc::MS_REC), "root");
@@ -602,14 +725,18 @@ fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], ki
         let _ = std::fs::set_permissions(dev.join("shm"), std::fs::Permissions::from_mode(0o1777));
     }
     add_pts(&dev);
-    // /tmp
-    let tmp = ocistore::path_in(&root, "tmp").unwrap_or_else(|| root.join("tmp"));
-    need(mount(Some("tmpfs"), &tmp, Some("tmpfs"), libc::MS_NOSUID | libc::MS_NODEV), "/tmp");
-    let mut write = vec!["/tmp".to_string(), "/dev".to_string()];
+    // /tmp と --tmpfs (書けるところのファイルは動かせない: docker の --tmpfs の既定と同じ印)
+    let plain = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    let mut write = vec!["/dev".to_string()];
+    for (t, p, exec, data) in &tmpfs {
+        let flags = if *exec { plain & !libc::MS_NOEXEC } else { plain };
+        need(mount_with(Some("tmpfs"), t, Some("tmpfs"), flags, data), p);
+        write.push(p.clone());
+    }
     // 家が空のディレクトリなら書ける tmpfs に (distroless の /home/nonroot、/root)
     if home != "/" && let Some(h) = ocistore::path_in(&root, &home) {
         if std::fs::read_dir(&h).is_ok_and(|mut d| d.next().is_none()) {
-            need(mount(Some("tmpfs"), &h, Some("tmpfs"), libc::MS_NOSUID | libc::MS_NODEV), &home);
+            need(mount(Some("tmpfs"), &h, Some("tmpfs"), plain), &home);
             let _ = std::fs::set_permissions(&h, std::fs::Permissions::from_mode(0o700));
             write.push(home.clone());
         }
@@ -629,11 +756,20 @@ fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], ki
             write.push(p.clone());
         }
     }
+    // /sys/fs/cgroup に自分の入れもの (読むだけ): node などは memory.max を見て使う量を決める
+    let cg = root.join("sys/fs/cgroup");
+    if held.is_some() {
+        let sys = root.join("sys");
+        need(std::fs::create_dir_all(&sys), "/sys");
+        need(mount(Some("tmpfs"), &sys, Some("tmpfs"), plain), "/sys");
+        need(std::fs::create_dir_all(&cg), "/sys/fs/cgroup");
+        need(read_only(&sys), "/sys (ro)");
+    }
     need(read_only(&root), "root (ro)");
 
-    // PID と UTS と IPC (System V の共有メモリ: docker と同じく、コンテナごとに) (と --no-net なら NET) を分けて、
+    // PID と UTS と IPC (System V の共有メモリ: docker と同じく、コンテナごとに) と CGROUP (と --no-net なら NET) を分けて、
     // 子が中の 1 番になる
-    let mut ns = libc::CLONE_NEWPID | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC;
+    let mut ns = libc::CLONE_NEWPID | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC | libc::CLONE_NEWCGROUP;
     if ports.is_some_and(|p| p.is_empty()) {
         ns |= libc::CLONE_NEWNET;
     }
@@ -657,6 +793,11 @@ fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], ki
         if let Err(e) = mount(Some("proc"), &root.join("proc"), Some("proc"), libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) {
             eprintln!("aibox: mount /proc: {}", e);
         }
+        if held.is_some() && let Err(e) = mount(Some("cgroup2"), &cg, Some("cgroup2"), plain | libc::MS_RDONLY) {
+            eprintln!("aibox: mount /sys/fs/cgroup: {}", e);
+        }
+        // 口を持つのは外の親だけ (親が終われば、中のものもみな止まる)
+        drop(held);
         let r = cstr(&root.display().to_string());
         if unsafe { libc::chroot(r.as_ptr()) } != 0 {
             fail(format!("chroot: {}", std::io::Error::last_os_error()));
@@ -673,11 +814,29 @@ fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], ki
             }
             Err(e) => fail(e),
         }
+        let core = libc::RLIMIT_CORE as i32;
+        let default = (!o.ulimits.iter().any(|u| u.0 == core)).then_some((core, 0, 0));
+        for (r, soft, hard) in o.ulimits.iter().copied().chain(default) {
+            let l = libc::rlimit { rlim_cur: soft, rlim_max: hard };
+            if unsafe { libc::setrlimit(r as _, &l) } != 0 {
+                fail(format!("--ulimit: {}", std::io::Error::last_os_error()));
+            }
+        }
+        if let Err(e) = drop_caps() {
+            fail(format!("capabilities: {}", e));
+        }
         // chroot も止める (pivot_root でなく chroot で入れたので、中で chroot できると外の / へ出られる)
-        let mut deny = deny.to_vec();
-        deny.extend(seccomp::number("chroot"));
-        if let Err(e) = seccomp::restrict(&deny, kill) {
+        if let Err(e) = seccomp::restrict_image(deny, kill) {
             fail(e);
+        }
+        if o.init {
+            let c = unsafe { libc::fork() };
+            if c < 0 {
+                fail(format!("fork: {}", std::io::Error::last_os_error()));
+            }
+            if c > 0 {
+                wait_child(c);
+            }
         }
         let e = std::process::Command::new(&argv[0]).args(&argv[1..]).env_clear().envs(env).exec();
         eprintln!("aibox: {}: {}", argv[0], e);

@@ -11,14 +11,18 @@
 //                         (aios.json の firewall.confirm より先。AI が ssh ごしに自分を締め出しても、もどってくる)
 //     {"op":"confirm"}    いまのファイアウォールでよい (もどすのをやめる)
 //     {"op":"src"}        /usr/src/aios を作る (root:wheel、2775。中身は aios src が wheel の人として git clone)
-//     {"op":"kernel","action":"install","path":"/usr/src/aios/target/Image"}
+//     {"op":"kernel","action":"install","path":"/usr/src/aios/target/Image"}   (aikernel の .pkg.tar.zst でもよい)
 //                         新しいカーネルを /boot/Image.new に置き、試す entry (aios-new+1.conf) を作る
+//     {"op":"box","memory":268435456,"pids":128,"cpus":1.5}   頼んだプロセスを、上限のついた入れもの (cgroup) に。だれでも。
+//                          この口が閉じると、中のものをみな止めて片づける (../lib/cage.rs。aibox --image が使う)
 //     {"op":"kernel","action":"revert"}   試すのをやめる (試していなければ /boot/Image と /boot/Image.prev を入れかえる)
 // 起動したとき: 新しいカーネルを試していたら (systemd-boot と同じ boot counting。doc/tools.md の「改造」)、
 //   それで起動していれば (aios.new=1) /boot/Image にし (systemd-bless-boot の役)、ほかので起動していれば試すのをやめる
 //   答え: {"ok":true|false,"status":N,"out":"...","err":"..."}
 // だれが頼んだかは SO_PEERCRED で見る。変える操作は root と wheel のグループの人だけ。
 // したことは /var/log/aiosd.log に 1 行 1 つの JSON で残す。読むだけのこと (状態) は aios get が自分で集める
+#[path = "../lib/cage.rs"]
+mod cage;
 #[path = "../lib/config.rs"]
 mod config;
 #[path = "../lib/image.rs"]
@@ -40,7 +44,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::Command;
 use std::sync::Mutex;
 
-const SOCK: &str = "/run/aiosd.sock";
+const SOCK: &str = cage::SOCK;
 const LOG: &str = "/var/log/aiosd.log";
 /// 子のプログラム (aipkg の post_install など) の PATH (/etc/sudoers の secure_path と同じ)
 const PATH: &str = "/usr/local/bin:/usr/bin:/bin:/opt/c/bin";
@@ -117,6 +121,7 @@ fn peer(c: &UnixStream) -> Option<(i32, u32, u32)> {
 fn serve(c: UnixStream, pid: i32, uid: u32) {
     let Ok(rd) = c.try_clone() else { return };
     let mut w = c;
+    let mut held: Option<cage::Cage> = None;
     let mut rd = BufReader::new(rd);
     loop {
         let mut line = String::new();
@@ -132,7 +137,7 @@ fn serve(c: UnixStream, pid: i32, uid: u32) {
             continue;
         }
         let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-        let reply = handle(&req, uid, pid);
+        let reply = if req["op"] == "box" { enter_box(&req, uid, pid, &mut held) } else { handle(&req, uid, pid) };
         if writeln!(w, "{}", reply).and_then(|_| w.flush()).is_err() {
             break;
         }
@@ -140,6 +145,19 @@ fn serve(c: UnixStream, pid: i32, uid: u32) {
         if reply["ok"] == true && req["op"] == "power" {
             let _ = Command::new("systemctl").arg(req["action"].as_str().unwrap_or("")).env("PATH", PATH).status();
         }
+    }
+}
+
+/// 頼んだプロセスを入れものに (1 つの口に 1 つ。口が閉じて held がなくなると、片づく)
+fn enter_box(req: &Value, uid: u32, pid: i32, held: &mut Option<cage::Cage>) -> Value {
+    let r = if held.is_some() { Err("already in a box".into()) } else { cage::make(req, uid, pid) };
+    record(uid, pid, req, if r.is_ok() { 0 } else { 1 });
+    match r {
+        Ok(c) => {
+            *held = Some(c);
+            json!({ "ok": true, "status": 0 })
+        }
+        Err(e) => fail(e),
     }
 }
 
@@ -553,14 +571,24 @@ fn cancel() {
     let _ = std::fs::remove_file(NEW);
 }
 
+/// カーネルの Image か、aikernel のパッケージ (.pkg.tar.zst) の中の boot/Image
+fn read_kernel(path: &str) -> Result<Vec<u8>, String> {
+    if !path.ends_with(".pkg.tar.zst") {
+        return std::fs::read(path).map_err(|e| e.to_string());
+    }
+    let o = std::process::Command::new("tar").args(["-xOf", path, "boot/Image"]).output().map_err(|e| format!("tar: {}", e))?;
+    if !o.status.success() || o.stdout.is_empty() {
+        return Err(format!("no boot/Image in the package {}", String::from_utf8_lossy(&o.stderr).trim()).trim_end().into());
+    }
+    Ok(o.stdout)
+}
+
 /// 新しいカーネルを試す / やめる。試すのは systemd-boot と同じ boot counting (doc/tools.md の「改造」)
 fn kernel(action: &str, path: &str) -> Result<String, String> {
     match action {
         "install" => {
-            let new = std::fs::read(path).map_err(|e| format!("{}: {}", path, e))?;
-            if !image::is_image(&new) {
-                return Err(format!("{}: not an arm64 Image (aios build kernel makes one)", path));
-            }
+            let new = read_kernel(path).map_err(|e| format!("{}: {}", path, e))?;
+            image::check(&new).map_err(|e| format!("{}: {}", path, e))?;
             cancel();
             config::file::put(NEW, &new, None).map_err(|e| format!("{}: {}", NEW, e))?;
             // sort-key があるので、残りがあるあいだは一覧の先頭 (default の aios* に当たる)。

@@ -106,6 +106,7 @@ mod aslr;
 mod signal;
 mod sockdiag;
 mod socket;
+mod syncookie;
 mod tcpinfo;
 mod sockfilter;
 mod spinlock;
@@ -214,6 +215,8 @@ pub extern "C" fn kmain() -> ! {
     efirt::init();
     // CPU のぜい弱性 (Spectre / Meltdown) と、SSBS の手当て
     cpuvuln::init();
+    // コードを書きかえるのはここまで: カーネルのどこも、書けるか走らせられるかのどちらかだけに
+    memlayout::protect();
     arch::pstate::init();
     // カーネルのスタックの番地を、カーネルの写像につなぐ (KPTI の nG を決めたあと、最初のプロセスの前に)
     kstack::init();
@@ -382,6 +385,7 @@ pub extern "C" fn kmain() -> ! {
     #[cfg(aios_nvidia)]
     nvidia::init();
     smp::start();
+    memlayout::check_wx();
     proc::scheduler()
 }
 

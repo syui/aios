@@ -10,6 +10,7 @@
 
 use crate::cell::Bkl;
 use crate::proc;
+use crate::timer::{Clock, Due};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -342,18 +343,19 @@ fn begin_wait() {
 
 /// 待つ (呼び出しのものを行列に入れたあと): 起こされたら起こされたものの番号、時間切れは ETIMEDOUT、
 /// シグナルは EINTR。どの終わりかたでも、のこりは行列から出す。わけもなく起きたら、また眠る
-fn sleep(ids: &[Ticket], deadline: u64) -> Result<u32, i64> {
+fn sleep(ids: &[Ticket], dl: Option<Due>) -> Result<u32, i64> {
     let me = my_slot();
     let r = loop {
-        let r = proc::sleep_until_ns(chan(me), deadline);
+        let r = proc::sleep_due(chan(me), dl);
         let w = t().woken[me];
         if w != 0 {
             break Ok(w - 1);
         }
         match r {
             Err(e) => break Err(e),
-            Ok(false) => break Err(-ETIMEDOUT),
-            Ok(true) => {}
+            // 壁の時計が少しずつ動いて (adjtime)、まだその時刻でなければ、また眠る
+            Ok(false) if dl.is_none_or(|d| crate::timer::clock_ns(d.clock).is_ok_and(|now| now >= d.at)) => break Err(-ETIMEDOUT),
+            Ok(_) => {}
         }
     };
     for &tk in ids {
@@ -365,9 +367,13 @@ fn sleep(ids: &[Ticket], deadline: u64) -> Result<u32, i64> {
 
 // ---- 時間 ----
 
+/// もう過ぎている期限
+const PAST: Due = Due { clock: Clock::Mono, at: 0 };
+
 /// 待つ時間 (Linux の futex_init_timeout): FUTEX_WAIT は相対、LOCK_PI は CLOCK_REALTIME の時刻、ほかは時刻
-/// (CLOCK_REALTIME の印がなければ CLOCK_MONOTONIC)。起動からの ns の期限 (0 は過ぎている) にして返す
-fn deadline(cmd: u64, op: u64, ts: usize) -> Result<Option<u64>, i64> {
+/// (CLOCK_REALTIME の印がなければ CLOCK_MONOTONIC)。過ぎていれば PAST。CLOCK_REALTIME の時刻は、待っているあいだに壁の
+/// 時計を合わせられたら、合わせた時計で待つ (proc::sleep_due)
+fn deadline(cmd: u64, op: u64, ts: usize) -> Result<Option<Due>, i64> {
     if ts == 0 {
         return Ok(None);
     }
@@ -379,19 +385,11 @@ fn deadline(cmd: u64, op: u64, ts: usize) -> Result<Option<u64>, i64> {
         return Err(crate::why::inval());
     }
     let ns = (sec as u64).saturating_mul(1_000_000_000).saturating_add(nsec as u64);
-    let rel = if cmd == WAIT {
-        ns
-    } else {
-        let now = if cmd == LOCK_PI || op & CLOCK_REALTIME != 0 { crate::timer::epoch_ns() } else { crate::timer::uptime_ns() };
-        if ns <= now {
-            return Ok(Some(0));
-        }
-        ns - now
-    };
-    if rel == 0 {
-        return Ok(Some(0));
+    if cmd != WAIT && (cmd == LOCK_PI || op & CLOCK_REALTIME != 0) {
+        return Ok(Some(if ns <= crate::timer::epoch_ns() { PAST } else { Due { clock: Clock::Real, at: ns } }));
     }
-    Ok(Some(proc::timeout_at(rel)))
+    let rel = if cmd == WAIT { ns } else { ns.saturating_sub(crate::timer::uptime_ns()) };
+    Ok(Some(if rel == 0 { PAST } else { Due { clock: Clock::Mono, at: proc::timeout_at(rel) } }))
 }
 
 // ---- システムコール ----
@@ -423,7 +421,7 @@ pub fn futex(uaddr: usize, op: u64, val: u32, timeout: usize, uaddr2: usize, val
 }
 
 /// FUTEX_WAIT / WAIT_BITSET (Linux の __futex_wait): bitset 0 は EINVAL、値がちがえば EAGAIN
-fn wait(uaddr: usize, private: bool, val: u32, dl: Option<u64>, bitset: u32) -> Result<i64, i64> {
+fn wait(uaddr: usize, private: bool, val: u32, dl: Option<Due>, bitset: u32) -> Result<i64, i64> {
     if bitset == 0 {
         return Err(crate::why::inval());
     }
@@ -442,13 +440,13 @@ fn wait(uaddr: usize, private: bool, val: u32, dl: Option<u64>, bitset: u32) -> 
         count(k, false);
         return Err(-EAGAIN);
     }
-    if dl == Some(0) {
+    if dl == Some(PAST) {
         count(k, false);
         return Err(-ETIMEDOUT);
     }
     begin_wait();
     let tk = enqueue(k, 0, bitset, false, true);
-    sleep(&[tk], dl.unwrap_or(0)).map(|_| 0)
+    sleep(&[tk], dl).map(|_| 0)
 }
 
 /// FUTEX_WAKE / WAKE_BITSET (Linux の futex_wake): 来た順に bitset の重なるものを nr まで (nr が 0 以下でも 1 つ)。
@@ -569,7 +567,7 @@ fn wake_op(uaddr: usize, private: bool, uaddr2: usize, nr_wake: i32, nr_wake2: i
 /// 入れて取る (OWNER_DIED はのこす)。自分のものなら EDEADLK。ほかのものなら WAITERS の印を立てて持ち主に
 /// つながり (持ち主がいなければ ESRCH)、来た順に待つ。TRYLOCK は待たずに EAGAIN (印はのこる)。時間切れは
 /// ETIMEDOUT (印はのこる)
-fn lock_pi(uaddr: usize, private: bool, dl: Option<u64>, trylock: bool) -> Result<i64, i64> {
+fn lock_pi(uaddr: usize, private: bool, dl: Option<Due>, trylock: bool) -> Result<i64, i64> {
     let k = key_of(uaddr, private)?;
     let me = vtid(proc::current().pid);
     loop {
@@ -609,7 +607,7 @@ fn lock_pi(uaddr: usize, private: bool, dl: Option<u64>, trylock: bool) -> Resul
             }
             return Err(-EAGAIN);
         }
-        if dl == Some(0) {
+        if dl == Some(PAST) {
             if !has_pi_waiter(&k) {
                 t().pi.remove(&k);
             }
@@ -617,7 +615,7 @@ fn lock_pi(uaddr: usize, private: bool, dl: Option<u64>, trylock: bool) -> Resul
         }
         begin_wait();
         let tk = enqueue(k, 0, BITSET_ANY, true, false);
-        let r = sleep(&[tk], dl.unwrap_or(0));
+        let r = sleep(&[tk], dl);
         if r.is_err() && !has_pi_waiter(&k) && t().pi.get(&k) != Some(&proc::current().pid) {
             t().pi.remove(&k);
         }
@@ -709,13 +707,13 @@ pub fn waitv(uwaiters: usize, nr: u32, flags: u32, timeout: usize, clockid: u32)
         }
         ids.push(enqueue(keys[i], i as u32, BITSET_ANY, false, true));
     }
-    if dl == Some(0) {
+    if dl == Some(PAST) {
         for &tk in &ids {
             unqueue(tk);
         }
         return Err(-ETIMEDOUT);
     }
-    sleep(&ids, dl.unwrap_or(0)).map(|i| i as i64)
+    sleep(&ids, dl).map(|i| i as i64)
 }
 
 // ---- futex2 (Linux 6.7 の futex_wake、futex_wait、futex_requeue) ----
@@ -882,9 +880,8 @@ fn handle_futex_death(uaddr: usize, pi: bool, pending_op: bool) -> Result<(), ()
 }
 
 /// get_robust_list(pid, head_ptr, len_ptr): pid (0 は自分) のスレッドの robust list の頭と大きさ (24)。
-/// ほかのプロセスのものは ptrace で読めるときだけ (Linux の PTRACE_MODE_READ_REALCREDS: 本当の uid と gid が
-/// あいての uid、euid、suid と gid、egid、sgid にみな合うか、CAP_SYS_PTRACE。それから LSM (AppArmor) の ptrace の read)。
-/// だめなら EPERM、いなければ ESRCH
+/// ほかのプロセスのものは ptrace で読めるときだけ (Linux の PTRACE_MODE_READ_REALCREDS: cred::ptrace_may_access)。だめなら
+/// EPERM、いなければ ESRCH
 pub fn get_robust_list(pid: i32, head_ptr: usize, len_ptr: usize) -> Result<i64, i64> {
     const ESRCH: i64 = 3;
     const EPERM: i64 = 1;
@@ -894,12 +891,8 @@ pub fn get_robust_list(pid: i32, head_ptr: usize, len_ptr: usize) -> Result<i64,
     } else {
         let tid = crate::ns::arg_pid(pid as i64).map_err(|_| -ESRCH)? as u32;
         let t = proc::find_thread(tid).ok_or(-ESRCH)?;
-        if t.tgid != me.tgid {
-            let (c, tc) = (&me.cred, &t.cred);
-            let ids = [tc.uid, tc.euid, tc.suid].iter().all(|&u| u == c.uid) && [tc.gid, tc.egid, tc.sgid].iter().all(|&g| g == c.gid);
-            if !(ids || c.capable(crate::cred::CAP_SYS_PTRACE)) || crate::security::ptrace_access_check(tc, crate::security::PTRACE_MODE_READ).is_err() {
-                return Err(-EPERM);
-            }
+        if !crate::cred::ptrace_may_access(t, false, false) {
+            return Err(-EPERM);
         }
         t.robust_list
     };

@@ -1,5 +1,5 @@
 // aish-desk: 画面 (aiwm の机の上) を、AI が見て使う (端末なしの tools だけ。aish --mcp で)
-//   desk  窓の一覧、sway の書き方の操作、マウス、キーと字、画面の下のことば、画面の絵
+//   desk  窓の一覧、sway の書き方の操作、マウス、キーと字、画面の下のことば (声でも)、画面の絵
 // aiwm の口 ($XDG_RUNTIME_DIR/aiwm。desktop/src/lib/hand.rs) に頼み、絵は `aiwm shot` で撮る。見ている人 (配信でも) が目で
 // 追えるように、ポインタは人の手のようにすべらせ、字は 1 字ずつ打つ。人がマウスかキーボードを使っているあいだは待ち、
 // とちゅうで使ったら、すぐ手を止める (人が先)
@@ -35,6 +35,8 @@ const WAIT_MAX: f64 = 30.0;
 
 const DESK: &[Arg] = &[
     arg("say", Str, "画面の下に、アイのことばとして出す (見ている人に、いま何をするのか。短く。空の字で消す)"),
+    arg("voice", Bool, "say を声にも出す (aivoice)。字は、言ったところから色がつく。声は、つづく操作とならんで鳴る"),
+    arg("mark", Ints, "画面のここだと見せる: 絵の [x, y, 幅, 高さ] を、光るわくでかこむ (話しているあいだ、なければ 4 秒)。[] なら win の窓を (win がなければ消す)"),
     arg("do", Strs, "窓の操作 (sway の書き方。上から順に): exec firefox、kill、focus left、workspace number 2、move container to workspace number 2、move left、move absolute position X Y (ここだけは画面の画素)、resize set 幅 高さ (同じ)、layout tabbed / splith / splitv、fullscreen toggle、floating toggle。どの窓かは win で (なければ作業中の窓)"),
     arg("win", Str, "どの窓か: 一覧の id か、app か題の一部。click text keys の前に作業中にし、shot ならその窓だけを撮る (見えていなければ、見えるようにしてから)"),
     arg("move", Ints, "ポインタをそこへ [x, y]"),
@@ -59,7 +61,7 @@ fn main() {
         keys: &[],
         tools: &[Tool {
             name: "desk",
-            desc: "この機械の画面 (aiwm) を見て、窓とマウスとキーボードを使う。上に書いた順 (say do move click drag scroll text keys wait shot) に 1 度でできる。何も渡さなければ窓の一覧。答えの場所はみな、さいごに見せた絵 (pic の番号) の画素。人がマウスかキーボードを使ったら、そこで止まる (error)。見ている人がいるので、大きなことをする前は say で",
+            desc: "この機械の画面 (aiwm) を見て、窓とマウスとキーボードを使う。上から順 (say do move click drag scroll text keys mark wait shot) に 1 度でできる。何も渡さなければ窓の一覧。答えの場所はみな、さいごに見せた絵 (pic の番号) の画素。人がマウスかキーボードを使ったら、そこで止まる (error)。見ている人がいるので、大きなことをする前は say で",
             args: DESK,
             ro: false,
         }],
@@ -211,12 +213,6 @@ fn which(windows: &Value, name: &str) -> Res<String> {
     }
 }
 
-/// 画面の画素 (x, y) にある窓 (上のもの)
-fn over(windows: &Value, x: i32, y: i32) -> Option<&Value> {
-    let hit = |w: &&Value| ints::<4>(&w["rect"]).is_some_and(|r| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]);
-    windows.as_array()?.iter().filter(|w| w["wallpaper"] != true).filter(hit).next_back()
-}
-
 #[derive(Default)]
 struct Desk {
     /// 見せた絵 (番号は 1 から) と、いまの場所のもと (まだ何も見せていなければ、作業中のモニター)
@@ -237,6 +233,10 @@ impl Desk {
             _ => wanted::<2>(a, "click")?.map(Some),
         };
         let area = wanted::<4>(a, "area")?;
+        let mark = match &a["mark"] {
+            Value::Array(v) if v.is_empty() => Some(None),
+            _ => wanted::<4>(a, "mark")?.map(Some),
+        };
         let button = if s(a, "button").is_empty() { "left" } else { s(a, "button") };
         let n = a["text"].as_str().map_or(1, |t| (t.chars().count() as u32 * TYPE.as_millis() as u32).div_ceil(TYPE_ALL.as_millis() as u32).max(1));
         let typed = typing(s(a, "text"), n as usize)?;
@@ -264,7 +264,8 @@ impl Desk {
             self.person = see["person"].as_u64();
         }
         if let Some(t) = a["say"].as_str() {
-            ask(&format!("say {}\n", t.split_whitespace().collect::<Vec<_>>().join(" ")))?;
+            let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+            if a["voice"] == true && !t.is_empty() { speak(&t)? } else { ask(&format!("say {}\n", t)).map(drop)? }
         }
         let mut opened = None;
         if !cmds.is_empty() {
@@ -315,6 +316,20 @@ impl Desk {
         for k in s(a, "keys").split_whitespace() {
             self.ask(&format!("key {}\n", k))?;
             std::thread::sleep(PRESS);
+        }
+        if let Some(at) = mark {
+            // 窓は、動かしたあとの場所で
+            let now = ask("see\n")?;
+            let of = |w: &String| now["windows"].as_array().into_iter().flatten().find(|v| s(v, "id") == w).and_then(|v| ints::<4>(&v["rect"]));
+            let r = match (at, &win) {
+                (Some([x, y, w, h]), _) => {
+                    let ((x0, y0), (x1, y1)) = (view.point(x, y), view.point(x + w.max(1), y + h.max(1)));
+                    Some([x0, y0, x1 - x0, y1 - y0])
+                }
+                (None, Some(w)) => Some(of(w).ok_or("mark: that window is not on the screen")?),
+                (None, None) => None,
+            };
+            ask(&r.map_or("mark\n".into(), |r| format!("mark {} {} {} {}\n", r[0], r[1], r[2], r[3])))?;
         }
         let rest = if opened.is_some() { None } else { wait };
         let settle = if hands || !cmds.is_empty() { SETTLE } else { 0.0 };
@@ -385,7 +400,7 @@ impl Desk {
             w
         };
         if short {
-            r["over"] = over(&see["windows"], p[0], p[1]).map_or(Value::Null, show);
+            r["over"] = see["windows"].as_array().into_iter().flatten().find(|w| w["id"] == see["over"]).map_or(Value::Null, show);
             r["focused"] = see["windows"].as_array().into_iter().flatten().find(|w| w["focused"] == true).map_or(Value::Null, |w| w["id"].clone());
         } else if r["image"].is_null() || !a["do"].is_null() {
             r["windows"] = see["windows"].as_array().into_iter().flatten().map(show).collect();
@@ -442,6 +457,13 @@ fn new_window(before: &Value, secs: f64) -> Res<Value> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// 声にする。画面のことばは、aivoice が声にあわせて出す
+fn speak(text: &str) -> Res<()> {
+    let o = Command::new("aivoice").args(["say", "--with", r#"{"caption":true}"#, "--", text]).env("XDG_RUNTIME_DIR", aiterm::dir()).stdin(Stdio::null()).output();
+    let o = o.map_err(|e| format!("voice: aivoice: {} (sudo ap -S aivoice; without voice, say only shows the words)", e))?;
+    if o.status.success() { Ok(()) } else { Err(format!("voice: {}", String::from_utf8_lossy(&o.stderr).trim())) }
 }
 
 /// aiwm shot で撮る: ファイルと、撮ったところ
@@ -518,7 +540,6 @@ mod tests {
         // いくつもあれば、作業中のもの。それもなければ、聞きなおす
         assert_eq!(id("aiterm"), Ok("2.5".into()));
         assert!(id("aios").unwrap_err().contains("more than one") && id("gimp").unwrap_err().contains("no window") && id("aivol").is_err());
-        assert_eq!((over(&w, 450, 150).unwrap()["id"].as_str(), over(&w, 10, 10).unwrap()["id"].as_str(), over(&w, 10, 600)), (Some("3.9"), Some("1.5"), None));
     }
 
     #[test]

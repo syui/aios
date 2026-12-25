@@ -490,8 +490,9 @@ type Rec = (u8, u32, Vec<u32>);
 
 /// 組の記録を 1 つ (add_grec): 送り元の表 (sdel なら tomb) から入れるものを選ぶ。ALLOW と BLOCK は送り元の報告の
 /// のこりを減らし (なくなった組と送り元のものは 0 で消す)、モードの変わりを報告するあいだは送り元の変わりを報告しない
-/// (RFC 3376 の 5.1)。送り元がなければ ALLOW と BLOCK は出さず、ほかはモードの変わりか問い合わせの答えのときだけ。
-/// 問い合わせの答えは送り元の問い合わせの印 (sf_gsresp と gsquery) を消す
+/// (RFC 3376 の 5.1)。送り元がなければ ALLOW と BLOCK は出さず、ほかはモードの変わりか問い合わせの答えのときだけ
+/// (送り元のない MODE_IS_INCLUDE は「入っていない」なので、答えても出さない: Linux 7.4)。問い合わせの答えは送り元の
+/// 問い合わせの印 (sf_gsresp と gsquery) を消す
 fn add_grec(out: &mut Vec<Rec>, m: &mut Mc, typ: u8, gdel: bool, sdel: bool) {
     if m.group == ALL_HOSTS {
         return;
@@ -527,7 +528,7 @@ fn add_grec(out: &mut Vec<Rec>, m: &mut Mc, typ: u8, gdel: bool, sdel: bool) {
     if isquery {
         m.gsquery = false;
     }
-    if srcs.is_empty() && (change || (crcount == 0 && !isquery)) {
+    if srcs.is_empty() && (change || typ == IS_IN || (crcount == 0 && !isquery)) {
         return;
     }
     out.push((typ, m.group, srcs));

@@ -6,6 +6,8 @@
 //       --with: できごとの with にそのまま入れて、体を動かすものに伝える (表情や動き: {"face":"joy","act":"wave"})
 //   aivoice stop                   鳴っているものも、待っているものも、とめる
 //   aivoice volume [0-100]         声の大きさ
+//   aivoice caption [on|off]       いつも字幕を出すか: aiwm の画面の下に、声にあわせて、言った字から色がつく。1 つの声だけなら
+//                                  --with '{"caption":true}' (false なら出さない)
 //   aivoice listen [--ahead MS]    できごとを 1 行に 1 つの JSON で (queued start sound end)。--ahead は、声の鳴る何 ms 前に start が
 //                                  ほしいか (合図から絵になるまでに時間のかかるゲームなど。そのぶん、声を待たせる)
 //   aivoice source                 声の元になる: 頼まれた文が標準出力に 1 行ずつ出るので、できた声を標準入力に書く。
@@ -13,10 +15,12 @@
 // 声の形: S16LE・48 kHz・1 チャンネルの音をそのまま、同じ形の wav、ElevenLabs の stream/with-timestamps の答え
 //   (output_format=pcm_48000。1 行 1 つの JSON で、audio_base64 と、字ごとの時刻 alignment)
 // 設定は ~/.config/ai.syui.os/voice/config (1 行に「名前 値」): source (声の元のコマンド。sh -c で動かし、標準入力に文、標準出力に
-//   上の声の形)、player (鳴らすコマンド)、volume (0-100)、lead (書いてから聞こえるまでの ms。既定の 30 は本物の HDMI で測ったもの)
+//   上の声の形)、player (鳴らすコマンド)、volume (0-100)、lead (書いてから聞こえるまでの ms。既定の 30 は本物の HDMI で測ったもの)、
+//   caption (on なら、いつも字幕)
 // 声の元は、つないでいるもの、設定の source、の順に選ぶ。どちらもなければ音は出さず、できごとだけ出す (字幕は出せる)
 // しくみ: aivoice run が $XDG_RUNTIME_DIR/aivoice/door で待つ。だれかが使うときに起き、10 分だれも使わなければ終わる。
-//   砂場 (aibox) の中のものに許すのは、say とようすだけ (中からこの口が見えるのは aibox -w $XDG_RUNTIME_DIR/aivoice のとき)
+//   砂場 (aibox) の中のものに許すのは、say とようすだけ (中からこの口が見えるのは aibox -w $XDG_RUNTIME_DIR/aivoice のとき)。
+//   中のものの声には、字幕を出さない (aiwm は、砂場の中のものには画面を使わせない)
 #[path = "../lib/peer.rs"]
 mod peer;
 #[path = "../../../user/src/lib/place.rs"]
@@ -77,6 +81,7 @@ struct Config {
     player: String,
     volume: u32,
     lead: u64,
+    caption: bool,
 }
 
 fn config_path() -> PathBuf {
@@ -85,7 +90,7 @@ fn config_path() -> PathBuf {
 
 impl Config {
     fn load() -> Config {
-        let mut c = Config { source: String::new(), player: PLAYER.into(), volume: 100, lead: 30 };
+        let mut c = Config { source: String::new(), player: PLAYER.into(), volume: 100, lead: 30, caption: false };
         for l in std::fs::read_to_string(config_path()).unwrap_or_default().lines() {
             let l = l.trim();
             let Some((k, v)) = l.split_once(char::is_whitespace).filter(|_| !l.starts_with('#')) else { continue };
@@ -95,6 +100,7 @@ impl Config {
                 "player" => c.player = v.into(),
                 "volume" => c.volume = v.parse().map_or(c.volume, |v: u32| v.min(100)),
                 "lead" => c.lead = v.parse().unwrap_or(c.lead),
+                "caption" => c.caption = v == "on",
                 _ => eprintln!("aivoice: unknown setting {}", k),
             }
         }
@@ -235,6 +241,9 @@ struct Job {
     sound: Mutex<Sound>,
     came: Condvar,
     stop: AtomicBool,
+    /// 字幕を出すか (なければ、設定のとおり)
+    caption: Option<bool>,
+    over: AtomicBool,
     /// 頼んだ人に返すもの
     tell: Mutex<Option<SyncSender<String>>>,
 }
@@ -266,6 +275,16 @@ impl Job {
 
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
+    }
+
+    /// 鳴りはじめて ms で、何字めまで言ったか (空白は数えない)。字の時刻がなければ、全体の長さ (音がなければ silent) から
+    fn spoken(&self, ms: u64, silent: Option<u64>) -> usize {
+        let s = lock(&self.sound);
+        if !s.chars.is_empty() {
+            return s.chars.iter().filter(|c| c.1 as u64 <= ms).map(|c| letters(&c.0)).sum();
+        }
+        let all = silent.or_else(|| s.done.is_some().then(|| (s.pcm.len() * 1000 / RATE) as u64));
+        all.map_or(0, |all| (letters(&self.text) as u64 * ms.min(all) / all.max(1)) as usize)
     }
 }
 
@@ -300,7 +319,7 @@ impl Hub {
         }
     }
 
-    fn job(&self, text: &str, v: &Value, tell: Option<SyncSender<String>>) -> Result<Arc<Job>, String> {
+    fn job(&self, text: &str, v: &Value, outside: bool, tell: Option<SyncSender<String>>) -> Result<Arc<Job>, String> {
         let (by, with) = (v["by"].as_str().unwrap_or(""), v["with"].clone());
         if with.to_string().len() > TEXT {
             return Err(format!("with is longer than {} bytes", TEXT));
@@ -308,7 +327,8 @@ impl Hub {
         if text.chars().count() > TEXT {
             return Err(format!("the text is longer than {} characters", TEXT));
         }
-        let job = Arc::new(Job { id: self.id(), by: by.chars().take(64).collect(), text: text.into(), with, sound: Mutex::default(), came: Condvar::new(), stop: AtomicBool::new(false), tell: Mutex::new(tell) });
+        let caption = if outside { with["caption"].as_bool() } else { Some(false) };
+        let job = Arc::new(Job { id: self.id(), by: by.chars().take(64).collect(), text: text.into(), with, sound: Mutex::default(), came: Condvar::new(), stop: AtomicBool::new(false), caption, over: AtomicBool::new(false), tell: Mutex::new(tell) });
         let mut q = lock(&self.queue);
         if q.len() >= QUEUE {
             return Err("too many are waiting".into());
@@ -380,6 +400,7 @@ impl Hub {
                 }
             };
             let how = self.one(&job);
+            job.over.store(true, Ordering::SeqCst);
             *lock(&self.now) = None;
             lock(&self.asked_of).remove(&job.id);
             let end = match how {
@@ -433,11 +454,13 @@ impl Hub {
             self.close(to, true)?;
             let ms = 800 + job.text.chars().count() as u64 * 150;
             self.tell(job, json!({ "event": "start", "id": job.id, "by": job.by, "text": job.text, "with": job.with, "at": now_ns(), "in_ms": 0, "silent": true, "ms": ms }));
+            job.captions(c.caption, now_ns(), Some(ms));
             drop(job.came.wait_timeout_while(lock(&job.sound), Duration::from_millis(ms), |_| !job.stopped()));
             return Ok(false);
         }
         let mut to = to.ok_or("the player has no input")?;
         self.tell(job, json!({ "event": "start", "id": job.id, "by": job.by, "text": job.text, "with": job.with, "at": now_ns() + (pad + c.lead) * 1_000_000, "in_ms": pad + c.lead }));
+        job.captions(c.caption, now_ns() + (pad + c.lead) * 1_000_000, None);
         let _ = to.write_all(&vec![0; pad as usize * RATE / 1000 * 2]);
         let (mut at, mut chars, mut levels) = (0, 0, 0);
         loop {
@@ -502,6 +525,101 @@ impl Hub {
     }
 }
 
+// ---- 字幕 ----
+
+/// 字幕の 1 まいの長さ: これより長くなったら、つぎの文の終わりで、つぎの読点で、かならず、めくる
+const PAGE: (usize, usize, usize) = (24, 60, 110);
+/// 声の進みを見るあいだと、進まなくても aiwm に言うあいだ (言わないと、字幕は消える)
+const LOOK: Duration = Duration::from_millis(30);
+const STILL: Duration = Duration::from_millis(500);
+
+fn letters(s: &str) -> usize {
+    s.chars().filter(|c| !c.is_whitespace()).count()
+}
+
+/// 声の文を、字幕の 1 まいずつに
+fn pages(text: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut it = text.chars().peekable();
+    // 文の終わりのあと (とじるかっこは、前の文につける)
+    let mut end = false;
+    while let Some(c) = it.next() {
+        let next = it.peek().copied().unwrap_or(' ');
+        let page = out.last_mut().unwrap();
+        page.push(c);
+        end = "。！？!?\n".contains(c) || (c == '.' && next.is_whitespace()) || (end && "」』）)\"".contains(c));
+        let n = page.chars().count();
+        let turn = n >= PAGE.0 && end || n >= PAGE.1 && ("、，,".contains(c) || c.is_whitespace()) || n >= PAGE.2;
+        if turn && !"。、！？!?」』）)\"".contains(next) {
+            out.push(String::new());
+        }
+    }
+    out.iter().map(|p| p.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|p| !p.is_empty()).collect()
+}
+
+/// はじめから n 字を言ったとき、出しておく 1 まいと、その中で言った字の数。つぎの 1 まいは、その字を言いはじめてから
+fn place(pages: &[String], mut n: usize) -> (usize, usize) {
+    for (i, p) in pages.iter().enumerate() {
+        let has = letters(p);
+        if n <= has || i + 1 == pages.len() {
+            return (i, n.min(has));
+        }
+        n -= has;
+    }
+    (0, 0)
+}
+
+/// aiwm の口 (desktop/src/lib/hand.rs) に頼む。画面がなければ false
+fn screen(line: &str) -> bool {
+    let talk = || {
+        let mut c = UnixStream::connect(dir().with_file_name("aiwm"))?;
+        c.set_read_timeout(Some(Duration::from_secs(1)))?;
+        c.write_all(line.as_bytes())?;
+        c.shutdown(std::net::Shutdown::Write)?;
+        std::io::copy(&mut c, &mut std::io::sink())
+    };
+    talk().is_ok()
+}
+
+impl Job {
+    /// 字幕を出すなら、はじめる (べつのスレッドで。声は待たせない)。at は、聞こえはじめる時刻
+    fn captions(self: &Arc<Self>, always: bool, at: u64, silent: Option<u64>) {
+        let pages = pages(&self.text);
+        if !self.caption.unwrap_or(always) || pages.is_empty() {
+            return;
+        }
+        let job = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_nanos(at.saturating_sub(now_ns())));
+            let (mut shown, mut told) = (None, Instant::now());
+            loop {
+                let over = job.over.load(Ordering::SeqCst);
+                // とめられたら、そのまま消えていく
+                if job.stopped() {
+                    return;
+                }
+                let n = if over { usize::MAX } else { job.spoken(now_ns().saturating_sub(at) / 1_000_000, silent) };
+                let now = place(&pages, n);
+                if shown != Some(now) || told.elapsed() > STILL {
+                    let page = &pages[now.0];
+                    let mut line = format!("said {} {}\n", now.1, page);
+                    if shown.is_none_or(|s: (usize, usize)| s.0 != now.0) {
+                        line.insert_str(0, &format!("say {}\n", page));
+                    }
+                    if !screen(&line) {
+                        return;
+                    }
+                    (shown, told) = (Some(now), Instant::now());
+                }
+                if over {
+                    return;
+                }
+                std::thread::sleep(LOOK);
+            }
+        });
+    }
+}
+
 /// 音の大きさ (0 から 1。小数 3 けた)
 fn level(x: &[i16]) -> f64 {
     let e = x.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / x.len().max(1) as f64;
@@ -551,11 +669,11 @@ fn guest(hub: &Arc<Hub>, c: UnixStream) -> Result<(), String> {
     }
     let (tx, rx) = sync_channel(BEHIND);
     if let Some(text) = v["say"].as_str() {
-        let job = hub.job(text, &v, Some(tx))?;
+        let job = hub.job(text, &v, outside, Some(tx))?;
         hub.make(&job);
         pour(rx, to);
     } else if is("play") {
-        let job = hub.job(v["text"].as_str().unwrap_or(""), &v, Some(tx))?;
+        let job = hub.job(v["text"].as_str().unwrap_or(""), &v, outside, Some(tx))?;
         let j = job.clone();
         std::thread::spawn(move || {
             // ここで受けるのは JSON の行だけ (形は、頼む側の aivoice play がそろえる)
@@ -673,7 +791,7 @@ fn connect() -> UnixStream {
     if let Ok(c) = UnixStream::connect(&path) {
         return c;
     }
-    let me = std::env::current_exe().unwrap_or_else(|e| die(e));
+    let me = place::me().unwrap_or_else(|e| die(e));
     let mut c = Command::new(me);
     c.arg("run").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).current_dir("/");
     unsafe {
@@ -784,6 +902,11 @@ fn main() {
         "stop" => ask(&connect(), json!({ "stop": true }), show),
         "volume" if words.is_empty() => ask(&connect(), json!({ "status": true }), |l| show(&serde_json::from_str::<Value>(l).unwrap_or_default()["volume"].to_string())),
         "volume" => ask(&connect(), json!({ "volume": words.parse::<u64>().unwrap_or_else(|_| die("volume: 0 to 100")) }), |_| true),
+        "caption" => match words.as_str() {
+            "" => println!("{}", if Config::load().caption { "on" } else { "off" }),
+            "on" | "off" => set_config("caption", &words).unwrap_or_else(|e| die(e)),
+            _ => die("caption: on or off"),
+        },
         "listen" => ask(&connect(), json!({ "listen": true, "ahead": ahead }), show),
         "source" => {
             let c = connect();
@@ -796,7 +919,7 @@ fn main() {
                 }
             }
         }
-        _ => die("usage: aivoice [say [-w] [--by NAME] [--with JSON] TEXT | play [--by NAME] [--with JSON] [--text T] | stop | volume [0-100] | listen [--ahead MS] | source]"),
+        _ => die("usage: aivoice [say [-w] [--by NAME] [--with JSON] TEXT | play [--by NAME] [--with JSON] [--text T] | stop | volume [0-100] | caption [on|off] | listen [--ahead MS] | source]"),
     }
 }
 
@@ -834,9 +957,38 @@ mod tests {
     }
 
     #[test]
+    fn captions() {
+        assert_eq!(pages("やあ。アイだよ！"), ["やあ。アイだよ！"]);
+        let a = "いまから、この窓に、小さなお話を書いてみるね。";
+        assert_eq!(pages(&format!("「{}」\n  うまく  いくかな？", a)), [format!("「{}」", a), "うまく いくかな？".into()]);
+        assert_eq!(pages("The first one is version 1.5 of it. And the second."), ["The first one is version 1.5 of it.", "And the second."]);
+        let long = "あ".repeat(70) + "、" + &"い".repeat(150);
+        assert_eq!(pages(&long).iter().map(|p| p.chars().count()).collect::<Vec<_>>(), [71, 110, 40]);
+        assert!(pages(" \n").is_empty());
+        let p = ["あ い".to_string(), "うえお".into()];
+        assert_eq!([0, 1, 2, 3, 5, 9].map(|n| place(&p, n)), [(0, 0), (0, 1), (0, 2), (1, 1), (1, 3), (1, 3)]);
+    }
+
+    #[test]
+    fn how_far() {
+        let hub = Hub::default();
+        let j = hub.job("あ いう", &json!({ "with": { "caption": true } }), true, None).unwrap();
+        assert_eq!((j.caption, j.spoken(500, None), j.spoken(500, Some(1000)), j.spoken(9000, Some(1000))), (Some(true), 0, 1, 3));
+        // 長さは、みな届いてからわかる
+        j.add(&json!({ "audio_base64": to_base64(&vec![0; RATE * 2]) })).unwrap();
+        assert_eq!(j.spoken(400, None), 0);
+        j.done(Ok(()));
+        assert_eq!((j.spoken(400, None), j.spoken(700, None)), (1, 2));
+        j.add(&json!({ "alignment": { "characters": ["あ", " ", "い", "う"], "character_start_times_seconds": [0.1, 0.2, 0.3, 0.9], "character_end_times_seconds": [0.2, 0.3, 0.9, 1.0] } })).unwrap();
+        assert_eq!([50, 250, 400, 950].map(|ms| j.spoken(ms, None)), [0, 1, 2, 3]);
+        // 砂場の中の人は、画面に出せない
+        assert_eq!(hub.job("あ", &json!({ "with": { "caption": true } }), false, None).unwrap().caption, Some(false));
+    }
+
+    #[test]
     fn half_samples_join() {
         let hub = Hub::default();
-        let j = hub.job("", &Value::Null, None).unwrap();
+        let j = hub.job("", &Value::Null, true, None).unwrap();
         for b in [&[1u8, 2, 3][..], &[4, 5], &[6]] {
             j.add(&json!({ "audio_base64": to_base64(b) })).unwrap();
         }

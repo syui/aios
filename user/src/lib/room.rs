@@ -330,7 +330,7 @@ fn conf(d: &Path) -> R<Value> {
 
 /// 部屋を起こして、見はり役の番号を返す。lock を持って呼ぶ
 fn start(d: &Path) -> R<i32> {
-    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let me = crate::place::me().map_err(|e| e.to_string())?;
     // 環境なしで、場所はいまのディレクトリで: 1 番も同じ /proc/1/environ と cmdline になり、部屋の中から読める
     let mut c = Command::new(me);
     c.arg("--room-init").arg(d.file_name().unwrap_or_default()).env_clear().stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).current_dir(d);

@@ -7,9 +7,8 @@ Linux よりよくする候補をまとめる。
 ## 手本の Linux
 
 手本は kernel.org の Linux を arm64 で小さな設定で作り、aios と同じ QEMU の virt で起こしたもの (test/linux-vm.sh)。
-いまの手本は 7.4-rc7 (`mainline`)。ldiff の既定は `mainline`、CI の sysdiff の答え (test/sysdiff/。版は linux.sum) も
-7.4-rc7 のもの。aish の sysdiff の既定は最新の安定版 (`latest`)。7.4 の安定版が出たら手本を latest にもどす
-(doc/todo.json の linux-7.4-final)。
+いまの手本は 7.4 (最新の安定版 `latest`)。ldiff と aish の sysdiff の既定も `latest`、CI の sysdiff の答え (test/sysdiff/。
+版は linux.sum) も 7.4 のもの。7.5 で足されるもののうち、いまの答えとぶつからないものは先に合わせた (下の「7.5 から」)。
 
 - `test/linux-vm.sh version|build|run|exec|rootexec [latest|mainline|X.Y.Z|X.Y-rcN] ...`: version は kernel.org の
   latest_stable か mainline の版 (rc の tarball は git.kernel.org から、sha256 なしで HTTPS で取る)。build は版ごとに
@@ -24,11 +23,24 @@ Linux よりよくする候補をまとめる。
 
 1. 前の版からの差分 (git.kernel.org の rawdiff) を、ドライバ、ほかの CPU、KVM、bpf、trace をのぞいて読み、aios に
    かかわるものを合わせる
-2. `test/sysdiff-ci.sh golden mainline` で CI の答えを作りなおす (版の行のほかが同じかを見る)
+2. `test/sysdiff-ci.sh golden VER` で CI の答えを作りなおす (版の行のほかが同じかを見る)
 3. ldiff のテスト (test/*.c のうち、頭に Linux とのくらべかたがあるもの) を前と新しい版の両方 (`--linux VER`) で動かして
    くらべる。ちがったものが、その版で変わったところ
 4. test/chosen.c を新しい Linux で動かし (`SAME` が出たら、えらんだちがいの表を見なおす)、test/fsbugs.c と `sysdiff -r`
    で手本のまちがいが直ったかを見る
+
+まだ版のないもの (merge window のとちゅう) は、木を取って同じ設定 (test/linux.config) で作った Image を build/linux/NAME/ に、
+設定の sha256 を config.sha256 に置けば、`--linux NAME` でくらべられる。
+
+### 7.5 から、先に合わせたもの
+
+7.5-rc1 はまだ出ていない (2026-12-25。merge window の木でくらべた)。
+
+- pidfd: exe、cwd、root の fd を返す ioctl (PIDFD_GET_EXE / CWD / ROOT)、PIDFD_GETFD_NO_SHARED_FILES、process_mrelease の
+  直し、ほかの pid namespace の相手の EREMOTE (doc/syscall.md の「pidfd」。`test/pidfdget.c`)
+- timerfd_create の CLOCK_TAI (doc/syscall.md の「時計を合わせる」。`test/clockset.c`)
+
+7.4 とぶつかるもの (答えが変わる) は 7.5-rc1 を手本にするときに (doc/todo.json の linux-7.5-rc1)。
 
 ### 7.4 で変わって、aios も合わせたもの
 
@@ -54,6 +66,11 @@ Linux よりよくする候補をまとめる。
 
 手本を読んでいて合わせたもの (版の変わりめではない):
 
+- ほかのプロセスを見てよいか (`__ptrace_may_access`) は、cred.rs の ptrace_may_access 1 つで決める: ptrace、/proc/PID、
+  pidfd_getfd と pidfd の ioctl、kcmp、perf、get_robust_list、setns。前はそれぞれで見ていて、ユーザー namespace と
+  capability (相手の permitted が自分のものにふくまれるか) を見ないところがあった
+- 壁の時計を合わせたら、その時刻で待つものを合わせなおす (doc/syscall.md の「時計を合わせる」。`test/clockset.c`)
+- リースと、大きなロックなしの open がぶつかるとき (doc/fs.md の「リースと delegation」。`test/leaserace.c`)
 - PTRACE_O_SUSPEND_SECCOMP (check_ptrace_options): CAP_SYS_ADMIN がいり、呼ぶほうに seccomp がかかっているか、呼ぶほうも
   SUSPEND_SECCOMP で ptrace されていれば EPERM。印をつけたあいだは seccomp を見ない (CRIU の restore)。PTRACE_SEIZE の
   知らない印は EIO (SETOPTIONS は EINVAL)。`test/ptrace3.c`
@@ -81,7 +98,7 @@ test/ldiff.sh [--root] [--net] [--linux VER] [--fresh] [--kernel .|FILE|COMMIT] 
 aish の `ldiff` も同じ (tests か name と args、root、net、linux、fresh、kernel、linux_only、aios_only)。
 
 1. test/NAME.c を aarch64 の静的なもの (test/bin/NAME) に作る (.c のほうが新しければ)
-2. 手本の Linux (`test/linux-vm.sh exec VER`。既定は mainline) で nobody で動かす。答えは build/linux-answers/ にとっておき、
+2. 手本の Linux (`test/linux-vm.sh exec VER`。既定は latest) で nobody で動かす。答えは build/linux-answers/ にとっておき、
    プログラムと引数と版と test/linux.config が同じなら動かさない (`--fresh` で動かしなおす)
 3. いま動いている aios の VM (`test/vm.py start --www test`) で ai で、Linux と同時に動かす。`--kernel` なら、そのカーネル
    (`.` は作業中のソース) を作って `-snapshot` で起こしなおしてから
@@ -373,7 +390,7 @@ kernel/src/inet.rs (Linux の net/ipv4/ と同じ考え):
 - bind の決まりは inet_bind_conflict と udp_lib_lport_inuse。空いたポートは 32768〜60999 (TCP は bind(0) と listen が奇数、
   connect が偶数を先に: test/portparity.c)。1024 より下は root だけ
 - TIME_WAIT と閉じたあとの FIN_WAIT2 は 60 秒。/proc/net/tcp と /proc/net/sockstat は Linux と同じ形 (番地の欄は root でも 0)
-- listen の行列があふれたら SYN を落とし (syncookies なし)、つなぐほうは 1、2、4 ... 秒でやりなおす (6 回で ETIMEDOUT)
+- 中どうしの listen の行列があふれたら SYN を落とし (外からのものは SYN cookies: doc/net.md)、つなぐほうは 1、2、4 ... 秒でやりなおす (6 回で ETIMEDOUT)
 - 自分につなぐ、urgent、FIN と RST の移りかた、SO_LINGER 0、MSG_MORE と TCP_CORK、入れ物の大きさ (SO_SNDBUF 2626560、
   TCP_MAXSEG 32741 から 32768、IP_MTU 65535: Linux 7.3 で測った) も Linux と同じ。listen の前に shutdown(SHUT_WR) した口の子
   は、つながったところで FIN を送る

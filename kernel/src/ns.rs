@@ -1082,15 +1082,9 @@ pub fn setns(fd: i64, flags: u64) -> Result<i64, i64> {
                 return Err(crate::why::inval());
             }
             let t = crate::proc::find_any(*pid).ok_or(-ESRCH)?;
-            // PTRACE_MODE_READ_REALCREDS (本当の uid と gid が相手の 3 つにみな同じで dumpable、でなければ CAP_SYS_PTRACE。
-            // それから LSM)
-            if t.tgid != me.tgid {
-                let (mc, tc) = (&me.cred, &t.cred);
-                let ids = [tc.uid, tc.euid, tc.suid].iter().all(|&u| u == mc.uid) && [tc.gid, tc.egid, tc.sgid].iter().all(|&g| g == mc.gid);
-                let dump = t.mm.is_none() || crate::pidfd::dumpable(t) == 1;
-                if !((ids && dump) || mc.capable(crate::cred::CAP_SYS_PTRACE)) || crate::security::ptrace_access_check(tc, crate::security::PTRACE_MODE_READ).is_err() {
-                    return Err(-EPERM);
-                }
+            // PTRACE_MODE_READ_REALCREDS
+            if !crate::cred::ptrace_may_access(t, false, false) {
+                return Err(-EPERM);
             }
             if t.state == crate::proc::State::Zombie {
                 return Err(-ESRCH);

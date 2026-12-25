@@ -196,7 +196,7 @@ fn start(mode: &str, args: &[String]) -> Result<State, String> {
     if mode == "live" {
         target()?;
     }
-    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let me = place::me().map_err(|e| e.to_string())?;
     let mut c = Command::new(me);
     c.arg("run").arg(mode).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     unsafe {
@@ -618,7 +618,7 @@ fn run_panel() -> Result<(), String> {
         }
         // はじめるときは、この窓を消してから (録画に入らないように)
         let own = |args: &[&str]| {
-            let me = std::env::current_exe().map_err(|e| e.to_string())?;
+            let me = place::me().map_err(|e| e.to_string())?;
             let mut c = Command::new(me);
             unsafe {
                 c.pre_exec(|| {

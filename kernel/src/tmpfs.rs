@@ -4,6 +4,7 @@ use crate::vfs::*;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::cell::RefCell;
@@ -14,24 +15,78 @@ use crate::memlayout::PGSIZE;
 /// (BKL を持たない速いフォールトからも足し引きするので atomic)
 static USED: AtomicUsize = AtomicUsize::new(0);
 
-/// tmpfs に使えるのは RAM の半分まで (Linux の tmpfs の既定と同じ)。
+/// tmpfs に使えるのは、どの tmpfs と memfd もあわせて RAM の半分まで (Linux は 1 つごとにだけ)。
 /// それより書くと ENOSPC (メモリを使いきって止まらないように。tmpfs のページはスワップへ出せない)
 fn limit() -> usize {
     crate::memlayout::ram_size() / PGSIZE / 2
 }
 
-fn take_page() -> Result<*mut u8, i64> {
+/// 1 つの tmpfs (Linux の shmem_sb_info)。上限が 0 なら限りなし
+pub struct Sb {
+    id: usize,
+    /// size / nr_blocks (ページ)
+    max_blocks: AtomicUsize,
+    blocks: AtomicUsize,
+    /// nr_inodes。つけたしたリンクも 1 つに数える (Linux の shmem_link)
+    max_inodes: AtomicUsize,
+    inodes: AtomicUsize,
+}
+
+impl Sb {
+    /// 言わなければ、どちらも RAM のページの半分 (Linux の shmem_default_max_blocks と max_inodes)
+    fn new(max_blocks: usize, max_inodes: usize) -> Arc<Sb> {
+        Arc::new(Sb { id: new_fs_id(), max_blocks: AtomicUsize::new(max_blocks), blocks: AtomicUsize::new(0), max_inodes: AtomicUsize::new(max_inodes), inodes: AtomicUsize::new(0) })
+    }
+
+    /// n を 1 つふやす。上限までなら
+    fn take(n: &AtomicUsize, max: &AtomicUsize) -> Result<(), i64> {
+        let max = max.load(Ordering::Relaxed);
+        n.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| (max == 0 || v < max).then_some(v + 1)).map(|_| ()).map_err(|_| -ENOSPC)
+    }
+
+    /// inode かリンクを 1 つ (Linux の shmem_reserve_inode)
+    fn take_inode(&self) -> Result<(), i64> {
+        Self::take(&self.inodes, &self.max_inodes)
+    }
+
+    fn put_inode(&self) {
+        self.inodes.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// 付けなおし (Linux の shmem_reconfigure): 限りのなかったものにはつけられず、使っているより小さくはできない
+    fn change(&self, o: &Options) -> Result<(), i64> {
+        for (want, max, n) in [(o.blocks, &self.max_blocks, &self.blocks), (o.inodes, &self.max_inodes, &self.inodes)] {
+            let Some(want) = want.map(|w| w as usize) else { continue };
+            if want != 0 && (max.load(Ordering::Relaxed) == 0 || n.load(Ordering::Relaxed) > want) {
+                return Err(crate::why::inval());
+            }
+        }
+        for (want, max) in [(o.blocks, &self.max_blocks), (o.inodes, &self.max_inodes)] {
+            if let Some(w) = want {
+                max.store(w as usize, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn take_page(sb: &Sb) -> Result<*mut u8, i64> {
     if USED.load(Ordering::Relaxed) >= limit() {
         return Err(-ENOSPC);
     }
-    let p = crate::kalloc::alloc().ok_or(-ENOSPC)?;
+    Sb::take(&sb.blocks, &sb.max_blocks)?;
+    let Some(p) = crate::kalloc::alloc() else {
+        sb.blocks.fetch_sub(1, Ordering::Relaxed);
+        return Err(-ENOSPC);
+    };
     USED.fetch_add(1, Ordering::Relaxed);
     // 書いた人の memory の入れものの shmem (file にも数える)。上限は見ない (aios は tmpfs で OOM を起こさない)
     crate::memcg::charge(p, crate::memcg::SHMEM, crate::memcg::Limit::None);
     Ok(p)
 }
 
-fn put_page(p: *mut u8) {
+fn put_page(sb: &Sb, p: *mut u8) {
+    sb.blocks.fetch_sub(1, Ordering::Relaxed);
     // ページは参照で持つ (写しているところがまだ見ているかもしれない)
     crate::kalloc::put(p);
     USED.fetch_sub(1, Ordering::Relaxed);
@@ -51,13 +106,14 @@ pub fn shmem_pages() -> usize {
 /// (Linux の tmpfs の xarray と同じく、1 TiB 先に 1 バイト書いても表は 1 つ。前は番号の並び (Vec) を
 /// そこまで伸ばしたので、ヒープを使いきって止まった)
 pub struct Pages {
+    sb: Arc<Sb>,
     pages: BTreeMap<usize, *mut u8>,
     len: usize,
 }
 
 impl Pages {
-    const fn new() -> Self {
-        Pages { pages: BTreeMap::new(), len: 0 }
+    fn new(sb: &Arc<Sb>) -> Self {
+        Pages { sb: sb.clone(), pages: BTreeMap::new(), len: 0 }
     }
 
     fn read(&self, off: usize, buf: &mut [u8]) -> usize {
@@ -100,7 +156,7 @@ impl Pages {
             let k = (PGSIZE - po).min(buf.len() - done);
             let p = match self.pages.get(&pi) {
                 Some(&p) => p,
-                None => match take_page() {
+                None => match take_page(&self.sb) {
                     Ok(p) => {
                         self.pages.insert(pi, p);
                         p
@@ -126,7 +182,7 @@ impl Pages {
         if len < self.len {
             let keep = len.div_ceil(PGSIZE);
             for (_, p) in self.pages.split_off(&keep) {
-                put_page(p);
+                put_page(&self.sb, p);
             }
             // 残ったページの後ろを 0 に
             if len % PGSIZE != 0
@@ -164,7 +220,7 @@ impl Pages {
             let mut mid = self.pages.split_off(&first);
             let mut rest = mid.split_off(&last);
             for (_, p) in mid {
-                put_page(p);
+                put_page(&self.sb, p);
             }
             self.pages.append(&mut rest);
         }
@@ -191,7 +247,7 @@ impl Pages {
 impl Drop for Pages {
     fn drop(&mut self) {
         for (_, p) in core::mem::take(&mut self.pages) {
-            put_page(p);
+            put_page(&self.sb, p);
         }
     }
 }
@@ -222,9 +278,9 @@ impl Data {
         }
     }
 
-    fn owned(&mut self) -> Result<&mut Pages, i64> {
+    fn owned(&mut self, sb: &Arc<Sb>) -> Result<&mut Pages, i64> {
         if let Data::Static(b) = self {
-            let mut p = Pages::new();
+            let mut p = Pages::new(sb);
             if p.write(0, b)? < b.len() {
                 return Err(-ENOSPC);
             }
@@ -310,7 +366,7 @@ struct Attr {
 }
 
 pub struct TmpInode {
-    fs: usize,
+    sb: Arc<Sb>,
     ino: u64,
     attr: RefCell<Attr>,
     node: RefCell<Node>,
@@ -347,6 +403,7 @@ pub fn inodes() -> (usize, usize) {
 impl Drop for TmpInode {
     fn drop(&mut self) {
         *INODES.get() -= 1;
+        self.sb.put_inode();
         // 中のものは 1 つずつ (ふつうに落とすと、深いディレクトリでカーネルのスタックがあふれる)
         let mut kids: Vec<Rc<TmpInode>> = match self.node.get_mut() {
             Node::Dir(m) => core::mem::take(m).into_values().collect(),
@@ -360,7 +417,7 @@ impl Drop for TmpInode {
             }
         }
         // 写したページ (MAP_PRIVATE) がページキャッシュに残っていれば捨てる (番号はまた使わないが、残ったままになる)
-        crate::vm::file_changed((self.fs, self.ino));
+        crate::vm::file_changed((self.sb.id, self.ino));
     }
 }
 
@@ -370,7 +427,9 @@ fn now() -> u64 {
 }
 
 impl TmpInode {
-    fn new(fs: usize, mode: u32, node: Node) -> Rc<TmpInode> {
+    /// 数の上限 (Linux の nr_inodes) は、ここで見る
+    fn new(sb: &Arc<Sb>, mode: u32, node: Node) -> Result<Rc<TmpInode>, i64> {
+        sb.take_inode()?;
         *INODES.get() += 1;
         let ino = {
             let n = NEXT_INO.get();
@@ -379,7 +438,7 @@ impl TmpInode {
         };
         let nlink = if matches!(node, Node::Dir(_)) { 2 } else { 1 };
         let t = now();
-        Rc::new(TmpInode { fs, ino, attr: RefCell::new(Attr { mode, uid: 0, gid: 0, nlink, mtime: t, ctime: t, atime: t, btime: t }), node: RefCell::new(node), seals: core::cell::Cell::new(None), linkable: core::cell::Cell::new(false), pos: RefCell::new(DirPos::default()) })
+        Ok(Rc::new(TmpInode { sb: sb.clone(), ino, attr: RefCell::new(Attr { mode, uid: 0, gid: 0, nlink, mtime: t, ctime: t, atime: t, btime: t }), node: RefCell::new(node), seals: core::cell::Cell::new(None), linkable: core::cell::Cell::new(false), pos: RefCell::new(DirPos::default()) }))
     }
 
     fn touch(&self) {
@@ -389,9 +448,9 @@ impl TmpInode {
     }
 
     /// 同じ tmpfs の inode か
-    fn downcast(i: &InodeRef, fs: usize) -> Result<Rc<TmpInode>, i64> {
+    fn downcast(i: &InodeRef, sb: &Arc<Sb>) -> Result<Rc<TmpInode>, i64> {
         let t = i.as_any().downcast_ref::<TmpInode>().ok_or(-EXDEV)?;
-        if t.fs != fs {
+        if !Arc::ptr_eq(&t.sb, sb) {
             return Err(-EXDEV);
         }
         // 中身が TmpInode だと確かめたので、同じ Rc を具体的な型で取り出す
@@ -413,7 +472,7 @@ impl TmpInode {
             S_IFLNK => Node::Symlink(String::from_utf8_lossy(data).to_string()),
             _ => Node::File(Data::Static(data)),
         };
-        let child = TmpInode::new(self.fs, mode, node);
+        let child = TmpInode::new(&self.sb, mode, node)?;
         child.attr.borrow_mut().mtime = mtime;
         // ほかのものと同じく (パスの覚えは、ないという答えも覚えている)
         crate::vfs::name_changed(self.id(), name);
@@ -450,13 +509,9 @@ impl TmpInode {
 /// どのディレクトリにも入っていないファイル (memfd_create)。みんな同じ見えない tmpfs のもの。
 /// 作ったプロセスのもので、封は seals から始まる
 pub fn anon_file(uid: u32, gid: u32, mode: u32, seals: u32) -> InodeRef {
-    static FS: Bkl<usize> = Bkl::new(0);
-    let fs = FS.get();
-    if *fs == 0 {
-        *fs = new_fs_id();
-    }
-    let fs = *fs;
-    let t = TmpInode::new(fs, S_IFREG | mode, Node::File(Data::Owned(Pages::new())));
+    static SB: Bkl<Option<Arc<Sb>>> = Bkl::new(None);
+    let sb = SB.get().get_or_insert_with(|| Sb::new(0, 0));
+    let t = TmpInode::new(sb, S_IFREG | mode, Node::File(Data::Owned(Pages::new(sb)))).unwrap_or_else(|_| unreachable!());
     {
         let mut a = t.attr.borrow_mut();
         a.uid = uid;
@@ -468,12 +523,17 @@ pub fn anon_file(uid: u32, gid: u32, mode: u32, seals: u32) -> InodeRef {
 }
 
 pub fn new_root() -> Rc<TmpInode> {
-    TmpInode::new(new_fs_id(), S_IFDIR | 0o755, Node::Dir(BTreeMap::new()))
+    sized_root(None, None)
+}
+
+fn sized_root(blocks: Option<u64>, inodes: Option<u64>) -> Rc<TmpInode> {
+    let sb = Sb::new(blocks.map_or(limit(), |b| b as usize), inodes.map_or(limit(), |n| n as usize));
+    // 1 つめなので、上限には当たらない
+    TmpInode::new(&sb, S_IFDIR | 0o755, Node::Dir(BTreeMap::new())).unwrap_or_else(|_| unreachable!())
 }
 
 /// tmpfs のマウントのオプション (Linux の shmem_options と shmem_parse_one): わたされたものだけ。mount(2) の data と
-/// fsconfig の両方から。覚えて、mountinfo と statmount に Linux の shmem_show_options と同じに出す (aios は size と
-/// nr_inodes の上限は見ない: どの tmpfs も RAM の半分まで)
+/// fsconfig の両方から。覚えて、mountinfo と statmount に Linux の shmem_show_options と同じに出す
 #[derive(Default, Clone)]
 pub struct Options {
     /// size / nr_blocks (ページ)
@@ -579,7 +639,7 @@ impl Options {
     /// 新しい tmpfs の根 (mode と持ち主はオプションか、1777 とマウントした人) を作り、オプションをそのファイル
     /// システムに覚える
     pub fn new_root(&self) -> Result<InodeRef, i64> {
-        let r: InodeRef = new_root();
+        let r: InodeRef = sized_root(self.blocks, self.inodes);
         r.set_mode(self.mode.unwrap_or(0o1777))?;
         let c = crate::cred::current();
         let owner = (self.uid.unwrap_or(c.fsuid), self.gid.unwrap_or(c.fsgid));
@@ -588,6 +648,23 @@ impl Options {
         set_fs_owner(r.id().0);
         Ok(r)
     }
+}
+
+/// 付けなおし (mount -o remount,size=…): size と nr_inodes を変え、見せる文字もそのとおりに (Linux の shmem_reconfigure:
+/// mode と uid、gid は、はじめのまま)
+pub fn reconfigure(root: &InodeRef, o: &Options) -> Result<(), i64> {
+    let Some(t) = root.as_any().downcast_ref::<TmpInode>() else { return Ok(()) };
+    t.sb.change(o)?;
+    let old = crate::vfs::fs_opts(t.sb.id);
+    let keep = |k: &str| old.split(',').find(|s| s.starts_with(k)).map(|s| alloc::format!(",{}", s)).unwrap_or_default();
+    let mut s = o.blocks.map_or_else(|| keep("size="), |b| alloc::format!(",size={}k", b * (PGSIZE as u64 / 1024)));
+    s.push_str(&o.inodes.map_or_else(|| keep("nr_inodes="), |n| alloc::format!(",nr_inodes={}", n)));
+    for kv in old.split(',').filter(|s| !s.is_empty() && !s.starts_with("size=") && !s.starts_with("nr_inodes=")) {
+        s.push(',');
+        s.push_str(kv);
+    }
+    set_fs_opts(t.sb.id, s);
+    Ok(())
 }
 
 /// mount(2) の data (Linux の generic_parse_monolithic: "," で分けた key か key=value)。ro / rw などファイルシステムによらない
@@ -625,7 +702,7 @@ impl Inode for TmpInode {
     }
 
     fn id(&self) -> (usize, u64) {
-        (self.fs, self.ino)
+        (self.sb.id, self.ino)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -724,13 +801,13 @@ impl Inode for TmpInode {
         }
         match &mut *self.node.borrow_mut() {
             Node::File(d) => {
-                let p = d.owned()?;
+                let p = d.owned(&self.sb)?;
                 let pi = foff / PGSIZE;
                 let frame = match p.pages.get(&pi) {
                     Some(&f) => f,
                     None if crate::proc::noio_on() => return Ok(None),
                     None => {
-                        let f = take_page()?;
+                        let f = take_page(&self.sb)?;
                         p.pages.insert(pi, f);
                         f
                     }
@@ -759,7 +836,7 @@ impl Inode for TmpInode {
         // 中身が変わる: ページキャッシュ (vm.rs) にある分を捨てる
         crate::vm::file_changed(self.id());
         let n = match &mut *self.node.borrow_mut() {
-            Node::File(d) => d.owned()?.write(off, buf)?,
+            Node::File(d) => d.owned(&self.sb)?.write(off, buf)?,
             Node::Dir(_) => return Err(-EISDIR),
             _ => return Err(crate::why::inval()),
         };
@@ -783,7 +860,7 @@ impl Inode for TmpInode {
                     // 写しているところから、なくなるページを外す (vm.rs)
                     crate::vm::drop_file_pages(self.id(), len.div_ceil(PGSIZE), usize::MAX);
                 }
-                d.owned()?.truncate(len);
+                d.owned(&self.sb)?.truncate(len);
                 same
             }
             Node::Dir(_) => return Err(-EISDIR),
@@ -825,7 +902,7 @@ impl Inode for TmpInode {
                     return Err(-EPERM);
                 }
                 drop_pages(off as usize, end);
-                d.owned()?.punch(off as usize, end);
+                d.owned(&self.sb)?.punch(off as usize, end);
             }
             Node::File(d) => {
                 if mode & ZERO_RANGE != 0 && seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
@@ -836,10 +913,10 @@ impl Inode for TmpInode {
                 }
                 if mode & ZERO_RANGE != 0 {
                     drop_pages(off as usize, end);
-                    d.owned()?.punch(off as usize, end);
+                    d.owned(&self.sb)?.punch(off as usize, end);
                 }
                 if mode & KEEP_SIZE == 0 && end > d.len() {
-                    d.owned()?.truncate(end);
+                    d.owned(&self.sb)?.truncate(end);
                 }
             }
             _ => return Err(-EOPNOTSUPP),
@@ -912,14 +989,14 @@ impl Inode for TmpInode {
         crate::vfs::name_changed(self.id(), name);
         let mode = node.type_bits() | (mode & 0o7777);
         let node = match node {
-            NewNode::File => Node::File(Data::Owned(Pages::new())),
+            NewNode::File => Node::File(Data::Owned(Pages::new(&self.sb))),
             NewNode::Dir => Node::Dir(BTreeMap::new()),
             NewNode::Symlink(t) => Node::Symlink(t),
             NewNode::Dev(ma, mi) | NewNode::Blk(ma, mi) => Node::Dev(ma, mi),
             // 中身のない特別なもの (種類は mode で見分ける)
             NewNode::Fifo | NewNode::Sock => Node::Fifo,
         };
-        let child = TmpInode::new(self.fs, mode, node);
+        let child = TmpInode::new(&self.sb, mode, node)?;
         self.insert(name, child.clone())?;
         Ok(child)
     }
@@ -938,7 +1015,7 @@ impl Inode for TmpInode {
         if *INODES.get() >= inode_limit() {
             return Err(-ENOSPC);
         }
-        let t = TmpInode::new(self.fs, S_IFREG | (mode & 0o7777), Node::File(Data::Owned(Pages::new())));
+        let t = TmpInode::new(&self.sb, S_IFREG | (mode & 0o7777), Node::File(Data::Owned(Pages::new(&self.sb))))?;
         t.attr.borrow_mut().nlink = 0;
         t.linkable.set(linkable);
         Ok(t)
@@ -946,7 +1023,7 @@ impl Inode for TmpInode {
 
     fn link(&self, name: &str, target: &InodeRef) -> Result<(), i64> {
         crate::vfs::name_changed(self.id(), name);
-        let t = TmpInode::downcast(target, self.fs)?;
+        let t = TmpInode::downcast(target, &self.sb)?;
         if matches!(*t.node.borrow(), Node::Dir(_)) {
             return Err(-EPERM);
         }
@@ -954,7 +1031,17 @@ impl Inode for TmpInode {
         if t.attr.borrow().nlink == 0 && !t.linkable.get() {
             return Err(-ENOENT);
         }
-        self.insert(name, t.clone())?;
+        // つけたしたリンクも 1 つに数える (Linux の shmem_link。はじめの名前は inode の分)
+        let more = t.attr.borrow().nlink > 0;
+        if more {
+            self.sb.take_inode()?;
+        }
+        if let Err(e) = self.insert(name, t.clone()) {
+            if more {
+                self.sb.put_inode();
+            }
+            return Err(e);
+        }
         t.linkable.set(false);
         t.attr.borrow_mut().nlink += 1;
         Ok(())
@@ -974,6 +1061,9 @@ impl Inode for TmpInode {
         self.pos.borrow_mut().remove(name);
         {
             let mut a = child.attr.borrow_mut();
+            if !is_dir && a.nlink > 1 {
+                self.sb.put_inode();
+            }
             a.nlink = a.nlink.saturating_sub(if is_dir { 2 } else { 1 });
             a.ctime = now();
         }
@@ -981,13 +1071,18 @@ impl Inode for TmpInode {
             self.attr.borrow_mut().nlink -= 1;
         }
         self.touch();
+        // unlinkat が引けなかった書きかたのパスの覚え (名前を変えたディレクトリの下の古いパスなど) も捨てる: 持ったままだと、
+        // 消したファイルのページと inode が返らない (ext4 の unlink_node と同じ)
+        if child.attr.borrow().nlink == 0 {
+            crate::vfs::forget_ino(child.id());
+        }
         Ok(())
     }
 
     fn rename(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {
         crate::vfs::name_changed(self.id(), old);
         crate::vfs::name_changed(newdir.id(), new);
-        let nd = TmpInode::downcast(newdir, self.fs)?;
+        let nd = TmpInode::downcast(newdir, &self.sb)?;
         let child = self.with_dir(|m| m.get(old).cloned().ok_or(-ENOENT))?;
         let is_dir = matches!(*child.node.borrow(), Node::Dir(_));
         if is_dir && contains(&child, nd.ino) {
@@ -1015,7 +1110,7 @@ impl Inode for TmpInode {
     fn exchange(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {
         crate::vfs::name_changed(self.id(), old);
         crate::vfs::name_changed(newdir.id(), new);
-        let nd = TmpInode::downcast(newdir, self.fs)?;
+        let nd = TmpInode::downcast(newdir, &self.sb)?;
         let a = self.with_dir(|m| m.get(old).cloned().ok_or(-ENOENT))?;
         let b = nd.with_dir(|m| m.get(new).cloned().ok_or(-ENOENT))?;
         if a.ino == b.ino {
@@ -1111,11 +1206,12 @@ impl Inode for TmpInode {
     }
 
     fn statfs(&self) -> [u8; 120] {
-        // df に出る大きさは使える上限 (RAM の半分)
-        let total = limit() as u64;
-        let free = (limit().saturating_sub(USED.load(Ordering::Relaxed))).min(crate::kalloc::nfree()) as u64;
-        let mut b = statfs_bytes(0x0102_1994, PGSIZE as u64, total, free, 65536, 65536);
-        b[56..64].copy_from_slice(&fsid(self.fs).to_le_bytes());
+        // df に出る大きさは、この tmpfs の上限 (Linux の shmem_statfs: 限りなしなら 0)。空きは、みなの上限と RAM の空きまで
+        let (max, used) = (self.sb.max_blocks.load(Ordering::Relaxed), self.sb.blocks.load(Ordering::Relaxed));
+        let free = max.saturating_sub(used).min(limit().saturating_sub(USED.load(Ordering::Relaxed))).min(crate::kalloc::nfree());
+        let (files, inodes) = (self.sb.max_inodes.load(Ordering::Relaxed), self.sb.inodes.load(Ordering::Relaxed));
+        let mut b = statfs_bytes(0x0102_1994, PGSIZE as u64, max as u64, free as u64, files as u64, files.saturating_sub(inodes) as u64);
+        b[56..64].copy_from_slice(&fsid(self.sb.id).to_le_bytes());
         b
     }
 }

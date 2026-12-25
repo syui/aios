@@ -3,12 +3,12 @@
 ファイアウォール (nftables と conntrack)、netlink の道・番地・近所の表 (ip route、ip addr、ip neigh)、IPv6 (::1 と eth0)、
 分けた NET の中から見えるもの。どれも Linux と同じ口と答えで、`test/ldiff.sh` で手本の Linux とくらべる。
 
-## 外からの TCP のつながり (inet.rs の ext_listen)
+## 外からの TCP のつながり (inet.rs の ext_segment)
 
-外の相手とは smoltcp (kernel/vendor/smoltcp、変えたところはその AIOS.md) のソケットで話す。smoltcp の LISTEN のソケットは
-SYN を 1 つ受けるとふさがるので、listen ごとに口をいくつか空けておく (はじめは 1 つ、外から来たことがあれば 4 つ。accept、poll、
-tick ごとに足す)。つながりかけとつながったものは backlog + 1 まで、つながりかけは 64 まで。空きがなければ SYN は捨て (相手が
-1 秒あとにやりなおす)、だれも listen していないポートだけに RST を返す。accept に渡すのは 3 つ目の ACK が届いてから。SYN-ACK に
+外の相手とは smoltcp (kernel/vendor/smoltcp、変えたところはその AIOS.md) のソケットで話す。どのソケットのものでもない SYN が
+来たら、smoltcp が `ext_segment` に聞き、listen しているものがあれば、その場でつながりかけのソケットを 1 つ作る。つながったものが
+accept の行列 (backlog + 1) いっぱいなら SYN は捨て (相手が 1 秒あとにやりなおす)、つながりかけがいっぱいなら SYN cookie で答える
+(下)。だれも listen していないポートだけに RST を返す。accept に渡すのは 3 つ目の ACK が届いてから。SYN-ACK に
 答えのないものは 63 秒でやめる (Linux の tcp_synack_retries の 5 回)。
 
 受ける箱 (窓) は 64 KiB で始めて、読む速さに合わせて広げる (smoltcp の `rx_want`。Linux の tcp_rcv_space_adjust と同じ考え)。
@@ -55,6 +55,15 @@ hash + 時計 (RFC 6528)。同じポートの UDP のソケットがいくつも
 相手、bind した番地、むすんだ口のいちばん合うもの。inet.rs の udp_lookup) で、ブロードキャストは受けられるものみな。たしかめ:
 `python3 test/netdoor.py KERNEL` (答えは Linux 7.3.10 と 7.4 のもの。`--linux` で本物の Linux に)。
 
+SYN cookies (`kernel/src/syncookie.rs`、Linux の syncookies.c と同じ形): listen のつながりかけ (SYN に答えて、3 つ目の ACK を待って
+いるもの) は backlog まで、多くても 64。いっぱいになったら、何も覚えずに答える: 相手の SYN のことは、鍵つきの hash (siphash) と
+いっしょに SYN-ACK の番号に入れ、戻ってきた ACK からたしかめてつなぐ (2 分まで)。送り元をいつわった SYN には ACK が戻らないので、
+いくつ送られてもメモリは使わず、本物の相手はそのあいだもつながる。窓の倍率と SACK は、相手が timestamp を使うときだけ
+(その下 6 ビットに入れる)。だから cookie でつないだものだけ timestamp を使う。`net.ipv4.tcp_syncookies` は 1 (いっぱいのとき)、
+2 (いつも)、0 (使わない)。数は /proc/net/netstat の TcpExt (SyncookiesSent、Recv、Failed、ListenOverflows、ListenDrops)。はじめて
+使ったとき、カーネルのメッセージに `Possible SYN flooding on port` が出る。つながりかけの箱 (1 つ 96 KiB) は SYN が来たときに
+作るので、待っているだけの listen はメモリを使わない。たしかめ: `test/netdoor.py` (SYN を送りつづけるあいだにつなぐ)。
+
 外から断片で来た IPv4 と IPv6 (MTU より大きい UDP や ping) は `kernel/src/defrag.rs` が組みたてる (Linux の ip_fragment.c、
 inet_fragment.c、reassembly.c)。30 秒 (IPv6 は 60 秒) でそろわなければ捨てて ICMP の時間切れを返し、少しでも重なるものが来た組は
 捨て、持つのは IPv4 と IPv6 のそれぞれで 4 MiB まで。数は /proc/net/snmp の Reasm* と、/proc/net/sockstat と sockstat6 の FRAG。
@@ -72,7 +81,7 @@ padding (Pad1 と PadN) は続けて 7 バイトまでで中は 0、ほかのオ
 Linux に同じことをする。
 
 まだ: 相手の MAC をまだ知らないときの RST と echo の答え
-(Linux は arp_queue で待たせる。aios は捨てて、次のものから)、SYN cookie。輻輳制御の HyStart (smoltcp は RTT を 1 往復に 1 度、
+(Linux は arp_queue で待たせる。aios は捨てて、次のものから)。輻輳制御の HyStart (smoltcp は RTT を 1 往復に 1 度、
 ms でしか測らないので、slow start は落ちるまで)、PRR (fast recovery では窓を一度に下げる)、SACK を見て穴をまとめて送りなおすこと
 (SACK のない Reno のように、穴は 1 往復に 1 つ)、送らないあいだに窓をちぢめること (tcp_cwnd_application_limited)。
 

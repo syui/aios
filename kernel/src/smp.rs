@@ -338,7 +338,8 @@ pub fn unlock_at(now: u64) {
 // 起きたらまた取る (大きなロックと同じく、眠っているあいだにほかが ext4 を変えてよい: with_block の wgen がそれを見る)。
 // いっしょに持つのは CPU ごとに数える (カーネルは割り込みを止めて動き、いっしょに持ったまま眠らない) ので、重ねて取れる
 // (ひとりで持っているものが、いっしょにと頼めば、重ねて取ったことに)。いっしょに持ったまま、ひとりで持とうとしては
-// いけない (panic)。
+// いけない (panic)。fd の表の門 (proc::Gate) より内側: 門の中でこのロックを待つのはよいが、このロックを持ったまま門を
+// 待ってはいけない (file::gate_wait)。
 static FS_OWNER: AtomicUsize = AtomicUsize::new(0);
 /// 重ねて取った数 (持ち主だけが書く)
 static FS_DEPTH: AtomicUsize = AtomicUsize::new(0);

@@ -38,15 +38,15 @@ vdso_code_start:
 // int __vdso_clock_gettime(clockid_t clk, struct timespec *ts)
 .global vdso_clock_gettime
 vdso_clock_gettime:
-    cmp     edi, 11
+    cmp     edi, 7
     ja      9f
-    // 0 REALTIME、1 MONOTONIC、4 MONOTONIC_RAW、5 REALTIME_COARSE、6 MONOTONIC_COARSE、7 BOOTTIME、11 TAI
-    mov     eax, 0x8f3
+    // 0 REALTIME、1 MONOTONIC、4 MONOTONIC_RAW、5 REALTIME_COARSE、6 MONOTONIC_COARSE、7 BOOTTIME (TAI はシステムコールで)
+    mov     eax, 0xf3
     bt      eax, edi
     jnc     9f
     VDSO_NOW
-    // 壁の時計 (0、5、11)
-    mov     ecx, 0x821
+    // 壁の時計 (0、5)
+    mov     ecx, 0x21
     bt      ecx, edi
     jnc     1f
     add     rax, [r8 + 8]

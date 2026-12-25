@@ -83,7 +83,7 @@ fn free_name(have: &[String]) -> String {
 
 fn make(name: &str) -> R<()> {
     let log = fs::File::create(room::runtime().join(LOG)).map_err(|e| e.to_string())?;
-    let mut c = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+    let mut c = Command::new(crate::place::me().map_err(|e| e.to_string())?);
     unsafe {
         c.pre_exec(|| {
             libc::setsid();

@@ -508,7 +508,7 @@ fn add_grec(out: &mut Vec<Rec>, m: &mut Mc, typ: u8, gdel: bool, sdel: bool) {
     if isquery {
         m.gsquery = false;
     }
-    if srcs.is_empty() && (change || (crcount == 0 && !isquery)) {
+    if srcs.is_empty() && (change || typ == IS_IN || (crcount == 0 && !isquery)) {
         return;
     }
     out.push((typ, m.group, srcs));

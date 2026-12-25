@@ -1058,7 +1058,7 @@ pub fn init() {
     cfg.random_seed = crate::rand::u64();
     let mut iface = Interface::new(cfg, &mut dev, now());
     iface.set_host_groups(Some(host_groups));
-    iface.set_tcp_waits(Some(crate::inet::ext_waits));
+    iface.set_tcp_door(Some(crate::inet::ext_segment));
     iface.set_random(crate::rand::u32, crate::inet::tcp_isn);
     set_addrs(&mut iface, None);
     let sockets = SocketSet::new(Vec::new());

@@ -280,6 +280,27 @@ fs.protected_symlinks、protected_hardlinks、protected_fifos、protected_regula
 カーネルのメッセージ (dmesg、/proc/kmsg) は root と wheel だけ (kernel.dmesg_restrict = 1)。カーネルの番地とシステムコールの引数が
 見える /proc/threads と /proc/ai も同じ。ほかの /proc と /sys は、番地を 0 で見せる。
 
+## カーネルの写し (書けるか、走らせられるかのどちらかだけ)
+
+カーネルのメモリを 1 つ書けるまちがいがあっても、コードを書きかえたり、データに置いた命令を走らせたりはできない (W^X。Linux の
+STRICT_KERNEL_RWX)。入れるものを選ぶ設定ではなく、いつも。
+
+| ところ | 読む | 書く | 走らせる |
+|---|---|---|---|
+| カーネルのコード | ○ | | ○ |
+| 定数 (.rodata) | ○ | | |
+| データ、スタック、ほかの RAM、装置 | ○ | ○ | |
+
+- 物理メモリの写し (x86_64 の KBASE) のほうからも、コードと定数は書けない
+- x86_64: 起動のときは 2 MiB ずつ書けて走らせられる形で写し、CPU の手当てがコードを書きかえたあとに、memlayout.rs の protect が
+  分ける。属性の変わる境目の 2 MiB だけ 4 KiB ずつに割る。起動のときの 1:1 の写しも外すので、カーネルが 0 番地のあたりを触れば
+  フォルトになる。ほかの CPU を起こすあいだだけ、踏み台の 1 ページを 1:1 で写す (書けない)
+- aarch64: コードを書きかえる手当てがないので、boot.rs が MMU を入れる前の表から分けておく。MMU を入れるあいだの 1:1 の写しも書けない
+- 起動の終わりに、カーネルの表をぜんぶたどり、書けて走らせられるページがないかを見る (memlayout.rs の check_wx。Linux の
+  CONFIG_DEBUG_WX と同じ `Checked W+X mappings: passed, no W+X pages found`)。test/x86-boot.py と test/vm-check.sh がこの行を見る
+- UEFI のランタイムサービスは、呼ぶあいだだけの別の表 (efirt.rs) で、メモリマップの印のとおりに写す
+- 前は、x86_64 でも aarch64 でも、カーネルのコードが書けて、データも走らせられた
+
 ## 番地をずらす (ASLR)
 
 exec ごとに、プログラムの番地を乱数でずらす (kernel/src/aslr.rs)。メモリのこわれをつく攻撃は、どこに何があるかを知って
@@ -306,3 +327,8 @@ exec ごとに、プログラムの番地を乱数でずらす (kernel/src/aslr.
 
 `test/aslr.c` (Linux でも 0 failed): 64 回起こしてどの番地もみなちがうこと、fork、ADDR_NO_RANDOMIZE、randomize_va_space の
 0 と 1 と 2、setuid とファイルの capability。
+
+## container image
+
+`aibox --image` は、Docker の既定の seccomp が止めるものを止め、cap をみな捨て、メモリとプロセスの数に上限をつける。
+doc/image.md の「守り」。

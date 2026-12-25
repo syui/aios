@@ -4,7 +4,7 @@
 //   SO_KEEPALIVE (1 秒あとから 1 秒ごとに 2 回)、8005 と 8006 は
 //   1 文字読んでからたくさん書いて閉じる (窓が 0 の相手: 孤児)。UDP 7000 と 7006 (AF_INET6)、7001 はどこからでものものと
 //   10.0.9.1:7101 につないだものの 2 つ、7002 は逆の順に開いたもの (つないだものは 17001 と 17002 と言う)。UDP 7000 に命令:
-//   Q 終わる、A IPv6 の番地の数、O 孤児の数、M いまの空きメモリ、C と番号 10.0.9.1 のその番号へ TCP でつなぎはじめる、
+//   Q 終わる、A IPv6 の番地の数、O 孤児の数、K SYN cookies を出した・受けた・ちがっていた、M いまの空きメモリ、C と番号 10.0.9.1 のその番号へ TCP でつなぎはじめる、
 //   R と番号 自分の 6000 からそこへつなぎ、閉じて、すぐ同じ組でもう 1 度
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -103,6 +103,21 @@ static int udp(int port, int from) {
     return s;
 }
 
+// /proc/net/netstat の TcpExt (名前の行と、数の行)
+static void cookies(void) {
+    static char k[8192], v[8192];
+    FILE *f = fopen("/proc/net/netstat", "r");
+    if (!f || !fgets(k, sizeof k, f) || !fgets(v, sizeof v, f)) { printf("cookies ?\n"); return; }
+    fclose(f);
+    char *a, *b, *x = strtok_r(k, " \n", &a), *y = strtok_r(v, " \n", &b), out[100] = "";
+    for (; x && y; x = strtok_r(0, " \n", &a), y = strtok_r(0, " \n", &b)) {
+        const char *w = !strcmp(x, "SyncookiesSent") ? "sent" : !strcmp(x, "SyncookiesRecv") ? "received" : !strcmp(x, "SyncookiesFailed") ? "failed" : 0;
+        if (!strcmp(x, "ListenDrops")) printf("listen drops %s\n", y);
+        if (w && atol(y) > 0) { if (*out) strcat(out, ", "); strcat(out, w); }
+    }
+    printf("cookies %s\n", *out ? out : "none");
+}
+
 int main(void) {
     mkdir("/proc", 0755); mkdir("/sys", 0755); mkdir("/dev", 0755);
     mount("proc", "/proc", "proc", 0, 0);
@@ -187,6 +202,7 @@ int main(void) {
                 if (f) fclose(f);
                 printf("orphans %d\n", n);
             }
+            if (buf[0] == 'K') cookies();
             if (buf[0] == 'Q') { printf("netdoor: done\n"); sync(); reboot(RB_POWER_OFF); }
         }
         for (int i = had - 1; i >= 0; i--) {
