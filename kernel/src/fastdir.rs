@@ -244,21 +244,38 @@ pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], ino: u64, flags: u64, 
     let name = core::str::from_utf8(name).ok().filter(|n| !n.is_empty())?;
     let path = core::str::from_utf8(key).ok()?;
     let dir = crate::statc::parent_dir(me, parent, base)?;
-    // 開くのも fd に置くのも ext4 のロックの中で (ふつうの道の unlink は、ひとりで持つそのロックの中で、棚と表のものから
-    // 印を落とす: file::shelf_forget)
-    let _e = crate::smp::fs_lock_shared();
-    if !still(epoch) {
-        return None;
-    }
     // O_DIRECTORY (opendir) はディレクトリを (呼ぶ側の file::fast_open が、表でディレクトリと確かめたもの)
     let want_dir = flags & crate::arch::abi::O_DIRECTORY as u64 != 0;
-    let ino = fs.fast_open(dir as u32, name, ino as u32, perm, want_dir, &me.cred)?;
+    // 開くのも fd に置くのも ext4 のロックの中で (ふつうの道の unlink は、ひとりで持つそのロックの中で、棚と表のものから
+    // 印を落とす: file::shelf_forget)。fd の表の門は、ext4 のロックを持ったままでは待たない: 門の中で ext4 のロックを待つ人
+    // (file::fast_fstat など) がいるので、門を待つ close と、ひとりで持とうと待つ人をはさんで、みなが待ちあって止まった。
+    // だれかが表を変えていて門に入れなければ、ext4 のロックを放して、門に入ってから開きなおす
+    let files = me.files.as_ref()?;
+    let mut gate = None;
+    let (_e, ino) = loop {
+        let e = crate::smp::fs_lock_shared();
+        if !still(epoch) {
+            return None;
+        }
+        let got = fs.fast_open(dir as u32, name, ino as u32, perm, want_dir, &me.cred)?;
+        if gate.is_none() {
+            gate = file::gate_try(files);
+        }
+        if gate.is_some() {
+            break (e, got);
+        }
+        drop(got);
+        drop(e);
+        gate = Some(file::gate_wait(files));
+    };
     let f = file::new(Kind::Inode(ino, alloc::string::String::from(path)), crate::sysfile::file_flags(flags));
     // 閉じたら棚にしまってよいのは、読むだけの口のふつうのファイル (ふつうの道の open_found と同じ)
     if !write && !want_dir {
         file::reuse_on(&f);
     }
     let fd = file::place(slot, f, flags & O_CLOEXEC != 0);
+    drop(_e);
+    drop(gate);
     Some(fd as i64)
 }
 

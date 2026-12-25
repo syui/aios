@@ -431,11 +431,16 @@ impl Files {
         if i >= self.nofile {
             return Err(-9);
         }
-        let _w = self.gate.write();
-        if self.shelf.reserved(i) {
-            return Err(-16);
-        }
-        self.set(i, Some(Fd { file, cloexec }));
+        let old = {
+            let _w = self.gate.write();
+            if self.shelf.reserved(i) {
+                return Err(-16);
+            }
+            self.set(i, Some(Fd { file, cloexec }))
+        };
+        // もとのものは門の外で落とす (最後の口なら、消したファイルの片づけでディスクを待って眠ることがある: そのあいだ、門を
+        // 待つほかのスレッドは CPU を回しつづける)
+        drop(old);
         Ok(i)
     }
 }
