@@ -4353,6 +4353,20 @@ impl PageTable {
         })
     }
 
+    /// va から len バイトのうち、頭からつづけて読める (write なら書ける) 長さ (Linux の fault_in_readable と fault_in_writeable)。
+    /// 中身にはさわらない: 読んで書きもどすと、同じところに書いているほかのスレッドの分を消す
+    pub fn reachable(&mut self, va: usize, len: usize, write: bool) -> usize {
+        let mut done = 0;
+        while done < len {
+            let at = va + done;
+            if self.with_page(at, write, |_| ()).is_none() {
+                break;
+            }
+            done += (PGSIZE - (at & (PGSIZE - 1))).min(len - done);
+        }
+        done
+    }
+
     /// 書けない領域にも書く (exec が ELF を読み込むとき)
     pub fn copy_out_force(&mut self, dst: usize, src: &[u8]) -> Option<()> {
         // ELF のコードかもしれないので、命令キャッシュも合わせる

@@ -243,6 +243,9 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
   ページだけ外す
 - パイプの readv は取り出す前に入れ物をたしかめる。読み手のいないパイプへの writev は、さわれない入れ物でも EPIPE が先。
   EFAULT の write でも setuid と setgid は落とす (file_modified は写す前)
+- 入れ物の途中からさわれない read と write は、さわれる分だけ運んでその数を返し、位置もその分だけ進む。write でそうするのは
+  中身がただのバイトのもの (ext4 と tmpfs) だけで、/proc や /sys への write は何も書かずに EFAULT。16 MiB より大きい write の
+  あとのほうでしくじったら、それまでに書けた数
 
 ### 読み書きの口と eventfd、timerfd、epoll
 

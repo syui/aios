@@ -480,21 +480,31 @@ fn stream_has_data(f: &FileRef) -> bool {
     }
 }
 
-/// ユーザーの va から len バイトに書けるか (読んで同じものを書きもどす)
-fn probe_writable(va: usize, len: usize) -> bool {
+/// 中身 b をユーザーの va へ。途中からさわれなければ、さわれる分だけ写してその長さ (Linux の copy_to_iter)
+fn out_some(va: usize, b: &[u8]) -> usize {
     let pt = proc::current().pt();
-    let mut page = [0u8; 256];
-    let mut at = va;
-    let end = va.saturating_add(len);
-    while at < end {
-        let n = (end - at).min(page.len()).min(crate::memlayout::PGSIZE - at % crate::memlayout::PGSIZE);
-        if pt.copy_in(&mut page[..n], at).is_none() || pt.copy_out(at, &page[..n]).is_none() {
-            return false;
-        }
-        // ページの残りは同じ答え: 次のページへ
-        at = (at + n).max((at / crate::memlayout::PGSIZE + 1) * crate::memlayout::PGSIZE).min(end.max(at + n));
+    if pt.copy_out(va, b).is_some() {
+        return b.len();
     }
-    true
+    let n = pt.reachable(va, b.len(), true);
+    if pt.copy_out(va, &b[..n]).is_some() { n } else { 0 }
+}
+
+/// ユーザーの va から b へ。partly なら、途中からさわれないとき、さわれる分だけ写してその長さ (Linux の copy_from_iter)。
+/// ひとつもさわれなければ (partly でなければ、みなでなければ) 0
+fn in_some(b: &mut [u8], va: usize, partly: bool) -> usize {
+    let pt = proc::current().pt();
+    if pt.copy_in(b, va).is_some() {
+        return b.len();
+    }
+    let n = if partly { pt.reachable(va, b.len(), false) } else { 0 };
+    if pt.copy_in(&mut b[..n], va).is_some() { n } else { 0 }
+}
+
+/// 中身がただのバイトのファイル (ext4 と tmpfs): write の入れ物が途中からさわれなければ、さわれる分だけ書く (Linux の
+/// generic_perform_write)。/proc や /sys は 1 回の write が 1 つの値なので、EFAULT で何も書かない
+fn writes_partly(i: &InodeRef) -> bool {
+    i.sync_alone() && i.meta().mode & S_IFMT == vfs::S_IFREG
 }
 
 /// NOWAIT (noio) と DONTCACHE の区間で f を
@@ -565,7 +575,7 @@ fn read_flags(fd: u64, buf: usize, len: usize, flags: u32, dontwait: bool, ra: u
     loop {
         let want = (len - done).min(CHUNK);
         let mut tmp = crate::heap::try_vec(want, !inode)?;
-        if stream && stream_has_data(&f) && !probe_writable(buf + done, want) {
+        if stream && stream_has_data(&f) && proc::current().pt().reachable(buf + done, want, true) < want {
             if done == 0 {
                 return Err(-EFAULT);
             }
@@ -587,17 +597,18 @@ fn read_flags(fd: u64, buf: usize, len: usize, flags: u32, dontwait: bool, ra: u
             Err(e) if done == 0 => return Err(e),
             Err(_) => break,
         };
-        if let Err(e) = out(buf + done, &tmp[..n]) {
-            // 入れ物に書けない (EFAULT): ふつうのファイルなら読んだことにしない (Linux はさわれる分だけ進む)
+        let put = out_some(buf + done, &tmp[..n]);
+        done += put;
+        if put < n {
+            // 入れ物に書けない (EFAULT): ふつうのファイルなら、さわれる分だけ読んだことに (Linux と同じ)
             if matches!(f.borrow().kind, Kind::Inode(..)) {
-                f.borrow_mut().offset -= n;
+                f.borrow_mut().offset -= n - put;
             }
             if done == 0 {
-                return Err(e);
+                return Err(-EFAULT);
             }
             break;
         }
-        done += n;
         if !whole || n < tmp.len() || done >= len {
             break;
         }
@@ -667,6 +678,7 @@ fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>
         Kind::Inode(i, _) if len > 0 && f.borrow().writable() => Some(i.clone()),
         _ => None,
     };
+    let partly = ino.as_ref().is_some_and(writes_partly);
     if let Some(i) = ino {
         vfs::drop_privs_first(&i)?;
     }
@@ -699,11 +711,15 @@ fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>
             Err(_) if done > 0 => break,
             r => r?,
         };
-        if proc::current().pt().copy_in(&mut tmp, buf + done).is_none() {
-            if done > 0 {
+        let got = in_some(&mut tmp, buf + done, partly);
+        if got < tmp.len() {
+            if got == 0 && done > 0 {
                 break;
             }
-            return Err(-EFAULT);
+            if got == 0 {
+                return Err(-EFAULT);
+            }
+            tmp.truncate(got);
         }
         let r = file::write_opt2(&f, &tmp, flags & RWF_NOWAIT != 0, append);
         // AF_UNIX のソケットは unix.rs で (SOCK_STREAM だけ: Linux の unix_stream_sendmsg)
@@ -798,14 +814,12 @@ fn pread_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32, ra: usize)
         if !tmp.is_empty() && ino.as_ref().is_some_and(|(i, _)| i.poll_event().is_some()) {
             f.borrow_mut().poll_read(pos, n);
         }
-        if out(buf + done, &tmp[..n]).is_err() {
-            if done == 0 {
-                return Err(-EFAULT);
-            }
-            break;
+        let put = out_some(buf + done, &tmp[..n]);
+        done += put;
+        if put < n && done == 0 {
+            return Err(-EFAULT);
         }
-        done += n;
-        if n < tmp.len() {
+        if put < tmp.len() {
             break;
         }
     }
@@ -845,6 +859,7 @@ fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
     {
         vfs::drop_privs_first(i)?;
     }
+    let partly = ino.as_ref().is_some_and(writes_partly);
     // ふつうのファイルは 16 MiB までは 1 回で (write_flags と同じ: 1 回の pwrite がまとまって書かれる)
     let mut chunk = if ino.is_some() { len.clamp(1, WHOLE_MAX) } else { CHUNK };
     let mut done = 0;
@@ -857,9 +872,20 @@ fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
                 chunk = CHUNK;
                 continue;
             }
+            // それまでに書けた分があれば、その数 (write_flags と同じ。下の EFAULT も)
+            Err(_) if done > 0 => break,
             r => r?,
         };
-        proc::current().pt().copy_in(&mut tmp, buf + done).ok_or(-EFAULT)?;
+        let got = in_some(&mut tmp, buf + done, partly);
+        if got < tmp.len() {
+            if got == 0 && done > 0 {
+                break;
+            }
+            if got == 0 {
+                return Err(-EFAULT);
+            }
+            tmp.truncate(got);
+        }
         let r = match &ino {
             Some(i) => {
                 let pos = off as usize + done;
