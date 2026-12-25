@@ -193,6 +193,8 @@ case "$1" in
     base=$(git -C "$tmp/r" rev-parse HEAD)
     g() { GIT_DIR="$tmp/r/.git" GIT_INDEX_FILE="$tmp/index" git -c "$(auth)" "$@"; }
     field() { awk -v k="%$1%" '$0 == k {getline; print; exit}' "$2"; }
+    # 0.0.1.r1872.gcab0b204-1 → 1872
+    rev() { echo "$1" | sed -n 's/^0\.0\.1\.r\([0-9][0-9]*\)\.g.*/\1/p'; }
     g read-tree "$base"
     for d in rust c desktop lang; do
       at=$arch/$d new=$tmp/new/$d db=$tmp/db/$d
@@ -220,9 +222,19 @@ case "$1" in
         for o in "$db/$n"-[0-9]*/desc; do
           [ -f "$o" ] && [ "$(field NAME "$o")" = "$n" ] || continue
           ! cmp -s "$o" "$a" || continue 2
-          # ほかで作った新しいものを、手元の古いものに戻さない
-          [ "$(field BUILDDATE "$o")" -le "$(field BUILDDATE "$a")" ] || [ -n "$AIOS_FORCE" ] ||
-            fail "$at/$n: the one there ($(field VERSION "$o")) was built after the one here ($(field VERSION "$a")): build it again (or AIOS_FORCE=1)"
+          # ほかで作った新しいものを、手元の古いものに戻さない。版の r の数 (コミットの数) がちがえば、それで決める:
+          # 古いコミットのものを、あとから作ることもある (2026-12-25 に、CI を待っていた publish.sh が、そのあいだに
+          # 出ていた r1872 を r1871 に戻した)。同じか、数がなければ、作った時刻で
+          ov=$(field VERSION "$o") av=$(field VERSION "$a")
+          or=$(rev "$ov") ar=$(rev "$av")
+          if [ -n "$AIOS_FORCE" ]; then
+            :
+          elif [ -n "$or" ] && [ -n "$ar" ] && [ "$or" != "$ar" ]; then
+            [ "$or" -lt "$ar" ] || fail "$at/$n: the one there ($ov) is newer than the one here ($av): build it again from the newest main (or AIOS_FORCE=1)"
+          else
+            [ "$(field BUILDDATE "$o")" -le "$(field BUILDDATE "$a")" ] ||
+              fail "$at/$n: the one there ($ov) was built after the one here ($av): build it again (or AIOS_FORCE=1)"
+          fi
           g update-index --force-remove "$at/$(field FILENAME "$o")"
           rm -r "${o%/desc}"
         done
