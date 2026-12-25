@@ -945,23 +945,40 @@ ainotify send --by syui こんにちは           # 知らせる (8 秒でカー
 ainotify send --by syui.ai こんにちは        # atproto の handle なら @syui.ai と出し、その人のアバターを左に丸く
 ainotify send --keep --id comment --by syui …  # 消えない。同じ ID は、カードの同じ場所に上書き
 ainotify send --live …                        # 録画中・配信中にも出してよいもの
+ainotify send --kind ok できた                # ok (緑)、error (赤)、warn (だいだい)、busy (作業中、青)。アイコンの形と色
+ainotify send --id job --kind busy --progress 3/10 …          # 進みぐあい (30 や 30% でも)。カードに棒と %、はじめからの時間
+ainotify run cargo build --release            # 動かして、そのあいだ作業中のカード、終わったら結果とかかった時間
+ainotify wait 60                              # 次の知らせが来るまで待って、JSON の行で (60 秒で来なければ、1 で終わる)
+ainotify size 160%                            # カードを大きく (配信で読めるように。100% がふつう。設定に書く)
 ainotify clear [ID]                           # カードから消す
 ainotify list / listen / quiet on|off         # 一覧、来たものを JSON の行で、今は出さない
 ainotify atproto on|off                       # 自分 (ailog でログインしているアカウント) あての atproto の通知を知らせにするか
 ainotify follow syui.ai ai.syui.ue.chat       # その人の新しい記録を出しつづける (配信のコメント)
+ainotify follow --bg syui.ai ai.syui.ue.chat  # うしろで (ainotify follow off まで。ainotify follow で、いま見張っているもの)
+ainotify --help                               # 使いかた
 ```
 
-AI は aish のツール `notify` (`ap -S aish-notify`) で同じことをする: `text`、`by`、`id`、`keep`、`live` で出し、`clear` (ID か `all`) で
-消し、`list` でさいごの知らせ、何も渡さなければ、いまのようす。aish は `notify` と `voice` を、部屋 (aibox) を選んでいても外の
+AI は aish のツール `notify` (`ap -S aish-notify`) で同じことをする: `text`、`by`、`id`、`kind`、`progress`、`keep`、`live` で出し、
+`clear` (ID か `all`) で消し、`list` でさいごの知らせ、何も渡さなければ、いまのようす。配信では、`follow` (と `collection`) で見ている人の
+コメントを出しつづけ、`wait_ms` で次のものを待って、返事をする: 前に待ったあとに来たものがあれば、待たずに渡す。自分の出したものは
+入らず、同じものは 2 度渡さない。ほかの答えには `new` (まだ見ていない数) がつく。出したものがカードに出なければ `shown: false` と
+`why` (`on air` か `quiet`)。aish は `notify` と `voice` を、部屋 (aibox) を選んでいても外の
 プラグインで動かす (カードと声は外の画面とスピーカーに出る。部屋の中からは、その口が見えない)
 
 - カードは 3 つまでで、新しいものが上。字は 4 行まで (あとは …)。カードの窓 (app_id が `名前.card`) は、aiwm が 1 つ目のモニターの
-  右の列 (幅 400、バーの下から画面の下まで) にだけ出す。窓が大きくても、列からはみ出すところは出さず、入らない窓は出さない。ベルは、まだ見ていない知らせがあると金色に、出さないときは灰色の
+  右の列 (幅は 400 か画面の 3 分の 1 の広いほう、バーの下から画面の下まで) にだけ出す。窓が大きくても、列からはみ出すところは出さず、入らない窓は出さない。ベルは、まだ見ていない知らせがあると金色に、出さないときは灰色の
   消したベルに。押すと一覧 (さいごの 8 つ)、「今は出さない」のスイッチ、自分 (@handle とアバター) と「atproto の通知」のスイッチ、
   「カードを消す」
 - 録画中と配信中 (`$XDG_RUNTIME_DIR/aivideo.state`) は、`--live` のついた知らせだけをカードに出す。ほかのものは一覧にだけ入る
   (見せるつもりのないものが映らないように)。始まったときに出ていたものも隠す。そのあいだ `--live` のカードは時間では消えず、
   見えるものが 3 つをこえたら古いものから押し出される (隠しているものは数えない)。終わったら、そこから `show` 秒で消える
+- 途中のもの (`busy` と、種類のない `--progress`) は、時間では消えず、カードに時刻のかわりにはじめからの時間を出し (1 秒ごとにすすむ)、一覧には同じ ID の
+  さいごのものだけを残し、ベルを鳴らさない。同じ ID で `ok` か `error` を出すと、それに代わる
+- `run` の結果は、できたら ok (`show` 秒で消える)、しくじったら error (終了コードと。消すまで残る)、Ctrl+C などで止めたら warn。終了コードは
+  コマンドのもので、出力と入力には手をつけない。同じところの同じコマンドは同じカードに出るので、動かしなおせば、しくじったカードも
+  変わる。`run` が殺されたら、コマンドも終わり、受け口がカードを片づける (つないだままなので分かる)。ainotify が動いていなくても、
+  コマンドは動かす
+- `send` は、カードに出なかったら (「今は出さない」か、録画中と配信中で `--live` でない) わけを言う。`--json` なら `{seq, shown, why}`
 - 受け口は `ainotify bar` (aiwm が動かす)。`$XDG_RUNTIME_DIR/ainotify/door` は自分だけのもの (0600。`XDG_RUNTIME_DIR` のない ssh からは、aivoice と同じく `/run/user/UID`。aivideo も)。砂場 (aibox) の中のものは、
   `aibox -w $XDG_RUNTIME_DIR` で見せたときだけ届き、できるのは send だけ (一覧も、出ているものも読めない)
 - atproto のことは、みな ailog に頼む (ainotify は atproto と話さず、鍵もファイルも持たない。ailog が AT Protocol の口)。
@@ -978,12 +995,14 @@ AI は aish のツール `notify` (`ap -S aish-notify`) で同じことをする
 - atproto の通知: 自分がいて `atproto on` (既定) のあいだ、`ailog notify listen -r mention -r reply -r quote` を動かし、来たものを
   その人の handle とアバターで知らせにする (見たことにするのは ailog。`--live` はつけない)。種類は設定の `reasons` で変えられる
   (like、repost、follow は「いいね」などの字に)。`atproto off` でとめる
-- 設定は `~/.config/ai.syui.os/notify/config`: `quiet` (on / off)、`show` (カードに出しておく秒、8)、`avatar` (on / off。off なら
+- 設定は `~/.config/ai.syui.os/notify/config`: `quiet` (on / off)、`show` (カードに出しておく秒、8)、`size` (カードの大きさ %、
+  100。75〜300 で、字もいっしょに。aiwm の列からはみ出すところまでは大きくしない)、`avatar` (on / off。off なら
   アバターを聞きに行かない。@ はつく)、`atproto` (on / off、on)、`reasons` (mention reply quote)
 - `follow HANDLE[,HANDLE...] [COLLECTION] [--every 秒]` は atproto のアカウントの公開の記録を見張る (既定は `app.bsky.feed.post` を
   3 秒おき)。見張るのは `ailog watch` で、ログインは要らない。はじめにあるものは出さず、増えたものだけを古い順に。字は記録の text、
   textContent、title、description のはじめのもので、160 字まで。人ごとにカード 1 枚 (ID `follow:HANDLE`) で、新しいものはその場所に
   上書きし、消えない。もう公開されているものなので、配信中も出す (`--live`)。ゲームの `/atproto live notify` と同じ決まり。
+  `--bg` なら受け口がうしろで見張る: ailog が終わったら、わけを `error` に入れて、1 分ごとに動かしなおす。aiwm を起こしなおすと、やめる。
   ainotify が動かした ailog (`watch`、`notify listen`、`avatar`) は、ainotify が終われば (kill されても) 終わる (PR_SET_PDEATHSIG)
 - 知らせは覚えておくだけで、ファイルには書かない (さいごの 100 個。aiwm を起こしなおすと消える)
 - たしかめ: `sh test/ainotify.sh` (aios の中で。画面なし) と `test/aiwm-notify.py --kernel .` (カードの場所と右の列、押したものが
