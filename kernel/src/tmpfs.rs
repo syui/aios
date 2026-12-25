@@ -1045,6 +1045,11 @@ impl Inode for TmpInode {
             self.attr.borrow_mut().nlink -= 1;
         }
         self.touch();
+        // unlinkat が引けなかった書きかたのパスの覚え (名前を変えたディレクトリの下の古いパスなど) も捨てる: 持ったままだと、
+        // 消したファイルのページと inode が返らない (ext4 の unlink_node と同じ)
+        if child.attr.borrow().nlink == 0 {
+            crate::vfs::forget_ino(child.id());
+        }
         Ok(())
     }
 
