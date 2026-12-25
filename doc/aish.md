@@ -235,7 +235,8 @@ claude mcp add aish -- aish --mcp     # Claude Code から
 
 #### 台本 (script)
 
-`{"script": "planet"}` なら、`/usr/share/aish/demo/planet.json` (もとは `shell/vim/demo/`) を、そのまま見せる。端末からなら `tool demo script=planet`。
+`{"script": "planet"}` なら、`/usr/share/aish/demo/planet.json` (もとは `shell/vim/demo/`) を、そのまま見せる。端末からなら `plugin aish-vim` のあと `tool demo script=planet`
+(aish-vim は、AI が使うときだけ読まれる。やめるのは `tool demo stop=true`)。
 
 - 中は、上と同じ引数の JSON。何行もある `old` `new` `find` は、行の並びで書ける。`needs` は、いるコマンドと、それの入ったパッケージ
   (`{"rustc": "cargo"}`)。なければ、何も見せないうちに言う。`font` や `pace` を渡せば、台本のものより先
