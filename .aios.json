@@ -233,7 +233,7 @@
         "pango", "pcre2", "pixman", "postgresql", "pystring", "python", "vlc", "vulkan-loader", "vulkan-tools",
         "wayland", "yaml-cpp"
       ],
-      "x86_64": ["aihex", "ailang", "aisum", "aivideo", "cef-shim", "nvidia"]
+      "x86_64": ["aihex", "ailang", "aish-video", "aisum", "aivideo", "cef-shim", "nvidia"]
     }
   }
 }
