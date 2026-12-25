@@ -44,3 +44,6 @@ pub mod usb {
     pub mod usbstor;
     pub mod xhci;
 }
+pub mod watchdog {
+    pub mod itco;
+}

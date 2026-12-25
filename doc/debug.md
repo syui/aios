@@ -66,14 +66,21 @@ aish-sys の `stack` の `file` でたどれる)。Claude は aish-sys の `watc
 | `panic=N` | N 秒たったら起こしなおす (負なら、すぐ。0 なら止まったまま)。書かなければ 10 (aios がえらんだちがい panic-reboot: Linux は止まったまま) |
 | `netconsole=@こちらの番地/eth0,@むこうの番地/むこうのMAC` | 落ちたときに、記録 (dmesg) の終わりの 24 KB を UDP の 6666 番に送る (Linux の oops_only。ポートは `@` の前に書ける。MAC を書かなければ、みなに)。ふだんは何も送らない |
 | `softlockup_panic=0` | 止まった CPU を見つけても、`watchdog: BUG: soft lockup` と記録に出すだけ。書かなければ、落ちたことにする |
+| `iTCO_wdt.heartbeat=N` | 装置の番犬 (下) の秒数。書かなければ 30、0 なら使わない |
 
 どの落ちかたでも、起こしなおす前に、記録の終わりの 64 KB を RAM の決まった場所 (頭から 256 MB のところ。RAM が 512 MB より小さければ
 まん中) に書いておく。起こしなおしても RAM は消えないので、次のカーネルが `/proc/ai/crash/kernel` (root だけ。1 行目は `time エポック秒`) に
 出し、aiosd が `/var/log/crash/kernel-時刻.log` に残す (Linux の ramoops と systemd-pstore)。電源を切ると消える。和が合わないもの (起こす
-あいだにファームウェアが使った) は出さない。128 MB より小さい RAM では残さない。
+あいだにファームウェアが使った) は出さない。128 MB より小さい RAM では残さない。落ちずに固まったときのために、動いているあいだも 1 秒ごとに同じ
+ことをしていて、手順どおりに止めるときに消す。だから、固まって起こしなおした機械でも、その 1 秒前までの記録と時刻が読める。
 
 止まった CPU は、大きなロックの番が 20 秒進まないとき (持っている CPU)、ほかのロックやほかの CPU の答えを 20 秒待ったとき (待っている
 CPU)、tick が 30 秒来ないとき (cpu0 と cpu1 がほかを見る) に見つける。x86_64 では、止まった CPU に NMI を送って、どこにいるかを出す。
+
+どの CPU も止まると、これらの見張りも動かない。Intel の ICH6 から 9 シリーズまでのチップセットなら、その中の番犬 (iTCO:
+kernel/src/drivers/watchdog/itco.rs) が、CPU の外で数えて起こしなおす。cpu0 が 1 秒ごとになでていて、とぎれると 30 秒の 2 回ぶん (60 秒ほど) で。
+Linux は、だれかが `/dev/watchdog` を開くまで使わないが、aios はカーネルが起動のときから自分でなでる (`panic=0` のあいだは止める)。番犬が起こしなおし
+たときは、次の起動の記録に `iTCO_wdt: the last restart was by the watchdog` が出る。
 
 `panic` と `softlockup_panic` は、動いているあいだも `sysctl kernel.panic=10` のように変えられる。
 
@@ -88,10 +95,11 @@ Linux の softdog と同じ。10:130 で 0600)。開くと数えはじめ、決�
 | `softdog.soft_panic=1` | 起こしなおすかわりに落ちたことにする (すべての CPU がいたところと netconsole が出る。そのあとは `panic=N`) |
 
 新しいカーネルを試すとき (doc/tools.md の「新しいカーネルを試す」) は、これらを entry に足している。見るのは cpu0 の tick なので、cpu0 が割り込み
-を止めたまま止まると鳴らない。答えは test/watchdog.c で Linux と同じ。
+を止めたまま止まると鳴らない (それは上の装置の番犬が見る)。答えは test/watchdog.c で Linux と同じ。
 
 受ける側は `nc -u -l 6666`。ファイアウォールが閉じている機械なら、AF_PACKET のソケットで読む。出てくる番地は、同じときに建てた
-カーネルの ELF の名前で引く (llvm-nm -n)。たしかめは test/x86-net.py の終わりの 5 つ (`/proc/ai/ctl` に `panic` と `lockup`、`lockup wait`、`lockup silent`。`panic` は、次の起動に記録が残ることも)。
+カーネルの ELF の名前で引く (llvm-nm -n)。たしかめは test/x86-net.py の終わりの 8 つ (`/proc/ai/ctl` に `panic` と
+`lockup`、`lockup wait`、`lockup silent`、x86_64 だけの `lockup all`。`panic` と `lockup all` は、次の起動に記録が残ることも)。
 
 ## でたらめと、借りたままの写し (test/fuzz.py、AIOS_YIELD=1)
 

@@ -8,8 +8,8 @@
 //   softdog.soft_margin=N          はじめの秒数 (1〜65535)
 //   softdog.soft_panic=1           起こしなおすかわりに panic する (わけと、CPU がどこにいたかが出る。そのあとは panic=N)
 //   softdog.soft_noboot=1          知らせるだけ
-// ちがい: nowayout、soft_reboot_cmd、/dev/watchdog0 と /sys/class/watchdog、装置の番犬はない。見るのは cpu0 の 1 秒ごとの
-// tick なので、1 秒までおくれ、cpu0 が割り込みを止めたまま止まると鳴らない (大きなロックの見張りは lastwords.rs)
+// ちがい: nowayout、soft_reboot_cmd、/dev/watchdog0 と /sys/class/watchdog はない。見るのは cpu0 の 1 秒ごとの tick なので、
+// 1 秒までおくれ、cpu0 が割り込みを止めたまま止まると鳴らない (それを見るのは lastwords.rs と、装置の番犬 drivers/watchdog)
 use crate::file::{self, FileOps, Kind};
 use crate::timer::{self, HZ};
 use alloc::rc::Rc;
@@ -74,6 +74,7 @@ fn look() {
         panic!("Software Watchdog Timer expired");
     } else {
         println!("softdog: Initiating system reboot");
+        crate::lastwords::save();
         crate::arch::power::restart();
     }
 }

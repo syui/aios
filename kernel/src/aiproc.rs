@@ -278,7 +278,7 @@ pub fn ctl(b: &[u8]) -> Result<(), i64> {
                 return Err(-EPERM);
             }
             // たしかめ用に止まる (lastwords.rs の 3 つの見張り): 大きなロックを持ったまま、大きなロックなしでほかのロックを待って、
-            // 大きなロックも待ちもなしに
+            // 大きなロックも待ちもなしに。all は、見張りごとみな (装置の番犬が起こしなおす)
             match arg {
                 "" => spin_forever(),
                 "wait" => crate::smp::unlocked(|| {
@@ -287,6 +287,11 @@ pub fn ctl(b: &[u8]) -> Result<(), i64> {
                     drop(l.lock());
                 }),
                 "silent" => crate::smp::unlocked(|| spin_forever()),
+                "all" => {
+                    const EOPNOTSUPP: i64 = 95;
+                    crate::lastwords::freeze();
+                    return Err(-EOPNOTSUPP);
+                }
                 _ => return Err(crate::why::inval()),
             }
         }

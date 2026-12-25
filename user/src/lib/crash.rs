@@ -59,7 +59,7 @@ pub fn kernels() -> Vec<u64> {
 /// 記録の中の、落ちたわけ: 「panic: panicked at 場所:」と、その次の行 (行の頭の [時間] は外して)
 fn panic_line(log: &str) -> String {
     let mut lines = log.lines().map(|l| l.split_once("] ").map_or(l, |x| x.1));
-    let Some(at) = lines.find_map(|l| l.strip_prefix("panic: panicked at ")) else { return "it left no reason".into() };
+    let Some(at) = lines.find_map(|l| l.strip_prefix("panic: panicked at ")) else { return "it stopped without a word (frozen, or reset)".into() };
     let what = lines.next().filter(|l| !l.starts_with("backtrace:")).unwrap_or("");
     format!("{} ({})", what, at.trim_end_matches(':'))
 }
@@ -258,7 +258,7 @@ mod tests {
     fn says_why_the_kernel_died() {
         let log = "[    1.0] net: up\n[   12.345678] panic: panicked at kernel/src/aiproc.rs:269:13:\n[   12.345680] /proc/ai/ctl: test\n[   12.345690] backtrace: 0x1\n";
         assert_eq!(super::panic_line(log), "/proc/ai/ctl: test (kernel/src/aiproc.rs:269:13)");
-        assert_eq!(super::panic_line("[ 1.0] nothing\n"), "it left no reason");
+        assert_eq!(super::panic_line("[ 1.0] nothing\n"), "it stopped without a word (frozen, or reset)");
     }
 
     #[test]

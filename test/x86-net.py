@@ -29,10 +29,12 @@ export PATH=/bin
 mount -t proc proc /proc; mount -t sysfs sys /sys
 die=$(sed -n 's/.*aios-die=\([a-z_]*\).*/\1/p' /proc/cmdline)
 # 前の起動が落ちていれば、その記録がある (RAM は、起こしなおしても消えない)
-k=/proc/ai/crash/kernel; [ -e $k ] && { echo "kept: $(ls -l $k | cut -c1-10) $(head -1 $k) $(grep -A1 'panic: panicked at' $k | tail -1)"; echo "boxed: $(unshare -Ur cat $k 2>&1 | head -1)"; poweroff -f; }
+k=/proc/ai/crash/kernel; [ -e $k ] && { echo "kept: $(ls -l $k | cut -c1-10) $(head -1 $k) $(grep -A1 'panic: panicked at' $k | tail -1)"; echo "boxed: $(unshare -Ur cat $k 2>&1 | head -1)"; echo "end: $(tail -1 $k)"; poweroff -f; }
 i=0; until ifconfig eth0 | grep -q 'inet addr:10.0.9.15'; do i=$((i+1)); [ $i -gt 100 ] && break; sleep 0.2; done
 [ "$die" = panic ] && echo "panic last words" > /proc/ai/ctl
 # 時計を進める cpu0 で: ほかの CPU はみな休んでいて、ロックを待つものがいない
+# 1 秒ごとに残す記録に、これ (落ちたプログラムの行) が入るまで待って
+[ "$die" = lockup_all ] && { sh -c 'kill -6 $$'; sleep 3; }
 case $die in lockup*) a=$(echo $die | cut -d_ -f2 -s); taskset 1 sh -c "echo lockup $a > /proc/ai/ctl" || echo lockup $a > /proc/ai/ctl;; esac
 dd if=/dev/urandom of=/www/big bs=1k count=1024 2>/dev/null
 dd if=/dev/urandom of=/www/out bs=1k count=12288 2>/dev/null
@@ -551,8 +553,15 @@ def main():
     for how, want in hows.items():
         w, secs = got[how].result()
         check("a stuck CPU is found (%s)" % how, want in w and "Comm: " in w and w.count("backtrace: 0x") and secs < 100, (w[-900:], secs))
+    # どの CPU もみな止まる: カーネルの見張りも動かないので、装置の番犬 (iTCO) が起こしなおし、1 秒ごとに残していた記録が次の起動で読める
+    t0 = time.time()
+    die(elf, img, "lockup_all", "iTCO_wdt.heartbeat=4", ["-action", "reboot=reset"])
+    log = open(os.path.join(out, "lockup_all.log"), errors="replace").read().replace("\r", "")
+    m = re.search(r"^kept: -r-------- time (\d+) .*\nboxed: .*\nend: \[ *[\d.]+\] pid \d+ \(sh\): killed by signal 6", log, re.M)
+    check("the chipset's watchdog restarts a frozen machine", "iTCO_wdt: the last restart was by the watchdog" in log)
+    check("the next boot has the log up to the freeze", m and t0 - 5 < int(m[1]) < time.time() + 5, log[-600:])
     if bad:
-        for f in ("serial", "panic", *hows):
+        for f in ("serial", "panic", *hows, "lockup_all"):
             print("   %s.log:" % f)
             print("\n".join("   | " + l for l in open(os.path.join(out, f + ".log"), errors="replace").read().split("\n")[-30:]))
     print("x86-net: %d failed" % bad)

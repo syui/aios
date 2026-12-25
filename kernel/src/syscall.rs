@@ -3287,6 +3287,7 @@ fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
             f(off);
         }
     }
+    crate::lastwords::forget();
     if off {
         crate::arch::power::power_off();
     } else {

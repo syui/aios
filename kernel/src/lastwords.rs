@@ -5,15 +5,18 @@
 //                       落ちたときに、記録の終わりを UDP で送る (Linux の oops_only。送るのは net.rs: register)
 //   softlockup_panic=0  止まった CPU を見つけても、知らせるだけ (言わなければ、落ちたことにする)
 // 記録の終わりは、起こしなおしても消えない RAM の決まった場所にも残し、次の起動で /proc/ai/crash/kernel から読める (Linux の
-// ramoops)。aiosd がそれを /var/log/crash に移す。panic と softlockup_panic は、動いているあいだも /proc/sys/kernel の同じ名前で変えられる
+// ramoops)。aiosd がそれを /var/log/crash に移す。落ちずに固まったときのために、動いているあいだも 1 秒ごとに書いておき、手順どおりに
+// 止めるときに消す。panic と softlockup_panic は、動いているあいだも /proc/sys/kernel の同じ名前で変えられる
 //
 // 止まった CPU は、3 つの見張りで見つける。カーネルは割り込みを止めて走るので、止まった CPU にはタイマも来ない:
 //   Watch         大きなロックを待つ CPU が、番が進むかを見る
 //   Wait          ほかの終わるはずの待ち (スピンロック、fd の表の門、ext4 のロック、ほかの CPU の答え) が、自分で数える。いくつもの
 //                 CPU がこれで待ちあうと、大きなロックを待つ人がいなくて、だれも気づかなかった
 //   watch_others  tick の来なくなった CPU を、cpu0 (cpu0 は cpu1) が見つける
+// みなが止まれば、これらも動かない。装置の番犬 (drivers/watchdog) があれば、cpu0 がなでるのをやめたときに、それが起こしなおす
 //
-// aios がえらんだちがい (panic-reboot): Linux は、言われなければ落ちても止まったままで、止まった CPU は知らせるだけ (0 と 0)。そばに
+// aios がえらんだちがい (panic-reboot): Linux は、言われなければ落ちても止まったままで、止まった CPU は知らせるだけ (0 と 0)。装置の番犬も、
+// だれかが開くまで使わない。そばに
 // だれもいないサーバーは、電源を入れなおすまで戻らない。止まった機械の LAN アダプタが PAUSE を出しつづけて、同じスイッチの
 // ほかの機械まで止めることもある
 use crate::spinlock::SpinLock;
@@ -29,6 +32,21 @@ static SEND: crate::cell::Early<Option<fn()>> = crate::cell::Early::new(None);
 /// 起動のときに 1 度 (main.rs): 記録の終わりを送るもの
 pub fn register(send: fn()) {
     SEND.set(Some(send));
+}
+
+/// 装置の番犬をなでるもの (true)。false なら止める
+static DOG: crate::cell::Early<Option<fn(bool)>> = crate::cell::Early::new(None);
+
+/// 起動のときに 1 度 (番犬のドライバ)
+pub fn register_dog(pet: fn(bool)) {
+    DOG.set(Some(pet));
+}
+
+/// 番犬をなでる。落ちても止まったままにする (kernel.panic が 0) あいだは、番犬も止めておく
+fn watch_dog() {
+    if let Some(pet) = DOG.get() {
+        pet(panic_timeout() != 0);
+    }
 }
 
 /// 落ちたところから、はじめに呼ぶ。ここから先は、この CPU だけが動く (ほかの CPU もあとから落ちたら、ここで止まる)。
@@ -97,6 +115,7 @@ fn others() {
 pub fn run(say: impl Fn()) -> ! {
     enter();
     loop {
+        watch_dog();
         match STEP.fetch_add(1, Ordering::SeqCst) {
             0 => say(),
             1 => others(),
@@ -113,7 +132,10 @@ pub fn run(say: impl Fn()) -> ! {
             }
             5 => {
                 if let Some(n) = wait_secs() {
-                    spin_ns(n * 1_000_000_000);
+                    for _ in 0..n {
+                        spin_ns(1_000_000_000);
+                        watch_dog();
+                    }
                     crate::arch::power::restart();
                 }
             }
@@ -274,6 +296,10 @@ pub fn watch_others() {
         return;
     }
     looked.store(now, Ordering::Relaxed);
+    if me == 0 {
+        watch_dog();
+        note();
+    }
     for cpu in if me == 0 { 1..crate::smp::online() } else { 0..1 } {
         let (b, (seen, ns)) = (BEAT[cpu].load(Ordering::Relaxed), &SEEN[cpu]);
         if seen.swap(b, Ordering::Relaxed) != b || b & 1 != 0 || b == 0 {
@@ -352,12 +378,22 @@ struct Head {
     time: u64,
 }
 
-/// 残すところ (物理番地。0 ならない) と、前の起動が残したもの (長さと時刻)
-static KEPT: crate::cell::Early<(usize, Option<(usize, u64)>)> = crate::cell::Early::new((0, None));
+/// この起動が残すところ (物理番地。0 ならない) と、前の起動が残したもの (場所と長さと時刻)
+static KEPT: crate::cell::Early<(usize, Option<(usize, usize, u64)>)> = crate::cell::Early::new((0, None));
 
 /// FNV-1a
 fn sum(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &c| (h ^ c as u64).wrapping_mul(0x100_0000_01b3))
+}
+
+/// たしかめ用: どの CPU も、割り込みを止めたまま止まる。ここの見張りも動かないので、起こしなおせるのは装置の番犬だけ。ほかの CPU を
+/// 止められない機械では、何もせずにもどる
+pub fn freeze() {
+    BY.store(crate::smp::id() + 1, Ordering::SeqCst);
+    if crate::irq::stop_others() {
+        crate::halt();
+    }
+    BY.store(0, Ordering::SeqCst);
 }
 
 /// 残すところの、頭のうしろ
@@ -367,34 +403,65 @@ fn body(pa: usize) -> *mut [u8] {
 
 /// 起動のとき (kalloc::init の前) に: 残すところを取っておき、前の起動が残したものがあるかを見る。場所はどの起動でも同じになるように、
 /// RAM の頭から決まったところに (頭と上の端は、ファームウェアとローダが使う)。UEFI の起動のときの RAM の検査は、決まった間 (256 KiB など)
-/// ごとに頭の 4 バイトを書きかえていくので、きりのいい番地をまたがないように、KEEP だけずらす
+/// ごとに頭の 4 バイトを書きかえていくので、きりのいい番地をまたがないように、KEEP だけずらす。2 つぶん: 前の起動のものを読んでいる
+/// あいだも、この起動のものを書けるように
 pub fn find_kept() {
     let (base, size) = (crate::memlayout::ram_base(), crate::memlayout::phystop() - crate::memlayout::ram_base());
     let pa = base + ((size / 2).min(256 << 20) & !((1 << 20) - 1)) + KEEP;
-    if size < 128 << 20 || pa < crate::memlayout::first_free() || !crate::kalloc::reserve_unused(pa, KEEP) {
+    if size < 128 << 20 || pa < crate::memlayout::first_free() || !crate::kalloc::reserve_unused(pa, 2 * KEEP) {
         return;
     }
-    let head = crate::memlayout::p2v(pa) as *mut Head;
-    let h = unsafe { head.read_volatile() };
-    let mut old = None;
-    if h.magic == MAGIC {
-        if h.len <= KEEP - size_of::<Head>() && sum(unsafe { &(&*body(pa))[..h.len] }) == h.sum {
-            old = Some((h.len, h.time));
+    let mut old: Option<(usize, usize, u64)> = None;
+    for pa in [pa, pa + KEEP] {
+        let head = crate::memlayout::p2v(pa) as *mut Head;
+        let h = unsafe { head.read_volatile() };
+        if h.magic == MAGIC {
+            if h.len <= KEEP - size_of::<Head>() && sum(unsafe { &(&*body(pa))[..h.len] }) == h.sum && old.is_none_or(|o| o.2 <= h.time) {
+                old = Some((pa, h.len, h.time));
+            }
+            // 読めるのは、この起動のあいだだけ
+            unsafe { (&raw mut (*head).magic).write_volatile(0) };
         }
-        // 読めるのは、この起動のあいだだけ
-        unsafe { (&raw mut (*head).magic).write_volatile(0) };
     }
-    KEPT.set((pa, old));
+    KEPT.set((if old.is_some_and(|o| o.0 == pa) { pa + KEEP } else { pa }, old));
 }
 
-/// 前の起動が落ちたときの記録の終わり: 時刻 (エポック秒) と、その文
+/// 前の起動が落ちたか、固まったときの記録の終わり: 時刻 (エポック秒) と、その文
 pub fn kept() -> Option<(u64, &'static [u8])> {
-    let (pa, old) = KEPT.val();
-    old.map(|(len, time)| (time, unsafe { &(&*body(pa))[..len] }))
+    KEPT.val().1.map(|(pa, len, time)| (time, unsafe { &(&*body(pa))[..len] }))
+}
+
+/// 1 秒ごとに (cpu0): 記録がふえていれば残し、そうでなければ時刻だけ。このまま固まって、番犬や人が起こしなおしたら、次の起動で読める
+fn note() {
+    static LEN: AtomicUsize = AtomicUsize::new(0);
+    let (pa, _) = KEPT.val();
+    if pa == 0 || BY.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+    let len = crate::kmsg::len();
+    if LEN.swap(len, Ordering::Relaxed) != len {
+        return save();
+    }
+    let time = unsafe { &raw mut (*(crate::memlayout::p2v(pa) as *mut Head)).time };
+    unsafe { time.write_volatile(crate::timer::epoch_ns() / 1_000_000_000) };
+    crate::arch::flush_dcache(time as usize, 8);
+}
+
+/// 手順どおりに止めるとき: 残したものを消し、番犬も止める
+pub fn forget() {
+    if let Some(pet) = DOG.get() {
+        pet(false);
+    }
+    let (pa, _) = KEPT.val();
+    if pa != 0 {
+        let magic = crate::memlayout::p2v(pa) as *mut u64;
+        unsafe { magic.write_volatile(0) };
+        crate::arch::flush_dcache(magic as usize, 8);
+    }
 }
 
 /// 記録の終わりを残す
-fn save() {
+pub fn save() {
     let (pa, _) = KEPT.val();
     if pa == 0 {
         return;

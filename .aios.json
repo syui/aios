@@ -55,7 +55,8 @@
       "net": { "ax88772": "real", "r8169": "real", "virtio_net": "qemu" },
       "rng": { "bcm2835_rng": "qemu", "virtio_rng": "qemu" },
       "sound": { "hda": "real", "virtio_snd": "qemu" },
-      "usb": { "ehci": "real", "usbstor": "real", "xhci": "real" }
+      "usb": { "ehci": "real", "usbstor": "real", "xhci": "real" },
+      "watchdog": { "itco": "qemu" }
     },
     "quirk": ["tty-root-fdlink", "sound-min-period", "qemu-uart-burst"]
   },

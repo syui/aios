@@ -320,6 +320,8 @@ pub extern "C" fn kmain() -> ! {
     // 使うもの (乱数、ディスク、ネット) より前に
     if !parts::off(parts::Part::Pci) {
         pci::init();
+        // 装置の番犬: ここから先で固まっても、起こしなおせるように
+        drivers::watchdog::itco::init();
     }
     // 乱数: 起動のときのもと (UEFI がくれたもの、DTB の rng-seed、CPU の RNDR) と、乱数の装置 (virtio-rng かラズパイのもの)。
     // 使う人 (ネット、exec) より前に
