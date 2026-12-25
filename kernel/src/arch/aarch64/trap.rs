@@ -699,7 +699,13 @@ pub fn exception(tf: &mut TrapFrame, esr: u64) -> Option<(i32, i32, u64)> {
         }
         // EL0 から ID レジスタを読んだ (MRS): Linux と同じく見せてよい値で答える (zig cc は CPU を調べるのに読む)
         EC_UNKNOWN | EC_SYS64 if emulate_mrs(tf) => return None,
-        EC_IABT_LOW | EC_DABT_LOW => (signal::SIGSEGV, signal::SEGV_MAPERR, far),
+        // ページのフォルト (変換、アクセスフラグ、権限) のほか (Linux の fault_info): そろっていない番地は BUS_ADRALN、
+        // メモリの外からのまちがい (外部アボート、ECC、この番地ではできない排他) は BUS_OBJERR
+        EC_IABT_LOW | EC_DABT_LOW => match esr & 0x3f {
+            0x21 => (signal::SIGBUS, 1, far),
+            0x10 | 0x18 | 0x35 => (signal::SIGBUS, 3, far),
+            _ => (signal::SIGSEGV, signal::SEGV_MAPERR, far),
+        },
         EC_PC_ALIGN | EC_SP_ALIGN => (signal::SIGBUS, 1, far),
         EC_BRK64 => (signal::SIGTRAP, 1, tf.elr),
         EC_FP => (signal::SIGFPE, 0, tf.elr),

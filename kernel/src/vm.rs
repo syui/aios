@@ -83,6 +83,13 @@ pub static DIRTY_WRITEBACK: AtomicUsize = AtomicUsize::new(500);
 /// 無名のページを追い出さない)
 pub static SWAPPINESS: AtomicUsize = AtomicUsize::new(60);
 
+/// MAP_32BIT で写すところ (Linux の find_start_end)
+pub const LOW_AREA: (usize, usize) = (0x4000_0000, 0x8000_0000);
+
+/// 番地 0 の近くには、CAP_SYS_RAWIO のない人は写せない (/proc/sys/vm/mmap_min_addr。Linux の cap_mmap_addr): カーネルが
+/// まちがって番地 0 の近くを読んでも、ユーザーの置いたものを読まない
+pub static MMAP_MIN_ADDR: AtomicUsize = AtomicUsize::new(65536);
+
 /// 1 つのアドレス空間の領域の数の上限 (/proc/sys/vm/max_map_count)。aios はとなりあう領域をまとめないので、Linux の既定の
 /// 65530 ではなく、いまのディストリビューション (Arch、Fedora、Ubuntu) が置く 1048576
 pub static MAX_MAP_COUNT: AtomicUsize = AtomicUsize::new(1 << 20);
@@ -3768,11 +3775,92 @@ impl PageTable {
         out
     }
 
+    /// mremap で動かす (Linux の move_vma と move_page_tables): [old, old + old_len) (1 つの領域の中) を dst へ。dst からの
+    /// new_len バイトの領域は古いものの写し (写したファイルと位置、開いたもの、名前、許し、共有か、mlock) で、もうあるページ
+    /// (書いたもの、スワップへ出したもの) は PTE ごと移す。伸びたところとまだ触れていないところは、触れたときに作る。
+    /// dst には何もないこと (呼ぶほうが外しておく)。古い領域は空になって残る: 外すのは呼ぶほう。keep (MREMAP_DONTUNMAP)
+    /// なら残すので、mlock は外す。old_len が 0 なら、old からの共有の写しをもう 1 つ (ページはどちらからも見える)。
+    /// ページ表のメモリか約束 (commit.rs) が足りなければ None (何も変えない)
+    pub fn move_area(&mut self, old: usize, old_len: usize, dst: usize, new_len: usize, keep: bool) -> Option<()> {
+        let _m = self.mutating();
+        let (start, v) = self.find(old)?;
+        let mut new = v.clone();
+        new.end = dst + new_len;
+        match &mut new.back {
+            Backing::File { off, fend, .. } => {
+                *off += old - start;
+                if *fend != usize::MAX {
+                    *fend = fend.saturating_sub(old).saturating_add(dst);
+                }
+            }
+            Backing::Pages { off, .. } => *off += old - start,
+            Backing::Anon => {}
+        }
+        let dup = old_len == 0;
+        let span = if dup { new_len.min(v.end - old) } else { old_len };
+        // 古いところの分は、外すときに返る
+        let pages = new_len / PGSIZE;
+        if new.acct && !self.commit_ok(if keep || dup { pages } else { pages - old_len / PGSIZE }) {
+            return None;
+        }
+        // 途中で足りなくならないように、行き先の表を先に
+        let mut room = true;
+        self.each_entry(old, old + span, |va, _| room = room && self.walk(dst + (va - old), true).is_some());
+        if !room {
+            return None;
+        }
+        let mut vas = [0usize; GATHER];
+        let mut n = 0;
+        self.each_entry(old, old + span, |va, pte| unsafe {
+            let Some(to) = self.walk(dst + (va - old), false) else { return };
+            if dup {
+                let e = *pte;
+                if is_swap(e) {
+                    swap::dup(slot_of(e));
+                } else if e & PTE_DEVICE == 0 {
+                    kalloc::get(page_of(e));
+                }
+                self.set_pte(to, 0, e);
+                return;
+            }
+            // ほかの CPU がアクセスフラグを立てるかもしれないので、1 度に取る。ページの数 (rss) は変わらない
+            let e = AtomicU64::from_ptr(pte).swap(0, Ordering::SeqCst);
+            *to = e;
+            if e & PTE_VALID != 0 {
+                vas[n] = va;
+                n += 1;
+                if n == GATHER {
+                    flush_pages_in(self.root_pa(), &vas);
+                    n = 0;
+                }
+            }
+        });
+        flush_pages_in(self.root_pa(), &vas[..n]);
+        pte_new();
+        self.note(b'm', dst, new.end, new.prot);
+        self.last_end = new.end;
+        self.named += new.name.is_some() as u64;
+        let acct = new.acct;
+        self.vmas.insert(dst, new);
+        if acct {
+            self.charge(pages as isize);
+        }
+        if keep && let Some(v) = self.vmas.get_mut(&start) {
+            (v.locked, v.onfault) = (false, false);
+        }
+        Some(())
+    }
+
+    /// [va, end) にかかるはじめの領域の (かかるはじめ, 終わり) (mremap でいくつもの領域を動かすとき)
+    pub fn next_area(&self, va: usize, end: usize) -> Option<(usize, usize)> {
+        self.vmas_in(va, end).next().map(|(&s, v)| (s.max(va), v.end.min(end)))
+    }
+
     /// start から始まる領域の終わりを new_end まで伸ばす (その先が空いているときだけ。mremap)
     pub fn extend(&mut self, start: usize, new_end: usize) -> Option<()> {
         let _m = self.mutating();
         let old_end = self.vmas.get(&start)?.end;
-        if new_end <= old_end || self.vmas.range(old_end..new_end).next().is_some() {
+        if new_end <= old_end || new_end > MAXVA || self.vmas.range(old_end..new_end).next().is_some() {
             return None;
         }
         let pages = (new_end - old_end) / PGSIZE;
@@ -3791,12 +3879,19 @@ impl PageTable {
     /// (mmap と munmap をくりかえすプログラムが、外したところを使えないまま上の端に着いて ENOMEM にならないように。
     /// Linux はいつも空いているところからさがす)。どこにもなければ MAXVA より先 (map が断る)
     // [lockless]
+    /// (MAP_32BIT は low_area)
     pub fn free_area(&self, hint: usize, len: usize) -> usize {
         let va = self.gap_from(hint, len);
         if va.checked_add(len).is_some_and(|e| e <= MAXVA) || hint <= crate::aslr::MMAP {
             return va;
         }
         self.gap_from(crate::aslr::MMAP, len)
+    }
+
+    /// MAP_32BIT の mmap に渡せる、下から 1 GiB と 2 GiB のあいだの len のすき間 (Linux の find_start_end)。なければ None
+    pub fn low_area(&self, len: usize) -> Option<usize> {
+        let va = self.gap_from(LOW_AREA.0, len);
+        va.checked_add(len).is_some_and(|e| e <= LOW_AREA.1).then_some(va)
     }
 
     /// [start, end) に領域がかかっているか
@@ -4282,12 +4377,6 @@ impl PageTable {
             }
             core::hint::spin_loop();
         }
-    }
-
-    /// va に中身があるか (スワップに出したものも)
-    pub fn holds(&self, va: usize) -> bool {
-        let e = self.entry(va);
-        has_page(e) || is_swap(e)
     }
 
     /// va のページ (なければ作る。write なら書けるように) の物理アドレスで f を。門の中で呼ぶので、そのあいだにほかの
@@ -5417,19 +5506,21 @@ impl PageTable {
         parts
     }
 
-    /// [start, end) のページを写しておく (MADV_POPULATE_READ / WRITE)。写していないところは false
-    pub fn populate(&mut self, start: usize, end: usize, write: bool) -> bool {
-        let mut va = start;
-        while va < end {
-            if self.find(va).is_none() {
-                return false;
-            }
+    /// [start, end) のページを写しておく (MADV_POPULATE_READ / WRITE。Linux の madvise_populate)。写していないところか
+    /// メモリが足りなければ ENOMEM、ファイルの終わりより先など SIGBUS になるところは EFAULT (そこまでは写す)
+    pub fn populate(&mut self, start: usize, end: usize, write: bool) -> Result<(), i64> {
+        const ENOMEM: i64 = 12;
+        const EFAULT: i64 = 14;
+        for va in (start..end).step_by(PGSIZE) {
             if self.user_pa(va, write, false).is_none() {
-                return false;
+                match self.fault(va, write, false) {
+                    Ok(()) => {}
+                    Err(FaultErr::Bus | FaultErr::Access) => return Err(-EFAULT),
+                    Err(_) => return Err(-ENOMEM),
+                }
             }
-            va += PGSIZE;
         }
-        true
+        Ok(())
     }
 
     /// fork: areas の PTE を new へ写す (private の領域は両方とも COW に)。TLB は呼ぶほうが消す。unlocked (大きなロック

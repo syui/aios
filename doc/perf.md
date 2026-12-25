@@ -703,7 +703,8 @@ test/forkcow.c、test/procwait.c (Linux 7.4-rc1 と同じ 109 checks)。fork は
 伸ばせない mremap (Firefox に多い `mremap(addr, 4096, 8192, 0)`) は、領域の表を読むだけで答える (vm.rs の
 fast_mremap_fail。表を変える人がいないときだけ): 古い場所に領域がなければ EFAULT、領域の終わりでないかその先に領域があ
 れば ENOMEM。ほかはふつうの道へ。sys_mremap の順は Linux 6.18 と同じ (大きさ 0 の古い場所は共有でなければ EINVAL、同じ
-大きさと縮めるのは古い場所が領域をこえていても答える)。test/mremap.c (Linux とも同じ)。
+大きさと縮めるのは古い場所が領域をこえていても答える)。test/mremap.c (Linux とも同じ)。動かすときは、もうあるページを
+写さずに PTE を移す (vm.rs の move_area。doc/syscall.md の「写す場所と mremap」)。
 
 ### メモリが足りないとき (写したファイルのページ)
 

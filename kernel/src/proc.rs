@@ -731,6 +731,9 @@ pub struct Proc {
     /// setitimer の (期限 (起動からの ns), 間隔 (ns), 鳴った時刻) と POSIX タイマー (代表スレッドに置く)。くり返しは
     /// SIGALRM を受けとったときに、鳴った時刻からの間の目盛りで鳴らしなおす (それまで期限は 0: Linux と同じ)
     pub itimer: (u64, u64, u64),
+    /// setitimer の ITIMER_VIRTUAL (ユーザーの時間) と ITIMER_PROF (ユーザーとシステムの時間) の、(鳴るときのプロセスの CPU
+    /// 時間 (ns、0 なら止まっている), 間隔)。代表スレッドに置く
+    pub cpu_itimers: [(u64, u64); 2],
     /// rlimit (Linux の signal_struct の rlim: スレッドグループで 1 つ。代表スレッドに置く: rlimit / set_rlimit)。
     /// None ならはじめの値 (default_rlimits)。表 (NPROC) に 256 バイトずつ持たないように、変えたときにヒープに
     pub rlim: Option<alloc::boxed::Box<[[u64; 2]; RLIM_NLIMITS]>>,
@@ -742,6 +745,8 @@ pub struct Proc {
     pub mem_limited: bool,
     /// wait が返した子の rusage (rusage_both。wait4 と waitid が書く)
     pub wait_ru: Usage,
+    /// 同じく、受けとった子の uid (waitid の si_uid)
+    pub wait_uid: u32,
     /// RLIMIT_CPU: 次に SIGXCPU を送る CPU 時間 (ns、0 はソフトの上限。代表スレッド: posix_timers::hr)
     pub xcpu_at: u64,
     /// OOM のときの選ばれやすさ (-1000..1000) とその下限 (CAP_SYS_RESOURCE なしで下げられるところ。Linux の
@@ -1053,6 +1058,8 @@ impl Proc {
         fsize_max: RLIM_INFINITY,
         mem_limited: false,
         wait_ru: Usage::ZERO,
+        wait_uid: 0,
+        cpu_itimers: [(0, 0); 2],
         xcpu_at: 0,
         oom_score_adj: 0,
         oom_score_adj_min: 0,
@@ -3585,7 +3592,7 @@ pub fn unshare(flags: u64) -> Result<i64, i64> {
 }
 
 /// cgroup は clone3 の CLONE_INTO_CGROUP の行き先 (cgroup.rs がたしかめた番号と、そこが凍っているか。None なら親と同じ)
-pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgroup: Option<(u64, bool)>) -> Result<u32, i64> {
+pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgroup: Option<(u64, bool)>, pidfd: Option<usize>) -> Result<u32, i64> {
     const EAGAIN: i64 = 11;
     const ENOMEM: i64 = 12;
     let thread = flags & CLONE_THREAD != 0;
@@ -3638,8 +3645,35 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         let _p = crate::debug::span("proc:fork_files");
         Shared::new(parent.files().clone())
     };
+    // pidfd は子を作る前に (Linux の copy_process の pidfd_prepare と put_user): fd がいっぱい (EMFILE) か、書けない場所
+    // (EFAULT) なら子を作らない。番号は子ができてから入れる。表とメモリは写したあとなので、子のほうには見えない
+    // (CLONE_FILES、CLONE_VM なら同じもの)
+    let pidfd = match pidfd {
+        Some(at) => {
+            let f = crate::file::new(crate::file::Kind::PidFd(0), crate::file::O_RDWR | if thread { crate::file::PIDFD_THREAD } else { 0 });
+            let fd = parent.files().add(f.clone(), true, 0).ok_or(-24)?;
+            if parent.pt().copy_out(at, &(fd as i32).to_le_bytes()).is_none() {
+                parent.files().set(fd, None);
+                return Err(-14);
+            }
+            Some((fd, f))
+        }
+        None => None,
+    };
     let _p = crate::debug::span("proc:fork_slot");
-    let child = alloc_proc()?;
+    let child = match alloc_proc() {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some((fd, _)) = pidfd {
+                parent.files().set(fd, None);
+            }
+            return Err(e);
+        }
+    };
+    if let Some((_, f)) = &pidfd {
+        crate::pidfd::opened(child.pid);
+        f.borrow_mut().kind = crate::file::Kind::PidFd(child.pid);
+    }
     child.mm = Some(mm);
     child.files = Some(files);
     child.sigacts = if flags & CLONE_SIGHAND != 0 {
@@ -4057,11 +4091,13 @@ pub fn wait(pid: i64, options: u64) -> Result<(u32, i32), i64> {
                     c.pt_reported = true;
                 }
                 current().wait_ru = rusage_both(c);
+                current().wait_uid = c.cred.uid;
                 return Ok((crate::ns::to_local(c.pid).unwrap_or(c.pid), c.pt_status));
             }
             if c.state == State::Zombie && options & WEXITED != 0 {
                 let r = (crate::ns::to_local(c.pid).unwrap_or(c.pid), c.xstatus);
                 current().wait_ru = rusage_both(c);
+                current().wait_uid = c.cred.uid;
                 if !keep {
                     let _p = crate::debug::span("proc:reap");
                     let t = c.utime + c.cutime;
@@ -4091,6 +4127,7 @@ pub fn wait(pid: i64, options: u64) -> Result<(u32, i32), i64> {
                     c.stop_report = 0;
                 }
                 current().wait_ru = rusage_both(c);
+                current().wait_uid = c.cred.uid;
                 return Ok((crate::ns::to_local(c.pid).unwrap_or(c.pid), (sig << 8) | 0x7f));
             }
             if options & WCONTINUED != 0 && c.cont_report {
@@ -4098,6 +4135,7 @@ pub fn wait(pid: i64, options: u64) -> Result<(u32, i32), i64> {
                     c.cont_report = false;
                 }
                 current().wait_ru = rusage_both(c);
+                current().wait_uid = c.cred.uid;
                 return Ok((crate::ns::to_local(c.pid).unwrap_or(c.pid), 0xffff));
             }
         }
@@ -4120,6 +4158,7 @@ pub fn wait(pid: i64, options: u64) -> Result<(u32, i32), i64> {
                 }
                 let r = (crate::ns::to_local(t.pid).unwrap_or(t.pid), t.xstatus);
                 current().wait_ru = rusage_both(t);
+                current().wait_uid = t.cred.uid;
                 if options & WNOWAIT == 0 {
                     untrace_zombie(t);
                 }
@@ -4130,6 +4169,7 @@ pub fn wait(pid: i64, options: u64) -> Result<(u32, i32), i64> {
                     t.pt_reported = true;
                 }
                 current().wait_ru = rusage_both(t);
+                current().wait_uid = t.cred.uid;
                 return Ok((crate::ns::to_local(t.pid).unwrap_or(t.pid), t.pt_status));
             }
         }

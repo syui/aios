@@ -318,6 +318,12 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
 - wait4 / waitid の知らない options は EINVAL (waitid の負の P_PGID も)。WSTOPPED / WCONTINUED だけで待つときはゾンビを相手
   にしない。待てる子が何人もいれば古い子から
 - kill は相手 (ESRCH) が先で、それからシグナルの番号 (EINVAL)。tkill / tgkill の 0 以下の番号は EINVAL
+- 送ってよい相手は、uid が合うもの、CAP_KILL のほか、自分のプロセスのスレッドと、SIGCONT なら同じセッション
+- sigaltstack: 知らない flags は EINVAL、MINSIGSTKSZ (x86_64 2048、aarch64 5120) より小さければ ENOMEM、使っているあいだは
+  EPERM。SS_AUTODISARM はハンドラに入るときに外し、戻るときに uc_stack から戻す (sigreturn はいつも uc_stack を使う)。x86_64
+  では、別のスタックからあふれるハンドラは積まずに SIGSEGV (test/altstack.c)
+- #! の行は 256 バイトまで。改行がなくても、名前が途中で切れていなければ動く (引数は切れてよい)。名前と引数は NUL でも
+  終わる (test/procargs.c)
 - 孤児のプロセスグループには、SIGTSTP / SIGTTIN / SIGTTOU の止める既定の動作をしない (SIGSTOP は止める)
 - 止まっているあいだにハンドラのあるシグナルと SIGKILL が来たら、ハンドラは呼ばずに終わる (get_signal は
   SIGNAL_GROUP_EXIT を先に見る)

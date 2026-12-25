@@ -187,6 +187,7 @@ Linux と同じ場所と形。書けるのは root。値の表は kernel/src/sys
 | `fs.protected_symlinks` `fs.protected_hardlinks` `fs.protected_fifos` `fs.protected_regular` | /tmp のような、だれでも書けて sticky なところで、ほかの人のリンクをたどらない、ほかの人のファイルにハードリンクを作らない、ほかの人の FIFO とファイルを O_CREAT で開かない (Linux の Documentation/admin-guide/sysctl/fs.rst)。既定はどれも 1 (Linux のカーネルは 0 で、systemd が 1 にする) |
 | `kernel.dmesg_restrict` | 1 (既定) なら、カーネルのメッセージを読めるのは root と wheel だけ |
 | `vm.max_map_count` | 1 つのプロセスのメモリの領域の数の上限 (既定 1048576。こえたら mmap などが ENOMEM) |
+| `vm.mmap_min_addr` | CAP_SYS_RAWIO のない人が MAP_FIXED などで写せる番地の下の端 (既定 65536)。番地 0 の近くにものを置けないようにする。書くのにも CAP_SYS_RAWIO がいる |
 | `vm.overcommit_memory` | メモリの約束 (mmap や brk で、まだ触れていないページ) をどこまで受けるか。0 (既定) は 1 度に RAM とスワップの合計をこえるものだけ断り、1 は断らず、2 は `/proc/meminfo` の Committed_AS が CommitLimit をこえるものを断る (ENOMEM。fork も) |
 | `vm.overcommit_ratio` `vm.overcommit_kbytes` | CommitLimit = RAM の ratio % (既定 50) か kbytes + スワップ。片方を書くと、もう片方は 0 になる |
 | `fs.suid_dumpable` | euid や egid を変えたプロセスの dumpable (0、1、2。既定 0: doc/syscall.md の「dumpable と /proc/PID の持ち主」) |

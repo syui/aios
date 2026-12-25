@@ -177,6 +177,9 @@ pidfd.rs (core)。aios の pid は使いまわさない (NEXT_PID がふえる�
 - pidfd_send_signal: PIDFD_THREAD ならそのスレッドに、ほかはプロセスに。flags (THREAD、THREAD_GROUP、PROCESS_GROUP) と
   siginfo のたしかめは Linux と同じ。PIDFD_SELF_THREAD (-10000) と PIDFD_SELF_THREAD_GROUP (-10001) も
 - pidfd_getfd: 相手の fd を写して close-on-exec で受けとる。ptrace で ATTACH できる相手だけ (「dumpable と /proc/PID の持ち主」)
+- CLONE_PIDFD (clone、clone3): pidfd は子を作る前に取って書く (proc::clone)。fd がいっぱい (EMFILE) か書けない場所 (EFAULT)
+  なら子を作らない。vfork でも、子が走る前に親から見える
+- waitid の P_PIDFD: O_NONBLOCK (PIDFD_NONBLOCK) の pidfd は、まだなら EAGAIN (WNOHANG をつけていれば 0)。si_uid は子の実 uid
 - PIDFD_GET_INFO (大きさは 64、72、80、88 の版): 番号 (pid、tgid、ppid)、資格情報、CGROUPID、頼まれれば COREDUMP と
   SUPPORTED_MASK。片づけられたあとは EXIT だけ (exit_code は wait の status で、それまでに pidfd を開いていたものにだけ覚える)。
   まだないもの: namespace の fd を返す PIDFD_GET_*_NAMESPACE (ENOTTY)
@@ -332,6 +335,20 @@ MAP_SHARED、SHM_RDONLY の shmat は、あとから mprotect で書けるよう
 - remap_file_pages: Linux 4.0 からと同じく mmap でまねる (MAP_SHARED のファイルの領域を、ファイルの pgoff から MAP_FIXED と
   同じ道で写しなおす)。test/remapfp.c は tmpfs と ext4 で Linux と 14 行同じ
 
+### 写す場所と mremap
+
+- mmap の addr (MAP_FIXED でないもの): ページに切りすてて (vm.mmap_min_addr より下ならそこに)、空いていればそこに写す。
+  空いていなければいつもの場所 (syscall.rs の pick_area)。MAP_32BIT (x86_64) は 1 GiB から 2 GiB のあいだの空き
+  (vm.rs の low_area。なければ ENOMEM)
+- 決まった場所 (MAP_FIXED、shmat、MREMAP_FIXED: fixed_ok): 番地の終わりをこえれば ENOMEM、そろっていなければ EINVAL、
+  vm.mmap_min_addr より下は CAP_SYS_RAWIO がなければ EPERM (Linux の cap_mmap_addr)
+- munmap (unmap_range): 番地の終わりをこえる長さは EINVAL
+- mremap (sys_mremap): たしかめる順は Linux 6.18 の do_mremap と同じ。動かすのは vm.rs の move_area: 行き先の表を先に作り、
+  もうあるページは PTE ごと移すので写さない (スワップへ出したものも)。ファイルと位置、共有か、mlock はそのまま。
+  MREMAP_DONTUNMAP は古い場所を空の領域のまま残し、大きさ 0 の古い場所は共有の写しをもう 1 つ作る。大きさを変えない
+  MREMAP_FIXED は、いくつもの領域を並びのまま動かせる (Linux 6.17)。test/mremapmove.c は Linux と 41 のたしかめが同じ
+- MADV_POPULATE_READ / WRITE: SIGBUS になるところ (ファイルの終わりより先) は EFAULT、写していないところは ENOMEM。そこまでは写す
+
 ## 時計とタイマー
 
 ### CPU の時計 (clock_gettime、clock_getres、timer_create)
@@ -383,9 +400,14 @@ test/hrsleep.c は Linux 7.4-rc3 (HIGH_RES_TIMERS) と 12 行、test/hrtimers.c 
 POSIX タイマーのシグナルはタイマーごとに 1 つ。送ったら受けとられるまで止め (PosixTimer の queued)、受けとるとき
 (posix_timers::dequeued: Linux の posixtimer_deliver_signal) に間の目盛りで鳴らしなおして、とばした数を si_overrun と
 timer_getoverrun と signalfd の ssi_overrun に。来ているあいだに timer_settime か timer_delete されたものは、受けとるときに
-捨てる (Linux の it_signal_seq)。itimer (ITIMER_REAL) も鳴ったら止め、SIGALRM を受けとったときに鳴らしなおす。ちがい: 無視
+捨てる (Linux の it_signal_seq)。SIGEV_THREAD_ID の相手は自分のプロセスのスレッドだけ (ほかは EINVAL)、SIGEV_THREAD は
+SIGEV_SIGNAL と同じ (スレッドは libc が作る)。itimer (ITIMER_REAL) も鳴ったら止め、SIGALRM を受けとったときに鳴らしなおす。ちがい: 無視
 されて捨てられた POSIX タイマーのシグナルは、tick (cpu0) で見つけて鳴らしなおす (Linux 6.13 からは無視しているあいだ止める)。
 test/timerovr.c と test/itimerq.c は Linux 7.4-rc3 と 8 行と 6 行同じ。
+
+ITIMER_VIRTUAL (プロセスのユーザーの時間で SIGVTALRM) と ITIMER_PROF (ユーザーとシステムの時間で SIGPROF) は代表スレッドの
+cpu_itimers にあり、tick ごとに見る (posix_timers::cpu_itimers)。早く鳴らないように 1 tick 足すのは Linux と同じ。fork した子は
+受けつがず、exec では残る。test/cpuitimer.c。
 
 ### getrusage と CPU の時間
 

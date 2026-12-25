@@ -24,6 +24,12 @@ pub const O_DIRECT: u32 = 0o40000;
 /// 64 ビットのカーネルがいつも足す印
 pub const O_LARGEFILE: u32 = 0o100000;
 
+/// mmap の MAP_32BIT (下から 2 GiB までに写す)
+pub const MAP_32BIT: u64 = 0x40;
+
+/// sigaltstack のいちばん小さい大きさ (これより小さければ ENOMEM)
+pub const MINSIGSTKSZ: u64 = 2048;
+
 /// struct epoll_event の大きさと data の場所 (詰めた 12 バイト)
 pub const EPOLL_EVENT_SIZE: usize = 12;
 pub const EPOLL_EVENT_DATA: usize = 4;

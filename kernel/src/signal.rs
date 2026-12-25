@@ -26,6 +26,8 @@ pub const SIGSTOP: i32 = 19;
 pub const SIGURG: i32 = 23;
 pub const SIGXCPU: i32 = 24;
 pub const SIGXFSZ: i32 = 25;
+pub const SIGVTALRM: i32 = 26;
+pub const SIGPROF: i32 = 27;
 pub const SIGWINCH: i32 = 28;
 pub const SIGIO: i32 = 29;
 pub const SIGSYS: i32 = 31;
@@ -42,6 +44,9 @@ const SA_RESTORER: u64 = 0x0400_0000;
 
 const SS_ONSTACK: i32 = 1;
 const SS_DISABLE: i32 = 2;
+/// ハンドラに入るときに、別のスタックをやめる (Linux の SS_AUTODISARM。戻るときに uc_stack から戻る): swapcontext で
+/// ハンドラから抜けるもののため
+const SS_AUTODISARM: i32 = i32::MIN;
 
 // si_code
 pub const SI_USER: i32 = 0;
@@ -137,8 +142,28 @@ pub struct AltStack {
 impl AltStack {
     pub const NONE: AltStack = AltStack { sp: 0, size: 0, flags: SS_DISABLE };
 
+    /// sp がこのスタックの中か (Linux の on_sig_stack: SS_AUTODISARM なら、ハンドラの中ではもうやめているので、いつも外)
     fn on(&self, sp: u64) -> bool {
-        self.flags & SS_DISABLE == 0 && sp > self.sp && sp <= self.sp + self.size
+        self.flags & SS_AUTODISARM == 0 && self.has(sp)
+    }
+
+    fn has(&self, sp: u64) -> bool {
+        sp > self.sp && sp - self.sp <= self.size
+    }
+
+    /// sigaltstack と、sigreturn の uc_stack から決める (Linux の do_sigaltstack): 使っているあいだは EPERM、知らない印は
+    /// EINVAL、小さければ ENOMEM
+    fn set(&mut self, new: AltStack, user_sp: u64) -> Result<(), i64> {
+        if self.on(user_sp) {
+            return Err(-EPERM);
+        }
+        match new.flags & !SS_AUTODISARM {
+            SS_DISABLE => *self = AltStack { flags: new.flags, ..AltStack::NONE },
+            0 | SS_ONSTACK if new.size < crate::arch::abi::MINSIGSTKSZ => return Err(-12),
+            0 | SS_ONSTACK => *self = new,
+            _ => return Err(crate::why::inval()),
+        }
+        Ok(())
     }
 }
 
@@ -716,7 +741,9 @@ fn can_signal(target: &Proc, sig: i32) -> Result<(), i64> {
     crate::security::audit_signal_info(target.tgid, sig);
     let me = proc::current();
     let (a, b) = (&me.cred, &target.cred);
-    if !(a.euid == b.suid || a.euid == b.uid || a.uid == b.suid || a.uid == b.uid || a.capable(crate::cred::CAP_KILL)) {
+    // 同じプロセスのスレッドどうしはいつでも。SIGCONT は同じセッションになら送れる (止めたジョブを続けさせるシェル)
+    let near = me.tgid == target.tgid || sig == SIGCONT && me.sid == target.sid;
+    if !(near || a.euid == b.suid || a.euid == b.uid || a.uid == b.suid || a.uid == b.uid || a.capable(crate::cred::CAP_KILL)) {
         return Err(-EPERM);
     }
     crate::security::task_kill(target, sig)
@@ -884,15 +911,22 @@ fn siginfo_bytes(sig: i32, i: &SigInfo) -> [u8; FRAME_INFO] {
 
 /// ハンドラのための rt_sigframe (形は arch の sigframe.rs) をユーザーのスタックに積み、レジスタを向ける
 fn setup_frame(p: &mut Proc, tf: &mut TrapFrame, sig: i32, info: &SigInfo, a: &SigAction) -> Result<(), ()> {
-    let sp = tf.sp();
-    let alt = a.flags & SA_ONSTACK != 0 && p.altstack.flags & SS_DISABLE == 0 && !p.altstack.on(sp);
-    let sp = sigframe::place(if alt { p.altstack.sp + p.altstack.size } else { sp }, alt);
-    let ss_flags = if p.altstack.on(sp + 1) { SS_ONSTACK } else { p.altstack.flags };
-    let uc = sigframe::Uc { stack: (p.altstack.sp, ss_flags, p.altstack.size), mask: p.saved_mask.take().unwrap_or(p.sig_mask), fault: info.addr };
+    let s = p.altstack;
+    let on = s.on(tf.sp());
+    let alt = a.flags & SA_ONSTACK != 0 && s.size != 0 && !on;
+    let sp = sigframe::place(if alt { s.sp.wrapping_add(s.size) } else { tf.sp() }, alt);
+    // 別のスタックからあふれるなら積まない (Linux の x86 の get_sigframe: SIGSEGV)
+    if sigframe::CHECK_ALTSTACK && (on || alt) && !s.has(sp) {
+        return Err(());
+    }
+    let uc = sigframe::Uc { stack: (s.sp, s.flags, s.size), mask: p.saved_mask.take().unwrap_or(p.sig_mask), fault: info.addr };
     let restorer = if a.flags & SA_RESTORER != 0 { Some(a.restorer) } else { None };
     let f = sigframe::build(tf, sp, &siginfo_bytes(sig, info), &uc, restorer);
     p.pt().copy_out(sp as usize, &f).ok_or(())?;
     sigframe::enter(tf, sp, sig, a.handler, restorer);
+    if s.flags & SS_AUTODISARM != 0 {
+        p.altstack = AltStack::NONE;
+    }
     let mut m = p.sig_mask | a.mask;
     if a.flags & SA_NODEFER == 0 {
         m |= bit(sig);
@@ -1394,6 +1428,10 @@ pub fn rt_sigreturn(tf: &mut TrapFrame) -> R {
         proc::die(SIGSEGV);
     }
     let mask = sigframe::restore(tf, &f) & !UNBLOCKABLE;
+    // uc_stack も (Linux の restore_altstack: だめでもそのまま)
+    let (at, sz, fl) = (sigframe::STACK, sigframe::STACK + 16, sigframe::STACK + 8);
+    let u = |o: usize| u64::from_le_bytes(f[o..o + 8].try_into().unwrap());
+    let _ = p.altstack.set(AltStack { sp: u(at), size: u(sz), flags: u(fl) as i32 }, tf.sp());
     set_mask(p, mask);
     Ok(tf.ret() as i64)
 }
@@ -1401,27 +1439,21 @@ pub fn rt_sigreturn(tf: &mut TrapFrame) -> R {
 pub fn sigaltstack(ss: usize, old: usize) -> R {
     let p = proc::current();
     let user_sp = p.tf().sp();
-    if old != 0 {
-        let a = p.altstack;
-        let mut b = [0u8; 24];
-        put(&mut b, 0, &a.sp.to_le_bytes());
-        let flags = if a.on(user_sp) { SS_ONSTACK } else { a.flags };
-        put(&mut b, 8, &flags.to_le_bytes());
-        put(&mut b, 16, &a.size.to_le_bytes());
-        out(old, &b)?;
-    }
+    let a = p.altstack;
+    // Linux と同じ順: 新しいものを読み (EFAULT)、決めて、もとのものを書く
     if ss != 0 {
         let mut b = [0u8; 24];
         p.pt().copy_in(&mut b, ss).ok_or(-EFAULT)?;
-        let flags = i32::from_le_bytes(b[8..12].try_into().unwrap());
-        if p.altstack.on(user_sp) {
-            return Err(-EPERM);
-        }
-        p.altstack = if flags & SS_DISABLE != 0 {
-            AltStack::NONE
-        } else {
-            AltStack { sp: u64::from_le_bytes(b[0..8].try_into().unwrap()), size: u64::from_le_bytes(b[16..24].try_into().unwrap()), flags: 0 }
-        };
+        let u = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        p.altstack.set(AltStack { sp: u(0), size: u(16), flags: u(8) as i32 }, user_sp)?;
+    }
+    if old != 0 {
+        let mut b = [0u8; 24];
+        put(&mut b, 0, &a.sp.to_le_bytes());
+        let flags = if a.size == 0 { SS_DISABLE } else if a.on(user_sp) { SS_ONSTACK } else { 0 } | a.flags & SS_AUTODISARM;
+        put(&mut b, 8, &flags.to_le_bytes());
+        put(&mut b, 16, &a.size.to_le_bytes());
+        out(old, &b)?;
     }
     Ok(0)
 }
