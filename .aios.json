@@ -36,6 +36,7 @@
       "aish-term": ["term"],
       "aish-voice": ["voice"],
       "aish-notify": ["notify"],
+      "aish-video": ["video"],
       "aish-desk": ["desk"],
       "aish-sys":  ["sys", "pkg"],
       "aish-ai":   ["claude", "local"]
@@ -75,6 +76,7 @@
         "aish-notify": "0.0.1",
         "aish-sys": "0.0.1",
         "aish-term": "0.0.1",
+        "aish-video": "0.0.1",
         "aish-vim": "0.0.1",
         "aish-voice": "0.0.1",
         "base": "0.0.1"
@@ -231,7 +233,7 @@
         "pango", "pcre2", "pixman", "postgresql", "pystring", "python", "vlc", "vulkan-loader", "vulkan-tools",
         "wayland", "yaml-cpp"
       ],
-      "x86_64": ["aihex", "ailang", "aisum", "aivideo", "cef-shim", "nvidia"]
+      "x86_64": ["aihex", "ailang", "aish-video", "aisum", "aivideo", "cef-shim", "nvidia"]
     }
   }
 }

@@ -14,7 +14,7 @@
 //   {t, ev: "exit", unit, how: "stopped" (頼まれて) | "done" | "failed", code, sig?, ran (秒), again (init がまた起こす), by?}
 //   {t, ev: "again", unit, n}       前の exit と同じ終わりかたが、あと n 回 (いちばん新しいのが t)
 #![allow(dead_code)] // aios と aiosd と state.rs で使うものがそれぞれちがう
-use super::{crash, pkglog};
+use super::{crash, initctl, klog, pkglog};
 use crate::unit;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -93,6 +93,20 @@ pub fn exit_text(e: &Value) -> String {
         217 => "exit 217 (init could not become the user in User=)".into(),
         n => format!("exit {}", n),
     }
+}
+
+/// 1 行に (時刻のうしろ)
+pub fn text(e: &Value) -> String {
+    let name = match s(e, "kind") {
+        "service" | "conf" => format!("{} ", s(e, "name")),
+        _ => String::new(),
+    };
+    let by = e["by"].as_str().map_or(String::new(), |b| format!(" (by {})", b));
+    let times = match (e["times"].as_u64(), e["until"].as_u64()) {
+        (Some(n), Some(u)) if n > 1 => format!(", {} times until {}", n, pkglog::time_s(u).get(11..).unwrap_or("")),
+        _ => String::new(),
+    };
+    crash::clean(&format!("{}{}{}{}", name, s(e, "what"), times, by))
 }
 
 // ---- init.log ----
@@ -344,7 +358,7 @@ fn of_aiosd(log: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-fn of_crash() -> Vec<Value> {
+pub fn of_crash() -> Vec<Value> {
     crash::saved()
         .iter()
         .map(|r| {
@@ -363,8 +377,7 @@ fn of_kernel(kmsg: &str, born: u64) -> Vec<Value> {
     for l in kmsg.lines() {
         let Some((at, text)) = l.strip_prefix('[').and_then(|l| l.split_once("] ")) else { continue };
         let Ok(at) = at.trim().parse::<f64>() else { continue };
-        let big = ["oom: killed", "oom: no free page", "watchdog: BUG", "extfs: error", "NVRM: Xid", "GPU is probably locked"];
-        if !big.iter().any(|b| text.contains(b)) {
+        if !klog::BIG.iter().any(|b| text.contains(b)) {
             continue;
         }
         let at = born + at as u64;
@@ -386,11 +399,6 @@ fn of_kernel(kmsg: &str, born: u64) -> Vec<Value> {
     out
 }
 
-/// 起動した時刻 (カーネルの btime)
-fn born() -> u64 {
-    fs::read_to_string("/proc/stat").unwrap_or_default().lines().find_map(|l| l.strip_prefix("btime ")?.trim().parse().ok()).unwrap_or(0)
-}
-
 /// /etc の変わったものを見はじめるとき: 記録のはじまり (なければ 7 日前)。もっと前のものは、入れたときの時刻なので
 fn floor(init: &[Value]) -> u64 {
     init.first().map_or(crash::now().saturating_sub(7 * DAY), t)
@@ -410,7 +418,7 @@ pub fn all() -> Vec<Value> {
     v.extend(conf_since(floor(&init)));
     v.extend(of_aiosd(&lines(AIOSD)));
     v.extend(of_crash());
-    v.extend(of_kernel(&fs::read_to_string("/proc/kmsg").unwrap_or_default(), born()));
+    v.extend(of_kernel(&fs::read_to_string("/proc/kmsg").unwrap_or_default(), klog::born()));
     v.sort_by_key(|e| (t(e), rank(e)));
     v
 }
@@ -474,8 +482,7 @@ pub fn failing(init: &[Value], unit: &str) -> bool {
     if init.iter().rfind(|e| s(e, "unit") == unit || matches!(s(e, "ev"), "boot")).is_none_or(|e| !(s(e, "ev") == "again" || e["again"] == true && s(e, "how") == "failed")) {
         return false;
     }
-    let Ok(o) = std::process::Command::new("systemctl").args(["status", unit]).output() else { return false };
-    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    let Ok((_, text)) = initctl::ask("status", unit) else { return false };
     let pid = text.lines().find_map(|l| l.trim().strip_prefix("Main PID: ")?.split(' ').next()?.parse::<u32>().ok());
     let up = fs::read_to_string("/proc/uptime").ok().and_then(|t| t.split(' ').next()?.parse::<f64>().ok()).unwrap_or(0.0);
     // stat の 22 番目 (名前の ) のうしろの 20 番目) が、起動から起きるまで

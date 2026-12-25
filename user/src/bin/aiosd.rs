@@ -220,7 +220,7 @@ fn handle(req: &Value, uid: u32, pid: i32) -> Value {
             if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.@".contains(c)) {
                 return fail("service: bad name");
             }
-            vec!["systemctl".into(), action.into(), name.into()]
+            vec!["systemctl".into(), action.into(), "--".into(), name.into()]
         }
         "pkg" if s(req, "action") == "file" => {
             // 作ったパッケージのファイル (aios build pkg) を入れる

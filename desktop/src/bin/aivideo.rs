@@ -4,6 +4,13 @@
 //   aivideo live [OPTION...]    配信をはじめる
 //   aivideo stop                とめる (できたファイルの場所を書く)
 //   aivideo toggle              録画していなければはじめ、していればとめる
+//   aivideo status --json       いまのようすを JSON で (chapters、秒の time、配信先があるか can_live。鍵は出さない)
+//   aivideo chapter 題...       しおり: 録画中・配信中の、いまのところから章がはじまる。録画は、できた動画に章が入る。どちらも、動画の説明に
+//                               貼れる一覧 (0:00 題) が置き場に .txt で残る
+//   aivideo clip [--last 秒 | --from T --to T] [FILE]
+//                               切りぬき: 新しい動画に (絵も音も作りなおさないので、はじめは 2 秒まで早くなる)。FILE がなければ、録画中のものか
+//                               さいごのもの。--last は終わりから (録画中なら、いまから) の秒。T は 1:02.5 か秒
+//   aivideo frame [--at T] [--max 画素] [FILE] OUT.png   1 コマを絵に (--at がなければ、いちばん新しいところ)
 //   aivideo bar / aivideo panel aiwm が動かす (/etc/aiwm/config の item aivideo)
 // 設定は ~/.config/ai.syui.os/video/config (1 行に「名前 値」): output (モニター。なければ 1 枚目)、fps (60)、rate (録画の Mbps、24)、
 //   live_rate (配信の Mbps、12)、dir (できたものの置き場。~/Videos)、tmp (録っているあいだの置き場。/tmp: メモリなので速い)、
@@ -17,6 +24,7 @@ mod place;
 
 use aikit_window::{self as panel, keys};
 use panel::{Event, Panel, Rect};
+use serde_json::{Value, json};
 use std::ffi::CString;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -52,8 +60,12 @@ fn conf_dir() -> PathBuf {
     place::config("video")
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
 fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    now_ms() / 1000
 }
 
 // ---- 設定 ----
@@ -112,6 +124,8 @@ struct State {
     mode: String,
     pid: i32,
     since: u64,
+    /// 1 枚目の絵のころの時刻 (ms)。章と切りぬきは、ここから数える
+    began: u64,
     /// 録っているもの、または、できたもの
     file: String,
     note: String,
@@ -130,6 +144,7 @@ impl State {
                 "mode" => s.mode = v.into(),
                 "pid" => s.pid = v.parse().unwrap_or(0),
                 "since" => s.since = v.parse().unwrap_or(0),
+                "began" => s.began = v.parse().unwrap_or(0),
                 "file" => s.file = v.into(),
                 "note" => s.note = v.into(),
                 _ => {}
@@ -146,7 +161,7 @@ impl State {
     fn save(&self) -> std::io::Result<()> {
         let tmp = runtime().join(format!("aivideo.state.{}", std::process::id()));
         let line = |s: &str| s.replace('\n', " ");
-        std::fs::write(&tmp, format!("mode {}\npid {}\nsince {}\nfile {}\nnote {}\n", self.mode, self.pid, self.since, line(&self.file), line(&self.note)))?;
+        std::fs::write(&tmp, format!("mode {}\npid {}\nsince {}\nbegan {}\nfile {}\nnote {}\n", self.mode, self.pid, self.since, self.began, line(&self.file), line(&self.note)))?;
         std::fs::rename(tmp, Self::path())
     }
 
@@ -166,8 +181,31 @@ impl State {
     }
 
     fn time(&self) -> String {
-        let t = now().saturating_sub(self.since);
-        if t < 3600 { format!("{}:{:02}", t / 60, t % 60) } else { format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60) }
+        clock(now().saturating_sub(self.since))
+    }
+
+    /// はじめから何 ms か
+    fn ms(&self) -> u64 {
+        now_ms().saturating_sub(self.began)
+    }
+
+    fn json(&self) -> Value {
+        let list = |c: Vec<Chapter>| c.iter().map(|c| json!({ "at": clock(c.0 / 1000), "title": c.1 })).collect::<Vec<_>>();
+        let mut v = json!({ "mode": self.mode, "can_live": target().is_ok() });
+        if self.on_air() {
+            v["time"] = json!(self.ms() / 1000);
+        }
+        for (k, s) in [("file", &self.file), ("note", &self.note)] {
+            if !s.is_empty() {
+                v[k] = json!(s);
+            }
+        }
+        // 終わったあとも、さいごのものの章 (次をはじめるまで)
+        let c = chapters();
+        if !c.is_empty() {
+            v["chapters"] = json!(list(c));
+        }
+        v
     }
 
     fn text(&self) -> String {
@@ -179,6 +217,89 @@ impl State {
             _ => say("not recording", "録っていません").into(),
         }
     }
+}
+
+/// 秒を 1:02 か 1:02:03 に (動画の説明に書くと、押せる時刻になる形)
+fn clock(t: u64) -> String {
+    if t < 3600 { format!("{}:{:02}", t / 60, t % 60) } else { format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60) }
+}
+
+/// 1:02:03、1:02.5、62.5 を ms に
+fn at(s: &str) -> Result<u64, String> {
+    let bad = || format!("{s}: {}", say("not a time (1:02.5 or 62.5)", "時刻ではありません (1:02.5 か 62.5)"));
+    let mut p: Vec<&str> = s.split(':').collect();
+    let sec = p.pop().filter(|n| n.starts_with(|c: char| c.is_ascii_digit())).and_then(|n| n.parse::<f64>().ok()).filter(|n| n.is_finite()).ok_or_else(bad)?;
+    let mut whole = 0u64;
+    for n in &p {
+        whole = n.parse::<u64>().ok().filter(|n| *n < 100_000).map(|n| whole * 60 + n).ok_or_else(bad)?;
+    }
+    if p.len() > 2 || sec >= 1e9 || !p.is_empty() && sec >= 60.0 {
+        return Err(bad());
+    }
+    Ok(whole * 60_000 + (sec * 1000.0).round() as u64)
+}
+
+// ---- 章 ----
+
+/// 章: はじまり (ms) と題
+type Chapter = (u64, String);
+
+/// いま録っているもの (か、さいごのもの) の章。1 行に「ms 題」
+fn chapters_path() -> PathBuf {
+    runtime().join("aivideo.chapters")
+}
+
+fn chapters() -> Vec<Chapter> {
+    whole_chapters(&std::fs::read_to_string(chapters_path()).unwrap_or_default())
+}
+
+/// 章は、はじめ (0:00) からすきまなく並ぶもの: さいしょのしおりがはじめのすぐあとなら 0:00 に、もっとあとなら、その前にも 1 つ足す
+fn whole_chapters(s: &str) -> Vec<Chapter> {
+    let mut v: Vec<Chapter> = s.lines().filter_map(|l| l.split_once(' ')).filter_map(|(t, n)| Some((t.parse().ok()?, n.to_string()))).collect();
+    v.sort_by_key(|c| c.0);
+    match v.first_mut() {
+        Some(c) if c.0 < 5000 => c.0 = 0,
+        Some(_) => v.insert(0, (0, say("Start", "はじまり").into())),
+        None => {}
+    }
+    v
+}
+
+/// 題を 1 行に (改行と制御文字は空白、100 字まで)
+fn title(s: &str) -> String {
+    let s: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect()
+}
+
+/// しおりをはさむ: その時刻 (秒)
+fn chapter(s: &str) -> Result<u64, String> {
+    let (st, t) = (State::load(), title(s));
+    if !st.on_air() {
+        return Err(st.text());
+    }
+    if t.is_empty() {
+        return Err(say("a chapter needs a title", "章の題を書いてください").into());
+    }
+    let ms = st.ms();
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(chapters_path()).map_err(|e| e.to_string())?;
+    f.write_all(format!("{ms} {t}\n").as_bytes()).map_err(|e| e.to_string())?;
+    Ok(ms / 1000)
+}
+
+/// 動画の説明に貼れる一覧
+fn listing(c: &[Chapter]) -> String {
+    c.iter().map(|(t, n)| format!("{} {n}\n", clock(t / 1000))).collect()
+}
+
+/// ffmpeg の読む、章の書き方 (ffmetadata)。end は動画の長さ (ms)
+fn ffmetadata(c: &[Chapter], end: u64) -> String {
+    let mut o = String::from(";FFMETADATA1\n");
+    for (i, (t, n)) in c.iter().enumerate() {
+        let to = c.get(i + 1).map_or(end, |n| n.0).max(t + 1);
+        let n: String = n.chars().flat_map(|c| if "=;#\\".contains(c) { vec!['\\', c] } else { vec![c] }).collect();
+        o += &format!("[CHAPTER]\nTIMEBASE=1/1000\nSTART={t}\nEND={to}\ntitle={n}\n");
+    }
+    o
 }
 
 fn alive(pid: i32) -> bool {
@@ -271,7 +392,8 @@ fn run(mode: &str, args: &[String]) -> Result<(), String> {
     for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         unsafe { libc::signal(s, on_stop as extern "C" fn(i32) as libc::sighandler_t) };
     }
-    let mut st = State { mode: "start".into(), pid: std::process::id() as i32, since: now(), ..State::default() };
+    let _ = std::fs::remove_file(chapters_path());
+    let mut st = State { mode: "start".into(), pid: std::process::id() as i32, since: now(), began: now_ms(), ..State::default() };
     st.save().map_err(|e| format!("{}: {e}", State::path().display()))?;
     let r = whole(mode, args, &mut st);
     st.mode = "idle".into();
@@ -299,9 +421,8 @@ fn whole(mode: &str, args: &[String], st: &mut State) -> Result<(), String> {
     enc.args(args);
     let fps = args.iter().position(|a| a == "--fps").and_then(|i| args.get(i + 1)?.parse().ok()).unwrap_or(c.fps);
     // ファイルにする側。時刻は、何枚目かから計算しなおす (1 ms ごとの丸めを残さない)
-    let local = Path::new("/opt/c/bin/ffmpeg");
-    let mut ff = Command::new(std::env::var_os("AIVIDEO_FFMPEG").map(PathBuf::from).unwrap_or_else(|| if local.exists() { local.into() } else { "ffmpeg".into() }));
-    ff.args(["-hide_banner", "-loglevel", "warning", "-f", "matroska", "-i", "pipe:0", "-map", "0", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k"]);
+    let mut ff = ffmpeg();
+    ff.args(["-f", "matroska", "-i", "pipe:0", "-map", "0", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k"]);
     let mut key = None;
     let mut tmp = PathBuf::new();
     if live {
@@ -319,7 +440,8 @@ fn whole(mode: &str, args: &[String], st: &mut State) -> Result<(), String> {
         tmp = c.tmp.join(format!("aios-{}.mp4", stamp()));
         ff.args(["-bsf:v", &format!("setts=ts=N*1000:duration=1000:prescale=1:time_base=1/{}", fps * 1000)]);
         // とちゅうで落ちても、そこまでは見られる形 (delay_moov: AAC のはじめの分だけ絵がずれないように)
-        ff.args(["-movflags", "+hybrid_fragmented+delay_moov", "-video_track_timescale", &(fps * 1000).to_string(), "-y"]).arg(&tmp);
+        // -flush_packets 1: 書けたかたまりを、すぐファイルに (録っているあいだの clip と frame は、これを読む)
+        ff.args(["-flush_packets", "1", "-movflags", "+hybrid_fragmented+delay_moov", "-video_track_timescale", &(fps * 1000).to_string(), "-y"]).arg(&tmp);
         st.file = tmp.display().to_string();
     }
     let what = |n: &str, e: std::io::Error| format!("{n}: {e}");
@@ -346,7 +468,7 @@ fn whole(mode: &str, args: &[String], st: &mut State) -> Result<(), String> {
         let open = said.read(200);
         if st.mode == "start" && !said.first.is_empty() {
             st.mode = mode.into();
-            st.since = now();
+            (st.since, st.began) = (now(), now_ms());
             let _ = st.save();
         }
         // ffmpeg が先に終わったら (配信先がことわった、など)、録るのもやめる
@@ -380,18 +502,29 @@ fn whole(mode: &str, args: &[String], st: &mut State) -> Result<(), String> {
         return Err(said.last.trim_start_matches("aivideo-enc: ").to_string());
     }
     st.mode = "save".into();
+    let length = st.ms();
     let _ = st.save();
     let done = wait(&mut ff, 60) == Some(0);
+    let marks = chapters();
     if live {
+        if !marks.is_empty() {
+            let _ = std::fs::create_dir_all(&c.dir).and_then(|_| std::fs::write(c.dir.join(format!("aios-live-{}.txt", stamp())), listing(&marks)));
+        }
         // 読む側 (ffmpeg) がさきに終わったのなら、配信先のほうの理由
         return if done && ok { Ok(()) } else { Err(tail().unwrap_or_else(|| said.last.clone())) };
     }
     if !done {
         return Err(tail().unwrap_or_else(|| "ffmpeg failed".into()));
     }
-    let to = keep(&tmp, &c.dir);
+    // 章があれば、入れながら移す (だめなら、ふつうに移して、一覧だけ残す)
+    let to = if marks.is_empty() { keep(&tmp, &c.dir) } else { bind(&tmp, &c.dir, &marks, length, fps).or_else(|_| keep(&tmp, &c.dir)) };
     match to {
-        Ok(p) => st.file = p.display().to_string(),
+        Ok(p) => {
+            if !marks.is_empty() {
+                let _ = std::fs::write(p.with_extension("txt"), listing(&marks));
+            }
+            st.file = p.display().to_string();
+        }
         Err(e) => why = format!("{e} ({})", say("left where it was recorded", "録ったところに残してあります")),
     }
     if !ok && why.is_empty() {
@@ -488,6 +621,160 @@ fn keep(from: &Path, dir: &Path) -> Result<PathBuf, String> {
     }
     let _ = std::fs::remove_file(from);
     Ok(to)
+}
+
+/// 章を入れて、置き場へ (絵と音は、そのまま写す)
+fn bind(from: &Path, dir: &Path, c: &[Chapter], end: u64, fps: u32) -> Result<PathBuf, String> {
+    let meta = memory_file(&ffmetadata(c, end)).map_err(|e| e.to_string())?;
+    let mut ff = ffmpeg();
+    ff.arg("-i").arg(from).args(["-f", "ffmetadata", "-i", &format!("/proc/self/fd/{}", meta.as_raw_fd())]);
+    ff.args(["-map", "0", "-map_metadata", "0", "-map_chapters", "1", "-c", "copy", "-video_track_timescale", &(fps * 1000).to_string()]);
+    let to = dir.join(from.file_name().unwrap());
+    make(ff, &to, std::fs::metadata(from).map_or(0, |m| m.len()))?;
+    let _ = std::fs::remove_file(from);
+    Ok(to)
+}
+
+fn ffmpeg() -> Command {
+    let local = Path::new("/opt/c/bin/ffmpeg");
+    let mut c = Command::new(std::env::var_os("AIVIDEO_FFMPEG").map(PathBuf::from).unwrap_or_else(|| if local.exists() { local.into() } else { "ffmpeg".into() }));
+    c.args(["-hide_banner", "-loglevel", "warning"]).stdin(Stdio::null());
+    c
+}
+
+/// ffmpeg で mp4 を作る。できあがるまでは .part で、しくじったら残さない。size は、できるもののおよその大きさ
+fn make(mut ff: Command, to: &Path, size: u64) -> Result<(), String> {
+    let dir = to.parent().unwrap_or(Path::new("/"));
+    let err = |e: std::io::Error| format!("{}: {e}", dir.display());
+    std::fs::create_dir_all(dir).map_err(err)?;
+    if space(dir).is_some_and(|n| n < size + (64 << 20)) {
+        return Err(format!("{}: {}", dir.display(), say("not enough space", "空きがたりません")));
+    }
+    let part = to.with_extension("part");
+    let r = ff.args(["-f", "mp4", "-y"]).arg(&part).output().map_err(|e| format!("ffmpeg: {e}")).and_then(|o| {
+        if !o.status.success() {
+            return Err(String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("ffmpeg failed").to_string());
+        }
+        std::fs::File::open(&part).and_then(|f| f.sync_all()).and_then(|_| std::fs::rename(&part, to)).map_err(err)
+    });
+    if r.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    r
+}
+
+// ---- 切りぬきと 1 コマ ----
+
+/// 使う動画と、その長さ (ms)。file がなければ、録画中のものか、さいごのもの
+fn source(file: Option<&str>) -> Result<(PathBuf, u64, bool), String> {
+    let s = State::load();
+    let p = PathBuf::from(file.unwrap_or(&s.file));
+    if file.is_none() && s.mode == "live" {
+        return Err(say("what is streamed is not kept here: record it to cut it", "配信は、手もとに残していません (録画なら切りぬけます)").into());
+    }
+    if file.is_none() && (s.mode == "start" || s.mode == "save") {
+        return Err(s.text());
+    }
+    if p.as_os_str().is_empty() || !p.is_file() {
+        return Err(if p.as_os_str().is_empty() { say("no recording yet", "まだ録画がありません").into() } else { format!("{}: {}", p.display(), say("no such file", "ありません")) });
+    }
+    if s.mode == "record" && Path::new(&s.file) == p {
+        return Ok((p, s.ms(), true));
+    }
+    let len = length(&p).ok_or_else(|| format!("{}: {}", p.display(), say("not a video", "動画ではありません")))?;
+    Ok((p, len, false))
+}
+
+/// 動画の長さ (ms): ffmpeg の言う Duration
+fn length(p: &Path) -> Option<u64> {
+    let o = ffmpeg().args(["-loglevel", "info", "-i"]).arg(p).output().ok()?;
+    let s = String::from_utf8_lossy(&o.stderr);
+    at(s.lines().find_map(|l| l.trim().strip_prefix("Duration: "))?.split(',').next()?).ok()
+}
+
+/// 録画中の動画は、2 秒ごと (絵のひとまとまり) に書かれる: ここまでが書かれるのを待つ
+const GROUP: Duration = Duration::from_millis(2600);
+
+fn secs(ms: u64) -> String {
+    format!("{}.{:03}", ms / 1000, ms % 1000)
+}
+
+fn clip(file: Option<&str>, last: Option<u64>, from: Option<u64>, to: Option<u64>) -> Result<(PathBuf, u64), String> {
+    let (src, len, now) = source(file)?;
+    let end = to.unwrap_or(len).min(len);
+    let start = last.map(|n| len.saturating_sub(n)).or(from).unwrap_or(0);
+    if start >= end {
+        return Err(format!("{}: {} - {} ({} {})", src.display(), clock(start / 1000), clock(end / 1000), say("there is nothing there; its length is", "何もありません。長さは"), clock(len / 1000)));
+    }
+    if now && len - end < GROUP.as_millis() as u64 {
+        std::thread::sleep(GROUP);
+    }
+    let dir = Config::load().dir;
+    let stem = src.file_stem().map_or("aios".into(), |s| s.to_string_lossy().into_owned());
+    let name = |n: usize| dir.join(format!("{stem}-clip{n}.mp4"));
+    let out = (1..).map(name).find(|p| !p.exists()).unwrap();
+    let mut ff = ffmpeg();
+    // 頭の絵 (キーフレーム) から。-map_chapters -1: もとの章は、時刻が合わなくなる
+    ff.args(["-ss", &secs(start), "-i"]).arg(&src).args(["-t", &secs(end - start), "-map", "0:v", "-map", "0:a?", "-map_chapters", "-1"]);
+    ff.args(["-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart"]);
+    let whole = std::fs::metadata(&src).map_or(0, |m| m.len());
+    make(ff, &out, (whole as f64 * (end - start) as f64 / len.max(1) as f64) as u64)?;
+    let made = length(&out).filter(|n| *n > 0);
+    if made.is_none() {
+        let _ = std::fs::remove_file(&out);
+    }
+    Ok((out, made.ok_or(say("there is nothing there yet", "そこには、まだ何もありません"))?))
+}
+
+/// 1 コマを PNG に: その時刻
+fn frame(file: Option<&str>, at: Option<u64>, max: u32, out: &Path) -> Result<u64, String> {
+    let (src, len, now) = source(file)?;
+    // いちばん新しいところ: さいごの絵は、終わりより少し前
+    let newest = len.saturating_sub(if now { GROUP.as_millis() as u64 } else { 100 });
+    let t = at.unwrap_or(newest).min(newest);
+    let scale = format!("scale='min({max},iw)':'min({max},ih)':force_original_aspect_ratio=decrease");
+    let o = ffmpeg().args(["-ss", &secs(t), "-i"]).arg(&src).args(["-frames:v", "1", "-vf", &scale, "-c:v", "png", "-f", "image2", "-update", "1", "-y"]).arg(out).output().map_err(|e| format!("ffmpeg: {e}"))?;
+    if !o.status.success() || std::fs::metadata(out).map_or(0, |m| m.len()) == 0 {
+        return Err(String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or(say("there is no picture there", "そこに絵がありません")).to_string());
+    }
+    Ok(t)
+}
+
+/// 引数を、「--名前 値」と、ほかのものに
+fn split(args: &[String], names: &[&str]) -> Result<(std::collections::HashMap<String, String>, Vec<String>), String> {
+    let (mut opt, mut rest) = (std::collections::HashMap::new(), vec![]);
+    let mut i = args.iter();
+    while let Some(a) = i.next() {
+        if names.contains(&a.as_str()) {
+            opt.insert(a.clone(), i.next().ok_or(format!("{a}: {}", say("needs a value", "値がありません")))?.clone());
+        } else if a.starts_with("--") {
+            return Err(format!("{a}: {}", say("no such option", "そういう指定はありません")));
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    Ok((opt, rest))
+}
+
+fn run_clip(args: &[String]) -> Result<(), String> {
+    let (o, rest) = split(args, &["--last", "--from", "--to"])?;
+    let t = |k: &str| o.get(k).map(|v| at(v)).transpose();
+    let (last, from, to) = (t("--last")?, t("--from")?, t("--to")?);
+    if last.is_some() && (from.is_some() || to.is_some()) || last.or(from).or(to).is_none() || rest.len() > 1 {
+        return Err("usage: aivideo clip [--last SEC | --from T --to T] [FILE]".into());
+    }
+    let (p, ms) = clip(rest.first().map(String::as_str), last, from, to)?;
+    println!("{} ({})", p.display(), clock(ms.div_ceil(1000)));
+    Ok(())
+}
+
+fn run_frame(args: &[String]) -> Result<(), String> {
+    let (o, mut rest) = split(args, &["--at", "--max"])?;
+    let max = o.get("--max").map_or(Ok(8192), |v| v.parse().ok().filter(|n| (16..=8192).contains(n)).ok_or("--max: 16 - 8192"))?;
+    let out = rest.pop().filter(|_| rest.len() < 2).ok_or("usage: aivideo frame [--at T] [--max N] [FILE] OUT.png")?;
+    let t = frame(rest.first().map(String::as_str), o.get("--at").map(|v| at(v)).transpose()?, max, Path::new(&out))?;
+    println!("{out} ({})", clock(t / 1000));
+    Ok(())
 }
 
 // ---- バー ----
@@ -658,7 +945,17 @@ fn main() {
         }
     };
     match args.first().map(String::as_str) {
+        Some("status") if rest == ["--json"] => println!("{}", State::load().json()),
         None | Some("status") => show(Ok(State::load())),
+        Some("chapter") => match chapter(&rest.join(" ")) {
+            Ok(t) => println!("{} {}", clock(t), title(&rest.join(" "))),
+            Err(e) => show(Err(e)),
+        },
+        Some(c @ ("clip" | "frame")) => {
+            if let Err(e) = if c == "clip" { run_clip(rest) } else { run_frame(rest) } {
+                show(Err(e));
+            }
+        }
         Some("start") => show(start("record", rest)),
         Some("live") => show(start("live", rest)),
         Some("stop") => show(stop()),
@@ -677,8 +974,49 @@ fn main() {
             }
         }
         Some(_) => {
-            eprintln!("usage: aivideo [status | start [OPTION...] | live [OPTION...] | stop | toggle]");
+            eprintln!("usage: aivideo [status [--json] | start [OPTION...] | live [OPTION...] | stop | toggle | chapter TITLE | clip --last SEC [FILE] | frame [--at T] [FILE] OUT.png]");
             exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times() {
+        for (s, ms) in [("0", 0), ("62.5", 62_500), ("1:02.5", 62_500), ("1:02:03", 3_723_000), ("90", 90_000), ("00:00:01.23", 1230), ("120:00", 7_200_000)] {
+            assert_eq!(at(s), Ok(ms), "{s}");
+        }
+        for s in ["", "-1", "1:", ":1", "1:60", "1:-1", "a", "nan", "inf", "1:2:3:4", "1e30", "+1", "1:2.x", "N/A"] {
+            assert!(at(s).is_err(), "{s}");
+        }
+        assert_eq!((clock(0), clock(62), clock(3723)), ("0:00".into(), "1:02".into(), "1:02:03".into()));
+    }
+
+    #[test]
+    fn chapters_from_the_start() {
+        assert!(whole_chapters("").is_empty());
+        assert_eq!(whole_chapters("1200 一つ目\n65000 二つ目 の 題\n"), [(0, "一つ目".into()), (65000, "二つ目 の 題".into())]);
+        let v = whole_chapters("90000 b\nbroken\n30000 a\n");
+        assert_eq!((v.len(), v[0].0, v[1].1.as_str(), v[2].1.as_str()), (3, 0, "a", "b"));
+        assert_eq!(listing(&[(0, "あ".into()), (3_723_000, "い".into())]), "0:00 あ\n1:02:03 い\n");
+    }
+
+    #[test]
+    fn titles_and_the_metadata() {
+        assert_eq!(title("  a\n\tb \u{7} c "), "a b c");
+        assert_eq!(title(&"字".repeat(300)).chars().count(), 100);
+        let m = ffmetadata(&[(0, "a=b;c#d\\e".into()), (2000, "い".into())], 1500);
+        assert_eq!(m, ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=a\\=b\\;c\\#d\\\\e\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=2000\nEND=2001\ntitle=い\n");
+    }
+
+    #[test]
+    fn options() {
+        let v = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let (o, r) = split(&v("--from 1 x.mp4 --to 2"), &["--from", "--to"]).unwrap();
+        assert_eq!((o["--from"].as_str(), o["--to"].as_str(), r), ("1", "2", v("x.mp4")));
+        assert!(split(&v("--from"), &["--from"]).is_err() && split(&v("--no 1"), &["--from"]).is_err());
     }
 }

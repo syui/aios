@@ -179,6 +179,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aish-video"
+version = "0.0.1"
+dependencies = [
+ "aish-plugin",
+]
+
+[[package]]
 name = "aish-vim"
 version = "0.0.1"
 dependencies = [

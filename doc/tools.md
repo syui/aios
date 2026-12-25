@@ -75,6 +75,26 @@ pid 1 (user/src/bin/init.rs) は systemd の形の `.service` を読む (使え�
 - `Type=oneshot` で、あとのもの (`After=`) が待つのは 90 秒まで。`TimeoutStartSec=` があれば、その秒で止めて失敗にする
 - `Restart=` のあるものは、プロセスを作れなかったときも、あとでまた起こす
 
+`systemctl`、`journalctl`、`dmesg` (user/src/bin の同じ名前) は、Linux のくせのまま打って同じ意味になるようにしてある (test/svccmds.sh)。
+オプションは getopt と同じ読みかた (`-fu X`、`-n5`、`--unit=X`) で、知らないものは断る。aios にないもの (timer、`--user`、`--vacuum-size`
+など) は、だまってちがう答えを出さずに、ないと言って 1 で終わり、かわりのものがあれば言う。
+
+```sh
+systemctl --failed                     # しくじったものだけ (起きては倒れているものも)。list-units は --state= と -t も、表は LOAD つき
+systemctl is-active -q X               # 番号だけ。is-failed、is-enabled、is-system-running (running か degraded) も
+systemctl show X -p MainPID --value    # スクリプトから。KEY=VALUE (LoadState ActiveState SubState Result NRestarts ExecMainStatus ...)
+systemctl cat X                        # ユニットのファイルと drop-in
+systemctl reload X                     # ExecReload= (なければ、ないと言う)。reload-or-restart、try-restart、kill -s HUP、reset-failed、mask も
+journalctl -u X -n 20 -f               # サービスのログに、init のしたこと (起こした、倒れた) もまぜて、時刻の順に
+journalctl -b -p err                   # しくじったサービス、落ちたプログラム、カーネルの大きなこと (サービスの行は、頭に <3> がなければ info)
+journalctl -u X --since "10 min ago" -g 'timeout|refused' -o json
+dmesg -T                               # カーネル (/proc/kmsg)。-w、-l err、--since、-J も。root と wheel の人だけ
+```
+
+サービスの出力は、init がファイル (`/var/log/UNIT.log`) にじかにつなぐので、行に時刻はない。かわりに init が 1 秒に 1 度、のびたログの
+「この時刻に、ここまで」を `/var/log/init.at/UNIT` に書き (user/src/lib/logmark.rs)、`journalctl` がそこから行の時刻を引く (1 秒まで)。
+しるしのつく前からあった行は `(no time)` と出て、`--since`、`--until`、`-b` では、何行はずしたかを言う。
+
 ## パッケージを戻す (ap log と ap undo)
 
 「きのうまで動いていたのに」のとき、何が変わったかを見て、1 回ぶんを前に戻す (pacman にはない)。

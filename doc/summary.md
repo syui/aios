@@ -164,7 +164,7 @@ CI が通るのを待ってから git.syui.ai にミラーして、base、aikern
 
 ### 土台（`user/`）
 
-- **init**: 自前。`systemctl` と `journalctl` も自前で、ログは `/var/log/UNIT.log`
+- **init**: 自前。`systemctl`、`journalctl`、`dmesg` も自前 (Linux と同じオプション。ないものは、ないと言う) で、ログは `/var/log/UNIT.log`
 - **コマンド**: aios、aiosd、aiwatch、aish（`/bin/sh` でもある）、aipkg（`ap`）、aibox、fetch、login、passwd、su、useradd、ip、networkd、timesyncd、modprobe、sysctl、swapon など
 - **よそから**: uutils の coreutils / findutils / grep、ripgrep、sudo-rs、zsh、toybox（nc、ping、mount など一部だけ）。bash はわざと入れていない
 

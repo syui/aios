@@ -23,10 +23,11 @@ const STEP: &[Arg] = &[
     arg("fails", Bool, "この run は、しくじるところを見せる (うまくいったら、そこで止まる)"),
     arg("keys", Str, "打つキー (vim と同じ)"),
     arg("wait", Num, "さいごに、そのまま見せておく秒"),
+    arg("chapter", Str, "録画か配信をしていれば、ここから、この題の章 (短く。あとの編集と、動画の説明に使える)"),
 ];
 
 const DEMO: &[Arg] = &[
-    arg("steps", Objs(STEP), "見せるもの。上から順に。1 つの中は find と say → old を new に → ex → run → keys → wait"),
+    arg("steps", Objs(STEP), "見せるもの。上から順に。1 つの中は chapter → find と say → old を new に → ex → run → keys → wait"),
     arg("font", Int, "見せているあいだの、端末の字の大きさ (画素。終わったら戻す)。なければ、窓に 96 桁と 26 行が入るところまで大きく。0 なら変えない"),
     arg("pace", Int, "1 文字に何 ms で打つか (既定 35)"),
     arg("voice", Bool, "false なら、声なしで字幕だけ"),
@@ -76,6 +77,7 @@ struct Step {
     fails: bool,
     keys: String,
     wait: f64,
+    chapter: String,
 }
 
 /// 引数の steps を読む。読めなければ、どれが
@@ -90,7 +92,7 @@ fn steps(a: &Value, pwd: &str) -> Result<Vec<Step>, String> {
         };
         let file = if s(v, "file").is_empty() { String::new() } else { place(pwd, s(v, "file")).0 };
         let say = s(v, "say").split_whitespace().collect::<Vec<_>>().join(" ");
-        let x = Step { say, file, find: t("find").trim().into(), output: v["output"] == true, edit, ex: t("ex"), run: t("run"), fails: v["fails"] == true, keys: t("keys"), wait: v["wait"].as_f64().unwrap_or(0.0).clamp(0.0, 30.0) };
+        let x = Step { say, file, find: t("find").trim().into(), output: v["output"] == true, edit, ex: t("ex"), run: t("run"), fails: v["fails"] == true, keys: t("keys"), wait: v["wait"].as_f64().unwrap_or(0.0).clamp(0.0, 30.0), chapter: t("chapter").trim().into() };
         match x == Step::default() {
             true => Err(format!("step {}: nothing in it", n + 1)),
             false => Ok(x),
@@ -313,7 +315,7 @@ impl Demo {
             (server, notes)
         };
         let d = Demo { stop: Arc::default(), at: Arc::new(AtomicUsize::new(1)), of: all.len(), end: Arc::default() };
-        let mut show = Show { v: v.clone(), server, voice: a["voice"] != false, pace: a["pace"].as_u64().unwrap_or(PACE), font, stop: d.stop.clone(), at: d.at.clone(), notes, frame: None, dark: vec![], runs: vec![] };
+        let mut show = Show { v: v.clone(), server, voice: a["voice"] != false, pace: a["pace"].as_u64().unwrap_or(PACE), font, stop: d.stop.clone(), at: d.at.clone(), notes, frame: None, dark: vec![], runs: vec![], chapters: true };
         let (me, end) = (me.clone(), d.end.clone());
         std::thread::spawn(move || {
             let r = show.all(&all, &mut me.lock().unwrap());
@@ -351,6 +353,8 @@ struct Show {
     /// 指せなかったもの (何番目)
     dark: Vec<String>,
     runs: Vec<Value>,
+    /// 章をはさめる (録っていないとわかったら false)
+    chapters: bool,
 }
 
 impl Show {
@@ -451,7 +455,22 @@ impl Show {
         Ok(())
     }
 
+    /// 録画と配信に、ここからの章を (していなければ、そのわけを 1 度だけ)
+    fn chapter(&mut self, title: &str) {
+        let o = Command::new("aivideo").args(["chapter", title]).env("XDG_RUNTIME_DIR", aiterm::dir()).env("LANG", "C").stdin(Stdio::null()).output();
+        let e = match o {
+            Ok(o) if o.status.success() => return,
+            Ok(o) => String::from_utf8_lossy(&o.stderr).trim().trim_start_matches("aivideo: ").to_string(),
+            Err(e) => format!("aivideo: {}", e),
+        };
+        self.notes.push(format!("no chapters: {}", e));
+        self.chapters = false;
+    }
+
     fn one(&mut self, n: usize, x: &Step, screen: bool, me: &mut Me) -> Result<(), String> {
+        if self.chapters && !x.chapter.is_empty() {
+            self.chapter(&x.chapter);
+        }
         let want = if x.find.is_empty() { x.edit.as_ref().map_or("", |e| &e.0) } else { &x.find };
         let at = self.point(x, want, screen)?;
         if screen {

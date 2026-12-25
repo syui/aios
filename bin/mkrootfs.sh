@@ -135,7 +135,7 @@ install() {
 if [ -z "$remote" ] || built base; then
   bin/mkpkg.sh pkg/rust/base
 fi
-[ "$*" = all ] && set -- $(ls pkg/rust | grep -v -e '\.' -e '^base$' -e '^aish-vim$' -e '^aish-term$' -e '^aish-voice$' -e '^aish-notify$' -e '^aish-desk$')
+[ "$*" = all ] && set -- $(ls pkg/rust | grep -v -e '\.' -e '^base$' -e '^aish-vim$' -e '^aish-term$' -e '^aish-voice$' -e '^aish-notify$' -e '^aish-desk$' -e '^aish-video$')
 for pkg in base "$@"; do
   install "$pkg"
 done

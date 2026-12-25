@@ -1,0 +1,8 @@
+[package]
+name = "aish-video"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+aish-plugin.workspace = true

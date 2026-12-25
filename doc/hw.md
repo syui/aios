@@ -1011,6 +1011,29 @@ AI は aish のツール `notify` (`ap -S aish-notify`) で同じことをする
   下の窓に届くか、録る口の絵、録画中のふるまい、アバター、ベルの窓とスイッチ)。どちらも試しの ailog を置き、ネットにも、
   ほんとうのログインにも行かない
 
+### 録画と配信 (aivideo)
+
+`sudo ap -S aivideo` (x86_64 と NVIDIA)。バーのアイコンを押すと、録画と配信のボタンが出る。コマンドでも:
+
+```
+aivideo start --seconds 600    # 録画 (~/Videos/aios-日付.mp4)。aivideo stop でとめる
+aivideo live                   # 配信 (先は ~/.config/ai.syui.os/video/live)
+aivideo chapter なかまをふやす  # いまのところから、この題の章
+aivideo clip --last 30         # さいごの 30 秒を、新しい動画に (録画中なら、いまから前の 30 秒)
+aivideo clip --from 1:02 --to 1:40 FILE
+aivideo frame --at 1:05 a.png  # 1 コマを絵に
+aivideo status --json
+```
+
+- 章は、できた録画の中に入る (絵と音は作りなおさない)。録画でも配信でも、動画の説明に貼れる一覧 (`0:00 題`) が、`~/Videos` に .txt で残る。
+  はじめの章が 0:00 でなければ、「はじまり」を足す (そうでないと、章と見てもらえないところがあるので)
+- 切りぬきも、絵と音を作りなおさないので、すぐできて、きれいさは変わらない。そのかわり、はじめは、その前のキーフレームから (2 秒まで早い)。
+  もとの動画は変えない。録画中でも切りぬける (いちばん新しいところが書かれるまで、2.6 秒待つ)
+- AI は aish のツール `video` (`ap -S aish-video`、doc/aish.md) で同じことをする。配信をはじめる・とめるのは人だけで、AI は、人がはじめた録画もとめない。
+  vim の実演 (ツール `demo`) は、`chapter` と書いたところが、そのまま章になる
+- 配信の鍵は、`status` にも、記録にも、プログラムの引数にも出さない
+- たしかめ: `sh test/aivideo.sh` (画面も GPU もなしで。新しい ffmpeg があれば、ほんものの動画で) と `test/aivideo.py --kernel .` (バーと窓)
+
 ### クリップボード (aiclip) と、キーの入れかえ (aikey)
 
 どちらも、入れれば aiwm のバーに出る。ソースは git.syui.ai の ai/clip と ai/key の `wayland/` (Mac 用のものと同じリポジトリ)。

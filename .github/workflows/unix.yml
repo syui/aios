@@ -237,7 +237,7 @@ jobs:
         # base と aish-* を作ったときの aish とプラグイン (aarch64 の musl。この arm64 の Linux でそのまま動く)
         run: |
           # イメージに入れないもの (画面の vim と aiterm と窓を使うプラグイン)
-          (cd shell && cargo build --release --target aarch64-unknown-linux-musl -p aish-vim -p aish-term -p aish-desk -p aish-voice -p aish-notify)
+          (cd shell && cargo build --release --target aarch64-unknown-linux-musl -p aish-vim -p aish-term -p aish-desk -p aish-voice -p aish-notify -p aish-video)
           sh test/aish.sh user/target/aarch64-unknown-linux-musl/release/aish shell/target/aarch64-unknown-linux-musl/release
           # 声を出すところ (音は出さずに。sh も、いま作った aish で)
           (cd desktop && cargo build --release --target aarch64-unknown-linux-musl --bin aivoice)
@@ -245,12 +245,15 @@ jobs:
           # 知らせ (画面なしで: 受け口、カードに出すもの、バーのアイコン)
           (cd desktop && cargo build --release --target aarch64-unknown-linux-musl --bin ainotify && cargo test --release --target aarch64-unknown-linux-musl --bin ainotify)
           AISH=user/target/aarch64-unknown-linux-musl/release/aish user/target/aarch64-unknown-linux-musl/release/aish test/ainotify.sh desktop/target/aarch64-unknown-linux-musl/release/ainotify shell/target/aarch64-unknown-linux-musl/release
+          # 録画の章と切りぬき (録るものは、かわりのもの)
+          (cd desktop && cargo build --release --target aarch64-unknown-linux-musl --bin aivideo && cargo test --release --target aarch64-unknown-linux-musl --bin aivideo)
+          AISH=user/target/aarch64-unknown-linux-musl/release/aish user/target/aarch64-unknown-linux-musl/release/aish test/aivideo.sh desktop/target/aarch64-unknown-linux-musl/release/aivideo shell/target/aarch64-unknown-linux-musl/release
           # ap の依存の決めかたと、パスワードの sha512-crypt が OpenSSL と同じ答えか
           (cd user && cargo test --release --locked --target aarch64-unknown-linux-musl --bin aipkg --bin su --bin aibox)
           # ap log と ap undo (chroot の中で本物の ap を動かすので root で)
           sudo python3 test/apundo.py user/target/aarch64-unknown-linux-musl/release
           # プラグインのユニットテスト (SDK のツールの引数の形、aish-fix のエラーの数えかた、aish-pkg の版くらべ、aish-vm の lockbench の読みかた、aish-sys のまとめかた、aish-local の答えのほどきかたなど)
-          (cd shell && cargo test --release -p aish-plugin -p aish-near -p aish-edit -p aish-fetch -p aish-git -p aish-vim -p aish-term -p aish-desk -p aish-notify -p aish-fix -p aish-pkg -p aish-vm -p aish-sys -p aish-local)
+          (cd shell && cargo test --release -p aish-plugin -p aish-near -p aish-edit -p aish-fetch -p aish-git -p aish-vim -p aish-term -p aish-desk -p aish-notify -p aish-video -p aish-fix -p aish-pkg -p aish-vm -p aish-sys -p aish-local)
 
       - name: Boot test
         run: |
@@ -328,6 +331,8 @@ jobs:
           python3 test/vm.py run 'fetch http://10.0.2.2:8000/crash.sh > /tmp/crash.sh && sh /tmp/crash.sh' -t 300 || st=$?
           # いつ何が起きたかの 1 本と、サービスのしくじりのわけ (test/events.sh: aios log、aios why)
           python3 test/vm.py run 'fetch http://10.0.2.2:8000/events.sh > /tmp/events.sh && sh /tmp/events.sh' -t 180 || st=$?
+          # systemctl、journalctl、dmesg を Linux のくせのまま打つ (test/svccmds.sh)
+          python3 test/vm.py run 'fetch http://10.0.2.2:8000/svccmds.sh > /tmp/svccmds.sh && sh /tmp/svccmds.sh' -t 180 || st=$?
           # Linux と答えあわせ (test/sysdiff-ci.sh): ext4 と tmpfs の 800 case を動かし、test/sysdiff/ の Linux の答えとくらべる
           if python3 test/vm.py run 'fetch http://10.0.2.2:8000/sysdiff-ci.sh > /tmp/sd.sh && sh /tmp/sd.sh run' -t 1200; then
             sh test/sysdiff-ci.sh compare || st=1

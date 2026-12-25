@@ -20,6 +20,7 @@ optdepends=('aish-code: コードを書くための aish のプラグイン (edi
             'aish-desk: 画面の窓とマウスとキーを AI が使う (aish --mcp のツール desk)'
             'aish-voice: 声で話す (aish --mcp のツール voice)'
             'aish-notify: 画面の右上に知らせを出す (aish --mcp のツール notify)'
+            'aish-video: 画面の録画に章をはさむ、切りぬく (aish --mcp のツール video。x86_64)'
             'aish-sys: aios の様子を見る aish のプラグイン (プロセス、カーネルのメッセージ、ログ)'
             'aish-ai: コマンドでない行を AI に渡す aish のプラグイン')
 makedepends=('rustup')
@@ -49,7 +50,7 @@ build() {
   cd "$startdir/../../../user"
   musl_build
   # aish の基本のプラグイン (補完、グレーの候補、C-r などのキー)。aish とは別のプログラムで、/etc/aishrc で読む
-  # (aish-powerline は ~/.config/ai.syui.os/sh/config で読む)。ほかのプラグインは、パッケージ aish-code、aish-vim、aish-term、aish-desk、aish-voice、aish-notify、aish-sys、aish-ai
+  # (aish-powerline は ~/.config/ai.syui.os/sh/config で読む)。ほかのプラグインは、パッケージ aish-code、aish-vim、aish-term、aish-desk、aish-voice、aish-notify、aish-video、aish-sys、aish-ai
   cd ../shell
   musl_build -p aish-complete -p aish-suggest -p aish-highlight -p aish-time -p aish-near -p aish-pick -p aish-powerline
 }
@@ -72,15 +73,16 @@ package() {
     ln -s usr/lib "$pkgdir/lib64"
     ln -s lib "$pkgdir/usr/lib64"
   fi
-  for p in init aish aipkg fetch systemctl journalctl login passwd su which mkswap swapon free resize aios aiosd aiwatch ip networkd timesyncd chsh modprobe useradd sysctl aibox; do
+  for p in init aish aipkg fetch systemctl journalctl dmesg login passwd su which mkswap swapon free resize aios aiosd aiwatch ip networkd timesyncd chsh modprobe useradd sysctl aibox; do
     install -m755 "$bin/$p" "$pkgdir/usr/bin/$p"
   done
   # カーネルは /init を動かす
   ln -s usr/bin/init "$pkgdir/init"
   # passwd と su は root の権限で動く
   chmod 4755 "$pkgdir/usr/bin/passwd" "$pkgdir/usr/bin/su"
-  ln -s systemctl "$pkgdir/usr/bin/poweroff"
-  ln -s systemctl "$pkgdir/usr/bin/reboot"
+  for p in poweroff reboot halt shutdown service; do
+    ln -s systemctl "$pkgdir/usr/bin/$p"
+  done
   ln -s swapon "$pkgdir/usr/bin/swapoff"
   for p in lsmod rmmod insmod; do
     ln -s modprobe "$pkgdir/usr/bin/$p"

@@ -13,6 +13,10 @@ mod heat;
 pub mod crash;
 #[path = "events.rs"]
 pub mod events;
+#[path = "initctl.rs"]
+mod initctl;
+#[path = "klog.rs"]
+pub mod klog;
 #[path = "pkglog.rs"]
 #[allow(dead_code)]
 pub mod pkglog;
@@ -300,14 +304,9 @@ fn procs() -> Value {
 fn services() -> Value {
     let enabled = crate::unit::enabled();
     let mut active: std::collections::HashMap<String, (String, String)> = Default::default();
-    // init に聞く (systemctl list-units。init がいなければ空)
-    if let Ok(o) = std::process::Command::new("systemctl").arg("list-units").stderr(std::process::Stdio::null()).output() {
-        for l in String::from_utf8_lossy(&o.stdout).lines().skip(1) {
-            let w: Vec<&str> = l.split_whitespace().collect();
-            if w.len() >= 3 {
-                active.insert(w[0].to_string(), (w[1].to_string(), w[2].to_string()));
-            }
-        }
+    // init に聞く (init がいなければ空)
+    for (n, a, sub) in initctl::list().unwrap_or_default() {
+        active.insert(n, (a, sub));
     }
     let mut out = Vec::new();
     for (name, u) in crate::unit::load_all() {

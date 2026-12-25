@@ -159,7 +159,8 @@ rev() {
 }
 # ai/repo のものが古いパッケージ (ARCH)
 stale() {
-  for p in base aikernel aiboot aish-code aish-sys aish-ai aish-vim aish-term aish-desk aish-voice aish-notify; do
+  # aish-video の使う aivideo は、NVIDIA の x86_64 だけ
+  for p in base aikernel aiboot aish-code aish-sys aish-ai aish-vim aish-term aish-desk aish-voice aish-notify $([ "$1" != x86_64 ] || echo aish-video); do
     v=$(repo_ver "$p" "$1")
     old=$(echo "$v" | sed -n 's/.*\.g\([0-9a-f]*\)-[0-9]*$/\1/p')
     if [ -n "$old" ] && git cat-file -e "$old^{commit}" 2>/dev/null && git diff --quiet "$old" HEAD -- $(paths "$p"); then

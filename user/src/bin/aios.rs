@@ -66,6 +66,8 @@ mod trial;
 mod unit;
 #[path = "../lib/logcmd.rs"]
 mod logcmd;
+#[path = "../lib/when.rs"]
+mod when;
 #[path = "../lib/unwind.rs"]
 mod unwind;
 use state::crash;

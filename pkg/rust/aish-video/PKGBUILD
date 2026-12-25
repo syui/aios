@@ -1,0 +1,17 @@
+# aish-video: 画面の録画に章をはさむ、切りぬく、1 コマを見るのを AI (aish --mcp) が使うプラグイン (ツール video)。するのは aivideo
+pkgname=aish-video
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='aish plugin to record, mark and cut videos of the screen with aivideo'
+# aivideo が、NVIDIA の x86_64 だけなので
+arch=('x86_64')
+url='https://github.com/syui/aios'
+# chapter、clip、frame、status --json のある aivideo
+depends=('base>=0.0.1.r1605' 'aivideo>=0.0.1.r107')
+makedepends=('rustup')
+backup=(etc/aishrc.d/aish-video.rc)
+_plugins=(video)
+
+pkgver() { . "$startdir/../aish-plugin.sh"; plugin_ver; }
+build() { . "$startdir/../aish-plugin.sh"; plugin_build; }
+package() { . "$startdir/../aish-plugin.sh"; plugin_package; }
