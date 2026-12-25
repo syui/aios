@@ -62,8 +62,8 @@ impl Meta {
 }
 
 /// ソケットの拡張属性 (Linux の sockfs の inode の sockfs_xattr_handlers): user.* を持ち (simple_xattr)、
-/// system.sockprotoname はプロトコルの名前を読むだけ。user.* は 128 こと値の和 128 KiB まで (Linux 7.4 の
-/// simple_xattr_set_limited: 先に数と大きさを足してみるので、128 こあれば書きかえも ENOSPC)。並びは書いた順
+/// system.sockprotoname はプロトコルの名前を読むだけ。user.* は、書いたあとで 128 こと値の和 128 KiB まで (Linux 7.5 の
+/// simple_xattr_set_limited。7.4 までは先に足してみるので、128 こあれば書きかえも ENOSPC だった)。並びは書いた順
 /// (書きかえは同じところ)
 #[derive(Default)]
 pub struct SockXattrs {
@@ -109,15 +109,14 @@ impl SockXattrs {
             let lsm = name.starts_with("security.") && value.is_none();
             return Err(if lsm { -Self::EAGAIN } else { -EOPNOTSUPP });
         }
-        if let Some(v) = value
-            && (self.list.len() + 1 > Self::MAX_NR || self.size + v.len() > Self::MAX_SIZE)
-        {
-            return Err(-ENOSPC);
-        }
         let at = self.list.iter().position(|(n, _)| n == name);
+        // 書きかえは、増えるぶんだけを数える
+        let (count, was) = at.map_or((self.list.len() + 1, 0), |i| (self.list.len(), self.list[i].1.len()));
+        let full = value.is_some_and(|v| count > Self::MAX_NR || self.size + v.len().saturating_sub(was) > Self::MAX_SIZE);
         match (at, value) {
             (Some(_), _) if flags & 1 != 0 => Err(-EEXIST),
             (None, _) if flags & 2 != 0 => Err(-Self::ENODATA),
+            _ if full => Err(-ENOSPC),
             (Some(i), Some(v)) => {
                 self.size = self.size - self.list[i].1.len() + v.len();
                 self.list[i].1 = v.to_vec();

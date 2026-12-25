@@ -384,6 +384,11 @@ pub fn ipc() -> (u64, Option<alloc::rc::Weak<Ipc>>) {
     (n.ipc_id(), n.ipc.as_ref().map(Rc::downgrade))
 }
 
+/// いまのプロセスの IPC の namespace の持ち主の、ユーザーの namespace
+pub fn ipc_owner() -> u64 {
+    crate::proc::current().cred.ns.ipc.as_ref().map_or(INIT_USER, |n| n.owner)
+}
+
 /// いまのプロセスが分けた NET の中なら、その番号
 pub fn net() -> Option<u64> {
     crate::proc::current().cred.ns.net.as_ref().map(|n| n.id)
@@ -751,6 +756,21 @@ pub struct User {
     pub maps: Maps,
 }
 
+impl User {
+    /// 外の uid と gid がどちらも写っているか (Linux の kuid_has_mapping と kgid_has_mapping)。show_uid の答えではわからない:
+    /// 65536 個写した中 (コンテナ) では、写っている 65534 (nobody) も、写っていない番号と同じ OVERFLOW に見える
+    // [lockless]
+    fn has(&self, uid: u32, gid: u32) -> bool {
+        let on = |m: &Once<Map>, u: u32| entries(m).iter().any(|&(_, o, n)| u >= o && u - o < n);
+        on(&self.maps.uid, uid) && on(&self.maps.gid, gid)
+    }
+}
+
+/// 番号 owner のユーザーの namespace に、外の uid と gid がどちらも写っているか (もうないものなら、いいえ)
+pub fn user_maps(owner: u64, uid: u32, gid: u32) -> bool {
+    owner == INIT_USER || USERS.get().get(&owner).and_then(|w| w.upgrade()).is_some_and(|u| u.has(uid, gid))
+}
+
 /// ユーザーの namespace を番号から (ns_capable が、持ち主の namespace を作った人を見る)
 static USERS: Bkl<alloc::collections::BTreeMap<u64, alloc::rc::Weak<User>>> = Bkl::new(alloc::collections::BTreeMap::new());
 
@@ -887,7 +907,7 @@ pub fn rootid_owns(c: &crate::cred::Cred, u: u32) -> bool {
 pub fn inode_mapped(c: &crate::cred::Cred, uid: u32, gid: u32) -> bool {
     match &c.ns.user {
         Some(n) => {
-            inside(&n.maps.uid, uid) != OVERFLOW && inside(&n.maps.gid, gid) != OVERFLOW
+            n.has(uid, gid)
         }
         None => true,
     }

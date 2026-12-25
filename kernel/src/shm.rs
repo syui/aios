@@ -10,6 +10,7 @@
 // 見る)。表は IPC の namespace ごと (CLONE_NEWIPC: 番号も 0 から。namespace がなくなれば、その表のかたまりも消える:
 // つないでいる写しは外れるまで残る。Linux の shm_exit_ns と同じ)
 use crate::cell::Bkl;
+use crate::ipc::Perm;
 use crate::proc;
 use crate::vfs::{Inode, InodeRef};
 use alloc::collections::BTreeMap;
@@ -48,7 +49,6 @@ const SHM_DEST: u32 = 0o1000;
 const SHM_LOCKED: u32 = 0o2000;
 
 const CAP_IPC_LOCK: u32 = 14;
-const CAP_IPC_OWNER: u32 = 15;
 
 /// Linux の既定 (ipc_namespace の shm_ctlmax、shm_ctlall、shm_ctlmni と SHMMIN)
 const SHMMAX: u64 = u64::MAX - (1 << 24);
@@ -70,15 +70,9 @@ enum Hold {
 }
 
 struct Seg {
-    key: i32,
-    seq: u16,
+    perm: Perm,
     size: usize,
     ino: Hold,
-    uid: u32,
-    gid: u32,
-    cuid: u32,
-    cgid: u32,
-    mode: u32,
     atime: i64,
     dtime: i64,
     ctime: i64,
@@ -101,7 +95,7 @@ impl Seg {
     }
 
     fn id(&self, idx: usize) -> i32 {
-        ((self.seq as i32) << SEQ_SHIFT) + idx as i32
+        ((self.perm.seq as i32) << SEQ_SHIFT) + idx as i32
     }
 }
 
@@ -172,47 +166,26 @@ fn find(t: &Table, id: i64) -> Result<usize, i64> {
     }
 }
 
-/// Linux の ipcperms: flag の rwx (持ち主・組・ほかのどれでも) を、持ち主 (cuid か uid) なら上の 3 つ、組なら中の 3 つ、
-/// ほかは下の 3 つでくらべる。足りなければ CAP_IPC_OWNER
-fn perms(s: &Seg, flag: u32) -> bool {
-    let c = crate::cred::current();
-    let want = ((flag >> 6) | (flag >> 3) | flag) & 7;
-    let mut have = s.mode;
-    if c.euid == s.cuid || c.euid == s.uid {
-        have >>= 6;
-    } else if c.in_group(s.cgid) || c.in_group(s.gid) {
-        have >>= 3;
-    }
-    want & !have & 7 == 0 || c.capable(CAP_IPC_OWNER)
-}
-
-/// IPC_SET、IPC_RMID、SHM_LOCK を許すか (Linux の ipcctl_obtain_check: 持ち主か作った人か CAP_SYS_ADMIN)
-fn owner(s: &Seg) -> bool {
-    let c = crate::cred::current();
-    c.euid == s.cuid || c.euid == s.uid || c.capable(crate::cred::CAP_SYS_ADMIN)
-}
-
 /// shmget(key, size, flags)。Linux の ipcget の順: IPC_PRIVATE はいつも新しく、鍵がなければ IPC_CREAT で作る
 /// (なければ ENOENT)、あれば IPC_CREAT | IPC_EXCL で EEXIST、大きさが足りなければ EINVAL、許しがなければ EACCES
 fn shmget(key: i32, size: usize, flags: u64) -> Result<i64, i64> {
     let t = table();
     if key != IPC_PRIVATE {
-        if let Some((&idx, s)) = t.segs.iter().find(|(_, s)| s.key == key && matches!(s.ino, Hold::Live(_))) {
+        if let Some((&idx, s)) = t.segs.iter().find(|(_, s)| s.perm.key == key && matches!(s.ino, Hold::Live(_))) {
             if flags & IPC_CREAT != 0 && flags & IPC_EXCL != 0 {
                 return Err(-EEXIST);
             }
             if s.size < size {
                 return Err(crate::why::inval());
             }
-            if !perms(s, (flags & 0o777) as u32) {
-                return Err(-EACCES);
-            }
+            s.perm.check((flags & 0o777) as u32)?;
             return Ok(s.id(idx) as i64);
         }
         if flags & IPC_CREAT == 0 {
             return Err(-ENOENT);
         }
     }
+    Perm::may_create()?;
     // newseg
     if size < SHMMIN || size as u64 > SHMMAX {
         return Err(crate::why::inval());
@@ -238,15 +211,9 @@ fn shmget(key: i32, size: usize, flags: u64) -> Result<i64, i64> {
     ino.truncate(size).map_err(|_| -ENOMEM)?;
     let me = proc::current().tgid;
     t.segs.insert(idx, Seg {
-        key,
-        seq: t.seq,
+        perm: Perm::new(key, t.seq, flags),
         size,
         ino: Hold::Live(ino),
-        uid: c.euid,
-        gid: c.egid,
-        cuid: c.euid,
-        cgid: c.egid,
-        mode: (flags & 0o777) as u32,
         atime: 0,
         dtime: 0,
         ctime: now(),
@@ -284,12 +251,10 @@ fn shmat(id: i64, addr: usize, flags: u64) -> Result<i64, i64> {
     let t = table();
     let idx = find(t, id)?;
     let s = t.segs.get_mut(&idx).unwrap();
-    if !perms(s, acc) {
-        return Err(-EACCES);
-    }
+    s.perm.check(acc)?;
     let ino = s.inode().ok_or(-EIDRM)?;
     let len = s.size.div_ceil(PGSIZE) * PGSIZE;
-    let name = alloc::format!("/SYSV{:08x} (deleted)", s.key as u32);
+    let name = alloc::format!("/SYSV{:08x} (deleted)", s.perm.key as u32);
     let m = proc::current().mm();
     let wx = m.mdwe_denies(prot);
     let va = if addr != 0 {
@@ -373,14 +338,8 @@ fn shmdt(addr: usize) -> Result<i64, i64> {
 /// shm_segsz、atime、dtime、ctime、cpid、lpid、nattch
 fn stat_bytes(s: &Seg) -> [u8; 112] {
     let mut b = [0u8; 112];
+    s.perm.put(&mut b);
     let mut put = |o: usize, v: &[u8]| b[o..o + v.len()].copy_from_slice(v);
-    put(0, &s.key.to_le_bytes());
-    put(4, &s.uid.to_le_bytes());
-    put(8, &s.gid.to_le_bytes());
-    put(12, &s.cuid.to_le_bytes());
-    put(16, &s.cgid.to_le_bytes());
-    put(20, &s.mode.to_le_bytes());
-    put(24, &s.seq.to_le_bytes());
     put(48, &(s.size as u64).to_le_bytes());
     put(56, &s.atime.to_le_bytes());
     put(64, &s.dtime.to_le_bytes());
@@ -429,8 +388,8 @@ fn shmctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
         // 位置で見る (ipcs)。答えは番号
         SHM_STAT | SHM_STAT_ANY => {
             let s = t.segs.get(&(id as usize)).ok_or_else(crate::why::inval)?;
-            if cmd == SHM_STAT && !perms(s, 0o444) {
-                return Err(-EACCES);
+            if cmd == SHM_STAT {
+                s.perm.check(0o444)?;
             }
             let at = s.id(id as usize) as i64;
             proc::put_user(buf, &stat_bytes(s))?;
@@ -439,9 +398,7 @@ fn shmctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
         IPC_STAT => {
             let idx = find(t, id)?;
             let s = &t.segs[&idx];
-            if !perms(s, 0o444) {
-                return Err(-EACCES);
-            }
+            s.perm.check(0o444)?;
             proc::put_user(buf, &stat_bytes(s))?;
             Ok(0)
         }
@@ -451,32 +408,21 @@ fn shmctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
             let t = table();
             let idx = find(t, id)?;
             let s = t.segs.get_mut(&idx).unwrap();
-            if !owner(s) {
-                return Err(-EPERM);
-            }
-            let w = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
-            // 持ち主と組 (-1 は使えない: Linux の uid_valid)
-            if w(4) == u32::MAX || w(8) == u32::MAX {
-                return Err(crate::why::inval());
-            }
-            s.uid = w(4);
-            s.gid = w(8);
-            s.mode = (s.mode & !0o777) | (w(20) & 0o777);
+            s.perm.control()?;
+            s.perm.update(&b)?;
             s.ctime = now();
             Ok(0)
         }
         IPC_RMID => {
             let idx = find(t, id)?;
             let s = t.segs.get_mut(&idx).unwrap();
-            if !owner(s) {
-                return Err(-EPERM);
-            }
+            s.perm.control()?;
             if s.nattch() == 0 {
                 t.segs.remove(&idx);
             } else if let Hold::Live(i) = &s.ino {
                 s.ino = Hold::Dest(Rc::downgrade(i));
-                s.mode |= SHM_DEST;
-                s.key = IPC_PRIVATE;
+                s.perm.mode |= SHM_DEST;
+                s.perm.key = IPC_PRIVATE;
             }
             Ok(0)
         }
@@ -484,14 +430,13 @@ fn shmctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
             let idx = find(t, id)?;
             let s = t.segs.get_mut(&idx).unwrap();
             // Linux: CAP_IPC_LOCK がなければ、持ち主で、RLIMIT_MEMLOCK があること (aios は数えないので持ち主なら)
-            let c = crate::cred::current();
-            if !c.capable_noaudit(CAP_IPC_LOCK) && c.euid != s.cuid && c.euid != s.uid {
+            if !s.perm.mine() && !Perm::capable(CAP_IPC_LOCK) {
                 return Err(-EPERM);
             }
             if cmd == SHM_LOCK {
-                s.mode |= SHM_LOCKED;
+                s.perm.mode |= SHM_LOCKED;
             } else {
-                s.mode &= !SHM_LOCKED;
+                s.perm.mode &= !SHM_LOCKED;
             }
             Ok(0)
         }
@@ -507,21 +452,22 @@ pub fn proc_text() -> alloc::string::String {
         "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n",
     );
     for (&idx, g) in &t.segs {
+        let [uid, gid, cuid, cgid] = g.perm.ids();
         let rss = g.inode().map_or(0, |i| i.meta().blocks * 512);
         let _ = writeln!(
             s,
             "{:>10} {:>10}  {:>4o} {:>21} {:>5} {:>5}  {:>5} {:>5} {:>5} {:>5} {:>5} {:>10} {:>10} {:>10} {:>21} {:>21}",
-            g.key,
+            g.perm.key,
             g.id(idx),
-            g.mode,
+            g.perm.mode,
             g.size,
             crate::ns::local_or_0(g.cpid),
             crate::ns::local_or_0(g.lpid),
             g.nattch(),
-            g.uid,
-            g.gid,
-            g.cuid,
-            g.cgid,
+            uid,
+            gid,
+            cuid,
+            cgid,
             g.atime,
             g.dtime,
             g.ctime,

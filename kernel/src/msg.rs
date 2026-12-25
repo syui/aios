@@ -4,6 +4,7 @@
 // (IPC_NOWAIT なら ENOMSG)。待つのはどちらも列ごとのチャンネルで、列が変わればみな起こす (起きたらもう一度見る)。
 // IPC_RMID は待っているものを EIDRM で起こす。/proc/sysvipc/msg は ipcs が読む
 use crate::cell::Bkl;
+use crate::ipc::Perm;
 use crate::proc;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::Weak;
@@ -15,7 +16,6 @@ const EINTR: i64 = 4;
 const E2BIG: i64 = 7;
 const EAGAIN: i64 = 11;
 const EFAULT: i64 = 14;
-const EACCES: i64 = 13;
 const EEXIST: i64 = 17;
 const ENOSPC: i64 = 28;
 const ENOMSG: i64 = 42;
@@ -37,7 +37,6 @@ const MSG_NOERROR: u64 = 0o10000;
 const MSG_EXCEPT: u64 = 0o20000;
 const MSG_COPY: u64 = 0o40000;
 
-const CAP_IPC_OWNER: u32 = 15;
 const CAP_SYS_RESOURCE: u32 = 24;
 
 /// Linux の既定 (msg_ctlmax、msg_ctlmnb、msg_ctlmni と MSGPOOL、MSGMAP、MSGTQL、MSGSSZ、MSGSEG)
@@ -53,13 +52,7 @@ struct Msg {
 }
 
 struct Queue {
-    key: i32,
-    seq: u16,
-    uid: u32,
-    gid: u32,
-    cuid: u32,
-    cgid: u32,
-    mode: u32,
+    perm: Perm,
     msgs: VecDeque<Msg>,
     cbytes: usize,
     qbytes: usize,
@@ -76,7 +69,7 @@ struct Queue {
 
 impl Queue {
     fn id(&self, idx: usize) -> i32 {
-        ((self.seq as i32) << SEQ_SHIFT) + idx as i32
+        ((self.perm.seq as i32) << SEQ_SHIFT) + idx as i32
     }
 }
 
@@ -115,24 +108,6 @@ fn find(t: &Table, id: i64) -> Result<usize, i64> {
     }
 }
 
-/// Linux の ipcperms (shm.rs と同じ)
-fn perms(q: &Queue, flag: u32) -> bool {
-    let c = crate::cred::current();
-    let want = ((flag >> 6) | (flag >> 3) | flag) & 7;
-    let mut have = q.mode;
-    if c.euid == q.cuid || c.euid == q.uid {
-        have >>= 6;
-    } else if c.in_group(q.cgid) || c.in_group(q.gid) {
-        have >>= 3;
-    }
-    want & !have & 7 == 0 || c.capable(CAP_IPC_OWNER)
-}
-
-fn owner(q: &Queue) -> bool {
-    let c = crate::cred::current();
-    c.euid == q.cuid || c.euid == q.uid || c.capable(crate::cred::CAP_SYS_ADMIN)
-}
-
 fn now() -> i64 {
     (crate::timer::stamp_ns() / 1_000_000_000) as i64
 }
@@ -141,19 +116,18 @@ fn now() -> i64 {
 fn msgget(key: i32, flags: u64) -> Result<i64, i64> {
     let t = table();
     if key != IPC_PRIVATE {
-        if let Some((&idx, q)) = t.queues.iter().find(|(_, q)| q.key == key) {
+        if let Some((&idx, q)) = t.queues.iter().find(|(_, q)| q.perm.key == key) {
             if flags & IPC_CREAT != 0 && flags & IPC_EXCL != 0 {
                 return Err(-EEXIST);
             }
-            if !perms(q, (flags & 0o777) as u32) {
-                return Err(-EACCES);
-            }
+            q.perm.check((flags & 0o777) as u32)?;
             return Ok(q.id(idx) as i64);
         }
         if flags & IPC_CREAT == 0 {
             return Err(-ENOENT);
         }
     }
+    Perm::may_create()?;
     if t.queues.len() >= MSGMNI {
         return Err(-ENOSPC);
     }
@@ -164,17 +138,10 @@ fn msgget(key: i32, flags: u64) -> Result<i64, i64> {
         t.seq = if (t.seq as u32 + 1) >= (1 << (31 - SEQ_SHIFT)) { 0 } else { t.seq + 1 };
     }
     t.last_idx = idx as i64;
-    let c = crate::cred::current();
     let n = NEXT_CHAN.get();
     *n += 1;
     t.queues.insert(idx, Queue {
-        key,
-        seq: t.seq,
-        uid: c.euid,
-        gid: c.egid,
-        cuid: c.euid,
-        cgid: c.egid,
-        mode: (flags & 0o777) as u32,
+        perm: Perm::new(key, t.seq, flags),
         msgs: VecDeque::new(),
         cbytes: 0,
         qbytes: MSGMNB,
@@ -211,9 +178,7 @@ fn msgsnd(id: i64, msgp: usize, size: i64, flags: u64) -> Result<i64, i64> {
     let size = size as usize;
     let t = table();
     let mut idx = find(t, id)?;
-    if !perms(&t.queues[&idx], 0o222) {
-        return Err(-EACCES);
-    }
+    t.queues[&idx].perm.check(0o222)?;
     loop {
         let q = table().queues.get_mut(&idx).unwrap();
         if size + q.cbytes <= q.qbytes && 1 + q.msgs.len() <= q.qbytes {
@@ -271,9 +236,7 @@ fn msgrcv(id: i64, msgp: usize, size: i64, mtype: i64, flags: u64) -> Result<i64
     }
     let t = table();
     let mut idx = find(t, id)?;
-    if !perms(&t.queues[&idx], 0o444) {
-        return Err(-EACCES);
-    }
+    t.queues[&idx].perm.check(0o444)?;
     loop {
         let q = table().queues.get_mut(&idx).unwrap();
         if let Some(i) = pick(q, mtype, flags) {
@@ -306,14 +269,8 @@ fn msgrcv(id: i64, msgp: usize, size: i64, mtype: i64, flags: u64) -> Result<i64
 /// struct msqid64_ds (120 バイト: ipc64_perm 48、stime、rtime、ctime、cbytes、qnum、qbytes、lspid、lrpid)
 fn stat_bytes(q: &Queue) -> [u8; 120] {
     let mut b = [0u8; 120];
+    q.perm.put(&mut b);
     let mut put = |o: usize, v: &[u8]| b[o..o + v.len()].copy_from_slice(v);
-    put(0, &q.key.to_le_bytes());
-    put(4, &q.uid.to_le_bytes());
-    put(8, &q.gid.to_le_bytes());
-    put(12, &q.cuid.to_le_bytes());
-    put(16, &q.cgid.to_le_bytes());
-    put(20, &q.mode.to_le_bytes());
-    put(24, &q.seq.to_le_bytes());
     put(48, &q.stime.to_le_bytes());
     put(56, &q.rtime.to_le_bytes());
     put(64, &q.ctime.to_le_bytes());
@@ -355,8 +312,8 @@ fn msgctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
         }
         MSG_STAT | MSG_STAT_ANY => {
             let q = t.queues.get(&(id as usize)).ok_or_else(crate::why::inval)?;
-            if cmd == MSG_STAT && !perms(q, 0o444) {
-                return Err(-EACCES);
+            if cmd == MSG_STAT {
+                q.perm.check(0o444)?;
             }
             let at = q.id(id as usize) as i64;
             proc::put_user(buf, &stat_bytes(q))?;
@@ -365,9 +322,7 @@ fn msgctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
         IPC_STAT => {
             let idx = find(t, id)?;
             let q = &t.queues[&idx];
-            if !perms(q, 0o444) {
-                return Err(-EACCES);
-            }
+            q.perm.check(0o444)?;
             proc::put_user(buf, &stat_bytes(q))?;
             Ok(0)
         }
@@ -377,21 +332,13 @@ fn msgctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
             let t = table();
             let idx = find(t, id)?;
             let q = t.queues.get_mut(&idx).unwrap();
-            if !owner(q) {
-                return Err(-EPERM);
-            }
-            let w = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+            q.perm.control()?;
             let qbytes = u64::from_le_bytes(b[88..96].try_into().unwrap()) as usize;
             if qbytes > MSGMNB && !crate::cred::current().capable(CAP_SYS_RESOURCE) {
                 return Err(-EPERM);
             }
-            if w(4) == u32::MAX || w(8) == u32::MAX {
-                return Err(crate::why::inval());
-            }
+            q.perm.update(&b)?;
             q.qbytes = qbytes;
-            q.uid = w(4);
-            q.gid = w(8);
-            q.mode = (q.mode & !0o777) | (w(20) & 0o777);
             q.ctime = now();
             // 入るようになったかもしれない
             proc::wakeup(chan_of(q.chan));
@@ -399,9 +346,7 @@ fn msgctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
         }
         IPC_RMID => {
             let idx = find(t, id)?;
-            if !owner(&t.queues[&idx]) {
-                return Err(-EPERM);
-            }
+            t.queues[&idx].perm.control()?;
             let q = t.queues.remove(&idx).unwrap();
             proc::wakeup(chan_of(q.chan));
             Ok(0)
@@ -416,20 +361,21 @@ pub fn proc_text() -> alloc::string::String {
     let t = table();
     let mut s = alloc::string::String::from("       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n");
     for (&idx, q) in &t.queues {
+        let [uid, gid, cuid, cgid] = q.perm.ids();
         let _ = writeln!(
             s,
             "{:>10} {:>10}  {:>4o}  {:>10} {:>10} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5} {:>10} {:>10} {:>10}",
-            q.key,
+            q.perm.key,
             q.id(idx),
-            q.mode,
+            q.perm.mode,
             q.cbytes,
             q.msgs.len(),
             crate::ns::local_or_0(q.lspid),
             crate::ns::local_or_0(q.lrpid),
-            q.uid,
-            q.gid,
-            q.cuid,
-            q.cgid,
+            uid,
+            gid,
+            cuid,
+            cgid,
             q.stime,
             q.rtime,
             q.ctime

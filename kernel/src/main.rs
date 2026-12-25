@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+mod ipc;
 mod aiproc;
 mod cgroup;
 mod cgroup1;

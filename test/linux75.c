@@ -1,7 +1,8 @@
 // Linux 7.5 で変わる、小さな答え (7.4 までの Linux では、前の答えのまま "old" と出す):
 //   listns の spare2 が 0 でなければ EINVAL、mremap で伸ばした先がファイルにありえない位置なら EINVAL、
 //   まだどこにもつけていないマウント (fsmount、open_tree の OPEN_TREE_CLONE) の口の statmount (STATMOUNT_BY_FD)、
-//   からっぽのマウントの namespace をほかの namespace から見る statmount と listmount
+//   からっぽのマウントの namespace をほかの namespace から見る statmount と listmount、
+//   ソケットの拡張属性が 128 こか 128 KiB のときの書きかえ (ENOSPC だった)
 // それと、はなれたマウントの中のもののマウントの番号 (statx)、もとの名前へのリンク (EXDEV: これは前からおなじ)。root でだけ
 // test/ldiff.sh --root linux75 で Linux とくらべる。CI (vm-ctests) では、want とちがえば 1
 // gcc -O2 -static -o linux75 test/linux75.c
@@ -21,7 +22,9 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 static int bad, old;
@@ -118,6 +121,24 @@ int main(void) {
   void *v = mremap(q, 0x8000, 0x20000, MREMAP_MAYMOVE);
   T("grow over the end", "EINVAL", "ok", "%s", v == MAP_FAILED ? E(-1) : "ok");
   close(fd);
+
+  // ソケットの拡張属性: 限りは、書いたあとの数と大きさで
+  int so = socket(AF_UNIX, SOCK_STREAM, 0), n = 0;
+  char name[24];
+  static char val[1 << 17];
+  while (n < 200 && (snprintf(name, sizeof name, "user.n%d", n), fsetxattr(so, name, "v", 1, 0) == 0)) n++;
+  T("socket xattrs", "128 ENOSPC", 0, "%d %s", n, E(-1));
+  const char *x1 = E(fsetxattr(so, "user.n5", "w", 1, 0)), *x2 = E(fsetxattr(so, "user.n5", "ww", 2, XATTR_REPLACE)), *x3;
+  T("replace at 128", "0 0", "ENOSPC ENOSPC", "%s %s", x1, x2);
+  x1 = E(fsetxattr(so, "user.n5", "w", 1, XATTR_CREATE)), x2 = E(fsetxattr(so, "user.new", "w", 1, XATTR_REPLACE));
+  T("create and replace at 128", "EEXIST ENODATA", "ENOSPC ENOSPC", "%s %s", x1, x2);
+  close(so);
+  so = socket(AF_UNIX, SOCK_STREAM, 0);
+  x1 = E(fsetxattr(so, "user.a", val, 1 << 16, 0)), x2 = E(fsetxattr(so, "user.b", val, 1 << 16, 0)), x3 = E(fsetxattr(so, "user.c", "v", 1, 0));
+  T("two of 64 KiB", "0 0 ENOSPC", 0, "%s %s %s", x1, x2, x3);
+  x1 = E(fsetxattr(so, "user.a", val, 1 << 16, 0)), x2 = E(fsetxattr(so, "user.a", "v", 1, 0));
+  T("replace at 128 KiB", "0 0", "ENOSPC ENOSPC", "%s %s", x1, x2);
+  close(so);
 
   // まだつけていないマウント
   if (unshare(CLONE_NEWNS) || mount(0, "/", 0, MS_REC | MS_PRIVATE, 0)) return perror("unshare"), 1;

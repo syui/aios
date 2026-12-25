@@ -503,6 +503,12 @@ x86_64 は版が `LINUX_2.6` で、`__vdso_clock_gettime` (時計は 0、1、4�
 
 ## IPC
 
+### System V の IPC の持ち主と許し
+
+ipc.rs (shm.rs、msg.rs、sem.rs がみな使う。Linux の ipc/util.c)。番号は見る人のユーザーの namespace のもの、CAP_IPC_OWNER と
+CAP_SYS_ADMIN は、その IPC の namespace を作ったユーザーの namespace のもの (コンテナの root は、中のみなのものを使えて、外のものには
+使えない)。その namespace に写っていない人が作るのと、IPC_SET で持ち主にするのは EOVERFLOW (Linux 7.5 から)。test/ipcuser.c は Linux と同じ
+
 ### System V の共有メモリ
 
 shm.rs (extra)。shmget、shmat、shmdt、shmctl と /proc/sysvipc/shm (ipcs が読む)。Linux の ipc/shm.c と同じ答えと順 (番号は
