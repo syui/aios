@@ -18,7 +18,7 @@
 //   aios config                いまの状態を aios.json の形で (はじめて作るとき: aios config | sudo tee /etc/aios.json)
 //   aios src                   aios のソースを /usr/src/aios に (なければ git clone、あれば git pull。wheel の人)
 //   aios build kernel          /usr/src/aios のカーネルをビルドして target/Image に (起動できる形)
-//   aios install kernel [IMAGE] | --revert
+//   aios install kernel [IMAGE|aikernel-*.pkg.tar.zst] | --revert
 //                              新しいカーネルを試す (aiosd に頼む。systemd-boot と同じ boot counting)。起動できたら
 //                              /boot/Image になり、前のものは起動の一覧の「previous kernel」。--revert は試すのを
 //                              やめる (試していなければ /boot/Image と /boot/Image.prev を入れかえる)
@@ -122,7 +122,7 @@ fn usage(code: i32) -> ! {
     eprintln!("       aios do pkg install|remove NAME... | pkg upgrade | pkg refresh");
     eprintln!("       aios do reboot | poweroff | ping   (aiosd に頼む。root と wheel の人だけ)");
     eprintln!("       aios diff | apply [--confirm N] | confirm | rollback | history [N] | config   (/etc/aios.json)");
-    eprintln!("       aios src | build kernel | install kernel [IMAGE] | install kernel --revert   (改造)");
+    eprintln!("       aios src | build kernel | install kernel [IMAGE|PACKAGE] | install kernel --revert   (改造)");
     eprintln!("       aios build pkg NAME|DIR [-o DIR] | install pkg FILE...   (パッケージ)");
     eprintln!("       aios tune NAME=V1,V2,... [-n N] [--apply] [--json] -- CMD...   (sysctl の値をくらべる。root)");
     eprintln!("       aios mcp [-q|-r|-u] [DIR]   MCP サーバー (Claude のものと ~/.config/ai.syui.os/mcp.json) を mcpfs で DIR (既定 ~/mcp) に");
@@ -453,6 +453,11 @@ fn src() {
 
 /// aios build kernel: AIOS_INITRD=none でビルドして、ELF から Image を作る
 fn build_kernel() {
+    // x86_64 のカーネルは、NVIDIA の部品とあわせて clang で建てる (kernel/nvidia/build.sh)。clang はまだ aios のパッケージにない
+    if cfg!(target_arch = "x86_64") {
+        eprintln!("aios build kernel: only on aarch64. The x86_64 kernel has the NVIDIA part, which needs clang (not in aios yet): on a Linux or a Mac, CARCH=x86_64 bin/mkpkg.sh pkg/rust/aikernel. Then here: aios install kernel FILE.pkg.tar.zst");
+        std::process::exit(1);
+    }
     let dir = src_dir();
     let rev = std::process::Command::new("git").args(["-C", &dir, "rev-parse", "--short", "HEAD"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     let mut cargo = std::process::Command::new("cargo");
@@ -484,7 +489,7 @@ fn build_kernel() {
     }
 }
 
-/// aios install kernel [IMAGE] | --revert
+/// aios install kernel [IMAGE|PACKAGE] | --revert
 fn install_kernel(arg: Option<&String>) {
     let req = match arg.map(String::as_str) {
         Some("--revert") => serde_json::json!({ "op": "kernel", "action": "revert" }),

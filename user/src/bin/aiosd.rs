@@ -11,7 +11,7 @@
 //                         (aios.json の firewall.confirm より先。AI が ssh ごしに自分を締め出しても、もどってくる)
 //     {"op":"confirm"}    いまのファイアウォールでよい (もどすのをやめる)
 //     {"op":"src"}        /usr/src/aios を作る (root:wheel、2775。中身は aios src が wheel の人として git clone)
-//     {"op":"kernel","action":"install","path":"/usr/src/aios/target/Image"}
+//     {"op":"kernel","action":"install","path":"/usr/src/aios/target/Image"}   (aikernel の .pkg.tar.zst でもよい)
 //                         新しいカーネルを /boot/Image.new に置き、試す entry (aios-new+1.conf) を作る
 //     {"op":"kernel","action":"revert"}   試すのをやめる (試していなければ /boot/Image と /boot/Image.prev を入れかえる)
 // 起動したとき: 新しいカーネルを試していたら (systemd-boot と同じ boot counting。doc/tools.md の「改造」)、
@@ -495,14 +495,24 @@ fn cancel() {
     let _ = std::fs::remove_file(NEW);
 }
 
+/// カーネルの Image か、aikernel のパッケージ (.pkg.tar.zst) の中の boot/Image
+fn read_kernel(path: &str) -> Result<Vec<u8>, String> {
+    if !path.ends_with(".pkg.tar.zst") {
+        return std::fs::read(path).map_err(|e| e.to_string());
+    }
+    let o = std::process::Command::new("tar").args(["-xOf", path, "boot/Image"]).output().map_err(|e| format!("tar: {}", e))?;
+    if !o.status.success() || o.stdout.is_empty() {
+        return Err(format!("no boot/Image in the package {}", String::from_utf8_lossy(&o.stderr).trim()).trim_end().into());
+    }
+    Ok(o.stdout)
+}
+
 /// 新しいカーネルを試す / やめる。試すのは systemd-boot と同じ boot counting (doc/tools.md の「改造」)
 fn kernel(action: &str, path: &str) -> Result<String, String> {
     match action {
         "install" => {
-            let new = std::fs::read(path).map_err(|e| format!("{}: {}", path, e))?;
-            if !image::is_image(&new) {
-                return Err(format!("{}: not an arm64 Image (aios build kernel makes one)", path));
-            }
+            let new = read_kernel(path).map_err(|e| format!("{}: {}", path, e))?;
+            image::check(&new).map_err(|e| format!("{}: {}", path, e))?;
             cancel();
             std::fs::write(NEW, &new).map_err(|e| format!("{}: {}", NEW, e))?;
             // sort-key があるので、残りがあるあいだは一覧の先頭 (default の aios* に当たる)。

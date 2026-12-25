@@ -70,5 +70,6 @@ GPT の 2 つの区画: ESP (512 MiB、FAT32。aiboot とカーネルの Image) 
 `root=PARTUUID=` は、作るたびに新しい GUID なので、ほかのディスクの Linux をまちがえて root にしない。持ち主と setuid は、パッケージの
 tar に書いてあるとおりに debugfs で直す (作る人は root でなくてよい。sudo はディスクに書くときだけ)。
 
-たしかめ: `test/mkusb.py` (QEMU の UEFI の PC に USB のストレージとしてつないで起こす)、`test/mkusb-disks.py` (空の USB メモリのほかは断るか。
+たしかめ: `test/mkusb.py` (QEMU の UEFI の PC に USB のストレージとしてつないで起こす。`--install` なら、新しいカーネルを試して戻る
+ところ。doc/tools.md の「改造」)、`test/mkusb-disks.py` (空の USB メモリのほかは断るか。
 ディスクには触らない)
