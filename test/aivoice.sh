@@ -51,6 +51,12 @@ printf '\020\0\360\377' | "$V" play > /dev/null 2>&1
 ok "  half" "$(od -An -td2 "$D/out" | tr -s ' ')" " 8 -8"
 "$V" volume 100
 
+ok "captions: off, until asked" "$("$V" caption; "$V" caption on; "$V" caption)" "off
+on"
+has "  only on or off" "$("$V" caption maybe 2>&1)" "on or off"
+"$V" play --text "画面がなくても鳴る" < "$D/a" > /dev/null 2>&1; ok "  no screen: the voice is heard all the same" "$? $(sum "$D/out")" "0 $(sum "$D/a")"
+"$V" caption off
+
 # 1 つずつ、頼まれた順に
 echo "player cat >> $D/all; sleep 0.3; echo . >> $D/all" > "$C"
 for i in 1 2 3; do echo "$i$i" | "$V" play > /dev/null 2>&1 & sleep 0.1; done

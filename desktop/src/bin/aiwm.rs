@@ -4432,8 +4432,9 @@ impl Wm {
                 let (size, w) = (say_size(self.outs[i].rect.h), self.outs[i].rect.w * SAY_WIDE / 100);
                 let lines = self.text.as_ref().map_or(vec![], |t| hand::wrap(&s, w, SAY_LINES, |l| t.width(l, size)));
                 self.mark_said();
-                self.hand.say(lines, i, now);
+                self.hand.say(&s, lines, i, now);
             }
+            Ask::Said(n, s) => self.hand.spoken(n, &s, now),
         }
         Ok(())
     }
@@ -4537,6 +4538,9 @@ impl Wm {
         v.insert("screens".into(), screens.collect());
         v.insert("workspaces".into(), spaces.collect());
         v.insert("windows".into(), windows.collect());
+        if let Some((w, ..)) = self.part_at(self.ptr.0, self.ptr.1) {
+            v.insert("over".into(), format!("{}.{}", w.client, w.surface).into());
+        }
         if self.inside {
             v.insert("inside_wallpaper".into(), true.into());
         }
@@ -4587,8 +4591,8 @@ impl Wm {
     fn draw_glow(&mut self) {
         for g in self.hand.shown.clone() {
             let Some((x, y, w, h)) = g.rect() else {
-                if let Glow::Say(a) = g {
-                    self.draw_said(a);
+                if let Glow::Say(a, n) = g {
+                    self.draw_said(a, n);
                 }
                 continue;
             };
@@ -4601,8 +4605,8 @@ impl Wm {
         }
     }
 
-    /// ことば: 角の丸い地に、ai のアイコンと字。a は濃さ
-    fn draw_said(&mut self, a: u32) {
+    /// ことば: 角の丸い地に、ai のアイコンと字。a は濃さ。声が言った spoken 字には、色をつける
+    fn draw_said(&mut self, a: u32, mut spoken: u32) {
         let Some((r, size)) = self.said_rect() else { return };
         let seen = self.fb_clip().and(r);
         if seen.w <= 0 || seen.h <= 0 {
@@ -4610,13 +4614,22 @@ impl Wm {
         }
         let Some(t) = self.text.take() else { return };
         let step = (size * 1.5) as i32;
-        let mut fb = Faint { fb: &mut self.fb, a };
+        let mut fb = Faint { fb: &mut self.fb, a, x: (r.x, r.x + r.w) };
         text::round(&mut fb, (r.x, r.y, r.w, r.h), step, HAND, 90);
         text::round(&mut fb, (r.x + 2, r.y + 2, r.w - 4, r.h - 4), step - 2, SAY_BG, SAY_A);
         let (icon, _, rgb) = tinted(AI);
         t.icon(&mut fb, icon, r.x + step, r.y + r.h / 2, size * 1.3, rgb);
         for (l, i) in self.hand.said().map_or(&[][..], |s| s.0).iter().zip(0..) {
-            t.draw(&mut fb, l, r.x + 2 * step, r.y + step / 4 + step * i + (size * 1.1) as i32, size, FG);
+            let (x, y) = (r.x + 2 * step, r.y + step / 4 + step * i + (size * 1.1) as i32);
+            // 同じ字を 2 度、色の境で分けて描く (境が動いても、字はゆれない)
+            let edge = match hand::spoken_part(l, &mut spoken) {
+                0 => r.x,
+                n => x + t.width(&l[..n], size),
+            };
+            for (from, to, rgb) in [(r.x, edge, HAND), (edge, r.x + r.w, FG)] {
+                fb.x = (from, to);
+                t.draw(&mut fb, l, x, y, size, rgb);
+            }
         }
         self.text = Some(t);
     }
@@ -5627,6 +5640,8 @@ impl Wm {
 struct Faint<'a> {
     fb: &'a mut fb::Fb,
     a: u32,
+    /// 描く x (ここから、ここの前まで)
+    x: (i32, i32),
 }
 
 impl text::Canvas for Faint<'_> {
@@ -5634,7 +5649,9 @@ impl text::Canvas for Faint<'_> {
         self.fb.width as i32
     }
     fn blend(&mut self, x: i32, y: i32, rgb: u32, a: u32) {
-        self.fb.blend(x, y, rgb, a * self.a / 255)
+        if (self.x.0..self.x.1).contains(&x) {
+            self.fb.blend(x, y, rgb, a * self.a / 255)
+        }
     }
 }
 
