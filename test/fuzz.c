@@ -545,8 +545,11 @@ static int left(void) {
         }
         strtok(w[1], "\n");
         n++;
-        // 子を待っている親は、数えるだけ
-        if (strstr(w[0], "nanosleep") || atoi(w[1]) == SYS_nanosleep || atoi(w[1]) == SYS_clock_nanosleep) continue;
+        // 子を待っている親は、1 行だけ
+        if (strstr(w[0], "nanosleep") || atoi(w[1]) == SYS_nanosleep || atoi(w[1]) == SYS_clock_nanosleep) {
+            if (n < 40) printf("  left: %.60s sleeps\n", b);
+            continue;
+        }
         if (many++ < 40) printf("  left: %.60s wchan %s syscall %.60s\n", b, w[0], w[1]);
         if (many > 8) continue;
         char l[256];

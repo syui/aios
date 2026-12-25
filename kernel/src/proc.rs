@@ -3780,7 +3780,13 @@ fn notify_exit(p: &mut Proc) {
 
 /// p の tracer (の代表スレッド)。終わるところなら None
 fn tracer_of(p: &Proc) -> Option<&'static mut Proc> {
-    find_leader(p.ptracer).filter(|t| !t.exiting || parked(t))
+    find_leader(p.ptracer).filter(|t| may_trace(t))
+}
+
+/// 代表 t のプロセスは、まだ tracer になれるか。終わるところ (tracee を離した ptrace_exit のあと) なら、つないでも離す人が
+/// いないので、だれも wait できないゾンビが残る
+pub fn may_trace(t: &Proc) -> bool {
+    !t.exiting || parked(t)
 }
 
 /// 終わった tracee t (ゾンビ) から tracer が離れた (終わりを受けとったか、tracer が終わる)。代表なら本当の親に知らせ、

@@ -149,6 +149,10 @@ fn attach(t: &'static mut Proc, seize: bool, addr: usize, data: usize) -> R {
     if t.kthread || t.tgid == me.tgid || t.ptracer != 0 || proc::parked(t) || !cred::ptrace_may_access(t, true, false) {
         return Err(-EPERM);
     }
+    // 自分のプロセスはもう終わるところ (代表が先に): この答えを見る人はいない
+    if !proc::find_leader(me.tgid).is_some_and(|l| proc::may_trace(l)) {
+        return Err(-ESRCH);
+    }
     t.ptracer = me.tgid;
     t.pt_seized = seize;
     t.pt_opts = if seize { data as u32 } else { 0 };
@@ -169,6 +173,10 @@ pub fn ptrace(req: u64, pid: i32, addr: usize, data: usize) -> R {
             return Err(-EPERM);
         }
         let parent = proc::find_leader(me.ppid).filter(|p| may_trace_me(p)).ok_or(-EPERM)?;
+        // 終わりかけの親には、つないですぐ離されたことにする (Linux と同じ)
+        if !proc::may_trace(parent) {
+            return Ok(0);
+        }
         me.ptracer = parent.tgid;
         me.pt_seized = false;
         me.sync_cred_work();
