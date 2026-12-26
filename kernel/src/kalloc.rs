@@ -22,7 +22,7 @@
 use crate::memlayout::{p2v, pg_round_up, phystop, v2p, ram_base, PGSIZE};
 use crate::spinlock::SpinLock;
 use core::ptr;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// いちばん大きなかたまりは 2^MAX_ORDER ページ (4 MiB。Linux の MAX_PAGE_ORDER と同じ。/proc/buddyinfo の列も同じ数)
 pub const MAX_ORDER: usize = 10;
@@ -34,6 +34,10 @@ const MAX_PAGES: usize = crate::memlayout::MAX_RAM / PGSIZE;
 /// ページごとの、使っている人の数 (init が RAM のおしまいの表に置く)。大きなロックなしのページフォルト (vm.rs fast_fault)
 /// からも触るので atomic
 static REFS: crate::cell::Early<&'static [AtomicU32]> = crate::cell::Early::new(&[]);
+/// ページごとに、持つ人が書いておく数 (set_tag)
+static TAGS: crate::cell::Early<&'static [AtomicU64]> = crate::cell::Early::new(&[]);
+/// ページごとの、列の前と次 (link)
+static LINKS: [crate::cell::Early<&'static [AtomicU64]>; crate::pagelist::KINDS] = [const { crate::cell::Early::new(&[]) }; crate::pagelist::KINDS];
 
 // [lockless]
 fn ref_slot(page: *mut u8) -> &'static AtomicU32 {
@@ -55,6 +59,35 @@ fn page_of(i: usize) -> *mut u8 {
 // [lockless]
 pub fn page_index(page: *mut u8) -> usize {
     idx_of(page)
+}
+
+/// 番号からページ (page_index の逆)
+// [lockless]
+pub fn page_at(i: usize) -> *mut u8 {
+    page_of(i)
+}
+
+/// ページが何のものか、持つ人が書いておく数 (Linux の struct page の index。ext4 のキャッシュはブロックの番号: 捨てるときに、表を
+/// さがさないで)。返しても消えないので、読む人が、いまもそうかを自分の表で見る
+// [lockless]
+pub fn set_tag(page: *mut u8, tag: u64) {
+    TAGS.get()[idx_of(page)].store(tag, Ordering::Relaxed);
+}
+
+// [lockless]
+pub fn tag(page: *mut u8) -> u64 {
+    TAGS.get()[idx_of(page)].load(Ordering::Relaxed)
+}
+
+/// ページ i の、列の種類 k の前と次 (pagelist.rs)。変えるのは、その列を持つ人のロックの中だけ
+// [lockless]
+pub fn link(k: usize, i: usize) -> u64 {
+    LINKS[k].get()[i].load(Ordering::Relaxed)
+}
+
+// [lockless]
+pub fn set_link(k: usize, i: usize, v: u64) {
+    LINKS[k].get()[i].store(v, Ordering::Relaxed);
 }
 
 /// RAM のページの数 (番号はこれより小さい)
@@ -317,10 +350,11 @@ pub fn init(early: usize) -> Option<*mut u8> {
         resv[j] = (a, b);
         nr += 1;
     }
-    // 表は RAM のおしまいに (ページの番号 0..hi で引く: 頭のしるしに 1 ビット、次と前と大きさに 8 バイト、参照の数に 4 バイト)。
+    // 表は RAM のおしまいに (ページの番号 0..hi で引く: 頭のしるしに 1 ビット、次と前と大きさに 8 バイト、参照の数に 4 バイト、持つ人の書く数と、列の種類ごとの前と次に 8 バイトずつ: 33 バイト、RAM の 0.8%。
+    // Linux の struct page は 64 バイト)。
     // よける領域にかかれば、その下へ (上に残るすきまは使わない)
     let words = hi.div_ceil(64);
-    let tpages = (words * 8 + hi * 8 + hi * 4).div_ceil(PGSIZE);
+    let tpages = (words * 8 + hi * 8 * (2 + crate::pagelist::KINDS) + hi * 4).div_ceil(PGSIZE);
     let mut top = hi - tpages;
     while let Some(r) = resv[..nr].iter().rev().find(|r| r.0 < top + tpages && r.1 > top) {
         if r.0 < tpages {
@@ -333,9 +367,13 @@ pub fn init(early: usize) -> Option<*mut u8> {
     unsafe { ptr::write_bytes(k.heads, 0, words) };
     k.meta = unsafe { base.add(words * 8) } as *mut u64;
     unsafe {
-        let refs = base.add(words * 8 + hi * 8);
-        ptr::write_bytes(refs, 0, hi * 4);
-        REFS.set(core::slice::from_raw_parts(refs as *const AtomicU32, hi));
+        let more = base.add(words * 8 + hi * 8);
+        ptr::write_bytes(more, 0, hi * 8 * (1 + crate::pagelist::KINDS) + hi * 4);
+        TAGS.set(core::slice::from_raw_parts(more as *const AtomicU64, hi));
+        for (i, l) in LINKS.iter().enumerate() {
+            l.set(core::slice::from_raw_parts(more.add(hi * 8 * (1 + i)) as *const AtomicU64, hi));
+        }
+        REFS.set(core::slice::from_raw_parts(more.add(hi * 8 * (1 + crate::pagelist::KINDS)) as *const AtomicU32, hi));
     }
     let n = pg_round_up(early) / PGSIZE;
     // early は、よける領域にかからないはじめのところに

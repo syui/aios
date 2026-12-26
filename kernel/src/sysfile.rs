@@ -1106,8 +1106,8 @@ pub fn may_see_cache(ino: &InodeRef) -> bool {
 }
 
 /// cachestat(fd, {off, len}, 答え, flags) (Linux の mm/filemap.c): ファイルの off から len バイト (0 なら終わりまで) の
-/// ページのうち、メモリにあるもの、まだ書いていないもの、いま書いているものの数。捨てたもの (nr_evicted と
-/// nr_recently_evicted) は、aios は覚えていないので 0
+/// ページのうち、メモリにあるもの、まだ書いていないもの、いま書いているもの、メモリが足りなくて捨てたもの (nr_evicted と、
+/// そのうちさっきの nr_recently_evicted。ext4 だけ: workingset.rs) の数
 pub fn cachestat(fd: u64, range: usize, to: usize, flags: u32) -> R {
     let f = file_of(fd)?;
     if f.borrow().flags & file::O_PATH != 0 {
@@ -1138,7 +1138,7 @@ pub fn cachestat(fd: u64, range: usize, to: usize, flags: u32) -> R {
     }
     let first = off >> 12;
     let last = if len == 0 { u64::MAX } else { off.wrapping_add(len).wrapping_sub(1) >> 12 };
-    let mut sum = [0u64; 3];
+    let mut sum = [0u64; vfs::CacheBits::KINDS];
     let mut at = (first <= last).then_some(first);
     while let (Some(i), Some(ino)) = (at, &ino) {
         at = crate::vm::cache_step(ino, first, last, i, &mut sum);
@@ -1147,7 +1147,7 @@ pub fn cachestat(fd: u64, range: usize, to: usize, flags: u32) -> R {
             return Err(-4); // EINTR
         }
     }
-    let v: Vec<u8> = [sum[0], sum[1], sum[2], 0, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
+    let v: Vec<u8> = sum.iter().flat_map(|x| x.to_le_bytes()).collect();
     out(to, &v)?;
     Ok(0)
 }

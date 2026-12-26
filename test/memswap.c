@@ -5,6 +5,7 @@
 //             memory.stat の pswpout)。読みなおすと中身はそのままで (pswpin)、終わるとスワップも戻る
 //   swapmax   memory.swap.max が 0 なら出せないので OOM で殺される。4 MiB なら 4 MiB まで出して OOM (memory.swap.events の
 //             max、memory.swap.peak)
+//   copy      スワップへ出たバッファからの write と、バッファへの read も、上限のまま、EFAULT にならず中身も合う
 //   reclaim   memory.reclaim は無名のページもスワップへ出す。swappiness=0 なら出さない (EAGAIN)
 // root で動かす (test/ldiff.sh --root memswap @home)。数はおおまかな幅で。終わりの番号は思ったものでなかった数
 #define _GNU_SOURCE
@@ -24,7 +25,7 @@
 #include <unistd.h>
 
 static const char *M = "/tmp/cgs";
-static char swapfile[300];
+static char swapfile[300], datafile[300];
 static int bad;
 static int verbose;
 
@@ -135,7 +136,8 @@ static int make_swap(const char *p, int mib) {
   return close(fd);
 }
 
-// ---- 中の子 (命令はパイプで: 't' N で N MiB の無名のページを触る、'v' で読みなおして中身を見る、'q' で終わる) ----
+// ---- 中の子 (命令はパイプで: 't' N で N MiB の無名のページを触る、'v' で読みなおして中身を見る、'w' でぜんぶをファイルに書き、
+// 'r' でそのファイルから読みもどす、'q' で終わる) ----
 
 struct kid {
   pid_t pid;
@@ -145,6 +147,7 @@ struct kid {
 static void kid_loop(int cmd, int ack) {
   char *p = 0;
   size_t len = 0;
+  int f = -1;
   for (;;) {
     char c;
     if (read(cmd, &c, 1) != 1)
@@ -164,6 +167,16 @@ static void kid_loop(int cmd, int ack) {
       for (size_t i = 0; i < len; i += 4096)
         if (p[i] != (char)(i / 4096 * 7 + 1) || p[i + 4095] != p[i])
           a = 'b';
+    } else if (c == 'w' || c == 'r') {
+      if (f < 0) {
+        f = open(datafile, O_RDWR | O_CREAT | O_TRUNC, 0600);
+        unlink(datafile);
+      }
+      for (size_t i = 0; i < len && a == 'k'; i += MiB) {
+        ssize_t n = c == 'w' ? pwrite(f, p + i, MiB, i) : pread(f, p + i, MiB, i);
+        if (n != MiB)
+          a = n < 0 && errno == EFAULT ? 'f' : 's';
+      }
     } else if (c == 'q') {
       _exit(0);
     }
@@ -197,7 +210,7 @@ static struct kid spawn(void) {
   return k;
 }
 
-// 答え: ok、bad (中身がちがう)、died (終わった)
+// 答え: ok、bad (中身がちがう)、EFAULT か short (読み書きがとちゅうまで)、died (終わった)
 static const char *ask(struct kid *k, char c, int mib) {
   char x;
   if (write(k->cmd, &c, 1) != 1)
@@ -206,7 +219,7 @@ static const char *ask(struct kid *k, char c, int mib) {
     return "died";
   if (read(k->ack, &x, 1) != 1)
     return "died";
-  return x == 'k' ? "ok" : "bad";
+  return x == 'k' ? "ok" : x == 'f' ? "EFAULT" : x == 's' ? "short" : "bad";
 }
 
 static void read_back(struct kid *k) {
@@ -262,6 +275,22 @@ static void sec_swap(void) {
   settle();
   range("memory.swap.current (child gone)", num("m/memory.swap.current"), 0, 0);
   range("memory.current (child gone)", num("m/memory.current"), 0, MiB);
+}
+
+// 24 MiB のバッファのうち 8 MiB しかメモリにないまま、ファイルへ書き、読みもどす。書いたページも同じ入れものの上限に入る
+static void sec_copy(void) {
+  puts("== copy");
+  wr("m/memory.max", "8M");
+  struct kid k = spawn();
+  printf("%-44s %s\n", "touch 24 MiB", ask(&k, 't', 24));
+  for (int i = 0; i < 3; i++) {
+    const char *w = ask(&k, 'w', 0), *g = ask(&k, 'r', 0);
+    bad += strcmp(w, "ok") != 0 || strcmp(g, "ok") != 0;
+    printf("%-44s %s, %s\n", "write 24 MiB from it, read 24 MiB into it", w, g);
+    read_back(&k);
+  }
+  finish(&k);
+  settle();
 }
 
 static void sec_swapmax(void) {
@@ -336,6 +365,7 @@ int main(int argc, char **argv) {
   // 2 つめの引数 -v: 幅で見る数も出す (しらべるとき)
   verbose = argc > 2 && strcmp(argv[2], "-v") == 0;
   snprintf(swapfile, sizeof swapfile, "%s/.memswap", dir);
+  snprintf(datafile, sizeof datafile, "%s/.memswap-data", dir);
   if (make_swap(swapfile, 64) < 0) {
     printf("mkswap: %s\n", en(errno));
     return 1;
@@ -350,6 +380,7 @@ int main(int argc, char **argv) {
   wr("cgroup.subtree_control", "+memory");
   printf("%-44s %s\n", "mkdir m", mkdir(path("m"), 0755) < 0 ? en(errno) : "ok");
   sec_swap();
+  sec_copy();
   sec_swapmax();
   sec_reclaim();
   usleep(100000);

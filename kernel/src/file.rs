@@ -2318,7 +2318,7 @@ impl OpenFile {
             Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => p.borrow().generation,
             Kind::Ops(o) => o.event_gen(),
             Kind::Tty(t) | Kind::PtyMaster(t) => t.borrow().generation.get(),
-            Kind::Inode(ino, _) => ino.poll_event().map_or(0, |e| e.0),
+            Kind::Inode(ino, _) => ino.poll_event().map_or(0, |e| e.0) + ino.tap().map_or(0, |t| t.count()),
             _ => 0,
         }
     }
@@ -2440,8 +2440,10 @@ impl OpenFile {
     }
 
     pub fn poll_shown(&self) {
-        if let Kind::Ops(o) = &self.kind {
-            o.poll_shown();
+        match &self.kind {
+            Kind::Ops(o) => o.poll_shown(),
+            Kind::Inode(ino, _) => ino.tap().into_iter().for_each(|t| t.shown()),
+            _ => {}
         }
     }
 
@@ -2478,7 +2480,7 @@ impl OpenFile {
             // 知らせのあるもの (cgroup のファイル): この口で読んでから知らせがあれば (開いたばかりも) PRI と ERR も
             // (Linux の kernfs_generic_poll)
             Kind::Inode(ino, _) => {
-                let m = POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM;
+                let m = POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM | ino.tap().map_or(0, |t| t.mask());
                 match ino.poll_event() {
                     Some((ev, _)) if ev != self.seen_event => m | POLLPRI | POLLERR,
                     _ => m,
@@ -2519,6 +2521,7 @@ impl OpenFile {
             Kind::SeccompNotify(l) => alloc::vec![l.chan()],
             // 知らせのあるもの (cgroup のファイル) は、知らせたときに起こされる印
             Kind::Inode(ino, _) if ino.poll_event().is_some() => alloc::vec![ino.poll_event().unwrap().1],
+            Kind::Inode(ino, _) if ino.tap().is_some() => alloc::vec![crate::psi::key()],
             // ファイルシステムに聞くもの (FUSE) は、サーバーが起こす印
             Kind::Inode(ino, _) if ino.poll_wakes().is_some() => alloc::vec![ino.poll_wakes().unwrap().0],
             // いつでも読み書きできる (待たない)

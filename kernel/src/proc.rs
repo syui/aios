@@ -1173,6 +1173,11 @@ pub struct Proc {
     pub flush_sleep: u32,
     /// シグナルでは起こさない眠りの中 (sleep_nointr: ディスクの要求の終わりを待つ。Linux の TASK_UNINTERRUPTIBLE、ps の D)
     pub nointr: bool,
+    /// 待ちの目もり (psi.rs): いま数えてあるようす、眠ればディスクを待っている (as_io)、回収の中 (memstall の重なり)、数える組
+    pub psi_on: u8,
+    pub psi_io: bool,
+    pub psi_mem: u16,
+    pub psi: Option<Rc<crate::psi::Group>>,
     /// PID の namespace の 1 番が、中のものがみないなくなるのを待っている (zap_pid_ns)。もうメモリもファイルも手放した
     pub zapping: bool,
     /// SIGKILL でだけ起きる眠りの中 (sleep_killable: seccomp の WAIT_KILLABLE_RECV。Linux の TASK_KILLABLE)
@@ -1419,6 +1424,10 @@ impl Proc {
         slept_at: 0,
         io_sleep: 0,
         nointr: false,
+        psi_on: 0,
+        psi_io: false,
+        psi_mem: 0,
+        psi: None,
         zapping: false,
         killable: false,
         flush_sleep: 0,
@@ -2023,6 +2032,8 @@ fn free_slot(p: &mut Proc) {
     unlink(i, |p| &mut p.pg);
     unlink(i, |p| &mut p.cg);
     p.state = State::Unused;
+    crate::psi::settle(p, crate::timer::uptime_ns());
+    p.psi = None;
     recount(p);
     let l = LIVE.get();
     l.bits[i / 64] &= !(1u64 << (i % 64));
@@ -2216,6 +2227,7 @@ impl Proc {
             pid_add(id, 1);
         }
         self.cgroup = id;
+        crate::psi::join(self, id);
         link_last(i, CGROUPS + id as usize % NPIDS, |p| &mut p.cg);
     }
 
@@ -2442,6 +2454,7 @@ fn make_runnable(p: &mut Proc) {
     // いま走っているもの (yield_now) は、CPU からおりるときに並ぶ
     let running = core::mem::replace(&mut p.state, State::Runnable) == State::Running;
     if !running {
+        crate::psi::settle(p, p.queued_at);
         rt::ready(slot_of(p));
     }
 }
@@ -3074,6 +3087,7 @@ pub fn scheduler() -> ! {
                     p.queued_at = 0;
                 }
                 p.pcount += 1;
+                crate::psi::settle(p, t);
                 let sys0 = p.sys_ns;
                 swtch(sched_ctx(), &p.context);
                 p.heap_common = crate::heap::run_as(None, 0);
@@ -3104,6 +3118,7 @@ pub fn scheduler() -> ! {
                 let gave = core::mem::take(&mut q.yielded);
                 rt::off(i, rest, q.state == State::Runnable, gave);
                 spend(q, rest);
+                crate::psi::settle(q, now);
                 if q.state == State::Zombie
                     && let Some(up) = if q.thread { find_leader_any(q.tgid) } else { find_thread(q.ppid) }
                 {
@@ -3268,6 +3283,44 @@ fn nap(chan: usize, at: u64, how: Nap) -> bool {
 /// 期限 (tick、0 なら無し) の、起動からの ns
 fn tick_ns(deadline: u64) -> u64 {
     deadline.saturating_mul(crate::timer::TICK_NS)
+}
+
+/// f の中で眠れば、ディスクを待っている (Linux の io_schedule の in_iowait: psi.rs の io)
+/// ディスクの読み書きか、その順番を待つところはこれか sleep_io で
+pub fn as_io<T>(f: impl FnOnce() -> T) -> T {
+    let old = try_current().map(|p| core::mem::replace(&mut p.psi_io, true));
+    let r = f();
+    if let (Some(old), Some(p)) = (old, try_current()) {
+        p.psi_io = old;
+    }
+    r
+}
+
+/// as_io の sleep_nointr
+pub fn sleep_io(chan: usize) {
+    as_io(|| sleep_nointr(chan));
+}
+
+/// これを持っているあいだ、いまのスレッドはメモリの回収の中 (Linux の psi_memstall_enter と leave: psi.rs の memory)
+pub struct Stall(bool);
+
+pub fn memstall() -> Stall {
+    let Some(p) = try_current().filter(|_| crate::smp::holding()) else { return Stall(false) };
+    p.psi_mem += 1;
+    if p.psi_mem == 1 {
+        crate::psi::settle(p, crate::timer::uptime_ns());
+    }
+    Stall(true)
+}
+
+impl Drop for Stall {
+    fn drop(&mut self) {
+        let Some(p) = try_current().filter(|_| self.0) else { return };
+        p.psi_mem = p.psi_mem.saturating_sub(1);
+        if p.psi_mem == 0 {
+            crate::psi::settle(p, crate::timer::uptime_ns());
+        }
+    }
 }
 
 /// chan で起こされるまで眠る。killed なら Err(-EINTR)

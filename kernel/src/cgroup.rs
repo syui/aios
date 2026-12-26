@@ -119,7 +119,7 @@ const PIDS_MAX: i64 = 4 * 1024 * 1024 + 1;
 
 /// ファイル (名前、許し、根にもあるか)。Linux の cgroup_base_files の順と、controller (ssid の順: cpu、io、memory、
 /// pids) のもの (その入れものを持つ cgroup だけ。根は根にもあるものだけ)
-const FILES: [(&str, u32, bool); 47] = [
+const FILES: [(&str, u32, bool); 51] = [
     ("cgroup.type", 0o644, false),
     ("cgroup.procs", 0o644, true),
     ("cgroup.threads", 0o644, true),
@@ -167,6 +167,10 @@ const FILES: [(&str, u32, bool); 47] = [
     ("pids.peak", 0o444, false),
     ("pids.events", 0o444, false),
     ("pids.events.local", 0o444, false),
+    ("io.pressure", 0o644, true),
+    ("memory.pressure", 0o644, true),
+    ("cpu.pressure", 0o644, true),
+    ("cgroup.pressure", 0o644, true),
 ];
 const F_TYPE: u8 = 0;
 const F_PROCS: u8 = 1;
@@ -215,6 +219,10 @@ const F_PIDS_CURRENT: u8 = 43;
 const F_PIDS_PEAK: u8 = 44;
 const F_PIDS_EVENTS: u8 = 45;
 const F_PIDS_EVENTS_LOCAL: u8 = 46;
+/// 待ちの目もり (psi.rs): F_PSI からの 3 つは psi::IO、MEM、CPU の順
+const F_PSI: u8 = 47;
+const F_PSI_CPU: u8 = 49;
+const F_PRESSURE: u8 = 50;
 
 /// controller (Linux の ssid の順: cgroup.controllers に出す順)。cpu と pids は threaded の controller、io と memory は
 /// domain の controller (threaded の cgroup には入れものがない)
@@ -1944,6 +1952,7 @@ pub fn mem_oom(over: u16) -> bool {
         return false;
     }
     let Some(m) = memcg::get(over) else { return true };
+    let _s = proc::memstall();
     mem_event(over, memcg::E_MAX);
     let fits = || m.fits(1);
     for _ in 0..MAX_RECLAIM_RETRIES {
@@ -2015,6 +2024,7 @@ fn mem_oom_wait(over: u16) -> bool {
 pub fn mem_room(n: u64) {
     use crate::memcg;
     let full: Vec<(u16, &memcg::Memcg)> = memcg::chain(proc::current().memcg).filter(|(_, m)| !m.fits(n)).collect();
+    let _s = (!full.is_empty()).then(proc::memstall);
     for (c, m) in full {
         mem_event(c, memcg::E_MAX);
         while !m.fits(n) && !proc::current().killed && mem_reclaim(c, m.short(n), false) > 0 {
@@ -2092,6 +2102,7 @@ pub fn mem_high() {
     if s == 0 || n == 0 {
         return;
     }
+    let _s = proc::memstall();
     let maxed: Vec<u16> = memcg::chain(s).filter(|(_, m)| m.over() > 0).map(|(c, _)| c).collect();
     for c in maxed {
         mem_over_max(c);
@@ -2344,13 +2355,7 @@ fn mem_events_text(ev: &[core::sync::atomic::AtomicU64]) -> String {
 
 /// memory.stat (Linux の memcg_stat_format の順)。根はシステムぜんたい (Linux の根の memcg は charge しないページも
 /// 数える)。aios が数えないもの (sock など) は 0。無名と shmem はみな inactive_anon に
-const MEM_STAT_ZERO_EVENTS: [&str; 11] = [
-    "workingset_refault_anon",
-    "workingset_refault_file",
-    "workingset_activate_anon",
-    "workingset_activate_file",
-    "workingset_restore_anon",
-    "workingset_restore_file",
+const MEM_STAT_ZERO_EVENTS: [&str; 5] = [
     "workingset_nodereclaim",
     "pgdemote_kswapd",
     "pgdemote_direct",
@@ -2425,6 +2430,11 @@ fn mem_stat_text(id: u64) -> Result<String, i64> {
     ];
     for (k, v) in bytes {
         t += &format!("{} {}\n", k, v * pg);
+    }
+    // 根はシステムぜんたい
+    let ws = if id == ROOT { crate::workingset::totals() } else { [vm[V_WS_REFAULT], vm[V_WS_ACTIVATE], vm[V_WS_RESTORE]] };
+    for (k, v) in ["refault", "activate", "restore"].iter().zip(ws) {
+        t += &format!("workingset_{}_anon 0\nworkingset_{}_file {}\n", k, k, v);
     }
     for k in MEM_STAT_ZERO_EVENTS {
         t += &format!("{} 0\n", k);
@@ -3108,7 +3118,7 @@ fn v1_counts(m: &crate::memcg::Memcg) -> [i64; 19] {
     let vm = |i: usize| m.vm[i].load(Ordering::Relaxed) as i64;
     let (anon, file, shmem) = (st(S_ANON), st(S_FILE), st(S_SHMEM));
     let swap = m.swap.load(Ordering::Relaxed) as i64;
-    [file, anon, shmem, 0, 0, 0, 0, 0, swap, 0, vm(V_PGPGIN), vm(V_PGPGOUT), vm(V_PGFAULT), vm(V_PGMAJFAULT), anon + shmem, 0, (file - shmem).max(0), 0, 0]
+    [file, anon, shmem, 0, 0, 0, 0, vm(V_WS_REFAULT), swap, 0, vm(V_PGPGIN), vm(V_PGPGOUT), vm(V_PGFAULT), vm(V_PGMAJFAULT), anon + shmem, 0, (file - shmem).max(0), 0, 0]
 }
 
 /// 根の数 (システムぜんたい。回数は子の入れもののもの)
@@ -3123,7 +3133,7 @@ fn v1_root_counts() -> [i64; 19] {
         }
     }
     let (anon, file, shmem) = (r.anon as i64, r.file as i64, r.shmem as i64);
-    [file, anon, shmem, 0, 0, 0, 0, 0, (swap.0 - swap.1) as i64, 0, ev[10], ev[11], ev[12], ev[13], anon + shmem, 0, (file - shmem).max(0), 0, 0]
+    [file, anon, shmem, 0, 0, 0, 0, crate::workingset::totals()[0] as i64, (swap.0 - swap.1) as i64, 0, ev[10], ev[11], ev[12], ev[13], anon + shmem, 0, (file - shmem).max(0), 0, 0]
 }
 
 /// v1 の memory.stat (Linux の memcg1_stat_format): その入れものだけの数 (子の入れもののものを引く)、hierarchical_memory_limit
@@ -3139,7 +3149,7 @@ fn mem_v1_stat(s: u16, root: bool) -> Result<String, i64> {
         }
     }
     let pg = crate::memlayout::PGSIZE as i64;
-    let val = |i: usize, v: i64| if (10..14).contains(&i) { v.max(0) } else { v.max(0) * pg };
+    let val = |i: usize, v: i64| if [6, 7, 10, 11, 12, 13].contains(&i) { v.max(0) } else { v.max(0) * pg };
     let mut t = String::new();
     for (i, k) in V1_STAT.iter().enumerate() {
         t += &format!("{} {}\n", k, val(i, local[i]));
@@ -4065,6 +4075,8 @@ fn content(id: u64, f: u8) -> Result<String, i64> {
             format!("frozen_usec {}\n", (g.frozen_ns + now) / 1000)
         }
         F_FREEZE => format!("{}\n", g.freeze as u8),
+        F_PSI..=F_PSI_CPU => crate::psi::text(id, (f - F_PSI) as usize).ok_or(-ENODEV)?,
+        F_PRESSURE => format!("{}\n", crate::psi::enabled(id) as u8),
         // 自分の cpu の入れものがあれば (根も)、上限の数も (Linux の cpu_extra_stat_show: 自分の上限で止めたものだけ)
         F_CPU_STAT => {
             let (u, s, n) = cputime(id);
@@ -4088,20 +4100,25 @@ fn content(id: u64, f: u8) -> Result<String, i64> {
     })
 }
 
-fn write(id: u64, f: u8, b: &[u8]) -> Result<(), i64> {
-    // 0 バイトはなにもしない (Linux も 0 を返す: pids.max に "" でも EINVAL にならない)
-    if b.is_empty() {
-        return Ok(());
-    }
-    let text = core::str::from_utf8(b).map_err(|_| crate::why::inval())?;
-    // nsdelegate のとき、自分の namespace の根のファイルは、任せてよいもの (procs、threads、subtree_control、
-    // memory.oom.group、memory.reclaim) のほかは EPERM
+/// nsdelegate のとき、自分の namespace の根のファイルは、任せてよいもの (procs、threads、subtree_control、
+/// memory.oom.group、memory.reclaim) のほかは EPERM
+fn may_write(id: u64, f: u8) -> Result<(), i64> {
     if NS_DELEGATE.load(Ordering::Relaxed) && !matches!(f, F_PROCS | F_THREADS | F_SUBTREE | F_MEM_OOM_GROUP | F_MEM_RECLAIM) {
         let ns = &proc::current().cred.ns;
         if ns.cgroup.is_some() && ns.cgroup_root() == id {
             return Err(-EPERM);
         }
     }
+    Ok(())
+}
+
+fn write(id: u64, f: u8, b: &[u8]) -> Result<(), i64> {
+    // 0 バイトはなにもしない (Linux も 0 を返す: pids.max に "" でも EINVAL にならない)
+    if b.is_empty() {
+        return Ok(());
+    }
+    let text = core::str::from_utf8(b).map_err(|_| crate::why::inval())?;
+    may_write(id, f)?;
     let g = live_cg(id)?;
     match f {
         F_PROCS => procs_write(id, text, true),
@@ -4198,6 +4215,14 @@ fn write(id: u64, f: u8, b: &[u8]) -> Result<(), i64> {
             }
             enable_threaded(id)
         }
+        F_PRESSURE => {
+            let v = kstrtoint(text.trim()).ok_or_else(crate::why::inval)?;
+            if !(0..=1).contains(&v) {
+                return Err(-ERANGE);
+            }
+            crate::psi::enable(id, v == 1);
+            Ok(())
+        }
         F_FREEZE => {
             let v = kstrtoint(text.trim()).ok_or_else(crate::why::inval)?;
             if !(0..=1).contains(&v) {
@@ -4245,11 +4270,13 @@ pub struct CgInode {
     node: Node,
     /// memory.peak と memory.swap.peak の口ごとの値 (ページ。Linux の cgroup_of_peak: u64::MAX はまだ書いていない)
     peak: Rc<Cell<u64>>,
+    /// 開いた io.pressure など
+    tap: Option<crate::psi::Tap>,
 }
 
 impl CgInode {
     fn new(node: Node) -> Self {
-        CgInode { node, peak: Rc::new(Cell::new(u64::MAX)) }
+        CgInode { node, peak: Rc::new(Cell::new(u64::MAX)), tap: None }
     }
 
     fn ino(&self) -> u64 {
@@ -4281,7 +4308,8 @@ impl CgInode {
 fn file_on(id: u64, f: usize) -> bool {
     let g = get(id);
     match f as u8 {
-        F_PIDS_MAX.. => id != ROOT && g.is_some_and(|g| g.pids.is_some()),
+        F_PSI..=F_PSI_CPU => crate::psi::enabled(id),
+        F_PIDS_MAX..=F_PIDS_EVENTS_LOCAL => id != ROOT && g.is_some_and(|g| g.pids.is_some()),
         F_MEM_CURRENT..=F_SWAP_EVENTS if id == ROOT => FILES[f].2,
         F_MEM_CURRENT..=F_SWAP_EVENTS => g.is_some_and(|g| g.mem != 0),
         F_IO_STAT | F_IO_PRIO => id == ROOT || g.is_some_and(|g| g.io != 0),
@@ -4312,6 +4340,9 @@ impl Inode for CgInode {
 
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
         let Node::File(id, f) = self.node else { return Err(-EISDIR) };
+        if self.tap.as_ref().is_some_and(|t| t.over()) {
+            return Err(-ENODEV);
+        }
         let s = if matches!(f, F_MEM_PEAK | F_SWAP_PEAK) { peak_text(id, f, self.peak.get())? } else { content(id, f)? };
         let b = s.as_bytes();
         if off >= b.len() {
@@ -4325,7 +4356,11 @@ impl Inode for CgInode {
     fn write_at(&self, _off: usize, b: &[u8]) -> Result<usize, i64> {
         let Node::File(id, f) = self.node else { return Err(-EISDIR) };
         // memory.peak と memory.swap.peak は口ごと (何を書いても、その口を数えなおす)
-        if matches!(f, F_MEM_PEAK | F_SWAP_PEAK) && !b.is_empty() {
+        if let Some(t) = self.tap.as_ref().filter(|_| !b.is_empty()) {
+            may_write(id, f)?;
+            live_cg(id)?;
+            t.write(b)?;
+        } else if matches!(f, F_MEM_PEAK | F_SWAP_PEAK) && !b.is_empty() {
             peak_write(id, f, &self.peak)?;
         } else {
             write(id, f, b)?;
@@ -4341,10 +4376,22 @@ impl Inode for CgInode {
         true
     }
 
+    fn open_file(&self, _: u32) -> Option<Result<InodeRef, i64>> {
+        let Node::File(id, f @ F_PSI..=F_PSI_CPU) = self.node else { return None };
+        Some(Ok(Rc::new(CgInode { tap: Some(crate::psi::Tap::new(id, (f - F_PSI) as usize)), ..CgInode::new(self.node) })))
+    }
+
+    fn tap(&self) -> Option<&crate::psi::Tap> {
+        self.tap.as_ref()
+    }
+
     /// cgroup のファイルはどれも poll できる (Linux の kernfs_generic_poll): 数は知らせのあるものだけ増え、ほかは 1 の
     /// まま (開いたばかりの口は 0 なので、読むまで PRI)。消えたもの (rmdir した、-pids した) はいつも PRI と ERR
     fn poll_event(&self) -> Option<(u64, usize)> {
         let Node::File(id, f) = self.node else { return None };
+        if self.tap.is_some() {
+            return None;
+        }
         let ev = match get(id) {
             Some(g) if !g.dead && file_on(id, f as usize) => ev_slot(f).map_or(1, |s| g.ev[s]),
             _ => u64::MAX,
@@ -4419,6 +4466,7 @@ impl Inode for CgInode {
         *NEXT.get() += STRIDE;
         let c = crate::cred::current();
         tree().insert(id, new_cg(parent, name.into(), c.fsuid, c.fsgid, mode & 0o7777));
+        crate::psi::add(id, parent);
         let now = crate::timer::epoch_ns();
         if let Some(p) = get(parent) {
             p.kids.push(id);
@@ -4480,6 +4528,7 @@ impl Inode for CgInode {
                 sched::group_stop(x.g, false);
             }
         }
+        crate::psi::gone(k);
         io_destroy(k);
         mem_destroy(k);
         cpu_flags();

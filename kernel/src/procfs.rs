@@ -223,6 +223,9 @@ enum Node {
     AiCrashLast,
     AiCrashKernel,
     /// /proc/sysvipc と、その中の shm (System V の共有メモリの一覧: shm.rs。ipcs が読む)
+    /// /proc/pressure と、その中の目もり (psi.rs の NAMES の番号)
+    PressureDir,
+    Pressure(u8),
     SysvipcDir,
     SysvipcShm,
     SysvipcMsg,
@@ -344,7 +347,7 @@ impl Options {
         if proc::try_current().is_some() {
             set_fs_owner(id);
         }
-        Ok(Rc::new(ProcInode { sb: Rc::new(sb), node: Node::Root, mm: None, auxv: Vec::new(), map: None }))
+        Ok(Rc::new(ProcInode { sb: Rc::new(sb), node: Node::Root, mm: None, auxv: Vec::new(), map: None, tap: None }))
     }
 
     /// 付けなおし (proc_reconfigure): gid と hidepid だけ。subset は、はじめから、namespace は変えられない (EBUSY)
@@ -388,6 +391,8 @@ pub struct ProcInode {
     auxv: Vec<u64>,
     /// 開いた uid_map など
     map: Option<Rc<crate::ns::MapFile>>,
+    /// 開いた /proc/pressure の目もり
+    tap: Option<crate::psi::Tap>,
 }
 
 /// /proc/PID/attr の中 (LSM の属性: AppArmor が使うもの)
@@ -657,7 +662,7 @@ impl ProcInode {
 
     /// 同じマウントの、ほかのもの
     fn at(&self, node: Node) -> ProcInode {
-        ProcInode { sb: self.sb.clone(), node, mm: None, auxv: Vec::new(), map: None }
+        ProcInode { sb: self.sb.clone(), node, mm: None, auxv: Vec::new(), map: None, tap: None }
     }
 
     /// 中身を作るあいだ、プロセスの番号を、このマウントの PID の namespace で (Linux の proc_pid_ns)。sysctl や System V IPC の
@@ -785,6 +790,8 @@ impl ProcInode {
             Node::AiCrashKernel => 66,
             Node::AiCrash(n) => (n as u64) << 16 | 33,
             Node::SysvipcDir => 56,
+            Node::PressureDir => 68,
+            Node::Pressure(r) => 69 + r as u64,
             Node::SysvipcShm => 57,
             Node::SysvipcMsg => 59,
             Node::SysvipcSem => 60,
@@ -1019,6 +1026,7 @@ impl ProcInode {
             Node::Partitions => crate::block::proc_partitions(),
             Node::Buddyinfo => buddyinfo(),
             Node::Driver(i, d) if !driver_is_dir(i, d) => DRIVER.lock()[i as usize].1.clone(),
+            Node::Pressure(r) => crate::psi::text(0, r as usize).ok_or(-ENOENT)?,
             Node::SysvipcShm => crate::shm::proc_text()?,
             Node::SysvipcMsg => crate::msg::proc_text()?,
             Node::SysvipcSem => crate::sem::proc_text()?,
@@ -1026,7 +1034,7 @@ impl ProcInode {
             Node::Vmstat => {
                 use core::sync::atomic::Ordering::Relaxed;
                 // ページ (4 KiB) の数と、Linux の vmstat が読む数え (ないものは 0)
-                let free = crate::kalloc::nfree();
+                let (free, ws) = (crate::kalloc::nfree(), crate::workingset::totals());
                 let (mut rd, mut wr) = (0, 0);
                 for p in crate::block::parts().iter().filter(|p| p.num != 0) {
                     let c = crate::block::io_stats(p.num);
@@ -1034,8 +1042,11 @@ impl ProcInode {
                     wr += c[4];
                 }
                 format!(
-                    "nr_free_pages {}\nnr_inactive_anon 0\nnr_active_anon 0\nnr_inactive_file 0\nnr_active_file 0\nnr_dirty 0\nnr_writeback 0\nnr_shmem {}\npgpgin {}\npgpgout {}\npswpin {}\npswpout {}\npgfault {}\npgmajfault {}\npgfree 0\n",
+                    "nr_free_pages {}\nnr_inactive_anon 0\nnr_active_anon 0\nnr_inactive_file 0\nnr_active_file 0\nworkingset_refault_anon 0\nworkingset_refault_file {}\nworkingset_activate_anon 0\nworkingset_activate_file {}\nworkingset_restore_anon 0\nworkingset_restore_file {}\nnr_dirty 0\nnr_writeback 0\nnr_shmem {}\npgpgin {}\npgpgout {}\npswpin {}\npswpout {}\npgfault {}\npgmajfault {}\npgfree 0\n",
                     free,
+                    ws[0],
+                    ws[1],
+                    ws[2],
                     crate::tmpfs::shmem_pages(),
                     rd / 2,
                     wr / 2,
@@ -1715,15 +1726,18 @@ impl Inode for ProcInode {
 
     /// 書けるもののうち、seq_file のもの (TaskFile の 2 は comm、4 は sched)
     fn no_pwrite(&self) -> bool {
-        matches!(self.node, Node::IdMap(..) | Node::Comm(_) | Node::TaskFile(_, _, 2 | 4) | Node::Sched(_) | Node::Autogroup(_) | Node::TimerSlack(_) | Node::TimensOffsets(_))
+        matches!(self.node, Node::IdMap(..) | Node::Comm(_) | Node::TaskFile(_, _, 2 | 4) | Node::Sched(_) | Node::Autogroup(_) | Node::TimerSlack(_) | Node::TimensOffsets(_) | Node::Pressure(_))
     }
 
     /// メモリを見せるものは、開いたときのメモリにむすぶ (mm_of)。許しも、むすぶそのときのものに (permission を見てからここまでに、
     /// 相手が exec しているかもしれない)
     fn open_file(&self, flags: u32) -> Option<Result<InodeRef, i64>> {
+        if let Node::Pressure(r) = self.node {
+            return Some(Ok(Rc::new(ProcInode { tap: Some(crate::psi::Tap::new(0, r as usize)), ..self.at(self.node) })));
+        }
         if let Node::IdMap(pid, f) = self.node {
             let map = leader_any(pid).and_then(|p| crate::ns::MapFile::open(&p.cred, f, flags & 3 != 0));
-            return Some(map.map(|m| Rc::new(ProcInode { sb: self.sb.clone(), node: self.node, mm: None, auxv: Vec::new(), map: Some(m) }) as InodeRef));
+            return Some(map.map(|m| Rc::new(ProcInode { sb: self.sb.clone(), node: self.node, mm: None, auxv: Vec::new(), map: Some(m), tap: None }) as InodeRef));
         }
         let (pid, may) = match self.node {
             Node::Maps(pid) | Node::Smaps(pid) | Node::SmapsRollup(pid) | Node::Environ(pid) | Node::Auxv(pid) | Node::Pagemap(pid) => (pid, mm_access(pid)),
@@ -1733,7 +1747,7 @@ impl Inode for ProcInode {
         Some(may.and_then(|_| leader(pid)).map(|p| {
             let mm = p.mm_get();
             let auxv = mm.as_ref().filter(|_| matches!(self.node, Node::Auxv(_))).map_or(Vec::new(), |m| m.get().auxv.clone());
-            Rc::new(ProcInode { sb: self.sb.clone(), node: self.node, mm: Some(mm.map_or(0, |m| m.get().id)), auxv, map: None }) as InodeRef
+            Rc::new(ProcInode { sb: self.sb.clone(), node: self.node, mm: Some(mm.map_or(0, |m| m.get().id)), auxv, map: None, tap: None }) as InodeRef
         }))
     }
 
@@ -1843,6 +1857,10 @@ impl Inode for ProcInode {
         self
     }
 
+    fn tap(&self) -> Option<&crate::psi::Tap> {
+        self.tap.as_ref()
+    }
+
     /// /proc/ai/crash/last: ふえると POLLPRI (crash.rs)
     fn poll_event(&self) -> Option<(u64, usize)> {
         (self.node == Node::AiCrashLast).then(crate::crash::event)
@@ -1850,10 +1868,11 @@ impl Inode for ProcInode {
 
     fn meta(&self) -> Meta {
         let mode = match self.node {
-            Node::Root | Node::Pid(_) | Node::NetDir | Node::SysvipcDir | Node::SysDir(..) | Node::AiDir | Node::AiFdDir | Node::AiStackDir | Node::AiCrashDir => S_IFDIR | 0o555,
+            Node::Root | Node::Pid(_) | Node::NetDir | Node::SysvipcDir | Node::PressureDir | Node::SysDir(..) | Node::AiDir | Node::AiFdDir | Node::AiStackDir | Node::AiCrashDir => S_IFDIR | 0o555,
             Node::Driver(i, d) if driver_is_dir(i, d) => S_IFDIR | 0o555,
             Node::Asound(k) if crate::sound::proc_is_dir(k) => S_IFDIR | 0o555,
             Node::AiCtl => S_IFREG | 0o664,
+            Node::Pressure(_) => S_IFREG | 0o666,
             Node::Sys(i) if crate::sysctl::TABLE[i as usize].any_write() => S_IFREG | 0o666,
             Node::Sys(i) if crate::sysctl::TABLE[i as usize].write_only() => S_IFREG | 0o200,
             Node::Sys(i) if crate::sysctl::TABLE[i as usize].writable() => S_IFREG | 0o644,
@@ -2024,7 +2043,7 @@ impl Inode for ProcInode {
     fn write_at(&self, off: usize, b: &[u8]) -> Result<usize, i64> {
         // 0 バイト (writes_empty で来る): Linux の書き手が数として読むもの (oom_score_adj、oom_adj、timerslack_ns、loginuid:
         // EINVAL) と comm (空の名前に) だけ書き手へ。ほか (/proc/sys は proc_dointvec と同じく) 何もせず 0
-        if b.is_empty() && !matches!(self.node, Node::OomAdj(_) | Node::OomScoreAdj(_) | Node::TimerSlack(_) | Node::LoginUid(_) | Node::Comm(_) | Node::TaskFile(_, _, 2) | Node::ClearRefs(_) | Node::TimensOffsets(_) | Node::Autogroup(_)) {
+        if b.is_empty() && !matches!(self.node, Node::OomAdj(_) | Node::OomScoreAdj(_) | Node::TimerSlack(_) | Node::LoginUid(_) | Node::Comm(_) | Node::TaskFile(_, _, 2) | Node::ClearRefs(_) | Node::TimensOffsets(_) | Node::Autogroup(_) | Node::Pressure(_)) {
             return Ok(0);
         }
         // /proc/PID/comm と task/TID/comm (comm_write): 同じスレッドグループのものだけ (ほかは EINVAL)。はじめの 15 バイト
@@ -2237,6 +2256,11 @@ impl Inode for ProcInode {
             crate::trace::strace_set(b);
             return Ok(b.len());
         }
+        // 待ちの目もりのしらせ (Linux の psi_write: 31 バイトまで見る)
+        if let Some(t) = &self.tap {
+            t.write(&b[..b.len().min(31)])?;
+            return Ok(b.len());
+        }
         if self.node == Node::SysrqTrigger {
             crate::sysrq::trigger(b);
             return Ok(b.len());
@@ -2269,7 +2293,7 @@ impl Inode for ProcInode {
             return Ok(());
         }
         // uid_map や attr/current など (書けるかは書くときに決める)
-        if matches!(self.node, Node::IdMap(..) | Node::Attr(..) | Node::LoginUid(_) | Node::Comm(_) | Node::TaskFile(_, _, 2) | Node::OomAdj(_) | Node::OomScoreAdj(_) | Node::TimerSlack(_) | Node::ClearRefs(_) | Node::Sched(_) | Node::Autogroup(_) | Node::TaskFile(_, _, 4) | Node::TimensOffsets(_) | Node::CoredumpFilter(_) | Node::SysrqTrigger) {
+        if matches!(self.node, Node::IdMap(..) | Node::Attr(..) | Node::LoginUid(_) | Node::Comm(_) | Node::TaskFile(_, _, 2) | Node::OomAdj(_) | Node::OomScoreAdj(_) | Node::TimerSlack(_) | Node::ClearRefs(_) | Node::Sched(_) | Node::Autogroup(_) | Node::TaskFile(_, _, 4) | Node::TimensOffsets(_) | Node::CoredumpFilter(_) | Node::SysrqTrigger | Node::Pressure(_)) {
             return Ok(());
         }
         Err(-EACCES)
@@ -2369,6 +2393,8 @@ impl Inode for ProcInode {
             (Node::Root, "driver") => Node::Driver(0, 0),
             (Node::Driver(i, d), _) if driver_is_dir(i, d) => driver_dir(i, d).into_iter().find(|e| e.0 == name).ok_or(-ENOENT)?.1,
             (Node::Root, "sysvipc") => Node::SysvipcDir,
+            (Node::Root, "pressure") => Node::PressureDir,
+            (Node::PressureDir, _) => Node::Pressure(crate::psi::NAMES.iter().position(|n| *n == name).ok_or(-ENOENT)? as u8),
             (Node::Root, "asound") if crate::sound::present() => Node::Asound(0),
             (Node::Asound(k), _) => Node::Asound(crate::sound::proc_list(k).iter().find(|x| x.0 == name).ok_or(-ENOENT)?.1),
             (Node::SysvipcDir, "shm") => Node::SysvipcShm,
@@ -2567,6 +2593,7 @@ impl Inode for ProcInode {
                 add("net".into(), Node::NetLink);
                 add("driver".into(), Node::Driver(0, 0));
                 add("sysvipc".into(), Node::SysvipcDir);
+                add("pressure".into(), Node::PressureDir);
                 if crate::sound::present() {
                     add("asound".into(), Node::Asound(0));
                 }
@@ -2618,6 +2645,7 @@ impl Inode for ProcInode {
             }
             Node::Driver(i, d) if driver_is_dir(i, d) => driver_dir(i, d).into_iter().for_each(|(name, n)| add(name, n)),
             Node::Asound(k) => crate::sound::proc_list(k).into_iter().for_each(|(name, n)| add(name, Node::Asound(n))),
+            Node::PressureDir => (0..).zip(crate::psi::NAMES).for_each(|(i, n)| add(n.into(), Node::Pressure(i))),
             Node::SysvipcDir => {
                 add("msg".into(), Node::SysvipcMsg);
                 add("sem".into(), Node::SysvipcSem);

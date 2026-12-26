@@ -350,7 +350,7 @@ Linux の kernel/cgroup/ の cgroup v2 と、controller の pids、cpu、memory�
 io.prio.class)。systemd、runc / crun、aibox が
 使う。cgroup.rs (extra) が木とファイルシステムを持ち、core はプロセスのいる番号だけ (Proc の cgroup: ディレクトリの ino と
 同じで Linux の cgroup_id。pidfd の CGROUPID もこれ)。memory の数は memcg.rs (extra)。手本の test/linux.config には
-CGROUPS、CGROUP_PIDS、CGROUP_SCHED、FAIR_GROUP_SCHED、CFS_BANDWIDTH、MEMCG、BLK_DEV_THROTTLING、BLK_CGROUP_IOCOST、
+CGROUPS、PSI、CGROUP_PIDS、CGROUP_SCHED、FAIR_GROUP_SCHED、CFS_BANDWIDTH、MEMCG、BLK_DEV_THROTTLING、BLK_CGROUP_IOCOST、
 BLK_CGROUP_IOLATENCY、BLK_CGROUP_IOPRIO を足した (ふつうの配布の Linux も入れる)。
 v1 (mount -t cgroup) は名前つきの木と、v2 で使っていない cpu、blkio、pids を移した木 (cgroup1.rs: 下の「v1 の木」)。io の重みや
 latency の効き目は、まだ書いた値を持つだけ (下の「memory と io」)。
@@ -434,10 +434,12 @@ io.latency (systemd の IODeviceLatencyTargetSec)、blk-ioprio.c の io.prio.cla
   charge は 1 ページずつ (aios がえらんだちがい (memcg-exact-charge): Linux は CPU ごとに 64 ページまとめて先にとっておく)。
   移っても charge はもとのまま (Linux の v2 と同じ)
 - 回収 (vm.rs の reclaim_memcg: Linux の try_to_free_mem_cgroup_pages のファイルのページ): その入れものと子孫が charge した、
-  だれも写していないページをページキャッシュの表と ext4 のキャッシュ (memcg の shrinker) から捨て (入れものごとの列 (memcg.rs の
-  Lists。Linux の lruvec) を古いものから見る: 機械ぜんぶのキャッシュはめぐらない。先読みしたばかりのものは 1 度見のがす)、
-  足りなければ入れものの中のプロセスの表から、しばらく触れていないファイルのページの写しを外して捨てる (穴の 0 のページも。
-  フォルトの中なら、自分の表からも: test/boxmap.c)。まだディスクにないページは書き出してから。
+  だれも写していないページをページキャッシュの表と ext4 のキャッシュ (memcg の shrinker) から捨て (入れものごとの列
+  (pagelist.rs。Linux の lruvec) を古いものからすこしだけ見る: 機械ぜんぶのキャッシュはめぐらない)、
+  足りなければ入れものの中のプロセスの表から、しばらく触れていないファイルのページの写しを外し、もうだれも写していなければ、
+  そのページをその場で捨てる (vm.rs の drop_unmapped_pages。穴の 0 のページも。フォルトの中なら、自分の表からも: test/boxmap.c)。
+  外すのも、その入れものにつけたページだけ (よその入れものにつけた、自分のプログラムのページは残す: test/sharedfd.c)。
+  空かなければ、列をだんだん深く、おわりはみな見る。まだディスクにないページは書き出してから。
   スワップがあって memory.swap.max に空きがあれば、入れものの中のプロセスの無名のページもスワップへ出す。くりかえすあいまに、
   大きなロックをゆずる (proc::give_way。Linux の cond_resched): 上限に当たりつづける入れものが、ほかを止めない (test/memcgpeer.c)
 - スワップ (Linux の __mem_cgroup_try_charge_swap): 無名のページをスワップへ出すとき、そのページの持ち主の入れもの (と祖先) の
@@ -494,6 +496,49 @@ cgroup のファイルは kernfs なので、そのしくみ (kernfs_notify と 
 populated か frozen が変わった cgroup とその祖先 (proc.rs の fork、exit、freeze_while_frozen が cgroup.rs の changed を呼ぶ:
 register_cgroup_changed)、pids.events。inotify はそのファイルと cgroup のディレクトリへ IN_MODIFY (Linux は 20 ms に 1 度に
 まとめることがあるが、aios はそのたびに)。ちがい: sysfs のファイルは開いたばかりでも PRI にならない。
+
+### 待ちの目もり (PSI: /proc/pressure と cgroup の *.pressure)
+
+Linux の kernel/sched/psi.c と同じもの (kernel/src/psi.rs)。「遅い、固まる」ときに、CPU とディスクとメモリの、どれを待っているのかを
+見る:
+
+```
+cat /proc/pressure/io
+some avg10=62.40 avg60=20.11 avg300=4.70 total=14220133   だれかが待たされていた時間の割合 (%) と、ぜんぶの µs
+full avg10=58.02 avg60=18.90 avg300=4.41 total=13011902   だれも進めなかった分
+```
+
+- 数えるもの: 走れるのに CPU が空かないもの (cpu)、ディスクの読み書きと、その順番と、書きすぎて待たされるもの (io: proc.rs の
+  as_io の中の眠り)、メモリの回収・スワップの読み書き・memory.high と memory.max で待つもの (memory: proc.rs の memstall)。
+  ようすが変わるたびに (settle)、機械ぜんたいと、いる cgroup と、その祖先に足す
+- 式は Linux の説明のとおり: threads = min(仕事のあるもの, CPU の数)、some = min(待つもの / threads, 1)、
+  full = (threads - 進んでいるもの) / threads。Linux は CPU ごとに数えて、あとから均してこれに近づける。aios は順番の列が 1 つで、
+  状態が変わるのは大きなロックの中だけなので、はじめから式のとおり
+- しらせ: ファイルを開いて `some 150000 1000000` (1 秒の窓で 150 ms) と書き、poll の POLLPRI で待つ (earlyoom や systemd-oomd の
+  ようなものが使う)。窓ごとに 1 度まで。CAP_SYS_RESOURCE のない人は、窓は 2 秒の倍数だけ。閉じると終わる
+- cgroup.pressure に 0 を書くと、その cgroup の io.pressure などが消え、数えるのをやめる
+- 捨てたばかりのファイルのページを、くり返し読みなおしている (使っているものが入りきらない) とき、それを待つのは memory にも数える
+  (下の「捨てたページの影」)
+- 割り込みの irq.pressure はない (IRQ_TIME_ACCOUNTING のない Linux と同じ)
+
+test/psi.c は、CONFIG_PSI を入れた Linux 7.4 と、みな同じ行。
+
+### 捨てたページの影 (workingset)
+
+Linux の mm/workingset.c と同じもの (kernel/src/workingset.rs)。メモリが足りなくて ext4 のブロックを捨てるとき、その番号と、それまでに
+捨てた数を、小さな表に書いておく。また読むとき:
+
+- あいだに捨てた数が、RAM (いる入れものの上限のほうが小さければ、それ) に入る枚数より少なければ「さっき捨てたもの」。もうすこし
+  メモリがあれば、捨てずにすんだ
+- さっき捨てて読みなおしたものを、また捨てて、また読みなおすなら、使っているものが入りきっていない: そのときディスクを待つのは
+  メモリのせいなので、memory の待ちに数える
+- 数は /proc/vmstat と memory.stat の workingset_refault_file (読みなおした)、activate (さっきのもの)、restore (2 度目からのもの)。
+  cachestat の nr_evicted と nr_recently_evicted も。言われて捨てたもの (drop_caches、POSIX_FADV_DONTNEED) は影をのこさない
+- 表は 8 バイトを RAM の 4 ページに 1 つ (64 KiB から 8 MiB)。ぶつかれば新しいほうがのこる。Linux はページキャッシュの木の中に書く
+- えらんだちがい (workingset-room): Linux (active / inactive の列) は active のページの数とくらべる。くり返し頭から読むだけのファイルは
+  active にならないので、RAM にすこし入りきらないときも「さっき」にならない。aios は入る枚数とくらべる (lru_gen の、世代で見るのに近い)
+
+test/workingset.c (Linux 7.4 と同じ行)。
 
 ### v1 の木
 
