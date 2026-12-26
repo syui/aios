@@ -175,19 +175,20 @@ static void one(int k) {
   put(box, "memory.oom.group", "1");
   int e = put(box, "memory.max", v);
   if (e) { CHECK(0, "%s: memory.max: %s", kinds[k].name, strerror(-e)); return; }
-  int start = eventfd(0, 0);
+  volatile int *go = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   pid_t c = fork();
   if (!c) {
-    long go;
-    if (read(start, &go, 8) != 8 || setgid(1000) || setuid(1000)) _exit(99);
+    // (眠らずに待つ: 走っているあいだに移されても、移ったあとに取るものは箱のもの)
+    if (setgid(1000) || setuid(1000)) _exit(99);
+    while (!*go);
     int r = kinds[k].f();
     // (止まったところで、しばらく持ったまま)
     usleep(200000);
     _exit(r);
   }
   snprintf(v, sizeof v, "%d", c);
-  put(box, "cgroup.procs", v);
-  write(start, &(long){1}, 8), close(start);
+  usleep(20000), put(box, "cgroup.procs", v);
+  *go = 1, munmap((void *)go, 4096);
   long kernel = 0, t0 = time(0);
   int st = -1;
   while (waitpid(c, &st, WNOHANG) == 0 && time(0) - t0 < 60) {

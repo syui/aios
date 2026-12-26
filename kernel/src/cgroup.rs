@@ -1737,8 +1737,7 @@ fn task_refresh() {
         p.memcg = eff_mem(at(p, C_MEMORY));
         p.iocg = eff_io(at(p, C_IO));
     }
-    // これから取るものは、移った先のもの (ほかの CPU のものは、つぎにそこへ切りかわったときから)
-    crate::heap::run_as(proc::try_current().as_deref(), crate::heap::commons());
+    crate::heap::renamed();
 }
 
 /// memcg.rs の of_cgroup (clone3 の CLONE_INTO_CGROUP: 子の入れもの。memory を v1 の木へ移していれば、子は親の v1 の

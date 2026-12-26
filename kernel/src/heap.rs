@@ -416,7 +416,7 @@ unsafe fn unmark(b: *mut u8) -> usize {
 pub unsafe fn hand(p: *mut u8, used: bool) {
     let b = unsafe { p.sub(HDR) };
     if unsafe { unmark(b) } & SITE_BIT == 0 && used {
-        let word = PCPU.get().tag;
+        let word = tag();
         unsafe {
             word_of(b).store(word, Relaxed);
             count(b, word);
@@ -441,18 +441,35 @@ pub fn adopt(to: &[u16]) {
     }
 }
 
+/// p のものの札 (カーネルのスレッドは 0)
+fn tag_of(p: &crate::proc::Proc) -> usize {
+    if p.kthread { 0 } else { (group(p.memcg, p.cred.uid) as usize) << 32 | p.tgid as usize }
+}
+
+/// この CPU で、いま取るものの札
+#[inline]
+fn tag() -> usize {
+    let set = PCPU.get().set;
+    if set == OWN { OPEN[crate::smp::id()].own.load(Relaxed) } else { set }
+}
+
 /// この CPU で、これから取るものの札を p のものに (スケジューラの切りかえ)。None はカーネル。common は、みなの覚えを作っている途中か
 /// (眠るまえの commons)。切りかえる前の commons を返す
 pub fn run_as(p: Option<&crate::proc::Proc>, common: u32) -> u32 {
+    OPEN[crate::smp::id()].own.store(p.map_or(0, tag_of), Relaxed);
     let pc = PCPU.get();
-    pc.own = p.filter(|p| !p.kthread).map_or(0, |p| (group(p.memcg, p.cred.uid) as usize) << 32 | p.tgid as usize);
-    pc.tag = if common == 0 { pc.own } else { 0 };
+    (pc.base, pc.set) = (OWN, if common == 0 { OWN } else { 0 });
     core::mem::replace(&mut pc.common, common)
 }
 
-/// この CPU の、いまの重なり (run_as に渡す)
-pub fn commons() -> u32 {
-    PCPU.get().common
+/// 走っているものの箱や uid が変わった: ほかの CPU のものも、これから取るものは、変わった先のもの (前は、つぎに切りかわったときから:
+/// 走っているあいだに箱へ移されたものが、そのまま作った inotify にためたものは、ずっと箱に数えなかった)。大きなロックを持って呼ぶ
+pub fn renamed() {
+    for (cpu, o) in OPEN.iter().enumerate() {
+        if let Some(p) = crate::proc::on_cpu(cpu) {
+            o.own.store(tag_of(p), Relaxed);
+        }
+    }
 }
 
 /// みなで使う覚え (パスの覚え、ext4 の表) を作る区間: 中で取るものは、だれのものでもない (持つ量の上限は、その覚えがそれぞれ持つ)
@@ -461,7 +478,7 @@ pub struct Common(());
 pub fn common() -> Common {
     let pc = PCPU.get();
     pc.common += 1;
-    pc.tag = 0;
+    pc.set = 0;
     Common(())
 }
 
@@ -471,7 +488,7 @@ impl Drop for Common {
         let pc = PCPU.get();
         pc.common -= 1;
         if pc.common == 0 {
-            pc.tag = pc.own;
+            pc.set = pc.base;
         }
     }
 }
@@ -498,13 +515,13 @@ pub struct AsTag(usize, usize);
 /// は、その口を作った人の札で
 pub fn as_tag(tag: usize) -> AsTag {
     let pc = PCPU.get();
-    AsTag(core::mem::replace(&mut pc.own, tag), core::mem::replace(&mut pc.tag, tag))
+    AsTag(core::mem::replace(&mut pc.base, tag), core::mem::replace(&mut pc.set, tag))
 }
 
 impl Drop for AsTag {
     fn drop(&mut self) {
         let pc = PCPU.get();
-        (pc.own, pc.tag) = (self.0, self.1);
+        (pc.base, pc.set) = (self.0, self.1);
     }
 }
 
@@ -585,26 +602,34 @@ const PCPU_CLASSES: usize = PCPU_MAX / ALIGN + 1;
 const PCPU_DEPTH: usize = 16;
 
 struct Pcpu {
-    /// いま取るものの札 (common の中では 0)
-    tag: usize,
-    /// いま走っているものの札 (run_as)
-    own: usize,
+    /// いま取るものの札 (common の中では 0)。OWN なら、いま走っているもの (Open の own)
+    set: usize,
+    /// common の外での set (as_tag)
+    base: usize,
     /// common の重なり
     common: u32,
     n: [u8; PCPU_CLASSES],
     blocks: [[*mut u8; PCPU_DEPTH]; PCPU_CLASSES],
 }
 
-static PCPU: PerCpu<Pcpu> = PerCpu::new([const { Pcpu { tag: 0, own: 0, common: 0, n: [0; PCPU_CLASSES], blocks: [[ptr::null_mut(); PCPU_DEPTH]; PCPU_CLASSES] } }; crate::smp::MAXCPU]);
-/// CPU ごとの置き場が持っているバイト (ヘッダこみの need の合計。/proc/ai/heap の cached。ほかの CPU からも読むので
-/// Pcpu の外に、atomic で。CPU ごとにキャッシュの行を分ける: 同じ行だと、取るたびに CPU のあいだで行を取りあう)
+static PCPU: PerCpu<Pcpu> = PerCpu::new([const { Pcpu { set: OWN, base: OWN, common: 0, n: [0; PCPU_CLASSES], blocks: [[ptr::null_mut(); PCPU_DEPTH]; PCPU_CLASSES] } }; crate::smp::MAXCPU]);
+/// Pcpu の set が、いま走っているものの札
+const OWN: usize = usize::MAX;
+
+/// CPU ごとのもののうち、ほかの CPU からも読み書きするもの (だから Pcpu の外に、atomic で。CPU ごとにキャッシュの行を分ける: 同じ行だと、
+/// 取るたびに CPU のあいだで行を取りあう)
 #[repr(align(64))]
-struct Bytes(AtomicUsize);
-static PCPU_BYTES: [Bytes; crate::smp::MAXCPU] = [const { Bytes(AtomicUsize::new(0)) }; crate::smp::MAXCPU];
+struct Open {
+    /// 置き場が持っているバイト (ヘッダこみの need の合計。/proc/ai/heap の cached)
+    bytes: AtomicUsize,
+    /// いま走っているものの札 (run_as と renamed。大きなロックを持って書く)
+    own: AtomicUsize,
+}
+static OPEN: [Open; crate::smp::MAXCPU] = [const { Open { bytes: AtomicUsize::new(0), own: AtomicUsize::new(0) } }; crate::smp::MAXCPU];
 
 /// この CPU の置き場と、その持っているバイト (IRQ を止めて、とちゅうで切りかわらないところから: alloc と dealloc)
 fn pcpu() -> Option<(&'static mut Pcpu, &'static AtomicUsize)> {
-    Some((PCPU.get(), &PCPU_BYTES[crate::smp::id()].0))
+    Some((PCPU.get(), &OPEN[crate::smp::id()].bytes))
 }
 
 /// 置き場から need バイトのブロック (中身の頭)
@@ -621,7 +646,7 @@ fn pcpu_take(need: usize) -> Option<*mut u8> {
     }
     pc.n[c] = (n - 1) as u8;
     bytes.store(bytes.load(Relaxed) - need, Relaxed);
-    let (b, tag) = (pc.blocks[c][n - 1], pc.tag);
+    let (b, tag) = (pc.blocks[c][n - 1], tag());
     let p = unsafe { b.add(HDR) };
     unsafe {
         word_of(b).store(tag, Relaxed);
@@ -669,7 +694,7 @@ fn pcpu_drain() {
 
 /// 置き場が持っているバイト (CPU ぜんぶ。ほかの CPU の分は、読むあいだにも変わる)
 pub fn cached() -> usize {
-    PCPU_BYTES.iter().map(|b| b.0.load(Relaxed)).sum()
+    OPEN.iter().map(|b| b.bytes.load(Relaxed)).sum()
 }
 
 /// HEAP から need バイト (ヘッダこみ) のブロックを 1 つ。中身の頭 (なければ null)
@@ -687,7 +712,7 @@ unsafe fn take(need: usize) -> *mut u8 {
             PEAK.store(used, Relaxed);
         }
         // ヘッダの 2 語目: だれが取ったか (heap trace のあいだは、どこで取ったか)
-        let word = if TRACE.load(Relaxed) { site_add(size) | SITE_BIT } else { PCPU.get().tag };
+        let word = if TRACE.load(Relaxed) { site_add(size) | SITE_BIT } else { tag() };
         word_of(b).store(word, Relaxed);
         drop(h);
         count(b, word);
@@ -711,7 +736,7 @@ unsafe fn take_reserve(need: usize) -> *mut u8 {
             PEAK.store(used, Relaxed);
         }
         RESERVE_USED.store(RESERVE_USED.load(Relaxed) + size, Relaxed);
-        let word = PCPU.get().tag;
+        let word = tag();
         word_of(b).store(word, Relaxed);
         count(b, word);
         b.add(HDR)
@@ -868,7 +893,7 @@ impl Drop for Fallible {
 pub fn may(bytes: usize) -> Result<(), i64> {
     let page = crate::memlayout::PGSIZE;
     let left = max_total().saturating_sub(used()).min(size() - used() + (crate::kalloc::nfree() + crate::vm::cached_pages()) * page);
-    if bytes > 1 << 16 && (bytes + max_total() / 16 > left || crate::memcg::full(slot(PCPU.get().tag), bytes)) {
+    if bytes > 1 << 16 && (bytes + max_total() / 16 > left || crate::memcg::full(slot(tag()), bytes)) {
         return Err(-12);
     }
     Ok(())
@@ -877,7 +902,7 @@ pub fn may(bytes: usize) -> Result<(), i64> {
 /// プロセスが終わってものこるもの (tmpfs の名前、SysV の IPC) を bytes ふやしてよいか。ヒープの上限の 3/4 まで、こえれば ENOMEM: のこりは、
 /// 持ち主を終わらせれば返るものだけにしておく (でないと、足りないときに殺しても空かない)。箱の memory.max をこえるときも
 pub fn keep(bytes: usize) -> Result<(), i64> {
-    if used() + bytes > max_total() / 4 * 3 || crate::memcg::full(slot(PCPU.get().tag), bytes) { Err(-12) } else { Ok(()) }
+    if used() + bytes > max_total() / 4 * 3 || crate::memcg::full(slot(tag()), bytes) { Err(-12) } else { Ok(()) }
 }
 
 /// v に、あと n こ入れる所を取る。取れなければ ENOMEM (ひとかたまりが大きくなるもの: fd の表、ソケットの列)
