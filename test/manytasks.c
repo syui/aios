@@ -3,10 +3,13 @@
 //   again       終わったあとに、もう 1 度 (返したスタックの番地をまた使う: 古い TLB が残っていれば、ここでこわれる)
 //   procs N     N このプロセスをいちどに fork して、みな wait で回収できる (終わりの番号もあう)
 //   churn       たまりと空きを行き来しながら (半分ずつ終わらせて、また作る)
-//   limit       RLIMIT_NPROC を 200 にすると、200 にとどく前に EAGAIN (root でなければ)
+//   limit       RLIMIT_NPROC を、いま自分の uid で動いているタスクの数より 150 多くすると、150 にとどくころに EAGAIN (root で
+//               なければ。前からいるものが多ければ、それが何かも書く)
 // 引数: [スレッドの数 [プロセスの数]] (既定 3000 と 1000)
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -170,15 +173,55 @@ static void churn(void) {
     say(!fail && !wrong, "churn", b);
 }
 
+// 自分の uid のタスク (スレッドも) の数。loud なら、多いものから名前も
+static int mine(int loud) {
+    static struct { char name[20]; int n; } at[64];
+    int kinds = 0, sum = 0;
+    DIR *d = opendir("/proc");
+    for (struct dirent *e; d && (e = readdir(d));) {
+        char path[300], b[4096];
+        if (e->d_name[0] < '0' || e->d_name[0] > '9')
+            continue;
+        snprintf(path, sizeof path, "/proc/%s/status", e->d_name);
+        int f = open(path, O_RDONLY);
+        ssize_t n = f < 0 ? 0 : read(f, b, sizeof b - 1);
+        if (f >= 0)
+            close(f);
+        b[n > 0 ? n : 0] = 0;
+        char *uid = strstr(b, "\nUid:"), *th = strstr(b, "\nThreads:"), name[20] = "";
+        if (!uid || strtoul(uid + 5, 0, 10) != getuid())
+            continue;
+        // (ゾンビには Threads の行の数が 0 か 1)
+        int k = th ? atoi(th + 9) : 0, i = 0;
+        k = k > 0 ? k : 1;
+        sum += k;
+        sscanf(b, "Name: %15[^\n]", name);
+        while (i < kinds && strcmp(at[i].name, name))
+            i++;
+        if (i == kinds && kinds < 64)
+            strcpy(at[kinds].name, name), at[kinds++].n = 0;
+        if (i < kinds)
+            at[i].n += k;
+    }
+    if (d)
+        closedir(d);
+    if (loud)
+        for (int i = 0; i < kinds; i++)
+            if (at[i].n >= 10)
+                printf("#! already there: %d of %s\n", at[i].n, at[i].name);
+    return sum;
+}
+
 static void limit(void) {
     if (!getuid()) {
         printf("ok limit: skipped (root)\n");
         return;
     }
+    int base = mine(0), more = 150;
     pid_t c = fork();
     if (!c) {
         setpgid(0, 0);
-        struct rlimit r = {200, 200};
+        struct rlimit r = {base + more, base + more};
         setrlimit(RLIMIT_NPROC, &r);
         int n = 0;
         while (n < 1000) {
@@ -191,17 +234,20 @@ static void limit(void) {
             }
             n++;
         }
-        int e = errno;
+        int e = errno, now = mine(0);
         signal(SIGTERM, SIG_IGN);
         kill(0, SIGTERM);
         while (wait(0) > 0)
             ;
-        printf("# limit: %d forks, then %s\n", n, strerror(e));
+        printf("# limit: %d of mine, %d forks (%d of mine), then %s\n", base, n, now, strerror(e));
         fflush(stdout);
-        _exit(n > 0 && n < 200 && e == EAGAIN ? 0 : 1);
+        // (ほかの自分のプロセスが、そのあいだにふえたりへったりする)
+        _exit(n > more / 2 && n < more * 3 / 2 && e == EAGAIN ? 0 : 1);
     }
     int st;
     waitpid(c, &st, 0);
+    if (st || base > 100)
+        mine(1);
     say(st == 0, "limit", "");
 }
 

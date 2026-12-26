@@ -247,6 +247,8 @@ run)
     ( sleep 290 & echo $! > "$t.dog"; wait $! && grep "\"name\":\"$t\"" /proc/ai/threads > "$t.hang" 2>/dev/null ) &
     if timeout 300 $cmd > "$t.out" 2>&1 && { [ -z "$root" ] || timeout 300 $root >> "$t.out" 2>&1; }; then
       echo "ok $t"
+      # 通っても見せたいもの
+      grep '^#! ' "$t.out" | sed 's/^/  /'
     else
       echo "FAIL $t (status $?):"
       # 終わりの 15 行と、それより前の FAIL の行と、思ったものとちがう行 (<- want)
