@@ -172,7 +172,8 @@ fn piece(v: &Value) -> Result<(Vec<u8>, Vec<Char>), String> {
 fn pieces(from: impl Read, mut each: impl FnMut(Value) -> Result<(), String>) -> Result<(), String> {
     let mut r = BufReader::with_capacity(1 << 16, from);
     let head = r.fill_buf().map_err(|e| e.to_string())?;
-    if head.first() == Some(&b'{') {
+    // 生の音も、はじめのバイトがたまたま { のことがある: そのあとも字がつづくなら JSON
+    if head.first() == Some(&b'{') && head.iter().filter(|c| !c.is_ascii_whitespace()).take(10).all(u8::is_ascii_graphic) {
         let mut l = String::new();
         loop {
             l.clear();
