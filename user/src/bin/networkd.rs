@@ -468,15 +468,18 @@ fn again(cmd: &str, ifs: &[String]) -> bool {
     }
     let t0 = Instant::now();
     for n in ifs {
+        // 番地の見えたとき。道は、そのすぐあとにつく (DHCP のくれる道はないこともあるので、1 秒だけ待つ)
+        let mut seen = None;
         loop {
             let look = netlook::look().unwrap_or_default();
             let Some(l) = look.links.iter().find(|l| l.name == *n) else { break };
             if let Some(a) = look.addrs_of(l.index).find(|a| a.family == rtnl::INET) {
-                let gw = look.default(rtnl::INET).and_then(|r| r.gw).map_or(String::new(), |g| format!(" via {}", g));
-                println!("{}: {}/{}{}", n, a.local, a.prefix, gw);
-                break;
-            }
-            if t0.elapsed() > Duration::from_secs(10) {
+                let gw = look.default(rtnl::INET).and_then(|r| r.gw);
+                if gw.is_some() || seen.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(1) {
+                    println!("{}: {}/{}{}", n, a.local, a.prefix, gw.map_or(String::new(), |g| format!(" via {}", g)));
+                    break;
+                }
+            } else if t0.elapsed() > Duration::from_secs(10) {
                 eprintln!("networkctl: {}: no address after 10 s: {}", n, look.checks().iter().find(|c| c.status == "crit").map_or("DHCP has not answered".into(), |c| c.what.clone()));
                 ok = false;
                 break;
