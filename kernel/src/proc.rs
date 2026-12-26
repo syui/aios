@@ -11,6 +11,7 @@ use crate::exec::{self, Image};
 use crate::file::{self, FileRef, Kind};
 use crate::home::Spot;
 use crate::kstack;
+use crate::sched;
 use crate::smp::MAXCPU;
 use crate::timer::{Clock, Hr};
 use crate::trap::TrapFrame;
@@ -977,8 +978,6 @@ pub struct Proc {
     pub rt_priority: u8,
     pub reset_on_fork: bool,
     pub slice_ns: u64,
-    /// recent に足す tick の端数 (1/1024: nice の重み)
-    vfrac: u32,
     /// CPU をゆずった数: 眠った (自分から) と、走れるままゆずった (Linux の nvcsw と nivcsw: /proc/PID/sched)
     pub nvcsw: u64,
     pub nivcsw: u64,
@@ -1134,8 +1133,11 @@ pub struct Proc {
     /// (Linux の signal の maxrss) と、回収した子のそれのいちばん大きなもの (cmaxrss)
     pub maxrss: u64,
     pub cmaxrss: u64,
-    /// 最近走った tick (走るたびに 1 足し、1 秒ごとに半分にする)。少ないものから走らせる
-    pub recent: u32,
+    /// 走る順番 (sched.rs) と、使った時間を数えたところまでの時刻 (account)
+    se: sched::Ent,
+    charged_at: u64,
+    /// セッションの組 (autogroup)
+    pub auto: Option<Rc<sched::Auto>>,
     /// 走らせた回数 (/proc/threads。調べもの用)
     pub nrun: u64,
     /// 眠りはじめた tick (/proc/ai/threads の slept_s。どれだけ眠りつづけているか)
@@ -1162,7 +1164,7 @@ pub struct Proc {
     fast_want: Option<(u64, u64)>,
     /// 起こされた時刻 (ns、走りだしたら 0)。起こされてから走るまで (/proc/bkl の「起こされてから走るまで」)
     woken_ns: u64,
-    /// sched_yield で順番をゆずった (次の pick で後ろに回す。選ばれたら戻す)
+    /// sched_yield で順番をゆずった (CPU からおりるときに、後ろに回す)
     pub yielded: bool,
     /// いま走りはじめてから来たタイマの割り込みの数。タイムスライス (sysctl kernel.sched_timeslice_ms) に
     /// 着いたらゆずる
@@ -1208,8 +1210,6 @@ pub struct Proc {
     pub resume_at: u64,
     /// 眠りの待ち行列のつなぎ
     wq: Link,
-    /// 走れるものの並びのつなぎ (RUNQ)
-    rq: Link,
     /// pid のハッシュごとの並びのつなぎ (PIDS)
     ph: Link,
     /// 子 (fork したプロセス。スレッドは入らない) の並びの先頭と末尾のスロット。代表スレッドが持つ (Linux の
@@ -1285,7 +1285,6 @@ impl Proc {
         rt_priority: 0,
         reset_on_fork: false,
         slice_ns: 0,
-        vfrac: 0,
         timer_slack_ns: 50_000,
         default_slack_ns: 50_000,
         sysno: -1,
@@ -1375,7 +1374,9 @@ impl Proc {
         pid_view: None,
         vpid: 0,
         vpids: Vec::new(),
-        recent: 0,
+        se: sched::Ent::new(sched::ROOT, 1024),
+        charged_at: 0,
+        auto: None,
         nrun: 0,
         slept_at: 0,
         io_sleep: 0,
@@ -1407,7 +1408,6 @@ impl Proc {
         restart_at: 0,
         resume_at: 0,
         wq: Link::NONE,
-        rq: Link::NONE,
         ph: Link::NONE,
         kids: (NONE, NONE),
         sib: Sib::NONE,
@@ -1452,6 +1452,11 @@ impl Proc {
     /// 表の番号 (0..NPROC)
     pub fn slot(&self) -> usize {
         self.idx as usize
+    }
+
+    /// 使った時間 ÷ 重み (ns)
+    pub fn vruntime(&self) -> u64 {
+        self.se.vruntime()
     }
 
     /// カーネルのスタックの番地は、表の番号で決まる (kstack.rs)
@@ -1964,7 +1969,7 @@ fn free_slot(p: &mut Proc) {
     // 子はふつう終わるときに init にわたしている (そのあとに、残っていたスレッドが fork したものも)
     reparent_kids(i);
     wq_leave(i);
-    unlink(i, |p| &mut p.rq);
+    sched::forget(i);
     unlink(i, |p| &mut p.ph);
     let l = LIVE.get();
     l.bits[i / 64] &= !(1u64 << (i % 64));
@@ -2021,12 +2026,10 @@ impl Link {
     const NONE: Link = Link { head: NONE, next: NONE, prev: NONE };
 }
 
-/// chan のハッシュごとの、そこで眠っているものの並び (Proc::wq でつなぐ)。そのあとの RUNQ は走れるもの (Runnable) の並び (Proc::rq で
-/// つなぐ。pick が見る: Linux の runqueue。前は pick も、生きている Proc をみな見ていた)、PIDS から NPIDS こは pid の
+/// chan のハッシュごとの、そこで眠っているものの並び (Proc::wq でつなぐ)。そのあとの PIDS から NPIDS こは pid の
 /// ハッシュごとの並び (Proc::ph でつなぐ。by_pid が見る: 前は、番号からさがすたびに、生きている Proc をみな見ていた)
 const NWQ: usize = 256;
-const RUNQ: usize = NWQ;
-const PIDS: usize = NWQ + 1;
+const PIDS: usize = NWQ;
 const NPIDS: usize = 1024;
 static HEADS: Bkl<[u16; PIDS + NPIDS]> = Bkl::new([NONE; PIDS + NPIDS]);
 
@@ -2242,18 +2245,19 @@ fn nap_over(i: usize) {
     let p = &mut procs()[i];
     if p.state == State::Sleeping {
         rouse(p);
-        make_way(1, p.recent, p.affinity);
+        make_way(1, i, p.affinity);
     }
 }
 
-/// 走れるようにする (Runnable にして RUNQ に入れる)。Runnable にするのは、みなここから
+/// 走れるようにする。Runnable にするのは、みなここから
 fn make_runnable(p: &mut Proc) {
     if p.state != State::Runnable {
         p.queued_at = crate::timer::uptime_ns();
     }
-    p.state = State::Runnable;
-    if p.rq.head == NONE {
-        link(slot_of(p), RUNQ, |p| &mut p.rq);
+    // いま走っているもの (yield_now) は、CPU からおりるときに並ぶ
+    let running = core::mem::replace(&mut p.state, State::Runnable) == State::Running;
+    if !running {
+        sched::ready(slot_of(p));
     }
 }
 
@@ -2677,40 +2681,8 @@ fn set_child_tid() {
     crate::smp::unlock();
 }
 
-/// 次に走らせるもの: 実行できるもののうち recent が一番少ないもの (同じなら start から順に見て先のもの)。
-/// ふだん眠っているもの (aiwm、シェル、入力を待つもの) は recent が少ないので、起きるとすぐ走る。
-/// CPU を使い続けるもの (llvmpipe、ビルド) どうしは、recent が増えては減るので順番に回る
-/// 走れるもの (RUNQ) だけを見て、選んだものは RUNQ から出す
-fn pick(start: usize) -> Option<usize> {
-    // (recent, start からの順, 添字)
-    let mut best: Option<(u32, usize, usize)> = None;
-    let mut i = HEADS.get()[RUNQ];
-    let cpu = crate::smp::id();
-    while i != NONE {
-        let k = i as usize;
-        let p = &procs()[k];
-        i = p.rq.next;
-        // この CPU で走ってよいもの (sched_setaffinity)。cgroup の cpu.max で止められているものは選ばない
-        if p.affinity >> cpu & 1 == 0 || cpu_throttled(p) {
-            continue;
-        }
-        // ゆずったものは 1 秒ぶん後ろに (スピンして待つ相手を先に走らせる)
-        let key = p.recent + if p.yielded { crate::timer::HZ as u32 } else { 0 };
-        let order = (k + NPROC - start) % NPROC;
-        if best.is_none_or(|(r, o, _)| (key, order) < (r, o)) {
-            best = Some((key, order, k));
-        }
-    }
-    let (_, _, k) = best?;
-    unlink(k, |p| &mut p.rq);
-    Some(k)
-}
-
-/// 1 秒ごと (cpu0 の tick) に recent を半分にする。5 秒ごとに load average を進める
-pub fn decay_recent() {
-    for p in live() {
-        p.recent /= 2;
-    }
+/// 1 秒ごと (cpu0 の tick)。5 秒ごとに load average を進める
+pub fn every_second() {
     static SECS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     if SECS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 5 == 4 {
         calc_load();
@@ -2796,9 +2768,6 @@ fn calc_load() {
     }
 }
 
-/// 次の pick を始める場所 (同じ recent のものを順番に回すため。CPU みんなで使う)
-static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
 /// 実行できるプロセスを選んで走らせ続ける (CPU ごと。大きなロックを持って呼ぶ)
 pub fn scheduler() -> ! {
     use core::sync::atomic::Ordering::Relaxed;
@@ -2809,8 +2778,7 @@ pub fn scheduler() -> ! {
             open_air(false);
         }
         let t0 = crate::timer::uptime_ns();
-        if let Some(i) = pick(NEXT.load(Relaxed)) {
-            NEXT.store((i + 1) % NPROC, Relaxed);
+        if let Some(i) = sched::pick(crate::smp::id()) {
             let p = &mut procs()[i];
             p.state = State::Running;
             p.nrun += 1;
@@ -2819,7 +2787,6 @@ pub fn scheduler() -> ! {
                 crate::smp::dev_wait(3, p.woken_ns);
                 p.woken_ns = 0;
             }
-            p.yielded = false;
             p.slice = 0;
             // 前の印は、選びなおしたので要らない
             take_resched();
@@ -2858,7 +2825,7 @@ pub fn scheduler() -> ! {
                 crate::smp::dev_wait(2, t0);
                 // 切りかえはいつもカーネルの中なので、走りはじめはカーネルの時間から
                 let t = crate::timer::uptime_ns().max(1);
-                (p.ran_at, p.kern_at) = (t, t);
+                (p.ran_at, p.kern_at, p.charged_at) = (t, t, t);
                 // 走れるようになってから待った時間と、走らせた回数 (Linux の sched_info_arrive: /proc/PID/schedstat)
                 if p.queued_at != 0 {
                     p.run_delay += t.saturating_sub(p.queued_at);
@@ -2890,6 +2857,16 @@ pub fn scheduler() -> ! {
                     SYS_NS[c].fetch_add(now.saturating_sub(q.kern_at), Relaxed);
                     q.kern_at = 0;
                 }
+                // 順番と cpu.max に。まだ走れるものは、また並ぶ
+                let rest = now.saturating_sub(q.charged_at);
+                let gave = core::mem::take(&mut q.yielded);
+                sched::off(i, rest, q.state == State::Runnable, gave);
+                spend(q, rest);
+                if q.state == State::Zombie
+                    && let Some(up) = if q.thread { find_leader_any(q.tgid) } else { find_thread(q.ppid) }
+                {
+                    sched::done(i, slot_of(up));
+                }
                 // v1 の cpuacct (Linux の update_curr の cpuacct_charge): この CPU で走ったぶんとカーネルのぶん
                 if let Some(h) = (*CPU_HOOKS.get()).filter(|_| run != 0 && CPU_ACCT.load(Relaxed)) {
                     (h.charge)(q, c, run, q.sys_ns.saturating_sub(sys0));
@@ -2918,7 +2895,7 @@ pub fn scheduler() -> ! {
             }
             // 眠ると印をつけてから確かめる (そのあとに起こす CPU は、印を見て割り込みを送る)
             crate::smp::set_idle(true);
-            if runnable_here() {
+            if sched::waiting(crate::smp::id()) {
                 crate::smp::set_idle(false);
                 continue;
             }
@@ -2998,23 +2975,10 @@ pub fn yield_now() {
     sched();
 }
 
-/// RUNQ にこの CPU で走ってよいものがあるか (sched_setaffinity)
-fn runnable_here() -> bool {
-    let cpu = crate::smp::id();
-    let mut i = HEADS.get()[RUNQ];
-    while i != NONE {
-        let p = &procs()[i as usize];
-        if p.affinity >> cpu & 1 != 0 && !cpu_throttled(p) {
-            return true;
-        }
-        i = p.rq.next;
-    }
-    false
-}
-
 /// t の走ってよい CPU が変わった (sched_setaffinity)。ほかの CPU で走っていて、そこがだめになったなら、EL0 へ戻るときに
 /// ゆずらせる (yield_now が走ってよい CPU を起こす。Linux の __set_cpus_allowed_ptr の migration_cpu_stop)
 pub fn affinity_changed(t: &Proc) {
+    sched::moved(slot_of(t));
     if t.state == State::Running && t.affinity >> t.cpu & 1 == 0 && t.cpu != crate::smp::id() {
         RESCHED.fetch_or(1 << t.cpu, core::sync::atomic::Ordering::AcqRel);
         crate::smp::kick(t.cpu);
@@ -3260,17 +3224,20 @@ pub fn one_of(chan: usize, r: Result<(), i64>) -> Result<Option<i64>, i64> {
 /// chan で眠っているもののうち f に合うものを起こす (chan の並びだけを見る)
 fn wake_chan(chan: usize, f: impl Fn(&Proc) -> bool) -> usize {
     let mut n = 0;
-    let mut woken = u32::MAX;
+    let mut woken = 0;
     // 起こしたものが走ってよい CPU (sched_setaffinity)
     let mut cpus = 0u64;
     let mut i = HEADS.get()[wq_of(chan)];
     while i != NONE {
-        let p = &mut procs()[i as usize];
+        let at = i as usize;
+        let p = &mut procs()[at];
         // 起こしても並びは変えない (出るのは起きたほう) ので、次はいつでも読める
         i = p.wq.next;
         if p.state == State::Sleeping && p.chan == chan && f(p) {
             rouse(p);
-            woken = woken.min(p.recent);
+            if n == 0 {
+                woken = at;
+            }
             cpus |= p.affinity;
             n += 1;
         }
@@ -3286,48 +3253,45 @@ fn rouse(p: &mut Proc) {
     crate::debug::trace_wake(p.pid, p.chan);
 }
 
-/// n こ起こした (いちばん CPU を使っていないものの recent が woken、走ってよい CPU が cpus): 眠っている CPU があれば起こし、
-/// なければ、走っているもののうち一番 CPU を使っている (recent) ものにゆずらせる (preempt)
-fn make_way(n: usize, woken: u32, cpus: u64) {
-    if n == 0 || crate::smp::wake_idle_in(n, cpus) {
+/// n こ起こした (はじめのものが woken、走ってよい CPU が cpus): 眠っている CPU があれば起こす。なければ、走っているもののうち
+/// いちばん先に進んでいるものに、ゆずらせる (Linux の check_preempt_wakeup_fair)。ふだん眠っているもの (音、入力、aiwm) が、計算しつづける
+/// ものに割りこめる。sysctl kernel.sched_wakeup_preempt で止められる
+fn make_way(n: usize, woken: usize, cpus: u64) {
+    use core::sync::atomic::Ordering;
+    if n == 0 || crate::smp::wake_idle_in(n, cpus) || SCHED_WAKEUP_PREEMPT.load(Ordering::Relaxed) == 0 {
         return;
     }
-    // 走っているもの (CPU ごとに 1 つ) のうち一番 CPU を使っているもの
-    let mut busiest: Option<(u32, usize)> = None;
+    // SCHED_BATCH と SCHED_IDLE は割りこまない
+    if matches!(procs()[woken].policy, 3 | 5) {
+        return;
+    }
+    let now = crate::timer::uptime_ns();
+    let mut last: Option<(i64, usize)> = None;
     for (cpu, on) in ON_CPU.iter().enumerate().take(crate::smp::online()) {
-        let k = on.load(core::sync::atomic::Ordering::Relaxed);
-        if k != 0 && cpus >> cpu & 1 != 0 {
-            let p = &procs()[k - 1];
-            if p.state == State::Running && busiest.is_none_or(|(r, _)| p.recent > r) {
-                busiest = Some((p.recent, cpu));
-            }
+        let Some(k) = on.load(Ordering::Relaxed).checked_sub(1) else { continue };
+        let p = &procs()[k];
+        if cpus >> cpu & 1 != 0
+            && p.state == State::Running
+            && let Some(d) = sched::ahead(k, now.saturating_sub(p.charged_at), woken)
+            && last.is_none_or(|(m, _)| d > m)
+        {
+            last = Some((d, cpu));
         }
     }
-    if let Some((r, cpu)) = busiest {
-        preempt(woken, r, cpu);
+    if let Some((_, cpu)) = last {
+        RESCHED.fetch_or(1 << cpu, Ordering::AcqRel);
+        crate::smp::kick(cpu);
+        crate::smp::PREEMPTS.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 /// タイムスライス (tick)。走りはじめてからタイマの割り込みがこれだけ来たら、ほかに順番をゆずる (/proc/sys は sysctl.rs)
 pub static SCHED_TIMESLICE_TICKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
-/// 起こされたもの (あまり CPU を使っていない) が、走っているもの (使っている) に割りこむか
+/// 起こされたものが、走っているものに割りこむか
 pub static SCHED_WAKEUP_PREEMPT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
 
 /// CPU ごとの「EL0 へ戻るときにゆずる」印 (起こされたものを、タイムスライスの終わりまで待たせない)
 static RESCHED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-/// 起こしたもの (recent が woken) が、cpu で走っているもの (recent が running) より 2 tick 以上
-/// 使っていなければ、cpu にゆずらせる。ふだん眠っているもの (音、入力、aiwm) が、計算し続けるものに
-/// 割りこめる。sysctl kernel.sched_wakeup_preempt で止められる
-fn preempt(woken: u32, running: u32, cpu: usize) {
-    use core::sync::atomic::Ordering;
-    if SCHED_WAKEUP_PREEMPT.load(Ordering::Relaxed) == 0 || running < woken.saturating_add(2) {
-        return;
-    }
-    RESCHED.fetch_or(1 << cpu, Ordering::AcqRel);
-    crate::smp::kick(cpu);
-    crate::smp::PREEMPTS.fetch_add(1, Ordering::Relaxed);
-}
 
 /// この CPU にゆずる印がついていたら消して true (EL0 へ戻る前に見る)
 pub fn take_resched() -> bool {
@@ -3545,28 +3509,52 @@ pub fn register_fork_hook(f: ForkHook) {
 /// cgroup の cpu controller (cgroup.rs: main.rs が register_cpu_hooks で置く)
 #[derive(Clone, Copy)]
 pub struct CpuHooks {
-    /// tick ごと: いま走っているスレッドに ns をつけ (cpu.max)、入れものの重み (cpu.weight) をかけた重みを返す
-    pub tick: fn(&Proc, u64) -> u32,
-    /// そのタスクが、cgroup の cpu.max (v1 は cpu.cfs_quota_us) で止められているか
-    pub throttled: fn(&Proc) -> bool,
+    /// そのタスクの入る組 (cpu の入れもの。なければ sched::ROOT)
+    pub group: fn(&Proc) -> sched::Gid,
+    /// そのタスクが使った ns を、cpu.max に (CPU_MAX のときだけ)
+    pub spend: fn(&Proc, u64),
     /// 切りかえで外したスレッドの、CPU の番号と走った ns とそのうちカーネルの ns (v1 の cpuacct: CPU_ACCT のときだけ)
     pub charge: fn(&Proc, usize, u64, u64),
 }
 static CPU_HOOKS: crate::cell::Early<Option<CpuHooks>> = crate::cell::Early::new(None);
-/// 根でない cpu の入れものがある (なければ tick は nice の重みだけ)
-pub static CPU_GROUPS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// どこかに cpu.max がある
+pub static CPU_MAX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// cpuacct を v1 の木へ移している (なければ切りかえで charge を呼ばない)
 pub static CPU_ACCT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// どこかが cpu.max で止められている (なければ pick は見ない)
-pub static CPU_THROTTLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 pub fn register_cpu_hooks(h: CpuHooks) {
     CPU_HOOKS.set(Some(h));
 }
 
-/// p が cgroup の cpu.max で止められている (pick と runnable_here は選ばない)
-fn cpu_throttled(p: &Proc) -> bool {
-    CPU_THROTTLED.load(core::sync::atomic::Ordering::Relaxed) && CPU_HOOKS.get().is_some_and(|h| (h.throttled)(p))
+/// p を、いまの cgroup とセッションの組に (Linux の sched_move_task。cgroup を移った、cpu の入れものができた・なくなった、setsid)
+pub fn regroup(p: &mut Proc) {
+    let mut g = CPU_HOOKS.get().map_or(sched::ROOT, |h| (h.group)(p));
+    if g == sched::ROOT && sched::AUTO.load(core::sync::atomic::Ordering::Relaxed) {
+        g = p.auto.as_ref().map_or(sched::ROOT, |a| a.g);
+    }
+    sched::enter(slot_of(p), g);
+}
+
+pub fn regroup_all() {
+    live().for_each(regroup);
+}
+
+/// sched.rs が、スロット i のスレッドの順番と、走ってよい CPU を見る
+pub fn sched_ent(i: usize) -> &'static mut sched::Ent {
+    &mut procs()[i].se
+}
+
+/// p の nice か policy が変わった
+pub fn weight_changed(p: &Proc) {
+    sched::moved(slot_of(p));
+}
+
+pub fn sched_cpus(i: usize) -> u64 {
+    procs()[i].affinity
+}
+
+pub fn at_slot(i: usize) -> &'static Proc {
+    &procs()[i]
 }
 
 /// f に合うスレッドを走らせている CPU に、ゆずらせる (cpu.max で止めた cgroup のもの: EL0 へ戻るときに)
@@ -3583,16 +3571,7 @@ pub fn resched_running(f: impl Fn(&Proc) -> bool) {
 
 /// 止めていたものが走れるようになった (cpu.max をといた): 走れるものがいれば、眠っている CPU を起こす
 pub fn kick_runnable() {
-    let (mut n, mut cpus) = (0, 0u64);
-    let mut i = HEADS.get()[RUNQ];
-    while i != NONE {
-        let p = &procs()[i as usize];
-        if !cpu_throttled(p) {
-            n += 1;
-            cpus |= p.affinity;
-        }
-        i = p.rq.next;
-    }
+    let (n, cpus) = sched::queued();
     if n > 0 {
         crate::smp::wake_idle_in(n, cpus);
     }
@@ -4263,6 +4242,8 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     // (Linux の sched_fork)
     child.nice = parent.nice;
     child.affinity = parent.affinity;
+    child.auto = parent.auto.clone();
+    sched::forked(slot_of(parent), slot_of(child));
     child.policy = parent.policy;
     child.rt_priority = parent.rt_priority;
     child.slice_ns = parent.slice_ns;
@@ -4362,6 +4343,9 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         child.state = State::Sleeping;
         parent.pt().copy_out(ptid, &seen.to_le_bytes());
         child.nointr = false;
+    }
+    if cgroup.is_some() {
+        regroup(child);
     }
     make_runnable(child);
     crate::smp::wake_idle_in(1, child.affinity);
@@ -4768,22 +4752,26 @@ pub fn account_tick() {
     if let Some(i) = cur() {
         let p = &mut procs()[i];
         p.utime += 1;
-        charge(p, crate::timer::TICK_NS);
+        account(p);
         p.slice = p.slice.saturating_add(1);
     }
 }
 
-/// 走った ns を、順番を決める数 (recent) と、入れものの cpu.max につける
-fn charge(p: &mut Proc, ns: u64) {
-    // cgroup の cpu controller があれば、cpu.max に時間をつけ、入れものの重み (cpu.weight) をかける
-    let w = match *CPU_HOOKS.get() {
-        Some(h) if CPU_GROUPS.load(core::sync::atomic::Ordering::Relaxed) => (h.tick)(p, ns),
-        _ => weight(p),
-    };
-    // nice の重みで (Linux の CFS の vruntime: 走った時間 × 1024 / 重み)。nice 0 は 1 tick で 1
-    let v = p.vfrac as u64 + (ns << 20) / crate::timer::TICK_NS / w.max(1) as u64;
-    p.recent = p.recent.saturating_add((v >> 10).min(u32::MAX as u64) as u32);
-    p.vfrac = (v & 1023) as u32;
+/// 走っている p の、まだ数えていない時間を、順番と cpu.max に
+fn account(p: &mut Proc) {
+    let now = crate::timer::uptime_ns();
+    let ns = now.saturating_sub(core::mem::replace(&mut p.charged_at, now));
+    sched::ran(slot_of(p), ns);
+    spend(p, ns);
+}
+
+/// p が ns 使った: 入れものの cpu.max に
+fn spend(p: &Proc, ns: u64) {
+    if CPU_MAX.load(core::sync::atomic::Ordering::Relaxed)
+        && let Some(h) = CPU_HOOKS.get()
+    {
+        (h.spend)(p, ns);
+    }
 }
 
 // ---- 長いシステムコール ----
@@ -4843,11 +4831,11 @@ pub fn give_way() {
     }
     let ns = now.saturating_sub(s.lent.load(Relaxed));
     if now.saturating_sub(s.since.load(Relaxed)) >= STAY_NS {
-        charge(current(), ns);
+        account(current());
         s.air.store(true, Relaxed);
         yield_now();
     } else if ns >= LEND_NS && crate::smp::waited() {
-        charge(current(), ns);
+        account(current());
         crate::smp::unlocked(|| {});
         s.turn.store(crate::smp::turn(), Relaxed);
         s.lent.store(crate::timer::uptime_ns(), Relaxed);
@@ -4883,16 +4871,18 @@ pub fn slice_ns(p: &Proc) -> u64 {
     700_000 * (1 + (63 - cpus.leading_zeros() as u64))
 }
 
-/// タイマの割り込みから: いま動いているものがタイムスライスを使いきったか (ゆずるか)
+/// タイマの割り込みから: いま動いているものがタイムスライスを使いきって、この CPU で走れるものが待っているか (ゆずるか)
 pub fn slice_expired() -> bool {
     let ticks = SCHED_TIMESLICE_TICKS.load(core::sync::atomic::Ordering::Relaxed) as u32;
-    cur().is_some_and(|i| procs()[i].slice >= ticks)
+    cur().is_some_and(|i| procs()[i].slice >= ticks) && sched::waiting(crate::smp::id())
 }
 
-/// sched_yield: 順番をゆずる (同じくらい走ったものより後ろに)
+/// sched_yield: 順番をゆずる (1 スライスぶん後ろに)。この CPU で待っているものがいなければ、そのまま
 pub fn yield_voluntary() {
-    current().yielded = true;
-    yield_now();
+    if sched::waiting(crate::smp::id()) {
+        current().yielded = true;
+        yield_now();
+    }
 }
 
 /// スレッドグループ全体の utime (tick)

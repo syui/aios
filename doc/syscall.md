@@ -135,14 +135,28 @@ test/prctl.c は Linux 7.4 と 13 行同じ。
 
 getpriority / setpriority と sched_set* / sched_get* は Linux の set_one_prio と __sched_setscheduler と同じたしかめ
 (RLIMIT_NICE、RLIMIT_RTPRIO、CAP_SYS_NICE、SCHED_RESET_ON_FORK、sched_attr の大きさ)。Proc::nice、policy、slice_ns などは
-スレッドごと。スケジューラは nice の重み (sched_prio_to_weight) で recent を進める (CFS の vruntime と同じ考え: 忙しいループで
-nice 0 と 19 は 2435 対 40 tick)。FIFO / RR / DEADLINE は覚えて答えるだけで、回し方は CFS のまま。test/nice.c は Linux と
-11 行同じ。
+スレッドごと。FIFO / RR / DEADLINE は覚えて答えるだけで、回し方は SCHED_OTHER のまま。test/nice.c は Linux と 11 行同じ。
+
+### だれをつぎに走らせるか (kernel/src/sched.rs)
+
+- 順番を待つのは、スレッドか組。組は、cgroup の cpu の入れものごとと、それのないところではセッション (setsid) ごと (Linux の
+  CONFIG_SCHED_AUTOGROUP)。根から順に、使った時間 ÷ 重み (Linux の vruntime) のいちばん小さいものを選んでおりる。セッションが何百
+  スレッドを作っても、ほかのセッションの取り分は変わらない
+- 使った時間は、本当に走った ns で (切りかえと tick でつける)。tick の直前にいつも眠るものも、使っただけ数えられる
+- 同じ組の平均から、2 スライス (20 ms) ぶんより離れない。長く眠っていたものは 1 スライスぶん前に入り、起きたらすぐ走れる。走って
+  いるものより 1 ms ぶん以上前なら割りこむ (`kernel.sched_wakeup_preempt`)
+- 終わった子の使いすぎは、作ったもの (スレッドなら代表) が引きつぐ。新しいスレッドとセッションは、作ったものより前には入らない。
+  だから、短い子やセッションを次々に作っても、取り分はふえない
+- 並びは CPU みんなで 1 つ。走ってよい CPU の組みあわせごとに分けてあり、出し入れは log n
+- `/proc/PID/autogroup` (nice を書ける。負は RLIMIT_NICE か CAP_SYS_NICE、CAP_SYS_ADMIN がなければ 100 ms に 1 度) と
+  `kernel.sched_autogroup_enabled` は Linux と同じ
+- ちがい: Linux (7.x) は、組の重みを、中で同時に走れる数だけ (CPU の数まで) ふやす。aios は、どの組も同じ
+- test/fair.c は Linux と 22 行同じ
 
 ### CPU の割りあて (sched_setaffinity)
 
 Proc::affinity (Linux の cpus_mask。fork とスレッドで受けつぎ、exec でも変えない)。get / set は Linux と同じ答えと順。走れる
-列はひとつなので、pick がこの CPU で走ってはいけないものをとばし、起こすときは走ってよい CPU のうち眠っているものを
+列はひとつだが、走ってよい CPU の組みあわせごとに分けてあり、起こすときは走ってよい CPU のうち眠っているものを
 (smp::wake_idle_in)。ほかの CPU で走っているスレッドを外したら、その CPU に EL0 へ戻るときにゆずる印 (migration_cpu_stop の
 かわり)。/proc/PID/status の Cpus_allowed と Cpus_allowed_list。getcpu は CPU の番号と節 0。test/affinity.c は 4 CPU の
 Linux 7.4-rc3 と 10 行同じ。

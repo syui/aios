@@ -1458,7 +1458,7 @@ fn sys_getpriority(which: i32, who: i32) -> R {
 }
 
 /// p の nice を nice まで上げてよいか (Linux の is_nice_reduction: 20 - nice が RLIMIT_NICE の中)
-fn nice_reduction_ok(p: &proc::Proc, nice: i32) -> bool {
+pub fn nice_reduction_ok(p: &proc::Proc, nice: i32) -> bool {
     (20 - nice) as u64 <= proc::rlimit(p, RLIMIT_NICE)[0]
 }
 
@@ -1482,6 +1482,7 @@ fn sys_setpriority(which: i32, who: i32, nice: i32) -> R {
             r = Ok(0);
         }
         p.nice = nice as i8;
+        proc::weight_changed(p);
     }
     r
 }
@@ -1564,6 +1565,7 @@ fn sched_set(p: &mut proc::Proc, a: &SchedAttr) -> R {
         p.slice_ns = if a.runtime != 0 { a.runtime.clamp(100_000, 100_000_000) } else { 0 };
     }
     p.rt_priority = a.prio as u8;
+    proc::weight_changed(p);
     Ok(0)
 }
 

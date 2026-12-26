@@ -404,11 +404,11 @@ Linux の kernel/sched/core.c の cpu_files と fair.c の CFS_BANDWIDTH (system
 
 - cpu.weight (1〜10000。中では Linux の shares)、cpu.weight.nice、cpu.idle (1 で重み 3)、cpu.max ("quota period" µs)、
   cpu.max.burst。cpu.stat に nr_periods、nr_throttled、throttled_usec、nr_bursts、burst_usec、cpu.stat.local に throttled_usec
-- proc.rs の account_tick が、根でない cpu の入れものがあるときだけ cgroup.rs の cpu_tick を呼ぶ (register_cpu_hooks)。重みは
-  スレッドの nice の重みに、cpu を持つ祖先ごとの取り分をかけたもの (Linux の階層の CFS を 1 つの CPU に並べたときと同じ取り分)
+- 入れものごとに sched.rs の組を作り、重みはその組のもの (doc/syscall.md の「だれをつぎに走らせるか」)。どこかに cpu.max が
+  あるときだけ、走った ns を cgroup.rs の cpu_spend が入れものと祖先につける (register_cpu_hooks)。止めるのは組ごと
 - 上限は Linux と同じく 5 ms ずつ借り、借りられなければ止める。期間の終わり (cpu0 の tick) に quota を足して、止めていたものを
-  起こす。ちがい: Linux は CPU ごとの cfs_rq で借り、tick より細かく数える。aios は 1 つにまとめ、10 ms の tick で数える。
-  上限 20% で使った時間は Linux 19%、aios 20%。cpu.weight 300 と 100 の比は Linux 2.9 倍、aios 2.7 倍
+  起こす。ちがい: Linux は CPU ごとの cfs_rq で借りる。aios は 1 つにまとめ、切りかえと 10 ms の tick で借りる。上限 20% で
+  使った時間は Linux 19%、aios 20%。cpu.weight 300 と 100 の比は Linux 2.9 倍、aios 3.05 倍
 
 ### memory と io
 

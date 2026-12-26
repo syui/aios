@@ -99,6 +99,7 @@ mod posix_timers;
 mod proc;
 mod procvm;
 mod smp;
+mod sched;
 mod procfs;
 mod ns;
 mod nullfs;
@@ -376,9 +377,8 @@ pub extern "C" fn kmain() -> ! {
     proc::register_fork_hook(cgroup::can_fork);
     // タスクが入った・出た・凍った・とけた: cgroup.events を見なおして知らせる (poll の POLLPRI と inotify)
     proc::register_cgroup_changed(cgroup::changed);
-    // cpu controller: tick で cpu.max に時間をつけ、cpu.weight の重みを (proc.rs の account_tick)、止めたものは選ばない
-    // (pick)。期間の終わりに quota を足す
-    proc::register_cpu_hooks(proc::CpuHooks { tick: cgroup::cpu_tick, throttled: cgroup::cpu_throttled_task, charge: cgroup::cpuacct_charge });
+    // cpu controller: 入れものごとの組 (sched.rs) と、走った時間を cpu.max に。期間の終わりに quota を足す
+    proc::register_cpu_hooks(proc::CpuHooks { group: cgroup::cpu_group, spend: cgroup::cpu_spend, charge: cgroup::cpuacct_charge });
     // memory controller: CLONE_INTO_CGROUP の子の入れもの、memory.max をこえた charge の回収と OOM、memory.high の回収と
     // 待ち、memory.events のできごと (スワップの swap.max)、v1 の cgroup.event_control のしきい値の知らせ
     memcg::register_hooks(memcg::Hooks {

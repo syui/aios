@@ -163,6 +163,8 @@ enum Node {
     Auxv(u32),
     Syscall(u32),
     Sched(u32),
+    /// /proc/PID/autogroup (セッションの組の番号と nice: sched.rs)
+    Autogroup(u32),
     SmapsRollup(u32),
     Mountstats(u32),
     TimensOffsets(u32),
@@ -453,22 +455,23 @@ fn kstrtouint(s: &str) -> Option<u32> {
     u32::from_str_radix(d, radix).ok().filter(|_| !d.starts_with('+'))
 }
 
-/// Linux の kstrtoint (基数 0: 0x は 16 進、0 で始まれば 8 進。+ と - をつけられる。i32 におさまらなければ None)
-fn kstrtoint(s: &str) -> Option<i32> {
+/// Linux の kstrtoint (基数 0: 0x は 16 進、0 で始まれば 8 進。+ と - をつけられる)。数でなければ EINVAL、i32 におさまらなければ ERANGE
+fn kstrtoint(s: &str) -> Result<i32, i64> {
     let (neg, s) = match s.as_bytes().first() {
         Some(b'-') => (true, &s[1..]),
         Some(b'+') => (false, &s[1..]),
         _ => (false, s),
     };
-    let v = if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u64::from_str_radix(h, 16).ok()?
-    } else if s.len() > 1 && s.starts_with('0') {
-        u64::from_str_radix(&s[1..], 8).ok()?
-    } else {
-        s.parse::<u64>().ok()?
+    let (d, radix) = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => (h, 16),
+        None if s.len() > 1 && s.starts_with('0') => (&s[1..], 8),
+        None => (s, 10),
     };
-    let v = if neg { -(v as i128) } else { v as i128 };
-    i32::try_from(v).ok()
+    if d.is_empty() || !d.chars().all(|c| c.is_digit(radix)) {
+        return Err(crate::why::inval());
+    }
+    let v = u64::from_str_radix(d, radix).map_err(|_| -ERANGE)? as i128;
+    i32::try_from(if neg { -v } else { v }).map_err(|_| -ERANGE)
 }
 
 fn kstrtou32(b: &[u8]) -> Result<u32, i64> {
@@ -631,6 +634,7 @@ impl ProcInode {
             Node::Auxv(p) => (p as u64) << 16 | 0x66,
             Node::Syscall(p) => (p as u64) << 16 | 0x67,
             Node::Sched(p) => (p as u64) << 16 | 0x68,
+            Node::Autogroup(p) => (p as u64) << 16 | 0x6d,
             Node::SmapsRollup(p) => (p as u64) << 16 | 0x69,
             Node::Mountstats(p) => (p as u64) << 16 | 0x6a,
             Node::TimensOffsets(p) => (p as u64) << 16 | 0x6b,
@@ -685,7 +689,7 @@ impl ProcInode {
 
     fn pid(&self) -> Option<u32> {
         match self.node {
-            Node::Pid(p) | Node::Stat(p) | Node::Status(p) | Node::Cmdline(p) | Node::Environ(p) | Node::Statm(p) | Node::Comm(p) | Node::Cwd(p) | Node::RootLink(p) | Node::Exe(p) | Node::Maps(p) | Node::Smaps(p) | Node::Stack(p) | Node::FdDir(p) | Node::Fd(p, _) | Node::FdInfoDir(p) | Node::FdInfo(p, _) | Node::NsDir(p) | Node::NsLink(p, _) | Node::PidMounts(p) | Node::MountInfo(p) | Node::IdMap(p, _) | Node::TaskDir(p) | Node::Task(p, _) | Node::TaskFile(p, _, _) | Node::AttrDir(p, _) | Node::Attr(p, ..) | Node::LoginUid(p) | Node::SessionId(p) | Node::Limits(p) | Node::Personality(p) | Node::TimerSlack(p) | Node::OomScore(p) | Node::OomAdj(p) | Node::OomScoreAdj(p) | Node::Auxv(p) | Node::Syscall(p) | Node::Sched(p) | Node::SmapsRollup(p) | Node::Mountstats(p) | Node::TimensOffsets(p) | Node::ClearRefs(p) | Node::Mem(p) | Node::Pagemap(p) | Node::MapFilesDir(p) | Node::MapFile(p, ..) | Node::Io(p) | Node::Schedstat(p) | Node::Wchan(p) | Node::CoredumpFilter(p) | Node::Timers(p) | Node::Cgroup(p) => Some(p),
+            Node::Pid(p) | Node::Stat(p) | Node::Status(p) | Node::Cmdline(p) | Node::Environ(p) | Node::Statm(p) | Node::Comm(p) | Node::Cwd(p) | Node::RootLink(p) | Node::Exe(p) | Node::Maps(p) | Node::Smaps(p) | Node::Stack(p) | Node::FdDir(p) | Node::Fd(p, _) | Node::FdInfoDir(p) | Node::FdInfo(p, _) | Node::NsDir(p) | Node::NsLink(p, _) | Node::PidMounts(p) | Node::MountInfo(p) | Node::IdMap(p, _) | Node::TaskDir(p) | Node::Task(p, _) | Node::TaskFile(p, _, _) | Node::AttrDir(p, _) | Node::Attr(p, ..) | Node::LoginUid(p) | Node::SessionId(p) | Node::Limits(p) | Node::Personality(p) | Node::TimerSlack(p) | Node::OomScore(p) | Node::OomAdj(p) | Node::OomScoreAdj(p) | Node::Auxv(p) | Node::Syscall(p) | Node::Sched(p) | Node::Autogroup(p) | Node::SmapsRollup(p) | Node::Mountstats(p) | Node::TimensOffsets(p) | Node::ClearRefs(p) | Node::Mem(p) | Node::Pagemap(p) | Node::MapFilesDir(p) | Node::MapFile(p, ..) | Node::Io(p) | Node::Schedstat(p) | Node::Wchan(p) | Node::CoredumpFilter(p) | Node::Timers(p) | Node::Cgroup(p) => Some(p),
             _ => None,
         }
     }
@@ -984,6 +988,8 @@ impl ProcInode {
             Node::CoredumpFilter(pid) => format!("{:08x}\n", leader(pid)?.mm().coredump_filter),
             Node::Timers(pid) => timers_text(leader(pid)?),
             Node::Sched(pid) => sched_text(leader_any(pid)?),
+            // (はじめの組は根: 何も書かない)
+            Node::Autogroup(pid) => leader_any(pid)?.auto.as_ref().map_or(String::new(), |a| format!("/autogroup-{} nice {}\n", a.id, a.nice.get())),
             Node::SmapsRollup(pid) => {
                 crate::vm::smaps_rollup_text(&self.mm_of(self.opened_task(pid)?).ok_or(-ESRCH)?)?
             }
@@ -1153,7 +1159,7 @@ fn sched_text(p: &Proc) -> String {
     let t0 = crate::timer::uptime_ns();
     let delta = crate::timer::uptime_ns() - t0;
     s += &ns("se.exec_start", if p.ran_at != 0 { p.ran_at } else { crate::timer::uptime_ns() });
-    s += &ns("se.vruntime", run);
+    s += &ns("se.vruntime", p.vruntime());
     s += &ns("se.sum_exec_runtime", run);
     s += &int("se.nr_migrations", 0);
     s += &int("nr_switches", (p.nvcsw + p.nivcsw) as i64);
@@ -1594,7 +1600,7 @@ impl Inode for ProcInode {
 
     /// 書けるもののうち、seq_file のもの (TaskFile の 2 は comm、4 は sched)
     fn no_pwrite(&self) -> bool {
-        matches!(self.node, Node::IdMap(..) | Node::Comm(_) | Node::TaskFile(_, _, 2 | 4) | Node::Sched(_) | Node::TimerSlack(_) | Node::TimensOffsets(_))
+        matches!(self.node, Node::IdMap(..) | Node::Comm(_) | Node::TaskFile(_, _, 2 | 4) | Node::Sched(_) | Node::Autogroup(_) | Node::TimerSlack(_) | Node::TimensOffsets(_))
     }
 
     /// メモリを見せるものは、開いたときのメモリにむすぶ (mm_of)。許しも、むすぶそのときのものに (permission を見てからここまでに、
@@ -1754,7 +1760,7 @@ impl Inode for ProcInode {
                 S_IFLNK | if r { 0o400 } else { 0 } | if w { 0o200 } else { 0 }
             }
             Node::ClearRefs(_) => S_IFREG | 0o200,
-            Node::Sched(_) | Node::TimensOffsets(_) => S_IFREG | 0o644,
+            Node::Sched(_) | Node::Autogroup(_) | Node::TimensOffsets(_) => S_IFREG | 0o644,
             // 開いた口しだい: 読めれば r-x、書ければ -wx (Linux の tid_fd_update_inode)
             Node::Fd(pid, n) => {
                 let f = leader(pid).ok().and_then(|p| p.files().get_other(n as u64)).map(|(f, _)| f);
@@ -1898,7 +1904,7 @@ impl Inode for ProcInode {
     fn write_at(&self, off: usize, b: &[u8]) -> Result<usize, i64> {
         // 0 バイト (writes_empty で来る): Linux の書き手が数として読むもの (oom_score_adj、oom_adj、timerslack_ns、loginuid:
         // EINVAL) と comm (空の名前に) だけ書き手へ。ほか (/proc/sys は proc_dointvec と同じく) 何もせず 0
-        if b.is_empty() && !matches!(self.node, Node::OomAdj(_) | Node::OomScoreAdj(_) | Node::TimerSlack(_) | Node::LoginUid(_) | Node::Comm(_) | Node::TaskFile(_, _, 2) | Node::ClearRefs(_) | Node::TimensOffsets(_)) {
+        if b.is_empty() && !matches!(self.node, Node::OomAdj(_) | Node::OomScoreAdj(_) | Node::TimerSlack(_) | Node::LoginUid(_) | Node::Comm(_) | Node::TaskFile(_, _, 2) | Node::ClearRefs(_) | Node::TimensOffsets(_) | Node::Autogroup(_)) {
             return Ok(0);
         }
         // /proc/PID/comm と task/TID/comm (comm_write): 同じスレッドグループのものだけ (ほかは EINVAL)。はじめの 15 バイト
@@ -1935,7 +1941,7 @@ impl Inode for ProcInode {
         if let Node::OomScoreAdj(pid) | Node::OomAdj(pid) = self.node {
             let legacy = matches!(self.node, Node::OomAdj(_));
             let s = core::str::from_utf8(&b[..b.len().min(12)]).map_err(|_| crate::why::inval())?.trim();
-            let v = kstrtoint(s).ok_or_else(crate::why::inval)?;
+            let v = kstrtoint(s)?;
             let adj = if legacy {
                 if !(-17..=15).contains(&v) {
                     return Err(crate::why::inval());
@@ -1982,6 +1988,29 @@ impl Inode for ProcInode {
         // /proc/PID/sched (proc_sched_set_task): 書くと数えなおす (aios は受けつけるだけ)
         if let Node::Sched(pid) | Node::TaskFile(pid, _, 4) = self.node {
             leader(pid)?;
+            return Ok(b.len());
+        }
+        // /proc/PID/autogroup (sched_autogroup_write、proc_sched_autogroup_set_nice): セッションの nice。-20..19 の外は EINVAL、
+        // 負にするのは RLIMIT_NICE の中か CAP_SYS_NICE、CAP_SYS_ADMIN がなければ 100 ms に 1 度 (EAGAIN)
+        if let Node::Autogroup(pid) = self.node {
+            let s = core::str::from_utf8(&b[..b.len().min(12)]).map_err(|_| crate::why::inval())?.trim();
+            let v = kstrtoint(s)?;
+            let t = leader(pid)?;
+            if !(-20..=19).contains(&v) {
+                return Err(crate::why::inval());
+            }
+            let me = proc::current();
+            if v < 0 && !crate::syscall::nice_reduction_ok(me, v) && !me.cred.capable(crate::cred::CAP_SYS_NICE) {
+                return Err(-EPERM);
+            }
+            static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+            let now = crate::timer::uptime_ns();
+            if !me.cred.capable(crate::cred::CAP_SYS_ADMIN) && now < NEXT.load(core::sync::atomic::Ordering::Relaxed) {
+                return Err(-11);
+            }
+            NEXT.store(now + 100_000_000, core::sync::atomic::Ordering::Relaxed);
+            // (はじめの組は根なので、重みは変えられない)
+            t.auto.as_ref().ok_or_else(crate::why::inval)?.set_nice(v as i8);
             return Ok(b.len());
         }
         // /proc/PID/timens_offsets (timens_offsets_write、proc_timens_set_offset): "名前か番号 秒 ナノ秒" の行。読めなければ
@@ -2116,7 +2145,7 @@ impl Inode for ProcInode {
             return Ok(());
         }
         // uid_map や attr/current など (書けるかは書くときに決める)
-        if matches!(self.node, Node::IdMap(..) | Node::Attr(..) | Node::LoginUid(_) | Node::Comm(_) | Node::TaskFile(_, _, 2) | Node::OomAdj(_) | Node::OomScoreAdj(_) | Node::TimerSlack(_) | Node::ClearRefs(_) | Node::Sched(_) | Node::TaskFile(_, _, 4) | Node::TimensOffsets(_) | Node::CoredumpFilter(_)) {
+        if matches!(self.node, Node::IdMap(..) | Node::Attr(..) | Node::LoginUid(_) | Node::Comm(_) | Node::TaskFile(_, _, 2) | Node::OomAdj(_) | Node::OomScoreAdj(_) | Node::TimerSlack(_) | Node::ClearRefs(_) | Node::Sched(_) | Node::Autogroup(_) | Node::TaskFile(_, _, 4) | Node::TimensOffsets(_) | Node::CoredumpFilter(_)) {
             return Ok(());
         }
         Err(-EACCES)
@@ -2310,6 +2339,7 @@ impl Inode for ProcInode {
             (Node::Pid(p), "auxv") => Node::Auxv(p),
             (Node::Pid(p), "syscall") => Node::Syscall(p),
             (Node::Pid(p), "sched") => Node::Sched(p),
+            (Node::Pid(p), "autogroup") => Node::Autogroup(p),
             (Node::Pid(p), "smaps_rollup") => Node::SmapsRollup(p),
             (Node::Pid(p), "mountstats") => Node::Mountstats(p),
             (Node::Pid(p), "timens_offsets") => Node::TimensOffsets(p),
@@ -2520,6 +2550,7 @@ impl Inode for ProcInode {
                 add("auxv".into(), Node::Auxv(p));
                 add("syscall".into(), Node::Syscall(p));
                 add("sched".into(), Node::Sched(p));
+                add("autogroup".into(), Node::Autogroup(p));
                 add("smaps_rollup".into(), Node::SmapsRollup(p));
                 add("mountstats".into(), Node::Mountstats(p));
                 add("timens_offsets".into(), Node::TimensOffsets(p));

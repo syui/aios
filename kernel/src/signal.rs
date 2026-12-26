@@ -1781,9 +1781,14 @@ pub fn setsid() -> R {
     if proc::leaders_in_pgrp(tgid).iter().any(|&t| t != tgid) || me.pgid == tgid {
         return Err(-EPERM);
     }
+    // 走る順番の組も新しく (Linux の sched_autogroup_create_attach)
+    let auto = crate::sched::Auto::new(me.slot());
     for th in proc::threads_of(tgid) {
         th.pgid = tgid;
         th.sid = tgid;
+        let old = th.auto.replace(auto.clone());
+        proc::regroup(th);
+        drop(old);
     }
     Ok(tgid as i64)
 }

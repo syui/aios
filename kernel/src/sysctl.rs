@@ -331,6 +331,12 @@ pub static TABLE: &[Entry] = &[
         }),
     },
     Entry { path: "kernel/sched_wakeup_preempt", get: || format!("{}", SCHED_WAKEUP_PREEMPT.load(Ordering::Relaxed)), set: Some(|s| Ok(SCHED_WAKEUP_PREEMPT.store(num(s, 0, 1)?, Ordering::Relaxed))) },
+    // セッションごとの組 (sched.rs)
+    Entry {
+        path: "kernel/sched_autogroup_enabled",
+        get: || format!("{}", crate::sched::AUTO.load(Ordering::Relaxed) as u8),
+        set: Some(|s| Ok(crate::sched::set_auto(num(s, 0, 1)? == 1))),
+    },
     // 0 から 2 (2 より大きい数も Linux は受けて、2 と同じにする)
     Entry { path: "kernel/randomize_va_space", get: || format!("{}", RANDOMIZE.load(Ordering::Relaxed)), set: Some(|s| Ok(RANDOMIZE.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
     // PR_SET_SYSCALL_USER_DISPATCH をかけてよいか (sud.rs。それのある CPU だけ: absent)。0 のほかは 1 (Linux の proc_dobool)

@@ -434,7 +434,7 @@ pub fn tick() -> bool {
     let prev = TICKS.swap(now, Ordering::Relaxed);
     slew_some();
     if now / HZ != prev / HZ {
-        crate::proc::decay_recent();
+        crate::proc::every_second();
     }
     // 置いたもの (timerfd の期限、割り込みの来なかったディスクの要求、5 tick ごとの TCP の再送など)
     for (p, f) in &EVERY {

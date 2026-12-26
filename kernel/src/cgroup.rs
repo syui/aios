@@ -42,9 +42,8 @@
 //              の fork、exit、凍る・とけるが changed を呼ぶ
 //   cpu        親の cgroup.subtree_control に +cpu で、子に cpu.weight (1〜10000: Linux の shares の 1024 が 100)、
 //              cpu.weight.nice、cpu.idle (重み 3)、cpu.max (quota と期間)、cpu.max.burst。cpu.stat に nr_periods ほか (根も)。
-//              重み: proc.rs の account_tick が tick ごとに cpu_tick を呼び、スレッドの重みに、根の手前までの入れものの
-//              取り分 (入れものの重み / その中の走れるものの重みの和) をかける (recent はその重みで増える)。上限: 走った時間を
-//              上限のある入れもの (祖先も) につけ、5 ms ずつ借りて、借りられなければ止める (pick が選ばない)。期間の終わり
+//              重み: 入れものごとに sched.rs の組を作り、そこが根から順に分ける。上限: 走った時間を (切りかえと tick で)
+//              上限のある入れもの (祖先も) につけ、5 ms ずつ借りて、借りられなければ組を止める。期間の終わり
 //              (cpu_period_tick: cpu0 の tick) に quota を足してとく。Linux の CFS_BANDWIDTH と同じかたちを、CPU ごとでなく
 //              1 つの runqueue で
 //   memory     親の cgroup.subtree_control に +memory で、子に memory.current / peak / min / low / high / max / events /
@@ -91,6 +90,7 @@
 // 優先度を変えること (書いた値を持って見せるだけ。cost.vrate はいつも 100.00)
 use crate::cell::Bkl;
 use crate::proc::{self, State};
+use crate::sched;
 use crate::vfs::*;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -503,7 +503,9 @@ fn sweep() {
         .map(|(&id, g)| (id, g.parent))
         .collect();
     for (id, parent) in gone {
-        tree().remove(&id);
+        if let Some(c) = tree().remove(&id).and_then(|g| g.cpu) {
+            cpu_gone(c);
+        }
         proc::cgroup_forget(id, parent);
     }
     cpu_flags();
@@ -860,6 +862,8 @@ const BW_SLICE: i64 = 5_000_000;
 /// 1 つ: local)
 #[derive(Clone, Copy)]
 struct CpuCg {
+    /// sched.rs の組
+    g: sched::Gid,
     /// 重み (Linux の scale_load_down(tg->shares): cpu.weight の 100 が 1024)
     shares: u64,
     /// cpu.idle
@@ -892,6 +896,7 @@ struct CpuCg {
 }
 
 const NEW_CPU: CpuCg = CpuCg {
+    g: sched::ROOT,
     shares: 1024,
     idle: false,
     quota: None,
@@ -912,9 +917,6 @@ const NEW_CPU: CpuCg = CpuCg {
     self_ns: 0,
     self_at: None,
 };
-
-/// 上限 (cpu.max) か、動いている期間のタイマがある (なければ tick で何もしない)
-static BW_ON: AtomicBool = AtomicBool::new(false);
 
 fn cpu_of(id: u64) -> Option<&'static mut CpuCg> {
     get(id).and_then(|g| g.cpu.as_mut())
@@ -960,18 +962,17 @@ fn cpu_throttled(id: u64) -> bool {
 
 /// proc.rs と tick に見せる印をなおす
 fn cpu_flags() {
-    let (mut groups, mut thr, mut bw) = (false, false, false);
-    for g in tree().values().chain(V1MAP.get().values()) {
-        if let Some(c) = &g.cpu {
-            groups = true;
-            thr |= c.throttled_at.is_some();
-            bw |= c.quota.is_some() || c.active;
-        }
+    let (mut thr, mut bw) = (false, false);
+    for c in tree().values().chain(V1MAP.get().values()).filter_map(|g| g.cpu.as_ref()) {
+        thr |= c.throttled_at.is_some();
+        bw |= c.quota.is_some() || c.active;
     }
-    proc::CPU_GROUPS.store(groups, Ordering::Relaxed);
-    proc::CPU_THROTTLED.store(thr, Ordering::Relaxed);
-    BW_ON.store(bw, Ordering::Relaxed);
+    THROTTLED.store(thr, Ordering::Relaxed);
+    proc::CPU_MAX.store(bw, Ordering::Relaxed);
 }
+
+/// どこかが cpu.max で止められている
+static THROTTLED: AtomicBool = AtomicBool::new(false);
 
 /// id に cpu の入れものを作る (親が +cpu した・+cpu したところに mkdir した)。ファイルの持ち主は作った人
 fn cpu_create(id: u64) {
@@ -983,67 +984,45 @@ fn cpu_create(id: u64) {
     for f in F_CPU_WEIGHT..=F_CPU_BURST {
         g.files[f as usize] = attr(S_IFREG | FILES[f as usize].1, c.fsuid, c.fsgid);
     }
-    g.cpu = Some(NEW_CPU);
-    cpu_flags();
+    g.cpu = Some(CpuCg { g: sched::group_new(cpu_of(eff_cpu(g.parent)).map_or(sched::ROOT, |c| c.g), 1024), ..NEW_CPU });
+    // もう中にいるタスクも
+    proc::regroup_all();
 }
 
 /// id の cpu の入れものを捨てる (親が -cpu した。中のタスクは親の入れものへ)
 fn cpu_destroy(id: u64) {
     let Some(g) = get(id) else { return };
-    if g.cpu.take().is_some() {
-        cpu_flags();
+    if let Some(c) = g.cpu.take() {
+        cpu_gone(c);
         proc::kick_runnable();
     }
 }
 
-/// 走れるタスク (止められていないもの) の重みと、走れるものがいる子の入れものの重みの和 (Linux の cfs_rq の load)
-/// から、t の重みにかける割合を出す: スレッドの重み × (入れものの重み / その中の和) を根の手前まで (Linux の階層の
-/// CFS で、1 つの CPU に並べたときの取り分。aios の recent は重みに比べて増えるので、これで入れものごとに分ける)
-fn group_weight(w: u32, chain: &[u64]) -> u32 {
-    // (入れもの, 中のタスクの重みの和, 走れるものがいる子の入れもの)
-    let mut load: Vec<(u64, u64, Vec<u64>)> = chain.iter().map(|&c| (c, 0, Vec::new())).collect();
-    let thr = proc::CPU_THROTTLED.load(Ordering::Relaxed);
-    for t in proc::live().filter(|t| matches!(t.state, State::Running | State::Runnable)) {
-        if thr && cpu_throttled(at(t, C_CPU)) {
-            continue;
-        }
-        let mut c = eff_cpu(at(t, C_CPU));
-        let mut child = 0;
-        while c != ROOT && c != 0 {
-            if let Some(l) = load.iter_mut().find(|l| l.0 == c) {
-                if child == 0 {
-                    l.1 += proc::weight(t) as u64;
-                } else if !l.2.contains(&child) {
-                    l.2.push(child);
-                }
-            }
-            child = c;
-            c = get(c).map_or(0, |g| g.parent);
-        }
-    }
-    let mut w = w as u64;
-    for (c, tw, kids) in load {
-        let sum = tw + kids.iter().map(|&k| cpu_of(k).map_or(0, |x| x.shares)).sum::<u64>();
-        w = w * cpu_of(c).map_or(1024, |x| x.shares) / sum.max(1);
-    }
-    w.clamp(1, u32::MAX as u64) as u32
+/// 木から外した入れもの c の組を捨てる
+fn cpu_gone(c: CpuCg) {
+    proc::regroup_all();
+    sched::group_free(c.g);
+    cpu_flags();
 }
 
-/// tick ごと (proc.rs の account_tick): いま走っている p に ns をつけ (cpu.max)、入れものの重みをかけた重みを返す
-pub fn cpu_tick(p: &proc::Proc, ns: u64) -> u32 {
-    let w = proc::weight(p);
-    let e = eff_cpu(at(p, C_CPU));
-    if e == ROOT {
-        return w;
-    }
-    let chain = cpu_chain(e);
-    if BW_ON.load(Ordering::Relaxed) {
-        let now = crate::timer::uptime_ns();
-        for &c in &chain {
-            charge(c, ns, now);
+/// そのタスクの入る組 (proc::regroup が見る)
+pub fn cpu_group(p: &proc::Proc) -> sched::Gid {
+    cpu_of(eff_cpu(at(p, C_CPU))).map_or(sched::ROOT, |c| c.g)
+}
+
+/// p が ns 使った (proc.rs の spend): cpu.max のある入れもの (祖先も) につける
+pub fn cpu_spend(p: &proc::Proc, ns: u64) {
+    let now = crate::timer::uptime_ns();
+    let mut c = eff_cpu(at(p, C_CPU));
+    while c != ROOT {
+        let Some(g) = get(c) else { break };
+        let up = g.parent;
+        if g.cpu.is_none() {
+            break;
         }
+        charge(c, ns, now);
+        c = up;
     }
-    group_weight(w, &chain)
 }
 
 /// 期間ごとに quota を足す (Linux の __refill_cfs_bandwidth_runtime): 前の期間に quota より多く使っていれば burst に
@@ -1090,6 +1069,7 @@ fn charge(id: u64, ns: u64, now: u64) {
 fn throttle(id: u64, now: u64) {
     if let Some(c) = cpu_of(id) {
         c.throttled_at = Some(now);
+        sched::group_stop(c.g, true);
     }
     for x in subtree(id) {
         if cpu_of(x).is_some() && runnable_in(x) {
@@ -1111,6 +1091,7 @@ fn unthrottle(id: u64, now: u64) {
         && let Some(at) = c.throttled_at.take()
     {
         c.throttled_ns += now.saturating_sub(at);
+        sched::group_stop(c.g, false);
     }
     for x in subtree(id) {
         if cpu_of(x).is_some_and(|c| c.self_at.is_some()) && !cpu_throttled(x) {
@@ -1125,7 +1106,7 @@ fn unthrottle(id: u64, now: u64) {
 /// tick ごと (cpu0。main.rs が timer::every で置く): 期間の終わった入れものに quota を足す (Linux の
 /// do_sched_cfs_period_timer)。2 つの期間続けて借りなければタイマを止め、止めていたものは足りればとく
 pub fn cpu_period_tick() {
-    if !BW_ON.load(Ordering::Relaxed) {
+    if !proc::CPU_MAX.load(Ordering::Relaxed) {
         return;
     }
     let now = crate::timer::uptime_ns();
@@ -1230,6 +1211,7 @@ fn set_shares(id: u64, shares: u64) -> Result<(), i64> {
         return Err(crate::why::inval());
     }
     c.shares = shares.clamp(2, 1 << 18);
+    sched::group_weight(c.g, c.shares as u32);
     Ok(())
 }
 
@@ -2726,6 +2708,7 @@ pub fn v1_bind(hid: u32, top: u64, mask: u8) -> Result<(), i64> {
     BOUND.get().push((hid, mask, V1 | top));
     V1_MASK.fetch_or(mask, Ordering::Relaxed);
     task_refresh();
+    proc::regroup_all();
     Ok(())
 }
 
@@ -2738,13 +2721,16 @@ pub fn v1_unbind(hid: u32) {
         io_destroy(id);
         mem_v1_destroy(id);
         ACCT.get().remove(&id);
-        V1MAP.get().remove(&id);
+        if let Some(c) = V1MAP.get().remove(&id).and_then(|g| g.cpu) {
+            cpu_gone(c);
+        }
     }
     if mask & C_CPUACCT != 0 {
         proc::CPU_ACCT.store(false, Ordering::Relaxed);
     }
     V1_MASK.fetch_and(!mask, Ordering::Relaxed);
     task_refresh();
+    proc::regroup_all();
     cpu_flags();
     proc::kick_runnable();
 }
@@ -2782,8 +2768,8 @@ pub fn v1_destroy(id: u64) {
     io_destroy(s);
     mem_v1_destroy(s);
     ACCT.get().remove(&s);
-    if V1MAP.get().remove(&s).is_some_and(|g| g.cpu.is_some()) {
-        cpu_flags();
+    if let Some(c) = V1MAP.get().remove(&s).and_then(|g| g.cpu) {
+        cpu_gone(c);
     }
     if let Some(p) = get(parent) {
         p.kids.retain(|&k| k != s);
@@ -2807,7 +2793,8 @@ pub fn v1_post_attach(hid: u32) {
         return;
     }
     task_refresh();
-    if proc::CPU_THROTTLED.load(Ordering::Relaxed) {
+    proc::regroup_all();
+    if THROTTLED.load(Ordering::Relaxed) {
         proc::resched_running(cpu_throttled_task);
         proc::kick_runnable();
     }
@@ -2966,6 +2953,7 @@ pub fn v1_write(id: u64, name: &str, text: &str) -> Result<(), i64> {
             if c.idle != (v == 1) {
                 c.idle = v == 1;
                 c.shares = if c.idle { 3 } else { 1024 };
+                sched::group_weight(c.g, c.shares as u32);
             }
             Ok(())
         }
@@ -3813,7 +3801,8 @@ fn procs_write(dst: u64, text: &str, threadgroup: bool) -> Result<(), i64> {
     }
     changed(dst);
     // cpu.max で止めているところへ入った・出た
-    if proc::CPU_THROTTLED.load(Ordering::Relaxed) {
+    proc::regroup_all();
+    if THROTTLED.load(Ordering::Relaxed) {
         proc::resched_running(cpu_throttled_task);
         proc::kick_runnable();
     }
@@ -4093,6 +4082,7 @@ fn write(id: u64, f: u8, b: &[u8]) -> Result<(), i64> {
             if c.idle != (v == 1) {
                 c.idle = v == 1;
                 c.shares = if c.idle { 3 } else { 1024 };
+                sched::group_weight(c.g, c.shares as u32);
             }
             Ok(())
         }
@@ -4436,6 +4426,7 @@ impl Inode for CgInode {
                 x.quota = None;
                 x.active = false;
                 x.throttled_at = None;
+                sched::group_stop(x.g, false);
             }
         }
         io_destroy(k);
