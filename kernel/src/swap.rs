@@ -58,8 +58,8 @@ const BAD: u16 = u16::MAX;
 /// スワップに使うもの
 pub enum Source {
     Part(Part),
-    /// root の区画の上のファイル
-    File(crate::vfs::InodeRef),
+    /// ext4 の上のファイル (と、使っているあいだ持つ口: 書いている人として数える)
+    File(crate::vfs::InodeRef, crate::file::FileRef),
 }
 
 struct Area {
@@ -67,6 +67,7 @@ struct Area {
     /// ファイルなら、そのページの場所 (ファイルのページ, 区画の中のセクタ, ページ数)。区画なら空
     map: Vec<(u64, u64, u64)>,
     file: Option<crate::vfs::InodeRef>,
+    kept: Option<crate::file::FileRef>,
     name: String,
     key: (usize, u64),
     /// スロットごとの参照の数 (0 は空き、BAD は見出しと悪いページ)
@@ -140,12 +141,17 @@ fn u32_at(b: &[u8], off: usize) -> u32 {
 fn key(src: &Source) -> (usize, u64) {
     match src {
         Source::Part(p) => (usize::MAX, p.num as u64),
-        Source::File(i) => i.id(),
+        Source::File(i, _) => i.id(),
     }
 }
 
 fn swap_file(a: &Area) -> Option<&crate::extfs::ExtInode> {
     a.file.as_ref()?.as_any().downcast_ref::<crate::extfs::ExtInode>()
+}
+
+/// スワップファイルをみな f に (file::each_kept: そのマウントは umount も読むだけにもできない)
+pub fn each_kept(f: &mut dyn FnMut(&crate::file::FileRef)) {
+    areas().iter().flatten().filter_map(|a| a.kept.clone()).for_each(|x| f(&x));
 }
 
 /// swapon: 区画かファイル (名前は name) をスワップに使う
@@ -160,10 +166,11 @@ pub fn on(src: Source, name: String) -> Result<(), i64> {
     {
         return Err(-EBUSY);
     }
-    let k = key(&src);
+    let (k, mut kept) = (key(&src), None);
     let (part, map, file, max) = match src {
         Source::Part(p) => (p, Vec::new(), None, p.len as usize * SECTOR / PGSIZE),
-        Source::File(ino) => {
+        Source::File(ino, f) => {
+            kept = Some(f);
             let ext = ino.as_any().downcast_ref::<crate::extfs::ExtInode>().ok_or_else(|| crate::why::inval())?;
             // ファイルの書きかけを出してから (Linux の iomap_swapfile_activate の vfs_fsync)。ほかの人の書き出しの途中なら、また
             crate::vfs::sync_all_wait();
@@ -179,13 +186,13 @@ pub fn on(src: Source, name: String) -> Result<(), i64> {
             };
             let max = map.last().map_or(0, |&(p, _, n)| (p + n) as usize);
             // ファイルのページは、はじめから穴なくつづいている
-            if map.first().is_none_or(|&(p, _, _)| p != 0) {
+            if block::on_file(&ext.part()) || map.first().is_none_or(|&(p, _, _)| p != 0) {
                 return Err(crate::why::inval());
             }
-            (block::root(), map, Some(ino), max)
+            (ext.part(), map, Some(ino), max)
         }
     };
-    let mut a = Area { part, map, file, name, key: k, refs: Vec::new(), owner: Vec::new(), size: 0, used: 0, next: 1, draining: false, give_up: false, broken: false };
+    let mut a = Area { part, map, file, kept, name, key: k, refs: Vec::new(), owner: Vec::new(), size: 0, used: 0, next: 1, draining: false, give_up: false, broken: false };
     let mut h = vec![0u8; PGSIZE];
     block::read_part(&a.part, sector_of_page(&a, 0), &mut h)?;
     if &h[PGSIZE - 10..] != b"SWAPSPACE2" || u32_at(&h, 1024) != 1 {
@@ -552,7 +559,7 @@ extern "C" fn kswapd() -> ! {
             continue;
         };
         let pages: Vec<*mut u8> = run.iter().map(|r| r.1).collect();
-        let r = block::write_pages_part(&part, sector, &pages, PGSIZE);
+        let r = block::write_pages_wait(&part, sector, &pages, PGSIZE);
         PSWPOUT.fetch_add(run.len() as u64, Relaxed);
         for &(slot, _) in &run {
             wrote(slot, r);
@@ -672,7 +679,7 @@ fn source(pathp: usize) -> Result<(Source, String), i64> {
         return Err(-cred::EPERM);
     }
     let path = crate::sysfile::user_str(pathp)?;
-    let (_, ino) = crate::sysfile::at_full(crate::sysfile::AT_FDCWD, &path, 0)?;
+    let (at, ino) = crate::sysfile::at_full(crate::sysfile::AT_FDCWD, &path, 0)?;
     match ino.meta().mode & vfs::S_IFMT {
         vfs::S_IFBLK => {
             let (ma, mi) = crate::fs::dev_of(&ino).ok_or_else(|| crate::why::inval())?;
@@ -682,7 +689,8 @@ fn source(pathp: usize) -> Result<(Source, String), i64> {
         }
         vfs::S_IFREG => {
             let name = if path.starts_with('/') { path } else { alloc::format!("/{}/{}", crate::home::plain(&crate::proc::current().files().cwd()), path).replace("//", "/") };
-            Ok((Source::File(ino), name))
+            let f = crate::file::new(crate::file::Kind::Inode(ino.clone(), crate::home::Spot::new(at)), crate::file::O_RDWR);
+            Ok((Source::File(ino, f), name))
         }
         _ => Err(crate::why::inval()),
     }

@@ -334,6 +334,11 @@ mod htree;
 mod jbd2;
 #[path = "extlate.rs"]
 mod late;
+#[path = "extmount.rs"]
+mod more;
+use crate::block::FsDisk;
+pub use more::mount_dev;
+use more::{others, Want, BAD_ROOT, READ_ERROR, WRITE_ERROR};
 
 const MAGIC: u16 = 0xef53;
 const ROOT_INO: u32 = 2;
@@ -539,25 +544,7 @@ const EUCLEAN: i64 = 117;
 const ERROR_FS: u16 = 2;
 
 /// こわれているところを見つけた数 (まだスーパーブロックに書いていないもの: note_broken) と、さいごのものの場所と時刻
-static BROKEN: AtomicUsize = AtomicUsize::new(0);
-static BROKEN_AT: core::sync::atomic::AtomicPtr<core::panic::Location<'static>> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-static BROKEN_TIME: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
-/// こわれているところを見つけるたびに: どこで見つけたかを知らせて (Linux の "EXT4-fs error"。aios health がこの行を見る)、
-/// 次の書き出しでスーパーブロックに書きのこす
-// [lockless]
-#[track_caller]
-fn broken() -> i64 {
-    static SAY: crate::kmsg::Ratelimit = crate::kmsg::Ratelimit::new();
-    let at = core::panic::Location::caller();
-    BROKEN_AT.store(at as *const _ as *mut _, Ordering::Relaxed);
-    BROKEN_TIME.store(now_secs(), Ordering::Relaxed);
-    BROKEN.fetch_add(1, Ordering::Release);
-    if SAY.ok("extfs") {
-        println!("extfs: error: corrupted file system ({})", at);
-    }
-    -EUCLEAN
-}
+struct Broken(AtomicUsize, core::sync::atomic::AtomicPtr<core::panic::Location<'static>>, core::sync::atomic::AtomicU32);
 
 /// extent の木のいちばん深いもの (Linux の EXT4_MAX_EXTENT_DEPTH)
 const EXT_MAX_DEPTH: u16 = 5;
@@ -586,7 +573,8 @@ struct Geo {
 const RESHAPED: &str = "the journal changed the shape of the file system";
 
 impl Geo {
-    fn of(sb: &[u8]) -> Result<Geo, &'static str> {
+    /// sectors は区画の大きさ
+    fn of(sb: &[u8], sectors: u64) -> Result<Geo, &'static str> {
         if u16_at(sb, 56) != MAGIC {
             return Err("not ext2/ext4");
         }
@@ -624,7 +612,7 @@ impl Geo {
             return Err("bad first data block");
         }
         // 区画より大きい (Linux の "block count exceeds size of device")
-        if blocks > crate::block::root().len / (bsize / crate::block::SECTOR) as u64 {
+        if blocks > sectors / (bsize / crate::block::SECTOR) as u64 {
             return Err("larger than the disk");
         }
         if bpg == 0 || bpg as usize > bsize * 8 || (ipg as usize) < bsize / inode_size || ipg as usize > bsize * 8 {
@@ -674,41 +662,6 @@ fn dirent(d: &[u8], o: usize, end: usize, inodes: u32) -> Option<(u32, usize, us
     let next = o + rl;
     let bad = rl < rec_len_for(1) || rl % 4 != 0 || rl < rec_len_for(nl) || next > end || (next != end && next + rec_len_for(1) > end) || i > inodes;
     (!bad).then_some((i, rl, nl, ft))
-}
-
-/// extent の木の節の頭 (Linux の __ext4_ext_check): 印、数、深さ (depth なら、それ)、はじめのキー (key: 親のキーと同じ。
-/// 同じ節を 2 つのところからたどらない)。項目の数
-// [lockless]
-#[track_caller]
-fn ext_head(node: &[u8], depth: Option<u16>, key: Option<u32>) -> Result<usize, i64> {
-    let (n, max, d) = (u16_at(node, 2) as usize, u16_at(node, 4) as usize, u16_at(node, 6));
-    let bad = u16_at(node, 0) != EXT_MAGIC
-        || max == 0
-        || max > (node.len() - 12) / 12
-        || n > max
-        || depth.map_or(d > EXT_MAX_DEPTH, |x| x != d)
-        || (n == 0 && d > 0)
-        || (n > 0 && key.is_some_and(|k| k != u32_at(node, 12)));
-    if bad { Err(broken()) } else { Ok(n) }
-}
-
-/// 節の項目が、重ならずに並んでいるか (書きかえる前に。Linux の ext4_valid_extent_entries)
-// [lockless]
-#[track_caller]
-fn ext_sorted(node: &[u8], n: usize) -> Result<(), i64> {
-    let leaf = u16_at(node, 6) == 0;
-    let mut next = 0u64;
-    for i in 0..n {
-        let e = 12 + i * 12;
-        let b = u32_at(node, e) as u64;
-        let len = u16_at(node, e + 4) as u32;
-        let len = if !leaf { 1 } else if len > EXT_INIT_MAX_LEN { len - EXT_INIT_MAX_LEN } else { len };
-        if b < next || len == 0 || b + len as u64 > 1 << 32 {
-            return Err(broken());
-        }
-        next = b + len as u64;
-    }
-    Ok(())
 }
 
 const SEC: u64 = 1_000_000_000;
@@ -1329,6 +1282,16 @@ pub struct ExtFs {
     ro: bool,
     /// 使っている人がいるまま、読むだけにした (Inode::seal)
     sealed: core::sync::atomic::AtomicBool,
+    /// こわれを見つけたら (スーパーブロックの s_errors か errors=: extmount.rs) と、それで、もう書かせない印
+    errors: core::sync::atomic::AtomicU16,
+    halted: core::sync::atomic::AtomicBool,
+    /// 見つけたこわれ (まだスーパーブロックに書いていないもの)
+    broken: Broken,
+    /// 乗っている区画と、その名前 (/dev/sda1)
+    disk: FsDisk,
+    name: String,
+    /// 使う人がいなくなった (extmount.rs の reap)
+    dead: core::sync::atomic::AtomicBool,
     /// ちぎれずに書ける大きさ (Linux の s_awu_min と s_awu_max: ext4_atomic_write_init)。できなければ (0, 0)
     awu: (u32, u32),
     /// sparse_super2 の写しのあるグループ
@@ -1532,29 +1495,6 @@ fn xa_hash(x: &Xa) -> u32 {
         h = (h << 16) ^ (h >> 16) ^ u32::from_le_bytes(b);
     }
     h
-}
-
-/// 項を読む: first から 4 バイトの 0 まで。値は base からの場所。こわれていれば EUCLEAN、値を別の inode に持つものは EOPNOTSUPP
-fn xa_parse(d: &[u8], first: usize, base: usize) -> Result<Vec<Xa>, i64> {
-    let mut out = Vec::new();
-    let mut at = first;
-    while at + 4 <= d.len() && u32_at(d, at) != 0 {
-        if at + 16 > d.len() {
-            return Err(broken());
-        }
-        let nl = d[at] as usize;
-        let (offs, inum, size) = (u16_at(d, at + 2) as usize, u32_at(d, at + 4), u32_at(d, at + 8) as usize);
-        if inum != 0 {
-            return Err(-EOPNOTSUPP);
-        }
-        if at + 16 + nl > d.len() || (size != 0 && base + offs + size > d.len()) {
-            return Err(broken());
-        }
-        let value = if size == 0 { Vec::new() } else { d[base + offs..base + offs + size].to_vec() };
-        out.push(Xa { index: d[at + 1], name: d[at + 16..at + 16 + nl].to_vec(), value });
-        at += (16 + nl + 3) & !3;
-    }
-    Ok(out)
 }
 
 /// 項を書く: d をみな 0 にしてから、first から項を、値は d の終わりから下へ (場所は base から)。entry のハッシュも
@@ -1886,8 +1826,8 @@ fn is_power_of(mut n: u32, b: u32) -> bool {
 /// ちぎれずに書ける大きさ (Linux の ext4_atomic_write_init): 区画がちぎれずに書けて (bdev_can_atomic_write)、extents の
 /// あるもの。awu_min は ブロックとディスクの unit_min の大きいほう、awu_max はクラスタ (aios は bigalloc がないので
 /// ブロック) とディスクの unit_max の小さいほう。min が max をこえれば (0, 0)。いまは 1 つのブロックだけ
-fn atomic_units(bsize: usize, extents: bool) -> (u32, u32) {
-    let Some(a) = crate::block::part_atomic(&crate::block::root()).filter(|_| extents) else { return (0, 0) };
+fn atomic_units(p: &crate::block::Part, bsize: usize, extents: bool) -> (u32, u32) {
+    let Some(a) = crate::block::part_atomic(p).filter(|_| extents) else { return (0, 0) };
     let (min, max) = ((bsize as u32).max(a.unit_min), (bsize as u32).min(a.unit_max));
     if min == 0 || max == 0 || min > max {
         return (0, 0);
@@ -1896,38 +1836,46 @@ fn atomic_units(bsize: usize, extents: bool) -> (u32, u32) {
 }
 
 impl ExtFs {
-    /// ディスクの先頭にある ext2/ext4 を開く
+    /// ルートの区画の ext2/ext4 を開く
     pub fn mount() -> Result<Rc<ExtFs>, &'static str> {
-        match ExtFs::mount_once() {
+        ExtFs::open(FsDisk::root(), &|| Some(FsDisk::root()), &Want::ROOT)
+    }
+
+    /// disk の頭にある ext2/ext4 を開く。again は、もう 1 度つかむもの
+    fn open(disk: FsDisk, again: &dyn Fn() -> Option<FsDisk>, want: &Want) -> Result<Rc<ExtFs>, &'static str> {
+        match ExtFs::open_once(disk, want) {
             // 再生したジャーナルは空になっている
-            Err(RESHAPED) => ExtFs::mount_once(),
+            Err(RESHAPED) => ExtFs::open_once(again().ok_or(READ_ERROR)?, want),
             r => r,
         }
     }
 
-    fn mount_once() -> Result<Rc<ExtFs>, &'static str> {
+    fn open_once(disk: FsDisk, want: &Want) -> Result<Rc<ExtFs>, &'static str> {
         let _e = fs_lock();
         let mut sb = vec![0u8; 1024];
-        crate::block::read(2, &mut sb).map_err(|_| "read error")?;
-        let geo = Geo::of(&sb)?;
+        crate::block::read(&disk, 2, &mut sb).map_err(|_| READ_ERROR)?;
+        let geo = Geo::of(&sb, disk.len)?;
         let (incompat, ro_compat) = (u32_at(&sb, 96), u32_at(&sb, 100));
         let bsize = geo.bsize;
         // ディスクの論理ブロック (4 KiB の LBA の NVMe) より小さいブロックは読み書きできない (Linux の ext4_load_super の
         // sb_set_blocksize: "bad block size")
-        if bsize < crate::block::limits(&crate::block::root()).logical as usize {
+        if bsize < crate::block::limits(&disk).logical as usize {
             return Err("block size smaller than the disk's logical block");
         }
         let Geo { inode_size, desc_size, blocks, first: first_data_block, bpg, ipg, groups, csum, .. } = geo;
         let csum_seed = geo.seed;
         let backups = (u32_at(&sb, 92) & COMPAT_SPARSE_SUPER2 != 0).then(|| [u32_at(&sb, 0x24c), u32_at(&sb, 0x250)]);
-        let mut ro = false;
-        if ro_compat & !RO_WRITE != 0 || (ro_compat & RO_GDT_CSUM != 0 && !csum) {
+        let strange = ro_compat & !RO_WRITE != 0 || (ro_compat & RO_GDT_CSUM != 0 && !csum);
+        want.check(&sb, strange)?;
+        let mut ro = want.still;
+        if strange {
             println!("extfs: unsupported features for writing ({:#x}), read-only", ro_compat & !RO_WRITE);
             ro = true;
         }
+        let errors = more::errors_of(&sb);
         let id = new_fs_id();
-        // stat の st_dev と mountinfo の major:minor は、ルートの区画の番号 (Linux の ext4 の s_dev)
-        let (ma, mi) = crate::block::dev_of_part(&crate::block::root());
+        // stat の st_dev と mountinfo の major:minor は、区画の番号 (Linux の ext4 の s_dev)
+        let (ma, mi) = crate::block::dev_of_part(&disk);
         crate::vfs::set_fs_dev(id, ma, mi);
         let fs = Rc::new(ExtFs {
             fs: id,
@@ -1949,7 +1897,7 @@ impl ExtFs {
             },
             ro,
             sealed: core::sync::atomic::AtomicBool::new(false),
-            awu: atomic_units(bsize, incompat & INCOMPAT_EXTENTS != 0),
+            awu: atomic_units(&disk, bsize, incompat & INCOMPAT_EXTENTS != 0),
             sparse_super: ro_compat & RO_SPARSE_SUPER != 0 && u32_at(&sb, 92) & COMPAT_SPARSE_SUPER2 == 0,
             backups,
             sb: Shared::with(sb, &ALLOC),
@@ -2010,6 +1958,12 @@ impl ExtFs {
             cutting: Shared::new(BTreeSet::new()),
             linkable: Shared::new(BTreeSet::new()),
             quotas: crate::quota::Table::new(),
+            errors: core::sync::atomic::AtomicU16::new(errors),
+            halted: core::sync::atomic::AtomicBool::new(false),
+            dead: core::sync::atomic::AtomicBool::new(false),
+            name: crate::block::part_name(&disk),
+            disk,
+            broken: Broken(AtomicUsize::new(0), core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()), core::sync::atomic::AtomicU32::new(0)),
             swapfiles: Shared::new(BTreeSet::new()),
             names: Shared::with(Names { dirs: BTreeMap::new(), len: 0 }, &NAME_BOOK),
             wgen: ACell::new(0),
@@ -2036,7 +1990,7 @@ impl ExtFs {
                     *fs.journal.borrow_mut() = j;
                     // 再生で書きかわったかもしれないので、覚えていたものを捨てて読みなおす
                     fs.drop_cache();
-                    if Geo::of(&fs.sb.borrow())? != geo {
+                    if Geo::of(&fs.sb.borrow(), fs.disk.len)? != geo {
                         return Err(RESHAPED);
                     }
                     fs.read_groups()?;
@@ -2045,9 +1999,6 @@ impl ExtFs {
                     }
                     if has {
                         println!("extfs: journal on");
-                    }
-                    if let Err(e) = fs.process_orphans() {
-                        println!("extfs: orphan list: error {}", e);
                     }
                 }
                 Err(e) => {
@@ -2058,16 +2009,24 @@ impl ExtFs {
         } else if incompat & INCOMPAT_RECOVER != 0 {
             println!("extfs: journal needs recovery");
         }
+        // 根がディレクトリでなければ、使いようがない (Linux の "corrupt root inode, run e2fsck")
+        let root = fs.read_inode(ROOT_INO).map_err(|e| if e == -EIO { READ_ERROR } else { BAD_ROOT })?;
+        if root.mode() & S_IFMT != S_IFDIR || root.size() == 0 {
+            return Err(BAD_ROOT);
+        }
+        if !fs.ro && let Err(e) = fs.process_orphans() {
+            println!("extfs: orphan list: error {}", e);
+        }
         {
             // 前に見つけたこわれ (note_broken か、ほかの OS)。Linux も "mounting fs with errors, running e2fsck is recommended"
             let sb = fs.sb.borrow();
             if u16_at(&sb, 0x3a) & ERROR_FS != 0 {
                 let func: String = sb[0x1e0..0x200].iter().take_while(|&&c| c != 0).map(|&c| if c.is_ascii_graphic() { c as char } else { '?' }).collect();
-                println!("extfs: the file system has errors ({} since the last fsck, the last at {}:{}): run e2fsck", u32_at(&sb, 0x194), func, u32_at(&sb, 0x1d4));
+                println!("extfs: the file system has errors ({} since the last fsck, the last at {}:{}): run e2fsck on {}", u32_at(&sb, 0x194), func, u32_at(&sb, 0x1d4), fs.name);
             }
         }
         let kind = if fs.extents { "ext4" } else { "ext2" };
-        println!("extfs: {} {} MiB, {} groups{}{}", kind, blocks * bsize as u64 / (1024 * 1024), groups, if csum { ", metadata_csum" } else { "" }, if fs.ro { ", read-only" } else { "" });
+        println!("extfs: {} on {}: {} MiB, {} groups{}{}", kind, fs.name, blocks * bsize as u64 / (1024 * 1024), groups, if csum { ", metadata_csum" } else { "" }, if fs.ro { ", read-only" } else { "" });
         if fs.awu.0 != 0 {
             println!("extfs: DIO atomic writes awu_min: {}, awu_max: {}", fs.awu.0, fs.awu.1);
         }
@@ -2078,7 +2037,7 @@ impl ExtFs {
     fn read_groups(&self) -> Result<(), &'static str> {
         let table = self.first_data_block + 1;
         for (i, chunk) in self.gdt.borrow_mut().chunks_mut(self.bsize).enumerate() {
-            chunk.copy_from_slice(&self.read_block(table + i as u64).map_err(|_| "read error")?);
+            chunk.copy_from_slice(&self.read_block(table + i as u64).map_err(|_| READ_ERROR)?);
         }
         let head = table + (self.groups as usize * self.desc_size).div_ceil(self.bsize) as u64;
         let itb = (self.ipg as usize * self.inode_size).div_ceil(self.bsize) as u64;
@@ -2140,31 +2099,47 @@ impl ExtFs {
         u32_at(&self.sb.borrow(), 84).max(11)
     }
 
+    /// 起動のときに読んだルートの、根の inode
     pub fn root(self: &Rc<Self>) -> InodeRef {
         let _e = fs_lock();
-        // 大きなロックなしの作る・消す (fastdir.rs) が使う ext4 (ルートのもの。いまマウントできる ext4 はこれだけ)
-        if ROOT_FS.get().is_none() {
-            ROOT_FS.set(self.clone());
-            // 読みたいブロックを眠って読む (proc::io_restart)
-            crate::proc::set_io_fetch(|b, n| {
-                let Some(fs) = ExtFs::root_fs() else { return false };
-                let _e = fs_lock();
-                crate::proc::io_sleepable(|| fs.read_ahead(b, n as usize).map_or_else(|e| e == -crate::vfs::ERETRY, |k| k > 0))
-            });
-            // 大きなロックなしの作る・消す・開く・stat (fastdir.rs) の相手
-            if let Some(fs) = ROOT_FS.get() {
-                crate::fastdir::register(fs);
-            }
-            // メモリが足りないときに、だれも写していない古いブロックを捨てる (Linux の super_block の shrinker)
-            crate::vm::register_shrinker(|n, keep, look| {
-                if let Some(fs) = ExtFs::root_fs() {
-                    fs.shrink(n, keep, look);
-                }
-            });
-            // memory の入れものの中の回収 (memory.max、memory.high、memory.reclaim) で、その入れもののブロックを捨てる
-            crate::vm::register_memcg_shrinker(|s, n| ExtFs::root_fs().map_or(0, |fs| fs.shrink_memcg(s, n)));
+        // 大きなロックなしの作る・消す・開く・stat (fastdir.rs) の相手は、ルートの ext4 だけ
+        ROOT_FS.set(self.clone());
+        if let Some(fs) = ROOT_FS.get() {
+            crate::fastdir::register(fs);
         }
+        // 読みたいブロックを眠って読む (proc::io_restart)
+        crate::proc::set_io_fetch(|id, b, n| {
+            let e = fs_lock();
+            let Some(fs) = ROOT_FS.get().filter(|fs| fs.fs == id).or_else(|| others(&e).iter().find(|fs| fs.fs == id)).cloned() else { return false };
+            crate::proc::io_sleepable(|| fs.read_ahead(b, n as usize).map_or_else(|e| e == -crate::vfs::ERETRY, |k| k > 0))
+        });
+        // メモリが足りないときに、だれも写していない古いブロックを捨てる (Linux の super_block の shrinker)
+        crate::vm::register_shrinker(|n, keep, look| {
+            ExtFs::each(|fs| fs.shrink(n, keep, look));
+        });
+        // memory の入れものの中の回収 (memory.max、memory.high、memory.reclaim) で、その入れもののブロックを捨てる
+        crate::vm::register_memcg_shrinker(|s, n| {
+            let mut freed = 0;
+            ExtFs::each(|fs| {
+                if freed < n {
+                    freed += fs.shrink_memcg(s, n - freed);
+                }
+                freed
+            });
+            freed
+        });
         ExtInode::make(self, ROOT_INO)
+    }
+
+    /// 開いている ext4 をみな。この CPU が ext4 のロックをいっしょに持っているとき (ひとりで持てない) は、なにもしない。f は眠らない
+    fn each(mut f: impl FnMut(&ExtFs) -> usize) {
+        if crate::smp::fs_shared_here() && !crate::smp::fs_owned_here() {
+            return;
+        }
+        let e = fs_lock();
+        ROOT_FS.get().into_iter().chain(others(&e).iter()).for_each(|fs| {
+            f(fs);
+        });
     }
 
     /// vfs の id の 1 つめ (このファイルシステムの番号)
@@ -2173,21 +2148,12 @@ impl ExtFs {
         self.fs
     }
 
-    /// ルートの ext4 (fastdir.rs。ext4 のロックを持って使う)
-    pub fn root_fs() -> Option<&'static Rc<ExtFs>> {
-        ROOT_FS.get()
-    }
-
     /// メモリが足りないとき (vm::reclaim の shrinker): だれも写していない、書いていない古いブロックを n こまで捨てる。ふだんは
     /// キャッシュが上限をこえたときに 1 つずつ捨てるだけなので、写しの表やページキャッシュが手放したページ (写していた
     /// 3.4 GB のモデルの、しばらく触れていないところ) は、ここで捨てないと空かない。この CPU が ext4 のロックを
     /// いっしょに持っているとき (ひとりで持てない) と、キャッシュをさわっている途中なら何もしない。keep 枚は残す。
     /// 捨てられないものは look こまで見る (列の 1 周まで)。捨てた数
-    pub fn shrink(&self, n: usize, keep: usize, look: usize) -> usize {
-        if crate::smp::fs_shared_here() && !crate::smp::fs_owned_here() {
-            return 0;
-        }
-        let _e = fs_lock();
+    fn shrink(&self, n: usize, keep: usize, look: usize) -> usize {
         let Some(mut c) = self.cache.try_borrow_mut() else { return 0 };
         if n == usize::MAX {
             return c.evict_all();
@@ -2202,11 +2168,7 @@ impl ExtFs {
 
     /// memory の入れもの s とその子孫が charge した、写していない書いたあとのブロックを n こまで捨てる (vm::reclaim_memcg の
     /// shrinker)。shrink と同じく、ext4 のロックをいっしょに持っているときと、キャッシュをさわっている途中なら何もしない
-    pub fn shrink_memcg(&self, s: u16, n: usize) -> usize {
-        if crate::smp::fs_shared_here() && !crate::smp::fs_owned_here() {
-            return 0;
-        }
-        let _e = fs_lock();
+    fn shrink_memcg(&self, s: u16, n: usize) -> usize {
         let Some(mut c) = self.cache.try_borrow_mut() else { return 0 };
         c.evict_memcg(s, n)
     }
@@ -2273,7 +2235,7 @@ impl ExtFs {
     }
 
     fn check_rw(&self) -> Result<(), i64> {
-        if self.no_write() { Err(-EROFS) } else { Ok(()) }
+        if self.no_write() || self.halted.load(Ordering::Relaxed) { Err(-EROFS) } else { Ok(()) }
     }
 
     // [lockless]
@@ -2317,7 +2279,7 @@ impl ExtFs {
                 // 大きなロックなしの stat や open: ロックをみな放してから読んで、やりなおす (entry::enter)
                 if b < self.blocks {
                     let (start, n) = if ino != 0 { self.inode_ahead(b, ino) } else { (b, 1) };
-                    crate::proc::fast_want(start, n as u64);
+                    crate::proc::fast_want(self.fs, start, n as u64);
                 }
                 return Err(-NOIO_EAGAIN);
             };
@@ -2331,14 +2293,14 @@ impl ExtFs {
                 p
             }
             // ファイルシステムの外 (こわれた番号。読めたものしかキャッシュにはないので、見るのはここだけでよい)
-            None if b >= self.blocks => return Err(broken()),
+            None if b >= self.blocks => return Err(self.broken()),
             // ディスクを読まない区間 (proc::noio: preadv2 の RWF_NOWAIT): キャッシュになければ EAGAIN
             None if crate::proc::noio_on() => return Err(-NOIO_EAGAIN),
             // たどりなおせる道 (proc::io_restart): 読みたいところを書きとめて、ほどく
             None if self.writing.get() == 0 && {
                 let (start, n) = if ino != 0 { self.inode_ahead(b, ino) } else { (b, 1) };
                 // lockless-ok: 大きなロックなしの道は shared_here でもどっている
-                crate::proc::io_want(start, n as u64)
+                crate::proc::io_want(self.fs, start, n as u64)
             } =>
             {
                 return Err(-NOIO_EAGAIN);
@@ -2372,7 +2334,7 @@ impl ExtFs {
                     None => return Err(-ENOSPC),
                 };
                 let buf = unsafe { core::slice::from_raw_parts_mut(p, self.bsize) };
-                if crate::block::read(b * (self.bsize / crate::block::SECTOR) as u64, buf).is_err() {
+                if crate::block::read(&self.disk, b * (self.bsize / crate::block::SECTOR) as u64, buf).is_err() {
                     kalloc::free(p);
                     return Err(-EIO);
                 }
@@ -2405,7 +2367,7 @@ impl ExtFs {
             c.read_begin(b, b + 1)
         };
         let buf = unsafe { core::slice::from_raw_parts_mut(p, self.bsize) };
-        let r = crate::block::read_wait(b * (self.bsize / crate::block::SECTOR) as u64, buf);
+        let r = crate::block::read_wait(&self.disk, b * (self.bsize / crate::block::SECTOR) as u64, buf);
         let mut c = self.cache.borrow_mut();
         let fresh = c.read_end(id);
         if r.is_err() {
@@ -2452,7 +2414,7 @@ impl ExtFs {
     // [lockless]
     fn with_block_new_adopt<T>(&self, b: u64, adopt: Option<(u32, u64)>, f: impl FnOnce(&mut [u8]) -> T) -> Result<T, i64> {
         if b >= self.blocks {
-            return Err(broken());
+            return Err(self.broken());
         }
         // 写しの表は大きなロックのもの。大きなロックなしの書きたし (fast_append) がとるのは終わりの先のブロックだけで、
         // 終わりの先は写せない (SIGBUS。切りつめたところは drop_file_pages が外す) ので、引きとる穴のページはない
@@ -2556,7 +2518,7 @@ impl ExtFs {
         }
         let n = n.min(self.ahead_room() / 4).max(1);
         // やりなおせる道 (proc::io_restart) なら、読まずに書きとめて、ほどく
-        if self.writing.get() == 0 && crate::proc::io_want(b, n as u64) {
+        if self.writing.get() == 0 && crate::proc::io_want(self.fs, b, n as u64) {
             return Err(-NOIO_EAGAIN);
         }
         let mut pages = Pages(Vec::with_capacity(n));
@@ -2576,7 +2538,7 @@ impl ExtFs {
             return Ok(0);
         }
         let n = pages.0.len() as u64;
-        let read = |sleep| crate::block::read_pages(b * (self.bsize / crate::block::SECTOR) as u64, &pages.0, self.bsize, sleep);
+        let read = |sleep| crate::block::read_pages(&self.disk, b * (self.bsize / crate::block::SECTOR) as u64, &pages.0, self.bsize, sleep);
         // 読むだけの道なら眠って待つ (with_block_sleep と同じ: そのあいだに書かれたら、キャッシュに入れてからやりなおす)
         let g0 = self.wgen.get();
         let mut c = if self.writing.get() == 0 && crate::proc::io_sleep_ok() {
@@ -2826,15 +2788,93 @@ impl ExtFs {
         self.adirty.borrow_mut().sb = true;
     }
 
+    /// こわれているところを見つけるたびに: どこで見つけたかを知らせて (Linux の "EXT4-fs error"。aios health がこの行を見る)、
+    /// 次の書き出しでスーパーブロックに書きのこす
+    // [lockless]
+    #[track_caller]
+    fn broken(&self) -> i64 {
+        static SAY: crate::kmsg::Ratelimit = crate::kmsg::Ratelimit::new();
+        let at = core::panic::Location::caller();
+        self.broken.1.store(at as *const _ as *mut _, Ordering::Relaxed);
+        self.broken.2.store(now_secs(), Ordering::Relaxed);
+        self.broken.0.fetch_add(1, Ordering::Release);
+        if SAY.ok("extfs") {
+            println!("extfs: error: corrupted file system on {} ({})", self.name, at);
+        }
+        self.on_error();
+        -EUCLEAN
+    }
+
+    /// extent の木の節の頭 (Linux の __ext4_ext_check): 印、数、深さ (depth なら、それ)、はじめのキー (key: 親のキーと同じ。
+    /// 同じ節を 2 つのところからたどらない)。項目の数
+    // [lockless]
+    #[track_caller]
+    fn ext_head(&self, node: &[u8], depth: Option<u16>, key: Option<u32>) -> Result<usize, i64> {
+        let (n, max, d) = (u16_at(node, 2) as usize, u16_at(node, 4) as usize, u16_at(node, 6));
+        let bad = u16_at(node, 0) != EXT_MAGIC
+            || max == 0
+            || max > (node.len() - 12) / 12
+            || n > max
+            || depth.map_or(d > EXT_MAX_DEPTH, |x| x != d)
+            || (n == 0 && d > 0)
+            || (n > 0 && key.is_some_and(|k| k != u32_at(node, 12)));
+        if bad { Err(self.broken()) } else { Ok(n) }
+    }
+
+    /// 節の項目が、重ならずに並んでいるか (書きかえる前に。Linux の ext4_valid_extent_entries)
+    // [lockless]
+    #[track_caller]
+    fn ext_sorted(&self, node: &[u8], n: usize) -> Result<(), i64> {
+        let leaf = u16_at(node, 6) == 0;
+        let mut next = 0u64;
+        for i in 0..n {
+            let e = 12 + i * 12;
+            let b = u32_at(node, e) as u64;
+            let len = u16_at(node, e + 4) as u32;
+            let len = if !leaf { 1 } else if len > EXT_INIT_MAX_LEN { len - EXT_INIT_MAX_LEN } else { len };
+            if b < next || len == 0 || b + len as u64 > 1 << 32 {
+                return Err(self.broken());
+            }
+            next = b + len as u64;
+        }
+        Ok(())
+    }
+
+    /// 項を読む: first から 4 バイトの 0 まで。値は base からの場所。こわれていれば EUCLEAN、値を別の inode に持つものは EOPNOTSUPP
+    fn xa_parse(&self, d: &[u8], first: usize, base: usize) -> Result<Vec<Xa>, i64> {
+        let mut out = Vec::new();
+        let mut at = first;
+        while at + 4 <= d.len() && u32_at(d, at) != 0 {
+            if at + 16 > d.len() {
+                return Err(self.broken());
+            }
+            let nl = d[at] as usize;
+            let (offs, inum, size) = (u16_at(d, at + 2) as usize, u32_at(d, at + 4), u32_at(d, at + 8) as usize);
+            if inum != 0 {
+                return Err(-EOPNOTSUPP);
+            }
+            if at + 16 + nl > d.len() || (size != 0 && base + offs + size > d.len()) {
+                return Err(self.broken());
+            }
+            let value = if size == 0 { Vec::new() } else { d[base + offs..base + offs + size].to_vec() };
+            out.push(Xa { index: d[at + 1], name: d[at + 16..at + 16 + nl].to_vec(), value });
+            at += (16 + nl + 3) & !3;
+        }
+        Ok(out)
+    }
+
     /// 見つけたこわれをスーパーブロックに (Linux の ext4_update_super): s_state の EXT4_ERROR_FS、s_error_count、はじめとさいごの
     /// 時刻と場所。次の e2fsck は -f がなくても全部を調べて、直せば消す
     fn note_broken(&self) {
-        if BROKEN.load(Ordering::Relaxed) == 0 || self.ro {
+        if self.broken.0.load(Ordering::Relaxed) == 0 || self.ro {
             return;
         }
-        let n = BROKEN.swap(0, Ordering::Acquire);
+        if self.halted.load(Ordering::Relaxed) {
+            crate::vfs::set_sb_ro(self.fs, true);
+        }
+        let n = self.broken.0.swap(0, Ordering::Acquire);
         // SAFETY: broken が、数を足す前に入れた 'static の場所
-        let Some(at) = (unsafe { BROKEN_AT.load(Ordering::Relaxed).as_ref() }) else { return };
+        let Some(at) = (unsafe { self.broken.1.load(Ordering::Relaxed).as_ref() }) else { return };
         let name = at.file().rsplit('/').next().unwrap_or("").as_bytes();
         let mut sb = self.sb.borrow_mut();
         let (state, old) = (u16_at(&sb, 0x3a), u32_at(&sb, 0x194));
@@ -2842,7 +2882,7 @@ impl ExtFs {
         put32(&mut sb, 0x194, old.saturating_add(n as u32));
         // (時刻、行、場所) の置き場: はじめのものと、さいごのもの
         for (time, line, func) in [(0x198, 0x1c8, 0x1a8), (0x1cc, 0x1d4, 0x1e0)].into_iter().skip((old != 0) as usize) {
-            put32(&mut sb, time, BROKEN_TIME.load(Ordering::Relaxed));
+            put32(&mut sb, time, self.broken.2.load(Ordering::Relaxed));
             put32(&mut sb, line, at.line());
             let f = &mut sb[func..func + 32];
             f.fill(0);
@@ -2940,7 +2980,7 @@ impl ExtFs {
             let (g, bit) = (self.group_of(cur), (cur - 1) % self.ipg);
             if cur == ROOT_INO || !self.valid_ino(cur) || !self.with_block(self.inode_bitmap(g), |d| d[bit as usize / 8] >> (bit % 8) & 1 != 0)? {
                 println!("extfs: bad orphan inode {}", cur);
-                return Err(broken());
+                return Err(self.broken());
             }
             let mut r = self.read_inode(cur)?;
             let next = u32_at(&r.0, 20);
@@ -3512,7 +3552,7 @@ impl ExtFs {
             return Ok(());
         }
         self.gd_set_cnt(g, 0xc, 0x2c, 0);
-        Err(broken())
+        Err(self.broken())
     }
 
     /// グループ g のビットマップで bit を使っている印にして、とる (free_run で見つけたもの)
@@ -3559,7 +3599,7 @@ impl ExtFs {
     fn free_blocks(&self, start: u64, n: u64) -> Result<(), i64> {
         // Linux の ext4_free_blocks の "Freeing blocks not in datazone"
         if !self.valid(start, n) {
-            return Err(broken());
+            return Err(self.broken());
         }
         let end = start + n;
         // 読めないビットマップがあれば、どれも放さない (とちゅうまで放すと、木から外せないブロックが、ほかのファイルにも取られる)
@@ -3596,7 +3636,7 @@ impl ExtFs {
     // [lockless]
     fn free_block(&self, b: u64) -> Result<(), i64> {
         if !self.valid(b, 1) {
-            return Err(broken());
+            return Err(self.broken());
         }
         let rel = b - self.first_data_block;
         let (g, bit) = ((rel / self.bpg as u64) as u32, (rel % self.bpg as u64) as usize);
@@ -3631,7 +3671,7 @@ impl ExtFs {
             return Err(-EINVAL);
         }
         // 捨てる大きさの単位より小さくは捨てない
-        let gran = crate::block::limits(&crate::block::root()).discard_gran as u64;
+        let gran = crate::block::limits(&self.disk).discard_gran as u64;
         if minlen < gran {
             min = gran / bs;
             if min > bpg {
@@ -3686,7 +3726,7 @@ impl ExtFs {
             }
             let run = (next - s) as u64;
             if run >= min {
-                match crate::block::discard_root((gs + s as u64) * spb, run * spb) {
+                match crate::block::discard_free(&self.disk, (gs + s as u64) * spb, run * spb) {
                     Err(e) if e != -EOPNOTSUPP => return Ok(count),
                     _ => count += run,
                 }
@@ -3884,7 +3924,7 @@ impl ExtFs {
         }
         let mut node = r.0[40..100].to_vec();
         loop {
-            let n = ext_head(&node, None, None)?;
+            let n = self.ext_head(&node, None, None)?;
             if n == 0 {
                 return Ok(None);
             }
@@ -3919,7 +3959,7 @@ impl ExtFs {
             let (mut b, mut level, mut first) = (r.block(slot) as u64, level, first);
             while b != 0 {
                 if !self.valid(b, 1) {
-                    return Err(broken());
+                    return Err(self.broken());
                 }
                 let last = self.with_block(b, |d| (0..n as usize).rev().map(|i| (i, u32_at(d, i * 4))).find(|x| x.1 != 0))?;
                 match last {
@@ -3964,14 +4004,14 @@ impl ExtFs {
             let mut b = r.block(slot) as u64;
             while b != 0 && span > n {
                 if !self.valid(b, 1) {
-                    return Err(broken());
+                    return Err(self.broken());
                 }
                 span /= n;
                 let i = (lb - first) / span;
                 first += i * span;
                 b = self.with_block(b, |d| u32_at(d, i as usize * 4))? as u64;
             }
-            return if b == 0 || self.valid(b, 1) { Ok((b, first, first + span)) } else { Err(broken()) };
+            return if b == 0 || self.valid(b, 1) { Ok((b, first, first + span)) } else { Err(self.broken()) };
         }
         Ok((0, first, u64::MAX))
     }
@@ -3988,7 +4028,7 @@ impl ExtFs {
         }
         let (mut node, mut bound) = (r.0[40..100].to_vec(), end);
         loop {
-            let n = ext_head(&node, None, None)?;
+            let n = self.ext_head(&node, None, None)?;
             if u16_at(&node, 6) == 0 {
                 let mut got = 0;
                 for (b, len, start) in (0..n).map(|i| ExtFs::leaf_item(&node, i)).filter(|x| x.0 + x.1 > lb).take_while(|x| x.0 < bound) {
@@ -4095,7 +4135,7 @@ impl ExtFs {
                         while k < most && fb + k < end && self.map(ino, &mut r, fb + k, false) == Ok(b + k) && !self.cached(b + k) {
                             k += 1;
                         }
-                        if crate::proc::io_want(b, k) {
+                        if crate::proc::io_want(self.fs, b, k) {
                             return Err(-NOIO_EAGAIN);
                         }
                     }
@@ -4275,7 +4315,7 @@ impl ExtFs {
     /// 拡張属性をみな読む: (inode の中のもの、ブロックのもの、ブロックの (番号, 数え))
     fn xa_load(&self, r: &Raw) -> Result<(Vec<Xa>, Vec<Xa>, Option<(u64, u32)>), i64> {
         let ib = match self.xa_ibody(r) {
-            Some((s, e)) if u32_at(&r.0, s) == XATTR_MAGIC => xa_parse(&r.0[s..e], 4, 4)?,
+            Some((s, e)) if u32_at(&r.0, s) == XATTR_MAGIC => self.xa_parse(&r.0[s..e], 4, 4)?,
             _ => Vec::new(),
         };
         let b = Self::xa_block_of(r);
@@ -4284,9 +4324,9 @@ impl ExtFs {
         }
         let d = self.read_block(b)?;
         if u32_at(&d, 0) != XATTR_MAGIC || u32_at(&d, 8) != 1 || u32_at(&d, 4) == 0 {
-            return Err(broken());
+            return Err(self.broken());
         }
-        Ok((ib, xa_parse(&d, 32, 0)?, Some((b, u32_at(&d, 4)))))
+        Ok((ib, self.xa_parse(&d, 32, 0)?, Some((b, u32_at(&d, 4)))))
     }
 
     /// 拡張属性のブロックの中身を作る (頭、項、ブロックのハッシュ、チェックサム。Linux の ext4_xattr_rehash と
@@ -4700,7 +4740,7 @@ impl ExtFs {
         // もの、ジャーナルのないもの、ディスクに直に書いたもの)。コミットしたなら、そこまでのものはそこでディスクへ
         // 行っている (そのあとのジャーナルを空にする書きこみは、あとでよい: Linux も)
         let r = match r {
-            Ok(false) if saved > 0 => crate::block::flush(sleep),
+            Ok(false) if saved > 0 => self.disk.flush(sleep),
             r => r.map(|_| ()),
         };
         crate::proc::flush_sleep_restore(saved);
@@ -4965,7 +5005,7 @@ impl ExtFs {
         }
         // (書けなくても、止める)
         if on && let Err(e) = self.settle() {
-            println!("extfs: cannot mark the file system clean: error {}", e);
+            println!("extfs: cannot mark {} clean: error {}", self.name, e);
         }
         self.sealed.store(on, Ordering::Relaxed);
     }
@@ -5140,7 +5180,7 @@ impl ExtFs {
         while i < pages.len() {
             let j = run_end(i, pages.len(), &|k| pages[k].0);
             let ptrs: Vec<*mut u8> = pages[i..j].iter().map(|&(_, p)| p).collect();
-            crate::blkcg::paid(|| crate::block::write_pages_wait(pages[i].0 * spb, &ptrs, self.bsize))?;
+            crate::blkcg::paid(|| crate::block::write_pages_wait(&self.disk, pages[i].0 * spb, &ptrs, self.bsize))?;
             i = j;
         }
         if snap.is_empty() {
@@ -5163,10 +5203,10 @@ impl ExtFs {
                 for (_, d) in &snap[i..j] {
                     buf.extend_from_slice(d);
                 }
-                jbd2::bwrite(snap[i].0 * spb, &buf, true)?;
+                self.disk.write(snap[i].0 * spb, &buf, true)?;
             } else {
                 for (b, d) in &snap[i..j] {
-                    jbd2::bwrite(b * spb, d, true)?;
+                    self.disk.write(b * spb, d, true)?;
                 }
             }
             i = j;
@@ -5201,14 +5241,14 @@ impl ExtFs {
                     self.settle_csum(b)?;
                     self.with_block(b, |d| buf[k * self.bsize..(k + 1) * self.bsize].copy_from_slice(d))?;
                 }
-                crate::block::write(dirty[i] * spb, &buf)?;
+                crate::block::write(&self.disk, dirty[i] * spb, &buf)?;
             } else {
                 // キャッシュを借りたままディスクを待たない (眠るあいだにほかが同じキャッシュを使う)
                 let mut one = vec![0u8; self.bsize];
                 for &b in &dirty[i..j] {
                     self.settle_csum(b)?;
                     self.with_block(b, |d| one.copy_from_slice(d))?;
-                    crate::block::write(b * spb, &one)?;
+                    crate::block::write(&self.disk, b * spb, &one)?;
                 }
             }
             i = j;
@@ -5228,7 +5268,7 @@ impl ExtFs {
     // [lockless]
     fn read_inode(&self, ino: u32) -> Result<Raw, i64> {
         if ino == 0 || ino > self.inodes {
-            return Err(broken());
+            return Err(self.broken());
         }
         let (b, off) = self.inode_loc(ino);
         let isz = self.inode_size;
@@ -5246,22 +5286,22 @@ impl ExtFs {
         if self.inode_size > 128 {
             let extra = u16_at(&r.0, 0x80) as usize;
             if 128 + extra > self.inode_size || extra % 4 != 0 {
-                return Err(broken());
+                return Err(self.broken());
             }
         }
         let acl = Self::xa_block_of(r);
         if acl != 0 && !self.valid(acl, 1) {
-            return Err(broken());
+            return Err(self.broken());
         }
         match r.mode() & S_IFMT {
             S_IFREG | S_IFDIR | S_IFLNK => {
                 if r.flags() & EXTENTS_FL != 0 {
-                    ext_head(&r.0[40..100], None, None)?;
+                    self.ext_head(&r.0[40..100], None, None)?;
                 }
-                if r.size() > i64::MAX as u64 { Err(broken()) } else { Ok(()) }
+                if r.size() > i64::MAX as u64 { Err(self.broken()) } else { Ok(()) }
             }
             S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK => Ok(()),
-            _ => Err(broken()),
+            _ => Err(self.broken()),
         }
     }
 
@@ -5456,7 +5496,7 @@ impl ExtFs {
         }
         for l in (0..level).rev() {
             if !self.valid(b as u64, 1) {
-                return Err(broken());
+                return Err(self.broken());
             }
             let span = n.pow(l);
             let i = (idx / span) as usize;
@@ -5471,7 +5511,7 @@ impl ExtFs {
             }
             b = next;
         }
-        if self.valid(b as u64, 1) { Ok(b as u64) } else { Err(broken()) }
+        if self.valid(b as u64, 1) { Ok(b as u64) } else { Err(self.broken()) }
     }
 
     /// keep 番目以降のブロックを外す
@@ -5519,7 +5559,7 @@ impl ExtFs {
             return Ok(false);
         }
         if !self.valid(blk as u64, 1) {
-            return Err(broken());
+            return Err(self.broken());
         }
         if level > 0 {
             let child_span = n.pow(level - 1);
@@ -5589,8 +5629,8 @@ impl ExtFs {
             Child(u64, u32),
         }
         // [lockless]
-        fn step(node: &[u8], lb: u64, depth: Option<u16>, key: Option<u32>) -> Result<Step, i64> {
-            let n = ext_head(node, depth, key)?;
+        fn step(fs: &ExtFs, node: &[u8], lb: u64, depth: Option<u16>, key: Option<u32>) -> Result<Step, i64> {
+            let n = fs.ext_head(node, depth, key)?;
             if u16_at(node, 6) == 0 {
                 for i in 0..n {
                     let e = &node[12 + i * 12..24 + i * 12];
@@ -5609,17 +5649,17 @@ impl ExtFs {
         }
         let root = &r.0[40..100];
         let mut depth = u16_at(root, 6);
-        let mut next = step(root, lb, None, None)?;
+        let mut next = step(self, root, lb, None, None)?;
         loop {
             match next {
                 Step::Hole => return Ok((0, 1, false)),
-                Step::Found(p, n, u, start, len) => return if self.valid(start, len) { Ok((p, n, u)) } else { Err(broken()) },
+                Step::Found(p, n, u, start, len) => return if self.valid(start, len) { Ok((p, n, u)) } else { Err(self.broken()) },
                 Step::Child(c, key) => {
                     if depth == 0 || !self.valid(c, 1) {
-                        return Err(broken());
+                        return Err(self.broken());
                     }
                     depth -= 1;
-                    next = self.with_block(c, |d| step(d, lb, Some(depth), Some(key)))??;
+                    next = self.with_block(c, |d| step(self, d, lb, Some(depth), Some(key)))??;
                 }
             }
         }
@@ -5628,8 +5668,8 @@ impl ExtFs {
     /// node (木の根か節) の下で、lb から先で最初にデータのある範囲 (論理ブロックの先頭, 数)。先頭は lb より前に
     /// しない。未初期化の extent は穴 (0 として読むので)。なければ None (SEEK_DATA / SEEK_HOLE)
     fn ext_next_data(&self, node: &[u8], lb: u64) -> Result<Option<(u64, u64)>, i64> {
-        let n = ext_head(node, None, None)?;
-        ext_sorted(node, n)?;
+        let n = self.ext_head(node, None, None)?;
+        self.ext_sorted(node, n)?;
         let e = |i: usize| &node[12 + i * 12..24 + i * 12];
         if u16_at(node, 6) == 0 {
             for i in 0..n {
@@ -5663,10 +5703,10 @@ impl ExtFs {
         let e = &node[12 + i * 12..24 + i * 12];
         let (b, depth) = (ExtFs::ext_index_child(e), u16_at(node, 6));
         if depth == 0 || !self.valid(b, 1) {
-            return Err(broken());
+            return Err(self.broken());
         }
         let d = self.read_block(b)?;
-        ext_head(&d, Some(depth - 1), Some(u32_at(e, 0)))?;
+        self.ext_head(&d, Some(depth - 1), Some(u32_at(e, 0)))?;
         Ok(d)
     }
 
@@ -5743,8 +5783,8 @@ impl ExtFs {
         let mut node = r.0[40..100].to_vec();
         let depth = u16_at(&node, 6);
         loop {
-            let n = ext_head(&node, None, None)?;
-            ext_sorted(&node, n)?;
+            let n = self.ext_head(&node, None, None)?;
+            self.ext_sorted(&node, n)?;
             rooms.push((u16_at(&node, 4) as usize).saturating_sub(n));
             if u16_at(&node, 6) == 0 {
                 break;
@@ -5842,8 +5882,8 @@ impl ExtFs {
     #[allow(clippy::too_many_arguments)]
     // [lockless]
     fn insert_rec(&self, ino: u32, r: &mut Raw, node: &mut [u8], lb: u32, pb: u64, raw: u32, spare: &mut Vec<u64>) -> Result<Option<(u32, u64)>, i64> {
-        let n = ext_head(node, None, None)?;
-        ext_sorted(node, n)?;
+        let n = self.ext_head(node, None, None)?;
+        self.ext_sorted(node, n)?;
         if u16_at(node, 6) == 0 {
             if ExtFs::leaf_merge(node, lb, pb, raw) {
                 return Ok(None);
@@ -5878,8 +5918,8 @@ impl ExtFs {
         // いないので、ブロックをとってはいけない)
         let root = &mut r.0[40..100];
         if u16_at(root, 6) == 0 {
-            let n = ext_head(root, None, None)?;
-            ext_sorted(root, n)?;
+            let n = self.ext_head(root, None, None)?;
+            self.ext_sorted(root, n)?;
             if ExtFs::leaf_merge(root, lb, pb, raw) {
                 return Ok(());
             }
@@ -5942,15 +5982,15 @@ impl ExtFs {
             Some(ExtFs::ext_index_child(&node[12 + i * 12..24 + i * 12])).filter(|&c| self.valid(c, 1))
         };
         let depth = u16_at(root, 6);
-        let Some(mut b) = child(root, ext_head(root, None, None)?) else { return Ok(false) };
+        let Some(mut b) = child(root, self.ext_head(root, None, None)?) else { return Ok(false) };
         for k in 1..depth {
-            match self.with_block(b, |d| ext_head(d, Some(depth - k), None).map(|n| child(d, n)))?? {
+            match self.with_block(b, |d| self.ext_head(d, Some(depth - k), None).map(|n| child(d, n)))?? {
                 Some(c) => b = c,
                 None => return Ok(false),
             }
         }
         // leaf_merge は、のばせないときは何も変えない
-        if !self.with_block(b, |d| ext_head(d, Some(0), None).map(|_| ExtFs::leaf_merge(d, lb, pb, raw)))?? {
+        if !self.with_block(b, |d| self.ext_head(d, Some(0), None).map(|_| ExtFs::leaf_merge(d, lb, pb, raw)))?? {
             return Ok(false);
         }
         self.modify_block(b, |_| ())?;
@@ -5964,8 +6004,8 @@ impl ExtFs {
     /// 指したままだと、次にそのブロックを取ったファイルと、2 つで持つ)
     // [lockless]
     fn ext_trunc_node(&self, ino: u32, generation: u32, r: &mut Raw, node: &mut Vec<u8>, keep: u64) -> Result<bool, i64> {
-        let n = ext_head(node, None, None)?;
-        ext_sorted(node, n)?;
+        let n = self.ext_head(node, None, None)?;
+        self.ext_sorted(node, n)?;
         let mut out = 0;
         let mut done = Ok(());
         for i in 0..n {
@@ -6027,8 +6067,8 @@ impl ExtFs {
     #[allow(clippy::too_many_arguments)]
     // [lockless]
     fn ext_remove_node(&self, ino: u32, generation: u32, r: &mut Raw, node: &mut [u8], from: u64, to: u64, free: bool, again: &mut Vec<(u32, u64, u32)>) -> Result<bool, i64> {
-        let n = ext_head(node, None, None)?;
-        ext_sorted(node, n)?;
+        let n = self.ext_head(node, None, None)?;
+        self.ext_sorted(node, n)?;
         let max = u16_at(node, 4) as usize;
         let depth = u16_at(node, 6);
         let per = (self.bsize / 512) as i64;
@@ -6167,7 +6207,7 @@ impl ExtFs {
     fn ext_hole(&self, r: &Raw, lb: u64) -> Result<u64, i64> {
         let (mut node, mut next) = (r.0[40..100].to_vec(), 1u64 << 32);
         loop {
-            let n = ext_head(&node, None, None)?;
+            let n = self.ext_head(&node, None, None)?;
             let key = |i: usize| u32_at(&node, 12 + i * 12) as u64;
             let i = (0..n).find(|&i| key(i) > lb).inspect(|&i| next = next.min(key(i))).unwrap_or(n);
             if u16_at(&node, 6) == 0 || i == 0 {
@@ -6458,7 +6498,7 @@ impl ExtFs {
                 let mut o = 0;
                 while o + 8 <= self.bsize {
                     let Some((i, rl, nl, ft)) = dirent(d, o, self.bsize, self.inodes) else {
-                    broken();
+                    self.broken();
                     break;
                 };
                     let tail = i == 0 && rl == DIR_TAIL && nl == 0 && ft == DIR_TAIL_FT && o + rl == self.bsize;
@@ -6482,13 +6522,13 @@ impl ExtFs {
             let b = self.map(ino, &mut r, fb, false)?;
             // 穴はこわれている (Linux の ext4_read_dirblock の "Directory hole found")
             if b == 0 {
-                return Err(broken());
+                return Err(self.broken());
             }
             let hit = self.with_block(b, |d| -> Result<Option<T>, i64> {
                 let (mut o, mut prev) = (0, None);
                 while o + 8 <= self.bsize {
                     // こわれた項目の先に、同じ名前があるかもしれない: ないことにして足さない (Linux の ext4_find_dest_de)
-                    let (i, rl, nl, ft) = dirent(d, o, self.bsize, self.inodes).ok_or_else(|| broken())?;
+                    let (i, rl, nl, ft) = dirent(d, o, self.bsize, self.inodes).ok_or_else(|| self.broken())?;
                     let tail = i == 0 && rl == DIR_TAIL && nl == 0 && ft == DIR_TAIL_FT && o + rl == self.bsize;
                     if !tail && let Some(t) = f(b, d, o, prev) {
                         return Ok(Some(t));
@@ -6553,7 +6593,7 @@ impl ExtFs {
 
     /// 名前で見つけた inode の番号を確かめる (Linux の ext4_lookup の "bad inode number")
     fn named(&self, ino: u32) -> Result<u32, i64> {
-        if self.valid_ino(ino) { Ok(ino) } else { Err(broken()) }
+        if self.valid_ino(ino) { Ok(ino) } else { Err(self.broken()) }
     }
 
     fn find_uncached(&self, dir: u32, name: &str) -> Result<u32, i64> {
@@ -6571,7 +6611,7 @@ impl ExtFs {
         for fb in 0..nblocks {
             let b = self.map(dir, &mut r, fb, false)?;
             if b == 0 {
-                return Err(broken());
+                return Err(self.broken());
             }
             if let Some(ino) = self.block_find(b, name.as_bytes())? {
                 return self.named(ino);
@@ -6587,7 +6627,7 @@ impl ExtFs {
             let mut o = 0;
             while o + 8 <= self.bsize {
                 let Some((i, rl, nl, _)) = dirent(d, o, self.bsize, self.inodes) else {
-                    broken();
+                    self.broken();
                     break;
                 };
                 if i != 0 && nl == name.len() && nl <= rl - 8 && &d[o + 8..o + 8 + nl] == name {
@@ -6773,7 +6813,7 @@ impl ExtFs {
         if r.flags() & INDEX_FL != 0 && name != "." && name != ".." {
             match self.dx_entry_at(dir, name) {
                 Err(e) if e == -NOIO_EAGAIN => {}
-                Ok(Some((i, _))) if !self.valid_ino(i) => return Err(broken()),
+                Ok(Some((i, _))) if !self.valid_ino(i) => return Err(self.broken()),
                 res => return res,
             }
         }
@@ -6783,7 +6823,7 @@ impl ExtFs {
             (i != 0 && nl <= rl - 8 && &d[o + 8..o + 8 + nl] == name.as_bytes()).then(|| (i, (b, o, rl, prev.map(|p| (p, u16_at(d, p + 4) as usize)))))
         })?;
         match hit {
-            Some((i, _)) if !self.valid_ino(i) => Err(broken()),
+            Some((i, _)) if !self.valid_ino(i) => Err(self.broken()),
             hit => Ok(hit),
         }
     }
@@ -6813,7 +6853,7 @@ impl ExtFs {
     fn set_dotdot(&self, dir: u32, parent: u32) -> Result<(), i64> {
         let r = self.read_inode(dir)?;
         let ents = self.dir_entries(dir)?;
-        let e = ents.iter().find(|e| e.4 == "..").ok_or_else(|| broken())?;
+        let e = ents.iter().find(|e| e.4 == "..").ok_or_else(|| self.broken())?;
         let done = self.modify_dir_block(dir, r.gen_no(), e.0, |d| put32(d, e.1, parent));
         self.name_gone(dir, "..");
         done
@@ -6854,7 +6894,7 @@ impl ExtFs {
     fn release(&self, ino: u32, r: &mut Raw) -> Result<(), i64> {
         // こわれた名前が指していた、消してはいけないもの
         if ino == ROOT_INO || !self.valid_ino(ino) {
-            return Err(broken());
+            return Err(self.broken());
         }
         // ブロックを放す: 眠って待っている読みはやりなおす
         self.wgen.inc();
@@ -7671,7 +7711,7 @@ impl crate::vfs::Later for ExtInode {
 impl Drop for ExtInode {
     fn drop(&mut self) {
         // たいていは数を減らすだけ: ext4 のロックをいっしょに持って (閉じる close と、作る・消す fastdir が同時に動く)
-        {
+        let quick = {
             let _e = fs_lock_shared();
             let _b = book();
             let quick = {
@@ -7688,9 +7728,21 @@ impl Drop for ExtInode {
                 }
             };
             if quick {
+                let dead = self.fs.dead.load(Ordering::Relaxed);
+                // SAFETY: ここでだけ落とし、あとは使わない
                 unsafe { ManuallyDrop::drop(&mut self.fs) };
-                return;
+                if !dead {
+                    return;
+                }
             }
+            quick
+        };
+        if quick {
+            // 使う人のいなくなったものの、最後かもしれない (大きなロックの外なら、つぎに見る人が)
+            if crate::smp::holding() {
+                more::reap();
+            }
+            return;
         }
         // 消したが使われていたもの (orphan) の最後: 片づけはひとりで持って
         let _e = fs_lock();
@@ -7779,7 +7831,12 @@ impl ExtInode {
         Ok(())
     }
 
-    /// スワップファイルにする (swapon): ファイルのページがディスク (root の区画) のどこにあるかを
+    /// 乗っている区画
+    pub fn part(&self) -> crate::block::Part {
+        *self.fs.disk
+    }
+
+    /// スワップファイルにする (swapon): ファイルのページがディスク (part の区画) のどこにあるかを
     /// (ファイルのページ, セクタ, ページ数) の並びで返す。穴や、まだ書いていないところ、
     /// 1 ページの中でブロックがとぎれているところがあれば EINVAL。
     /// 書きかけの中身を先にディスクへ出し、覚えているブロックは捨てる (このあとは直接読み書きされる)
@@ -8512,7 +8569,7 @@ impl ExtInode {
                     if b == 0 {
                         return Err(-EIO);
                     }
-                    let w = crate::blkcg::paid(|| crate::block::write_atomic_root(b * (self.fs.bsize / crate::block::SECTOR) as u64, buf));
+                    let w = crate::blkcg::paid(|| crate::block::write_atomic(&self.fs.disk, b * (self.fs.bsize / crate::block::SECTOR) as u64, buf));
                     if w.is_ok() {
                         self.fs.cache.borrow_mut().fresh.remove_range(b, b + 1, |_, _| ());
                     }
@@ -9050,7 +9107,7 @@ impl Inode for ExtInode {
             return Err(einval());
         }
         modified()?;
-        let l = crate::block::limits(&crate::block::root());
+        let l = crate::block::limits(&self.fs.disk);
         if (pos | len as u64) & (l.logical as u64 - 1) != 0 || addr as u64 & l.dma_align as u64 != 0 {
             return Err(einval());
         }
@@ -9281,7 +9338,7 @@ impl Inode for ExtInode {
         if !crate::cred::current().capable(crate::cred::CAP_SYS_ADMIN) {
             return Some(Err(-EPERM));
         }
-        if crate::block::limits(&crate::block::root()).discard_max == 0 {
+        if crate::block::limits(&self.fs.disk).discard_max == 0 {
             return Some(Err(-EOPNOTSUPP));
         }
         let pt = crate::proc::current().pt();
@@ -9499,9 +9556,30 @@ impl Inode for ExtInode {
         true
     }
 
+    fn unmounted(&self) {
+        self.last_unmount();
+    }
+
+    fn reconfigure(&self, data: &str) -> Result<(), i64> {
+        self.fs.reconfigure(data)
+    }
+
+    /// 装置が読むだけなら EACCES (Linux の reconfigure_super)、aios の書けない形なら EROFS
+    fn may_write(&self) -> Result<(), i64> {
+        match self.fs.ro {
+            false => Ok(()),
+            true if crate::block::read_only(&self.fs.disk) => Err(-13),
+            true => Err(-EROFS),
+        }
+    }
+
+    fn always_ro(&self) -> bool {
+        self.fs.ro
+    }
+
     fn settle(&self) {
         if let Err(e) = self.fs.settle() {
-            println!("extfs: cannot mark the file system clean: error {}", e);
+            println!("extfs: cannot mark {} clean: error {}", self.fs.name, e);
         }
     }
 

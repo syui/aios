@@ -219,9 +219,10 @@ test/fchroot.c は root で Linux と 8 行同じ。
     `extfs: error: corrupted file system (場所)` (5 秒に 10 こまで)。次の書き出しで、スーパーブロックにも書きのこす
     (note_broken。Linux の ext4_update_super と同じ s_state の EXT4_ERROR_FS、s_error_count、はじめとさいごの時刻と場所):
     e2fsck は -f がなくても全部を調べて直し、直すまでは、マウントのたびに dmesg で言う。`aios health` の `fs`。
-    Linux の errors=remount-ro と panic (s_errors) は見ず、いつも errors=continue と同じ。test/diskerr.py
+    スーパーブロックの s_errors か `errors=` が remount-ro なら、もう書かせない (EROFS)。panic のものも、機械は止めずに
+    remount-ro と同じ。test/diskerr.py、test/extmount.c
   - たしかめは test/badext.py (正しい像を、チェックサムを合わせなおしながらこわして、1 つずつ起こす。落ちない、止まらない、
-    区画の外に書かない) と、逆の test/goodext.py (mke2fs の作りかたを変えた正しい像を、こわれていると言わない。使ったあとも
+    区画の外に書かない。`--data` は、ルートでなく loop でマウントして、外して、もう 1 度) と、逆の test/goodext.py (mke2fs の作りかたを変えた正しい像を、こわれていると言わない。使ったあとも
     e2fsck がきれい。手で書いたジャーナルの再生が e2fsck と同じ)、test/extindex.py (e2fsck がつけた索引を、名前で引く)
   - 索引の名前のハッシュ (kernel/src/dirhash.rs) は、ai/lang の kernel/dirhash から書き出したもので、証明がある (doc/ailang.md)
 - **ブロックを放すとき**: とちゅうでしくじっても (読めないディスク、キャッシュにないブロック)、放したブロックを指したままの inode を
@@ -311,6 +312,31 @@ ntfs3 と同じ。書くときの印 (discard、prealloc など) は、受ける
 
 ディスクの中身は信じない (長さ、番号、場所、輪)。test/badntfs.py は、Windows が作った像 (test/ntfs.img.xz。作りかたは
 test/mkntfs.ps1) を、Windows から見た大きさ、sha256、日時の表 (test/ntfs.tsv) とくらべ、そのあと像をこわしながらためす。
+
+### ルートのほかの ext4
+
+`mount -t ext4 DEV DIR` (ext3、ext2 も) は、区画、ディスクまるごと、loop の上のものを、ルートと同じ作り (ExtFs) でマウントする
+(kernel/src/extmount.rs)。コンテナのデータを、ルートと分けたディスクに置くため。
+
+- 装置はひとりじめする (O_EXCL の口や、ほかのマウントがあれば EBUSY)。書けない装置は、読むだけでなければ EACCES。同じ装置をもう
+  1 度マウントすると同じもの (ro と rw がちがえば EBUSY)
+- 途中でやめたマウント (マウント先がディレクトリでない、fsconfig で作っただけで口を閉じた) も、装置をすぐに放す (vfs::unused)
+- 外す (umount) と、みな書いて、ジャーナルを空にし、きれいに止めた印をつけてから、装置を放す。だから、すぐに mkfs や e2fsck が使える。
+  開いたままの MNT_DETACH では、さいごの 1 つを閉じたとき。使っている人には、つないでいる loop と、スワップファイルも入る
+- 電源が切れたものや、引きぬいたものは、次のマウントがジャーナルを再生する (読むだけのマウントでも。書けない装置なら EROFS で、
+  `noload` なら再生しないで読む)
+- オプション: `noload` (`norecovery`)、`errors=continue | remount-ro | panic` (panic は remount-ro と同じ)。同じことしかしない
+  `data=ordered` と、5 秒より長い `commit=`、速さのための印 (delalloc、barrier など) は受けて、何も変えない。ほかは EINVAL
+- 1 台が黙っても、ほかは待たない: ディスクを待つあいだは、どのロックも持たない。2 台めが 6 秒ずつ黙るあいだ、ルートに書く人の
+  いちばん長い待ちは 0.25 秒 (たくさん書くとき)、ふつうは数 ms (test/datadisk.py の silent)
+- キャッシュ (読んだブロック) は ext4 ごとに持ち、空きが少なくなれば、みなから放す。書き残しの上限は、空きメモリの割合なので、台数が
+  増えても増えない
+- 大きなロックなしの作る・消す・開く (fastdir.rs) は、ルートだけ。stat と、キャッシュにあるものを読むのは、どれも速い道
+
+まだのもの: 2 台めの virtio-blk と NVMe (読むだけの NVMe は別にある)、loop の上のファイルを swapon (EINVAL)。
+
+たしかめは test/extmount.c (root。loop。Linux でも同じ答え)、test/datadisk.py (USB: 使う、黙る、引きぬいてさし直す、電源切れ)、
+test/badext.py の `--data`。
 
 ### さいごの空き
 
@@ -604,7 +630,7 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
 
 root でない人は fuse3 のパッケージ (libfuse) の setuid の fusermount3 でマウントする (setfsuid で自分になって /dev/fuse を開き、
 自分の書けるディレクトリに nosuid,nodev と自分の user_id= / group_id= で。fd は _FUSE_COMMFD のソケットで返す)。外すのは
-fusermount3 -u (-z で lazy)。root は toybox の umount で (-l で lazy、-f で答えないサーバーとのつながりを切る)。/etc/mtab は Linux のディストリビューションと同じく ../proc/self/mounts へのリンク (fs.rs が起動の
+fusermount3 -u (-z で lazy)。root は umount で (-l で lazy、-f で答えないサーバーとのつながりを切る)。/etc/mtab は Linux のディストリビューションと同じく ../proc/self/mounts へのリンク (fs.rs が起動の
 ときに置く)。fusermount3 はその user_id= で自分のものかを見るので、ほかの人のものは「entry not found」。mcpfs (fuser) も root で
 なければこれを呼ぶ: `mcpfs-fusefs mount stdio:// ~/mcp -- aigpt server` で、アイの記憶の MCP のツールが `~/mcp/tools/read_core`
 のようなコマンドになる。サーバーが死ねば ENOTCONN で、`fusermount3 -u ~/mcp` で外す (doc/tools.md の
@@ -629,6 +655,8 @@ loopdev.rs (Linux の drivers/block/loop.c)。ファイル (かブロック装�
 - LOOP_CLR_FD は AUTOCLEAR の印をつけて、最後に閉じたときに外す。開いているのが 1 人だけなら、すぐに開けなくなり (ENXIO)、
   読み書きは EIO
 - つなぐ先はブロック装置でもいい (loop を loop の上に重ねる。virtio-blk や mmc の区画も)
+- O_EXCL で開くと、ひとりじめ (Linux の bd_holder: ほかの O_EXCL は EBUSY)。マウントもこれで持つので、マウントしている loop を mkfs は開けない
+- つないでいるファイルのあるファイルシステムは、使っているもの: umount と、読むだけにするのは EBUSY
 
 Linux とのちがい: ブロック装置のページキャッシュがない (読み書きはそのままつないだファイルへ。Linux はキャッシュに持って
 fsync まで書かない)。区画を読まない (PARTSCAN は印だけで loopNpM はない)。DIRECT_IO はない (0 だけ受ける)。

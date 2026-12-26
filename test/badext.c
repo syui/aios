@@ -1,12 +1,15 @@
 // こわれた (だれかが作った) ext4 で、カーネルが落ちないか、止まらないか: test/badext.py の中で /init として動く。
 //   カーネルのコマンドラインに badext.make があれば: いろいろな形のもの (索引つきのディレクトリ、深い extent の木、大きな xattr、シンボリックリンク、消したまま
 //   開いているもの) を作って、書いて、"badext: made" と言って待つ (ここで切る: orphan とジャーナルののこった像になる)
+//   badext.data があれば: こわした像 (/img) を loop につないで /mnt にマウントし (書けなければ、読むだけで)、その中へ chroot して同じことをして、外して、
+//   もう 1 度マウントして読む
 //   なければ (像はこわしてある): /tmp に写した自分に替わってから、みなたどって、読んで、書いて、消す。答えは見ない
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/falloc.h>
+#include <linux/loop.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -138,6 +141,13 @@ static void look(const char *p, int depth, int change) {
     }
 }
 
+/* こわした像を /mnt に。書けるようにできなければ、読むだけで */
+static int bad_mount(const char *dev) {
+    if (mount(dev, "/mnt", "ext4", 0, 0) == 0) return 0;
+    printf("mount: %s\n", strerror(errno));
+    return mount(dev, "/mnt", "ext4", MS_RDONLY, "noload");
+}
+
 static void say(const char *what) { printf("at %s\n", what); }
 
 int main(int argc, char **argv) {
@@ -146,7 +156,15 @@ int main(int argc, char **argv) {
     int c = open("/proc/cmdline", O_RDONLY);
     if (c >= 0) buf[read(c, buf, 4000) & 4095] = 0, close(c);
     if (argc < 2 && strstr(buf, "badext.make")) make();
-    if (argc < 2) {
+    int data = argc < 2 && strstr(buf, "badext.data") != 0, loop = -1;
+    if (data) {
+        mount("dev", "/dev", "devtmpfs", 0, 0);
+        int img = open("/img", O_RDWR);
+        loop = open("/dev/loop0", O_RDWR);
+        if (loop < 0 || ioctl(loop, LOOP_SET_FD, img)) printf("badext: cannot make the loop: %s\n", strerror(errno));
+        close(img);
+        if (bad_mount("/dev/loop0")) printf("mount: %s\nbadext: done -1\n", strerror(errno)), reboot(RB_POWER_OFF);
+    } else if (argc < 2) {
         // 自分のファイルの中身を、こわれたディスクから読まなくてよいように
         int in = open("/init", O_RDONLY), o = open("/tmp/init", O_WRONLY | O_CREAT, 0755);
         for (ssize_t n; (n = read(in, buf, sizeof buf)) > 0;) if (write(o, buf, n) != n) break;
@@ -160,6 +178,7 @@ int main(int argc, char **argv) {
     // 子で: 親 (init) は残る
     pid_t p = fork();
     if (!p) {
+        if (data) chroot("/mnt"), chdir("/");
         statfs("/", &sf);
         say("read"), walk("/", 0, 0), look("/", 0, 0);
         say("write"), seen = 0, walk("/", 0, 1), look("/", 0, 1), sync();
@@ -174,6 +193,16 @@ int main(int argc, char **argv) {
     }
     int st;
     waitpid(p, &st, 0);
+    if (data) {
+        if (umount("/mnt")) printf("badext: cannot umount: %s\n", strerror(errno));
+        int x = open("/dev/loop0", O_RDONLY | O_EXCL);
+        if (x < 0) printf("badext: cannot take the disk back: %s\n", strerror(errno));
+        close(x);
+        if (bad_mount("/dev/loop0") == 0) {
+            if (!(p = fork())) chroot("/mnt"), chdir("/"), walk("/", 0, 0), _exit(0);
+            waitpid(p, 0, 0), umount("/mnt");
+        }
+    }
     printf("badext: done %d\n", st);
     sync();
     reboot(RB_POWER_OFF);

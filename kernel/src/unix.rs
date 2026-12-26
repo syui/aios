@@ -2300,7 +2300,7 @@ fn held(s: &UnixRef, mut f: impl FnMut(&FileRef, &UnixRef)) {
     }
 }
 
-/// どのソケットの行列にあるファイルも f に (file::each_sent)
+/// どのソケットの行列にあるファイルも f に (file::each_kept)
 pub fn each_sent(f: &mut dyn FnMut(&FileRef)) {
     for s in ALL.get().iter().filter_map(|w| w.upgrade()) {
         let b = s.borrow();

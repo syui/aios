@@ -101,7 +101,7 @@ impl ExtFs {
                     let mut o = 0;
                     while o + 8 <= self.bsize {
                         let Some((i, rl, nl, ft)) = dirent(d, o, self.bsize, self.inodes) else {
-                            broken();
+                            self.broken();
                             break;
                         };
                         if i != 0 {
@@ -248,7 +248,7 @@ impl ExtFs {
     // [lockless]
     fn dir_map(&self, dir: u32, r: &mut Raw, lb: u64) -> Result<u64, i64> {
         match self.map(dir, r, lb, false)? {
-            0 => Err(broken()),
+            0 => Err(self.broken()),
             b => Ok(b),
         }
     }
@@ -263,7 +263,7 @@ impl ExtFs {
         let off = 0x18 + info_len;
         // Linux の dx_probe: 段の数、情報の長さ (8 だけ)、しるし
         if levels > 1 || info_len != 8 || rdata[0x1f] & 1 != 0 {
-            return Err(broken());
+            return Err(self.broken());
         }
         let Some(hasher) = self.hasher(rdata[0x1c]) else { return Err(-EROFS) };
         let hash = aim(&hasher);
@@ -287,7 +287,7 @@ impl ExtFs {
     // [lockless]
     fn dx_sane(&self, dx: &Dx) -> Result<(), i64> {
         if dx.limit() != self.dx_limit(dx.off) || dx.count() == 0 || dx.count() > dx.limit() {
-            return Err(broken());
+            return Err(self.broken());
         }
         Ok(())
     }
@@ -327,7 +327,7 @@ impl ExtFs {
             let (mut o, mut prev) = (0, None);
             while o < end {
                 let Some((i, rl, nl, _)) = dirent(d, o, end, self.inodes) else {
-                    broken();
+                    self.broken();
                     break;
                 };
                 if i != 0 && &d[o + 8..o + 8 + nl] == name.as_bytes() {
@@ -355,7 +355,7 @@ impl ExtFs {
             let (mut o, mut prev) = (0, None);
             while o < end {
                 let Some((i, rl, nl, _)) = dirent(d, o, end, self.inodes) else {
-                    broken();
+                    self.broken();
                     break;
                 };
                 if i != 0 && nl <= rl - 8 && &d[o + 8..o + 8 + nl] == name.as_bytes() {
@@ -431,7 +431,7 @@ impl ExtFs {
             let mut o = 0;
             while o < end {
                 let Some((i, rl, nl, _)) = dirent(d, o, end, self.inodes) else {
-                    broken();
+                    self.broken();
                     break;
                 };
                 let used = if i == 0 { 0 } else { rec_len_for(nl) };
@@ -615,7 +615,7 @@ impl ExtFs {
             let mut o = 0;
             while o < end {
                 // とちゅうでこわれていれば、分けて書きなおさない (そこから先の名前をなくさない)
-                let (i, rl, nl, ft) = dirent(d, o, end, self.inodes).ok_or_else(|| broken())?;
+                let (i, rl, nl, ft) = dirent(d, o, end, self.inodes).ok_or_else(|| self.broken())?;
                 if i != 0 {
                     out.push(DirEnt { ino: i, name: d[o + 8..o + 8 + nl].to_vec(), ft });
                 }
@@ -653,7 +653,7 @@ impl ExtFs {
             let mut o = 0;
             while o < end {
                 let Some((i, rl, nl, _)) = dirent(d, o, end, self.inodes) else {
-                    broken();
+                    self.broken();
                     break;
                 };
                 let used = if i == 0 { 0 } else { rec_len_for(nl) };

@@ -690,6 +690,10 @@ pub trait Inode {
     /// これからすること (Soon) が読むブロックを、先にキャッシュへ。眠る (proc::io_restart)。何も変えない
     fn ready(&self, _what: Soon) {}
     // ---- 呼ぶと眠るもの (FUSE: 答えはサーバーから。fuse.rs) ----
+    /// 書けるように付けなおせるか (remount_sb)
+    fn may_write(&self) -> Result<(), i64> {
+        Ok(())
+    }
     /// 書けないファイルシステムか (ntfs3): 書けるように付けなおしても、読むだけのまま (Linux の squashfs_reconfigure)
     fn always_ro(&self) -> bool {
         false
@@ -2290,6 +2294,9 @@ pub fn remount(path: &str, attrs: u32, keep_atime: bool, sb: bool, data: &str) -
 pub fn remount_sb(root: &InodeRef, ro: bool) -> Result<(), i64> {
     const EBUSY: i64 = 16;
     let fs = root.id().0;
+    if !ro {
+        root.may_write()?;
+    }
     let ro = ro || root.always_ro();
     if ro && !sb_ro(fs) {
         shed_later(|_| true, u64::MAX);
@@ -2331,12 +2338,14 @@ pub fn emergency_remount() {
 /// あるか。写したもの (mmap) は、開いたものをもっている。もっていなければ (大きなロックなしの mmap)、書ける共有の写しだけ
 fn in_use_to_write(fs: usize) -> bool {
     let (mut writes, mut open) = (false, Vec::new());
-    crate::proc::each_open_file(|of| {
+    let mut see = |of: &crate::file::OpenFile| {
         if let Some((ino, _)) = of.node().filter(|n| n.0.id().0 == fs) {
             writes |= of.writable();
             open.push(ino.clone());
         }
-    });
+    };
+    crate::proc::each_open_file(&mut see);
+    crate::file::each_kept(&mut |f| _ = f.try_borrow().map(|of| see(&of)));
     crate::proc::each_vma(|v| {
         if let crate::vm::Backing::File { ino, .. } = &v.back
             && ino.id().0 == fs
@@ -2528,7 +2537,7 @@ pub const MNT_EXPIRE: u64 = 4;
 /// MNT_EXPIRE の印をつけたマウントの番号 (Linux の mnt_expiry_mark)
 static EXPIRING: crate::spinlock::SpinLock<Vec<u32>> = crate::spinlock::SpinLock::new(Vec::new());
 
-/// 使っている人 (開いたもの、写したもの、動かしているプログラム、cwd、根、送っている途中のもの) のいるマウントの番号 (Linux の
+/// 使っている人 (開いたもの、写したもの、動かしているプログラム、cwd、根、送っている途中のもの、loop のもと、スワップ) のいるマウントの番号 (Linux の
 /// mnt_count)。/dev/null などの装置と bind したソケットは、aios ではパスを持たないので数えない (名前つきのパイプは数える: node)
 fn users() -> alloc::collections::BTreeSet<u32> {
     let tables = all_tables();
@@ -2545,7 +2554,7 @@ fn users() -> alloc::collections::BTreeSet<u32> {
             crate::proc::Held::Name(n, id) => named(ns, n, Some(id.0)),
         });
     });
-    crate::file::each_sent(&mut |f| {
+    crate::file::each_kept(&mut |f| {
         if let Ok(of) = f.try_borrow() {
             used.extend(of.node().map(|(_, s)| s.mnt()));
         }
@@ -3241,6 +3250,12 @@ pub fn detached_new(root: InodeRef, source: &str, fstype: &str, ro: bool, attrs:
     Ok(detach(alloc::vec![Rc::new(m)]))
 }
 
+/// 作ったのに、マウントしなかったファイルシステム (mount(2) のとちゅうでだめになった、fsmount しないで口を閉じた): 口のない、はなれた
+/// マウントにして捨てる。ほかにマウントがなければ、片づけ (sweep) が Inode::unmounted を呼んで、装置を放す
+pub fn unused(root: InodeRef) {
+    detach(alloc::vec![Rc::new(Mount::new(root, "none", "none", true, 0))]);
+}
+
 /// 木 mounts を、はなれたマウントに。番号を返す
 fn detach(mounts: Vec<Rc<Mount>>) -> u32 {
     let mounts: Table = mounts.into();
@@ -3501,6 +3516,24 @@ fn all_roots() -> Vec<InodeRef> {
         roots.extend(t.list.borrow().iter().map(|m| m.root.clone()));
     }
     roots
+}
+
+/// 同じ装置を、もうマウントしているか (find は、その装置の、まだあるファイルシステムの番号)。外したばかりのものは、いま書いて止めて
+/// いるか、書き出しのスレッドなどが少しのあいだ持っている: なくなるのを待つ (Linux の grab_super)。使いまわすと、読むだけかの印も、
+/// 覚えた中身も、外す前のものになる
+pub fn still_mounted(find: &dyn Fn() -> Option<usize>) -> Result<bool, i64> {
+    let end = crate::timer::uptime_ns() + 30_000_000_000;
+    while let Some(fs) = find() {
+        if fs_mounted(fs) {
+            return Ok(true);
+        }
+        let now = crate::timer::uptime_ns();
+        if now >= end {
+            return Err(-16);
+        }
+        crate::proc::sleep_until_ns(&raw const GONE_FS as usize, now + 1_000_000)?;
+    }
+    Ok(false)
 }
 
 /// ファイルシステム fs が、どこかにマウントしてあるか

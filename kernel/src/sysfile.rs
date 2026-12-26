@@ -4671,17 +4671,14 @@ pub fn mount(srcp: usize, targetp: usize, typep: usize, flags: u64, datap: usize
         // 読むだけかも
         t => vfs::mount_fs(t, src.as_deref(), &data, ro)?,
     };
-    // 根がファイルのもの (FUSE の rootmode) はファイルに、ディレクトリのものはディレクトリに (Linux の graft_tree。作ったあと)
-    if root.meta().is_dir() != dir.meta().is_dir() {
-        return Err(-ENOTDIR);
-    }
     // MS_RDONLY の新しい tmpfs と FUSE は、マウントもファイルシステムも読むだけ (Linux の SB_RDONLY と MNT_READONLY)。
     // proc などの分けあうファイルシステムは、マウントだけ
     if ro && (fstype == "tmpfs" || matches!(fstype.split('.').next(), Some("fuse" | "fuseblk"))) {
         vfs::set_sb_ro(root.id().0, true);
     }
-    vfs::mount_ro(&to.here(), root, src.as_deref().unwrap_or("none"), &fstype, ro, ms_attrs(flags))?;
-    Ok(0)
+    // (根がファイルのもの (FUSE の rootmode) はファイルに、ディレクトリのものはディレクトリに)
+    let r = vfs::mount_ro(&to.here(), root.clone(), src.as_deref().unwrap_or("none"), &fstype, ro, ms_attrs(flags));
+    r.inspect_err(|_| vfs::unused(root)).map(|_| 0)
 }
 
 /// mount(2) の data (Linux の copy_mount_options): 1 ページまで、さわれるところまで。はじめからさわれなければ EFAULT

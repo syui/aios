@@ -762,6 +762,9 @@ fn now_stat(p: &Proc, key: &[u8], follow: bool, st: Stat, fresh: bool, base: Opt
     if fresh {
         return Some(st);
     }
+    if !crate::fastdir::on_root(&st) {
+        return None;
+    }
     let tag = crate::vfs::mnt_tag(p);
     let s = slot_of(tag, key, follow)?;
     let seq = s[SEQ].load(Acquire);
@@ -953,7 +956,7 @@ fn dir_base(p: &Proc, dirfd: i64, out: &mut [u8; PATH]) -> Option<(usize, u64)> 
         return None;
     }
     match check(p, key, true, false)? {
-        Answer::Found(st, ..) if st.mode & 0o170000 == 0o040000 && st.ino == ino.id().1 => {}
+        Answer::Found(st, ..) if is_dir(&st) && st.ino == ino.id().1 => {}
         _ => return None,
     }
     out[..key.len()].copy_from_slice(key);
@@ -981,7 +984,7 @@ pub fn dir_lookup(p: &Proc, dirfd: i64, dpath: &[u8], norm: &mut [u8; PATH]) -> 
         return None;
     }
     match a {
-        Answer::Found(st, _, _, _, mnt) if st.mode & 0o170000 == 0o040000 => Some((st.ino, len, mnt)),
+        Answer::Found(st, _, _, _, mnt) if is_dir(&st) => Some((st.ino, len, mnt)),
         _ => None,
     }
 }
@@ -992,9 +995,15 @@ pub fn dir_lookup(p: &Proc, dirfd: i64, dpath: &[u8], norm: &mut [u8; PATH]) -> 
 // [lockless]
 pub fn dir_of(p: &Proc, key: &[u8]) -> Option<u64> {
     match check(p, key, true, false)? {
-        Answer::Found(st, ..) if st.mode & 0o170000 == 0o040000 => Some(st.ino),
+        Answer::Found(st, ..) if is_dir(&st) => Some(st.ino),
         _ => None,
     }
+}
+
+/// ルートの ext4 のディレクトリか: inode の番号だけで引く速い道 (fastdir.rs) の相手はルートだけなので、ほかの ext4 のものは渡さない
+// [lockless]
+fn is_dir(st: &Stat) -> bool {
+    st.mode & 0o170000 == 0o040000 && crate::fastdir::on_root(st)
 }
 
 /// key (畳んだパス) の答えが表にあって、いまも正しく、呼んだ人が途中を通れれば、その答え。ino なら inode の中身の版も見る

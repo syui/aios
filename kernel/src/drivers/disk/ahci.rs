@@ -1246,7 +1246,8 @@ fn attach(k: usize) {
         seq: 0,
         info: Vec::new(),
         dead: false,
-        lost: false,
+        hidden: false,
+        lost: 0,
         opens: 0,
         release: |_| {},
     };

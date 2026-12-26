@@ -1516,7 +1516,7 @@ pub fn mount_blk(source: Option<&str>, data: &str, ro: bool) -> Result<InodeRef,
         }
         return c.root().map(|r| r as InodeRef).ok_or(-ENOTCONN);
     }
-    let file = crate::file::open_blkdev(bd.0, bd.1, if ro { crate::file::O_RDONLY } else { crate::file::O_RDWR })?;
+    let file = crate::file::open_blkdev(bd.0, bd.1, crate::file::O_EXCL | if ro { crate::file::O_RDONLY } else { crate::file::O_RDWR })?;
     let (dev_ro, lbs) = match &file {
         Kind::Ops(f) => f.bdev().unwrap_or((false, 512)),
         _ => (false, 512),

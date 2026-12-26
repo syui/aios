@@ -1179,14 +1179,16 @@ pub struct Proc {
     pub killable: bool,
     /// ディスクを読まない区間 (preadv2 の RWF_NOWAIT): キャッシュになければ EAGAIN (extfs の with_block)
     pub noio: u32,
+    /// 眠らない区間 (awake): ディスクは回って待つ
+    awake: u32,
     /// 新しく読んだものをキャッシュに残さない区間 (RWF_DONTCACHE)
     pub dontcache: u32,
     /// read のとちゅう: 開いた口の先読みの知らせと、のこりのページの数 (64 KiB ずつ読むので、キャッシュの下からは見えない)
     read_hint: crate::vfs::FaultRa,
-    /// io_restart の中か: 中なら、ディスクから読みたいところ (はじめのブロック, 数。まだなければ数が 0)
-    io_want: Option<(u64, u64)>,
+    /// io_restart の中か: 中なら、ディスクから読みたいところ (IoWant。まだなければ数が 0)
+    io_want: Option<IoWant>,
     /// 大きなロックなしの道 (syscall::fast) が、キャッシュになくてやめたブロック [b, b + n) (fast_want)
-    fast_want: Option<(u64, u64)>,
+    fast_want: Option<IoWant>,
     /// 起こされた時刻 (ns、走りだしたら 0)。起こされてから走るまで (/proc/bkl の「起こされてから走るまで」)
     woken_ns: u64,
     /// sched_yield で順番をゆずった (CPU からおりるときに、後ろに回す)
@@ -1421,6 +1423,7 @@ impl Proc {
         killable: false,
         flush_sleep: 0,
         noio: 0,
+        awake: 0,
         io_want: None,
         fast_want: None,
         dontcache: 0,
@@ -5123,7 +5126,7 @@ pub fn copied_page() {
 #[cold]
 pub fn give_way() {
     use core::sync::atomic::Ordering::Relaxed;
-    if !crate::smp::holding() || cur().is_none() || noio_on() {
+    if !crate::smp::holding() || cur().is_none() || noio_on() || awake_on() {
         return;
     }
     // 1 回の呼び出しがたくさん使うなら、cgroup の上限はそのとちゅうでも守らせる (Linux の try_charge_memcg の終わりの
@@ -5634,7 +5637,19 @@ pub fn fp_restore(f: &FpState) {
 /// いまのプロセスが io_sleepable の中か (プロセスがなければ false)
 // [lockless]
 pub fn io_sleep_ok() -> bool {
-    cur().is_some_and(|i| procs()[i].io_sleep > 0)
+    cur().is_some_and(|i| procs()[i].io_sleep > 0 && procs()[i].awake == 0)
+}
+
+/// f のあいだ、ファイルの読み書きも眠らない: ファイルをもとにしたディスク (block.rs の node) の、眠ってはいけない読み書き
+pub fn awake<R>(f: impl FnOnce() -> R) -> R {
+    current().awake += 1;
+    let r = f();
+    current().awake -= 1;
+    r
+}
+
+pub fn awake_on() -> bool {
+    cur().is_some_and(|i| procs()[i].awake > 0)
 }
 
 /// f のあいだ、ディスクを待つときに眠ってよい (読むだけの道で、RefCell を借りたまま呼ばないところ)
@@ -5648,7 +5663,7 @@ pub fn io_sleepable<R>(f: impl FnOnce() -> R) -> R {
 /// いま、書いた人として書き出しを待ってよいか: カーネルのスレッド (書き出しのスレッド、loop) は待たず、読みをやりなおす途中
 /// (io_restart) と眠れないところ (noio) でも待たない
 pub fn may_throttle() -> bool {
-    crate::smp::holding() && cur().is_some_and(|i| !procs()[i].kthread && procs()[i].io_want.is_none() && procs()[i].noio == 0)
+    crate::smp::holding() && cur().is_some_and(|i| !procs()[i].kthread && procs()[i].io_want.is_none() && procs()[i].noio == 0 && procs()[i].awake == 0)
 }
 
 /// f のあいだ、書き出し (ext4 の flush) はディスクを眠って待つ (ほかの CPU は大きなロックと ext4 のロックを使える)。
@@ -5675,10 +5690,19 @@ pub fn flush_sleep_restore(n: u32) {
     }
 }
 
-/// ルートのファイルシステムのブロック [b, b + n) をキャッシュに読む、眠る関数 (extfs が置く: fn(u64, u64) -> bool)
+/// 読みたいブロック: (ファイルシステムの番号, はじめのブロック, 数)
+pub type IoWant = (usize, u64, u64);
+
+/// ファイルシステムのブロック [b, b + n) をキャッシュに読む、眠る関数 (extfs が置く: fn(usize, u64, u64) -> bool)
 static IO_FETCH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-pub fn set_io_fetch(f: fn(u64, u64) -> bool) {
+fn io_fetch() -> Option<fn(usize, u64, u64) -> bool> {
+    let f = IO_FETCH.load(core::sync::atomic::Ordering::Acquire);
+    // SAFETY: set_io_fetch が fn(usize, u64, u64) -> bool だけを置く
+    (f != 0).then(|| unsafe { core::mem::transmute::<usize, fn(usize, u64, u64) -> bool>(f) })
+}
+
+pub fn set_io_fetch(f: fn(usize, u64, u64) -> bool) {
     IO_FETCH.store(f as usize, core::sync::atomic::Ordering::Release);
 }
 
@@ -5691,19 +5715,14 @@ const IO_RESTARTS: usize = 4096;
 /// 書きが終わるのを、大きなロックを持って回って待っていた。呼ぶのは、借りているもの (RefCell、開いたファイル) も、途中まで
 /// 書きかえたものもないところ。f は何度動いても同じもの
 pub fn io_restart<R>(mut f: impl FnMut() -> R) -> R {
-    let fetch = IO_FETCH.load(core::sync::atomic::Ordering::Acquire);
-    if fetch == 0 || cur().is_none_or(|i| procs()[i].io_want.is_some() || procs()[i].noio > 0) {
-        return f();
-    }
-    // SAFETY: set_io_fetch が fn(u64, u64) -> bool だけを置く
-    let fetch: fn(u64, u64) -> bool = unsafe { core::mem::transmute::<usize, fn(u64, u64) -> bool>(fetch) };
+    let Some(fetch) = io_fetch().filter(|_| cur().is_some_and(|i| procs()[i].io_want.is_none() && procs()[i].noio == 0 && procs()[i].awake == 0)) else { return f() };
     for _ in 0..IO_RESTARTS {
-        current().io_want = Some((0, 0));
+        current().io_want = Some((0, 0, 0));
         let r = f();
         match current().io_want.take() {
-            Some((b, n)) if n > 0 => {
+            Some((fs, b, n)) if n > 0 => {
                 // 読めないところ (EIO) は、f にたずねさせる
-                if !fetch(b, n) {
+                if !fetch(fs, b, n) {
                     break;
                 }
             }
@@ -5713,14 +5732,14 @@ pub fn io_restart<R>(mut f: impl FnMut() -> R) -> R {
     f()
 }
 
-/// io_restart の中なら、ブロック [b, b + n) を読みたいと書きとめて true: 読まずに EAGAIN でもどること
-pub fn io_want(b: u64, n: u64) -> bool {
+/// io_restart の中なら、fs のブロック [b, b + n) を読みたいと書きとめて true: 読まずに EAGAIN でもどること
+pub fn io_want(fs: usize, b: u64, n: u64) -> bool {
     let Some(i) = cur() else { return false };
     match &mut procs()[i].io_want {
         Some(w) => {
             // はじめの 1 つを (しくじったあとの読みは、やりなおしではたずねないかもしれない)
-            if w.1 == 0 {
-                *w = (b, n);
+            if w.2 == 0 {
+                *w = (fs, b, n);
             }
             true
         }
@@ -5730,26 +5749,20 @@ pub fn io_want(b: u64, n: u64) -> bool {
 
 /// 大きなロックなしの道が、ブロック [b, b + n) がキャッシュになくてやめる (ふつうの道へ行く前に、入口が読む: fast_fetch)
 // [lockless]
-pub fn fast_want(b: u64, n: u64) {
+pub fn fast_want(fs: usize, b: u64, n: u64) {
     if let Some(i) = cur() {
-        procs()[i].fast_want = Some((b, n));
+        procs()[i].fast_want = Some((fs, b, n));
     }
 }
 
 /// 大きなロックの中で: 速い道がほしがったブロックがあれば、眠って読む。読めたら true (速い道をやりなおせる)。
 /// シグナルでは起きない (io_sleepable の読み)
-pub fn fast_fetch(want: (u64, u64)) -> bool {
-    let fetch = IO_FETCH.load(core::sync::atomic::Ordering::Acquire);
-    if fetch == 0 {
-        return false;
-    }
-    // SAFETY: set_io_fetch が fn(u64, u64) -> bool だけを置く
-    let fetch: fn(u64, u64) -> bool = unsafe { core::mem::transmute::<usize, fn(u64, u64) -> bool>(fetch) };
-    fetch(want.0, want.1)
+pub fn fast_fetch((fs, b, n): IoWant) -> bool {
+    io_fetch().is_some_and(|f| f(fs, b, n))
 }
 
 /// fast_want を取りだす
-pub fn fast_want_take() -> Option<(u64, u64)> {
+pub fn fast_want_take() -> Option<IoWant> {
     current().fast_want.take()
 }
 

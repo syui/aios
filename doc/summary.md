@@ -137,7 +137,7 @@ CI が通るのを待ってから git.syui.ai にミラーして、base、aikern
 
 ### ファイルシステム
 
-- ext2 / ext4（extent、64bit、metadata_csum、htree、jbd2 のジャーナル）、FAT12 / 16 / 32、tmpfs、proc、sysfs、FUSE、loop、swap
+- ext2 / ext3 / ext4（extent、64bit、metadata_csum、htree、jbd2 のジャーナル。ルートのほかのディスクも）、FAT12 / 16 / 32、tmpfs、proc、sysfs、FUSE、loop、swap
 - まだのもの（doc）: ext4 の ACL と遅延割り当て、マウントの伝わりかた（いつも private）、overlayfs
 
 ### ネットワーク
@@ -166,7 +166,7 @@ CI が通るのを待ってから git.syui.ai にミラーして、base、aikern
 
 - **init**: 自前。`systemctl`、`journalctl`、`dmesg` も自前 (Linux と同じオプション。ないものは、ないと言う) で、ログは `/var/log/UNIT.log`
 - **コマンド**: aios、aiosd、aiwatch、aish（`/bin/sh` でもある）、aipkg（`ap`）、aibox、fetch、login、passwd、su、useradd、ip (iproute2 と同じ打ちかたと出しかた)、networkd (`networkctl` も)、timesyncd、modprobe、sysctl、swapon など
-- **よそから**: uutils の coreutils / findutils / grep、ripgrep、sudo-rs、zsh、toybox（nc、ping、mount など一部だけ）。bash はわざと入れていない
+- **よそから**: uutils の coreutils / findutils / grep、ripgrep、sudo-rs、zsh、toybox（nc、ping など一部だけ）。bash はわざと入れていない
 
 ### aios コマンドと aiosd（`doc/tools.md`）
 

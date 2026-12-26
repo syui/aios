@@ -2,7 +2,8 @@
 # こわれた ext4 のルートで、カーネルが落ちないか、止まらないか、区画の外に書かないか: test/badext.c を /init にした像をいちど
 # 起こして中身を作り、その像のスーパーブロック、グループ、inode、extent、ディレクトリ、xattr、ジャーナルをこわしては起こす
 # (1 つの像に 1 回)。チェックサムは合わせなおす (わざと作った像の形)。種は決まっている
-#   python3 test/badext.py KERNEL [N (形ごとに。既定 120)] [形[:こわし方][:番号]...]
+#   python3 test/badext.py KERNEL [--data] [N (形ごとに。既定 120)] [形[:こわし方][:番号]...]
+#     --data: ルートは無事なもので、こわした像は loop につないでマウントする (ルートのほかの ext4。chroot の中で同じことをして、外す)
 #     KERNEL は aarch64 の Image か x86_64 の ELF。e2fsprogs がいる。形: plain (チェックサムなし、1 KiB)、old (間接ブロック)、
 #     csum (metadata_csum、4 KiB)。番号をつければその 1 つだけで、記録と像を build/badext に残す
 # しくじった数で終わる
@@ -28,6 +29,7 @@ SHAPES = {
     "old": ["-t", "ext3", "-b", "1024", "-J", "size=1", "-O", "^metadata_csum,^extent,dir_index"],
     "csum": ["-t", "ext4", "-b", "4096", "-J", "size=4"],
 }
+DATA = False
 GUARD = b"\xee" * MB
 # カーネルがみずから止まるもの: 像がこわれて、init を起こせない
 FINE = re.compile(r"user_init: cannot exec|init exited with|no root")
@@ -383,6 +385,18 @@ def build(shape, kernel):
     return fs
 
 
+def data_disk(name, fs, at):
+    """無事なルートに、こわした像を /img として"""
+    root = os.path.join(out, "root-" + name.replace(":", "-"))
+    for d in ("dev", "proc", "sys", "tmp", "run", "mnt"):
+        os.makedirs(os.path.join(root, d))
+    shutil.copy(os.path.join(out, "root", "init"), root)
+    open(os.path.join(root, "img"), "wb").write(fs)
+    env = dict(os.environ, PATH=os.environ["PATH"] + ":/opt/homebrew/opt/e2fsprogs/sbin:/usr/sbin:/sbin")
+    subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-E", "root_owner=0:0", "-d", root, at, "40M"], check=True, env=env, stderr=subprocess.DEVNULL)
+    shutil.rmtree(root)
+
+
 def one(job):
     shape, how, n, kernel, fs, keep = job
     name = "%s:%s:%d" % (shape, how.__name__[4:], n)
@@ -390,22 +404,26 @@ def one(job):
     what = how(r, m)
     m.seal()
     disk, log = (os.path.join(out, x + name.replace(":", "-")) for x in ("disk-", "log-"))
-    disk_of(bytes(m.b), disk)
+    data_disk(name, bytes(m.b), disk) if DATA else disk_of(bytes(m.b), disk)
     if keep:
         shutil.copy(disk, disk + ".before")
     t0 = time.time()
-    text, late = machine(kernel, disk, log, float(os.environ.get("AIOS_BADEXT_SECS", "20")))
+    text, late = machine(kernel, disk, log, float(os.environ.get("AIOS_BADEXT_SECS", "20")), **(dict(more=" badext.data", root="/dev/vda") if DATA else {}))
     why = ""
     panic = re.search(r"panicked at.*(\n.*)?", text)
     if panic and not FINE.search(panic.group(0)):
         why = panic.group(0).replace("\n", " ")[:200]
     elif late:
         why = "it stopped after: " + " / ".join(text.strip().split("\n")[-2:])[:200]
-    with open(disk, "rb") as f:
-        d = f.read(MB)
-        f.seek(MB + SIZE)
-        if d[512:] != GUARD[512:] or f.read() != GUARD:
-            why += " it wrote outside the partition"
+    if DATA:
+        if "badext: done" not in text or "badext: cannot" in text:
+            why += " " + (re.findall(r"badext: cannot.*", text) or ["it did not finish"])[0]
+    else:
+        with open(disk, "rb") as f:
+            d = f.read(MB)
+            f.seek(MB + SIZE)
+            if d[512:] != GUARD[512:] or f.read() != GUARD:
+                why += " it wrote outside the partition"
     if not keep:
         os.remove(disk)
         if not why:
@@ -415,7 +433,9 @@ def one(job):
 
 
 def main():
-    kernel, args = sys.argv[1], sys.argv[2:]
+    global DATA
+    DATA = "--data" in sys.argv
+    kernel, args = sys.argv[1], [a for a in sys.argv[2:] if a != "--data"]
     count = int(args.pop(0)) if args and args[0].isdigit() else 120
     os.makedirs(out, exist_ok=True)
     for f in glob.glob(os.path.join(out, "*-*")):

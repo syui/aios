@@ -131,8 +131,8 @@ impl FsCtx {
                     }
                     // cgroup (v1) のオプション (FSCONFIG_CREATE で cgroup1.rs に渡す: 値のあるものは KEY=VALUE。まちがいは
                     // そこで EINVAL)
-                    // FUSE、vfat、ntfs3 も、マウントするところで見る (知らないものは FUSE と ntfs3 なら EINVAL。vfat のものはまだ見ない)
-                    ("cgroup", _) | ("fuse" | "fuseblk" | "vfat" | "ntfs3" | "ntfs", _) if key != "source" => {
+                    // FUSE、ext4、vfat、ntfs3 も、マウントするところで見る (知らないものは EINVAL。vfat のものはまだ見ない)
+                    ("cgroup", _) | ("fuse" | "fuseblk" | "ext4" | "ext3" | "ext2" | "vfat" | "ntfs3" | "ntfs", _) if key != "source" => {
                         if !p.data.is_empty() {
                             p.data.push(',');
                         }
@@ -158,7 +158,7 @@ impl FsCtx {
 
     /// FSCONFIG_CMD_CREATE (Linux の vfs_cmd_create): 値を入れているところでなければ EBUSY、マウントしてよくなければ EPERM。
     /// tmpfs は mode (既定 1777) と持ち主 (既定は呼んだ人) で、ほかは装置のないもの (proc、sysfs ...) か、source のブロック
-    /// 装置の上のもの (vfat、ntfs3、fuseblk)
+    /// 装置の上のもの (ext4、vfat、ntfs3、fuseblk)
     fn create(&self) -> Result<i64, i64> {
         if self.phase.get() != Phase::Create {
             return Err(-EBUSY);
@@ -204,11 +204,23 @@ impl FsCtx {
         if let Some(r) = self.root.borrow().as_ref() {
             crate::tmpfs::reconfigure(r, &p.tmpfs)?;
             p.proc.change(r)?;
+            if !p.data.is_empty() {
+                r.reconfigure(&p.data)?;
+            }
             if let Some(ro) = p.ro {
                 vfs::remount_sb(r, ro)?;
             }
         }
         Ok(0)
+    }
+}
+
+impl Drop for FsCtx {
+    fn drop(&mut self) {
+        // 作っただけで、マウントにしなかった (Linux の put_fs_context の deactivate_super)
+        if self.phase.get() == Phase::Await && let Some(r) = self.root.borrow_mut().take() {
+            vfs::unused(r);
+        }
     }
 }
 
