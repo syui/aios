@@ -113,6 +113,10 @@ pub fn why(r: &Value) -> String {
     if let Some(by) = r["by"].as_u64() {
         return format!("sent by pid {} (kill)", by);
     }
+    // SI_USER と SI_TKILL で、送った人がいない: 自分で (abort は 6)
+    if (code == 0 || code == -6) && sig != 6 {
+        return "sent by itself (kill, raise): aibox and shells end this way, to pass on how their child ended".into();
+    }
     let addr = hex(&r["addr"]);
     let at = format!("{:#x}", addr.unwrap_or(0));
     let place = str_of(r, "addr_is");
@@ -127,7 +131,7 @@ pub fn why(r: &Value) -> String {
         7 => format!("nothing behind the mapping at {}: a mapped file that got shorter, or no memory left", at),
         11 => {
             let (Some(a), Some(access)) = (addr, r["access"].as_str()) else {
-                return "a garbage pointer (not even a valid address)".into();
+                return "a garbage pointer (not even a valid address), or an instruction for the kernel only (abort() in the first process of a box ends with one)".into();
             };
             let sp = r["sp"].as_u64().unwrap_or(0);
             if a < 0x10000 {
@@ -252,6 +256,8 @@ mod tests {
         let far = rec(11, 1, "0x123456789000", "read", "unmapped");
         assert!(!why(&far).contains("null") && why(&far).contains("0x123456789000"), "{}", why(&far));
         assert!(why(&rec(6, -6, "", "", "")).starts_with("abort()"));
+        assert!(why(&json!({ "signal": 11, "code": 0 })).starts_with("sent by itself"));
+        assert!(why(&json!({ "signal": 11, "code": 128, "addr": "0x0" })).starts_with("a garbage pointer"));
     }
 
     #[test]
