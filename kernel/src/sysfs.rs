@@ -2579,9 +2579,9 @@ impl Inode for SysInode {
             Node::Part(n) if name == "subsystem" => Node::PartSubsys(n),
             Node::Part(n) => Node::PartFile(n, pos(&PART_FILES)?),
             Node::Class if name == "net" => Node::ClassNet,
-            Node::Class if name == "block" && has_disk() => Node::ClassBlock,
+            Node::Class if name == "block" => Node::ClassBlock,
             Node::ClassBlock => Node::ClassBlockLink(blk_names().into_iter().find(|b| b.0 == name).ok_or(-ENOENT)?.1),
-            Node::Dev if name == "block" && has_disk() => Node::DevBlock,
+            Node::Dev if name == "block" => Node::DevBlock,
             Node::DevBlock => Node::DevBlockLink(blk_names().into_iter().map(|b| b.1).find(|&n| dev_name(n) == name).ok_or(-ENOENT)?),
             Node::Devices if name == "virtual" => Node::Virtual,
             Node::Virtual if name == "net" => Node::VirtualNet,
@@ -2898,9 +2898,8 @@ impl Inode for SysInode {
                 if inps().next().is_some() {
                     add("input".into(), Node::ClassInput);
                 }
-                if !crate::block::parts().is_empty() {
-                    add("block".into(), Node::ClassBlock);
-                }
+                // (ディスクがなくても、SATA や USB だけでも、いつもある: Linux の block_class)
+                add("block".into(), Node::ClassBlock);
                 for (name, n) in scsi_classes() {
                     add(name, Node::Scsi(n));
                 }
@@ -2920,9 +2919,7 @@ impl Inode for SysInode {
             }
             Node::Dev => {
                 add("char".into(), Node::DevChar);
-                if !crate::block::parts().is_empty() {
-                    add("block".into(), Node::DevBlock);
-                }
+                add("block".into(), Node::DevBlock);
             }
             Node::DevChar => {
                 for (i, d) in chrdevs().iter().enumerate() {

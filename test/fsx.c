@@ -15,6 +15,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -186,6 +188,10 @@ static int run(const char *file, uint64_t seed, int ops, int fragmode) {
             // 場所をとる (中身は変わらない)
             int keep = op == 4;
             if (fallocate(fd, keep ? FALLOC_FL_KEEP_SIZE : 0, off, len) < 0) {
+                // ブロックの表のファイル (ext2 と ext3 のディスク) は、穴あけだけ
+                int fl = 0;
+                if (errno == EOPNOTSUPP && !ioctl(fd, FS_IOC_GETFLAGS, &fl) && !(fl & FS_EXTENT_FL))
+                    break;
                 fail("fallocate", off, errno);
                 break;
             }

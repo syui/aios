@@ -341,8 +341,10 @@ const ROOT_INO: u32 = 2;
 const CACHE_BLOCKS: usize = 16384;
 /// alloc_block_run がさがす、つづいた空きの長さの上限 (ブロック。4 KiB なら 8 MiB: Linux の mballoc の上限と同じ)
 const RUN_MAX: u64 = 2048;
-/// fallocate が、ext4 のロックを放さずにつづける長さ (ExtFs::ext_prealloc)
-const PREALLOC_NS: u64 = 1_000_000;
+/// fallocate と切りつめが、ext4 のロックを放さずにつづける長さ (ExtFs::ext_prealloc、ExtInode::punch_some と cut_blocks)
+const HOLD_NS: u64 = 500_000;
+/// 切りつめと穴あけが、時刻を見ずに外すブロックの数 (ExtFs::tail と span)
+const CUT_BLOCKS: u64 = 4096;
 /// alloc_block_run が、つづいた空きをさがして見るグループのビットマップの数
 const RUN_GROUPS: u32 = 8;
 /// 小さいファイル (はじめの write がこれより少ないブロックのもの。Linux の mballoc の mb_stream_req) は、inode の場所に
@@ -357,6 +359,8 @@ const AHEAD_MAX: usize = 512 << 10;
 const READ_AHEAD: usize = 32;
 /// Cache の order で、先読みしてから 1 度も見ていないブロックの印
 const AHEAD: u64 = 1 << 63;
+/// Cache の order で、いまの片づけ (tidy_order) のはじめに後ろだったところ
+const FENCE: u64 = u64::MAX;
 /// 書き出しが、先に読むものを読みなおす回数 (ready_flush)
 const FLUSH_READS: usize = 64;
 /// ready が、消す・切りつめるファイルのつづいたところを見る数
@@ -939,6 +943,10 @@ impl Cache {
     // [lockless]
     fn evict_within(&mut self, left: &mut usize, spare: bool) -> bool {
         while let Some(o) = self.order.pop_front() {
+            if o == FENCE {
+                self.tidying = None;
+                continue;
+            }
             let x = o & !AHEAD;
             let Some(&p) = self.map.get(&x) else { continue };
             if spare && o != x {
@@ -969,6 +977,7 @@ impl Cache {
     /// 捨てられるものをみな捨てる (drop_caches: evict_one は、写されているものがつづくとあきらめる)。捨てた数
     fn evict_all(&mut self) -> usize {
         let (had, order) = (self.evictions, core::mem::take(&mut self.order));
+        self.tidying = None;
         // order には同じブロックが何度も入っていることがある (2 度目は map にもうない)
         for x in order {
             let x = x & !AHEAD;
@@ -1011,7 +1020,7 @@ impl Cache {
             Next::Drop
         });
         self.groups = groups;
-        self.tidy_order();
+        self.tidy_order(freed);
         freed
     }
 
@@ -1085,13 +1094,13 @@ impl Cache {
 
     /// ブロック b を覚えから外す (放したブロックなど)。order からはここでは外さない: order は覚えているブロック
     /// みな (16384 まで) なので、外すたびになめると大きなファイルを消すのがブロックの数 × 16384 になる
-    /// (16 MiB で 6700 万回)。残ったものが覚えている数の 4 倍をこえたら、まとめて作りなおす (ならして 1 つあたり O(1))
+    /// (16 MiB で 6700 万回)。残ったものは tidy_order が片づける (1 つあたり O(1))
     // [lockless]
     fn forget(&mut self, b: u64) {
         self.unread(b, b + 1);
         let Some(p) = self.map.remove(&b) else { return };
         self.release_page(b, p);
-        self.tidy_order();
+        self.tidy_order(1);
     }
 
     /// 放したブロック [start, end) を覚えから外す: 書き出さない (印を消す。data に残すと、flush がディスクの古い中身を
@@ -1110,8 +1119,7 @@ impl Cache {
         self.forget_range(start, end);
     }
 
-    /// [start, end) のブロックをみな覚えから外す (forget を 1 つずつするのと同じ。order を作りなおすのは終わりに 1 度:
-    /// 大きなファイルを消すと、1 つずつでは何度も作りなおした)
+    /// [start, end) のブロックをみな覚えから外す (forget を 1 つずつするのと同じ)
     // [lockless]
     fn forget_range(&mut self, start: u64, end: u64) {
         self.unread(start, end);
@@ -1122,22 +1130,37 @@ impl Cache {
         } else {
             self.map.extract_if(start..end, |_, _| true).collect()
         };
+        let n = gone.len();
         for (b, p) in gone {
             self.release_page(b, p);
         }
-        self.tidy_order();
+        self.tidy_order(n);
     }
 
-    /// order が覚えている数の 4 倍をこえたら、まとめて作りなおす (forget から。前は 2 倍で、大きなファイルを消すと
-    /// extent ごとに覚えている数が半分になって、何度も作りなおした: 64 MiB で 12 ms)。残っている古いものは evict_one が
-    /// とばす
+    /// n こ外した: order が覚えている数の 4 倍をこえていれば、前から見て、外したものを抜く (残っている古いものは evict_one が
+    /// とばす)。1 つ外すごとに 8 こずつ: 前はこえたときにみな作りなおしたので、512 MiB を捨てるとちゅうで、ロックを 13 ms 持った。
+    /// 覚えているものは後ろへ回るので、並びは 1 周してもとにもどる
     // [lockless]
-    fn tidy_order(&mut self) {
-        if self.order.len() > 4 * self.map.len() + 4096 {
+    fn tidy_order(&mut self, n: usize) {
+        if self.tidying.is_none() {
+            if self.order.len() <= 4 * self.map.len() + 4096 {
+                return;
+            }
+            self.order.push_back(FENCE);
+            self.tidying = Some(BTreeSet::new());
+        }
+        for _ in 0..8 * n {
+            let x = match self.order.pop_front() {
+                Some(x) if x != FENCE => x,
+                _ => {
+                    self.tidying = None;
+                    return;
+                }
+            };
             // 外したあとにまた入ったものは 2 度ある: 古いほうを残す
-            let mut seen = BTreeSet::new();
-            let map = &self.map;
-            self.order.retain(|x| map.contains_key(&(x & !AHEAD)) && seen.insert(x & !AHEAD));
+            if self.map.contains_key(&(x & !AHEAD)) && self.tidying.as_mut().is_some_and(|s| s.insert(x & !AHEAD)) {
+                self.order.push_back(x);
+            }
         }
     }
 }
@@ -1179,6 +1202,8 @@ struct Cache {
     map: BTreeMap<u64, *mut u8>,
     /// 入った順 (evict_one)。先読みで入ったものには AHEAD
     order: VecDeque<u64>,
+    /// order の片づけのとちゅうなら、もう見たもの (tidy_order)
+    tidying: Option<BTreeSet<u64>>,
     /// memory の入れものごとの列 (evict_memcg)
     groups: crate::memcg::Lists<u64>,
     /// 眠ってディスクから読んでいるところ (read_begin)
@@ -1904,6 +1929,7 @@ impl ExtFs {
                 bsize: bsize as u64,
                 map: BTreeMap::new(),
                 order: VecDeque::new(),
+                tidying: None,
                 groups: crate::memcg::Lists::new(),
                 reading: Vec::new(),
                 dirty: BTreeSet::new(),
@@ -2703,6 +2729,7 @@ impl ExtFs {
             c.release_page(b, p);
         }
         c.order.clear();
+        c.tidying = None;
         c.groups = crate::memcg::Lists::new();
     }
 
@@ -3713,6 +3740,164 @@ impl ExtFs {
         Ok(())
     }
 
+    /// ブロック [start, start + n) のビットマップをさわる (放す前に。キャッシュになければ、ready なら眠って読む)
+    fn touch_bitmaps(&self, start: u64, n: u64) -> Result<(), i64> {
+        if n == 0 || !self.valid(start, n) {
+            return Ok(());
+        }
+        let group = |b: u64| ((b - self.first_data_block) / self.bpg as u64) as u32;
+        (group(start)..=group(start + n - 1)).filter(|&g| self.gd_flags(g) & BG_BLOCK_UNINIT == 0).try_for_each(|g| self.with_block(self.block_bitmap(g), |_| ()))
+    }
+
+    /// 切りつめの 1 回分: 論理ブロック keep から先を外すのに、まずどこから先を外すか (いちばん後ろの葉 1 つの中で、CUT_BLOCKS
+    /// まで)。keep から先に何もなければ None。いっしょに、そこのビットマップもさわる
+    fn tail(&self, r: &Raw, keep: u64) -> Result<Option<u64>, i64> {
+        if r.flags() & EXTENTS_FL == 0 {
+            return self.tail_level(r, keep);
+        }
+        let mut node = r.0[40..100].to_vec();
+        loop {
+            let n = ext_head(&node, None, None)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            if u16_at(&node, 6) > 0 {
+                node = self.ext_child(&node, n - 1)?;
+                continue;
+            }
+            let (mut got, mut cut) = (0, None);
+            for i in (0..n).rev() {
+                let (b, len, start) = ExtFs::leaf_item(&node, i);
+                let end = b + len;
+                if end <= keep {
+                    // のこりはみな keep より前
+                    return Ok(cut.map(|_| keep));
+                }
+                let take = (end - b.max(keep)).min(CUT_BLOCKS - got);
+                self.touch_bitmaps(start + (end - take - b), take)?;
+                got += take;
+                cut = Some(end - take);
+                if got == CUT_BLOCKS {
+                    break;
+                }
+            }
+            return Ok(cut);
+        }
+    }
+
+    /// tail の、ブロックの表のファイル: いちばん後ろの間接ブロック 1 つの受け持つところ
+    fn tail_level(&self, r: &Raw, keep: u64) -> Result<Option<u64>, i64> {
+        let n = (self.bsize / 4) as u64;
+        for (slot, level, first) in [(14, 3, 12 + n + n * n), (13, 2, 12 + n), (12, 1, 12)] {
+            let (mut b, mut level, mut first) = (r.block(slot) as u64, level, first);
+            while b != 0 {
+                if !self.valid(b, 1) {
+                    return Err(broken());
+                }
+                let last = self.with_block(b, |d| (0..n as usize).rev().map(|i| (i, u32_at(d, i * 4))).find(|x| x.1 != 0))?;
+                match last {
+                    Some((i, c)) if level > 1 => {
+                        level -= 1;
+                        first += i as u64 * n.pow(level);
+                        b = c as u64;
+                    }
+                    _ => {
+                        self.touch_table(r, b, first, (keep, u64::MAX))?;
+                        return Ok(Some(first.max(keep)));
+                    }
+                }
+            }
+        }
+        self.touch_table(r, 0, 0, (keep, u64::MAX))?;
+        Ok((0..12).any(|i| i as u64 >= keep && r.block(i) != 0).then_some(keep))
+    }
+
+    /// 間接ブロック b (first から先を受け持つ。0 なら inode の中の 12 こ) のさすブロックのうち、cut (から, まで) に入るもののビットマップを
+    /// さわる
+    fn touch_table(&self, r: &Raw, b: u64, first: u64, cut: (u64, u64)) -> Result<(), i64> {
+        let n = if b == 0 { 12 } else { self.bsize / 4 };
+        let at = |d: &[u8]| -> Vec<u32> { (0..n).filter(|&i| (cut.0..cut.1).contains(&(first + i as u64))).map(|i| u32_at(d, i * 4)).collect() };
+        let mut all = if b == 0 { at(&r.0[40..88]) } else { self.with_block(b, |d| at(d))? };
+        all.retain(|&x| x != 0);
+        all.push(b as u32);
+        all.dedup_by_key(|&mut x| (x as u64).saturating_sub(self.first_data_block) / self.bpg as u64);
+        all.iter().filter(|&&x| x != 0).try_for_each(|&x| self.touch_bitmaps(x as u64, 1))
+    }
+
+    /// 論理ブロック lb を受け持つ、いちばん下の間接ブロックと、その受け持つところ (から, まで)。なければ 0 と、まるごとない間
+    fn table_of(&self, r: &Raw, lb: u64) -> Result<(u64, u64, u64), i64> {
+        let n = (self.bsize / 4) as u64;
+        let mut first = 12;
+        for (slot, level) in [(12, 1u32), (13, 2), (14, 3)] {
+            let mut span = n.pow(level);
+            if lb >= first + span {
+                first += span;
+                continue;
+            }
+            let mut b = r.block(slot) as u64;
+            while b != 0 && span > n {
+                if !self.valid(b, 1) {
+                    return Err(broken());
+                }
+                span /= n;
+                let i = (lb - first) / span;
+                first += i * span;
+                b = self.with_block(b, |d| u32_at(d, i as usize * 4))? as u64;
+            }
+            return if b == 0 || self.valid(b, 1) { Ok((b, first, first + span)) } else { Err(broken()) };
+        }
+        Ok((0, first, u64::MAX))
+    }
+
+    /// 穴あけの 1 回分: 論理ブロック [lb, end) のうち、どこまでするか (葉 1 つの受け持つところで、CUT_BLOCKS まで。lb より先)。
+    /// いっしょに、そこのビットマップもさわる
+    fn span(&self, r: &Raw, lb: u64, end: u64) -> Result<u64, i64> {
+        if r.flags() & EXTENTS_FL == 0 {
+            let (b, first, stop) = if lb < 12 { (0, 0, 12) } else { self.table_of(r, lb)? };
+            if b != 0 || lb < 12 {
+                self.touch_table(r, b, first, (lb, end))?;
+            }
+            return Ok(stop.min(end));
+        }
+        let (mut node, mut bound) = (r.0[40..100].to_vec(), end);
+        loop {
+            let n = ext_head(&node, None, None)?;
+            if u16_at(&node, 6) == 0 {
+                let mut got = 0;
+                for (b, len, start) in (0..n).map(|i| ExtFs::leaf_item(&node, i)).filter(|x| x.0 + x.1 > lb).take_while(|x| x.0 < bound) {
+                    let from = b.max(lb);
+                    let take = ((b + len).min(bound) - from).min(CUT_BLOCKS - got);
+                    self.touch_bitmaps(start + (from - b), take)?;
+                    got += take;
+                    if got == CUT_BLOCKS {
+                        return Ok(from + take);
+                    }
+                }
+                return Ok(bound);
+            }
+            let key = |i: usize| u32_at(&node, 12 + i * 12) as u64;
+            let i = (0..n).rev().find(|&i| key(i) <= lb).unwrap_or(0);
+            if i + 1 < n {
+                bound = bound.min(key(i + 1).max(lb + 1));
+            }
+            node = self.ext_child(&node, i)?;
+        }
+    }
+
+    /// 葉の i 番目の extent: (はじめの論理ブロック, 数, 物理ブロック)
+    fn leaf_item(node: &[u8], i: usize) -> (u64, u64, u64) {
+        let e = &node[12 + i * 12..24 + i * 12];
+        let raw = u16_at(e, 4) as u32;
+        (u32_at(e, 0) as u64, if raw > EXT_INIT_MAX_LEN { raw - EXT_INIT_MAX_LEN } else { raw } as u64, ExtFs::ext_leaf_start(e))
+    }
+
+    /// 中身を返すのに時間がかかるファイルか (32 MiB より大きいか、extent の葉が 3 つから)。消すときは、すこしずつ返す (vfs::later)
+    // [lockless]
+    fn heavy(&self, r: &Raw) -> bool {
+        let (leaves, depth) = (u16_at(&r.0, 42), u16_at(&r.0, 46));
+        r.mode() & S_IFMT == S_IFREG && (r.blocks512(self.bsize) > 32 << 11 || r.flags() & EXTENTS_FL != 0 && (depth > 1 || depth == 1 && leaves > 2))
+    }
+
     /// 拡張属性のブロックと、そのビットマップを (ready から)
     fn ready_xattr(&self, r: &Raw) -> Result<(), i64> {
         let b = Self::xa_block_of(r);
@@ -3760,7 +3945,7 @@ impl ExtFs {
             }
             Soon::Punch(off, len) => {
                 self.ready(ino, Soon::Write(Some(off), len))?;
-                self.ready_free(ino, &mut r, (off / self.bsize) as u64)
+                self.span(&r, (off / self.bsize) as u64, (off + len).div_ceil(self.bsize) as u64).map(|_| ())
             }
             Soon::List | Soon::Read(..) => {
                 let n = r.size().div_ceil(self.bsize as u64);
@@ -3862,7 +4047,7 @@ impl ExtFs {
                     return Ok(());
                 }
                 let bs = self.bsize;
-                if len as u64 >= r.size() {
+                if len as u64 > r.size() {
                     // 伸ばす: いまの終わりのブロックの場所 (zero_gap)
                     let end = r.size() / bs as u64;
                     return self.map(ino, &mut r, end, false).map(|_| ());
@@ -3873,7 +4058,7 @@ impl ExtFs {
                         self.with_block(b, |_| ())?;
                     }
                 }
-                self.ready_free(ino, &mut r, len.div_ceil(bs) as u64)
+                self.tail(&r, len.div_ceil(bs) as u64).map(|_| ())
             }
         }
     }
@@ -5147,11 +5332,17 @@ impl ExtFs {
         if r.flags() & EXTENTS_FL != 0 {
             return self.ext_truncate(ino, r, keep);
         }
+        self.table_remove(r, keep, u64::MAX)
+    }
+
+    /// ブロックの表のファイルの、論理ブロック [from, to) を外す (切りつめと穴あけ)
+    // [lockless]
+    fn table_remove(&self, r: &mut Raw, from: u64, to: u64) -> Result<(), i64> {
         let n = (self.bsize / 4) as u64;
         let per = (self.bsize / 512) as i64;
         for i in 0..12 {
             let b = r.block(i);
-            if b != 0 && i as u64 >= keep {
+            if b != 0 && (from..to).contains(&(i as u64)) {
                 self.free_block(b as u64)?;
                 r.set_block(i, 0);
                 r.add_blocks512(-per, self.bsize);
@@ -5160,7 +5351,7 @@ impl ExtFs {
         let mut first = 12u64;
         for (slot, level) in [(12usize, 1u32), (13, 2), (14, 3)] {
             let b = r.block(slot);
-            if self.trunc_level(r, b, level, first, keep)? {
+            if self.table_level(r, b, level, first, (from, to))? {
                 r.set_block(slot, 0);
             }
             first += n.pow(level);
@@ -5168,14 +5359,15 @@ impl ExtFs {
         Ok(())
     }
 
-    /// blk (level 段の間接ブロック、first から先を受け持つ) を keep に合わせて切る。全部外したら true
+    /// blk (level 段の間接ブロック、first から先を受け持つ) の、cut (から, まで) に入るところを外す。全部外したら true
     // [lockless]
-    fn trunc_level(&self, r: &mut Raw, blk: u32, level: u32, first: u64, keep: u64) -> Result<bool, i64> {
+    fn table_level(&self, r: &mut Raw, blk: u32, level: u32, first: u64, cut: (u64, u64)) -> Result<bool, i64> {
         let n = (self.bsize / 4) as u64;
         if blk == 0 {
             return Ok(true);
         }
-        if first + n.pow(level) <= keep {
+        let end = first + n.pow(level);
+        if end <= cut.0 || first >= cut.1 {
             return Ok(false);
         }
         if !self.valid(blk as u64, 1) {
@@ -5186,12 +5378,12 @@ impl ExtFs {
             for i in 0..n as usize {
                 // 外したものは 0 になっているように、1 つずつ読む (輪になった間接ブロックが、いくらでもふえない)
                 let c = self.with_block(blk as u64, |d| u32_at(d, i * 4))?;
-                if c != 0 && self.trunc_level(r, c, level - 1, first + i as u64 * child_span, keep)? {
+                if c != 0 && self.table_level(r, c, level - 1, first + i as u64 * child_span, cut)? {
                     self.modify_block(blk as u64, |d| put32(d, i * 4, 0))?;
                 }
             }
         }
-        if first >= keep {
+        if first >= cut.0 && end <= cut.1 {
             self.free_block(blk as u64)?;
             r.add_blocks512(-((self.bsize / 512) as i64), self.bsize);
             return Ok(true);
@@ -5665,6 +5857,10 @@ impl ExtFs {
             }
             return Ok(new_len > 0);
         }
+        // i 番目の子は、次の子の始まりの前まで: みな keep より前なら、さわらない (前は、切りつめのたびに葉をみな読んで書いた)
+        if i + 1 < u16_at(node, 2) as usize && u32_at(node, e + 12) as u64 <= keep {
+            return Ok(true);
+        }
         let child = ExtFs::ext_index_child(&node[e..e + 12]);
         let mut cnode = self.ext_child(node, i)?;
         let empty = self.ext_trunc_node(ino, generation, r, &mut cnode, keep).and_then(|empty| if empty { self.free_block(child).map(|_| true) } else { Ok(false) });
@@ -5855,7 +6051,7 @@ impl ExtFs {
 
     /// 論理ブロック [from, to) の穴に、未初期化のブロックをとる (fallocate。Linux の EXT4_GET_BLOCKS_CREATE_UNWRIT_EXT:
     /// 0 として読み、SEEK_DATA では穴。書くときに初期化ずみになる)。もうあるものはそのまま。とれなくなったら
-    /// ENOSPC (とった分は残す。Linux と同じ)。答えは、どこまでしたか: 長くかかるなら、とちゅうまで (PREALLOC_NS)
+    /// ENOSPC (とった分は残す。Linux と同じ)。答えは、どこまでしたか: 長くかかるなら、とちゅうまで (HOLD_NS)
     fn ext_prealloc(&self, ino: u32, r: &mut Raw, from: u64, to: u64) -> Result<u64, i64> {
         let per = (self.bsize / 512) as i64;
         // まだ木に入れていない、つながったもの (論理, 物理, 数)
@@ -5875,7 +6071,7 @@ impl ExtFs {
             }
         };
         let (mut lb, mut want) = (from, RUN_MAX as u32);
-        let until = crate::timer::uptime_ns() + PREALLOC_NS;
+        let until = crate::timer::uptime_ns() + HOLD_NS;
         while lb < to && (lb == from || crate::timer::uptime_ns() < until) {
             let (p, n, _) = self.ext_lookup(r, lb)?;
             if p != 0 {
@@ -5944,10 +6140,13 @@ impl ExtFs {
             }
         }
         let (first, last) = (from.div_ceil(bs), to / bs);
-        if first < last {
-            self.ext_remove(ino, r, first, last, true)?;
+        if first >= last {
+            Ok(())
+        } else if r.flags() & EXTENTS_FL == 0 {
+            self.table_remove(r, first, last)
+        } else {
+            self.ext_remove(ino, r, first, last, true)
         }
-        Ok(())
     }
 
     // [lockless]
@@ -6971,6 +7170,10 @@ impl ExtFs {
             if !alone && (r.links() != 1 || r.blocks512(self.bsize) != 0) {
                 return FastUnlink::Alone;
             }
+            // 中身を返すのに時間がかかるものは、ふつうの道で (すこしずつ返す)
+            if r.links() == 1 && self.heavy(&r) {
+                return FastUnlink::No;
+            }
             // sticky なディレクトリでは、持ち主 (ファイルかディレクトリ) だけ。ほかは CAP_FOWNER を見るふつうの道で (sysfile の sticky_ok)
             let dm = dr.perm_meta();
             if dm.mode & crate::cred::S_ISVTX != 0 && c.fsuid != dm.uid && r.perm_meta().uid != c.fsuid {
@@ -7241,6 +7444,23 @@ pub struct ExtInode {
     /// meta() の覚え (ExtFs の meta_ver が同じあいだ)。開いたファイルの fstat、lseek が metas の木を引かないように
     /// (Linux は struct inode に i_size などを持っていて、fstat はそれを読むだけ)
     meta: Cell<Option<(u64, Meta)>>,
+    /// 中身はもう返した (shed): 落とすときに、また later に渡さない
+    shed: Cell<bool>,
+}
+
+/// 消したファイルの中身
+impl crate::vfs::Later for ExtInode {
+    fn shed(&self, until: u64) -> bool {
+        self.shed.set(true);
+        while let Ok(false) = self.cut(0) {
+            if crate::timer::uptime_ns() >= until {
+                return false;
+            }
+            crate::proc::give_way();
+            self.ready(crate::vfs::Soon::Truncate(0));
+        }
+        true
+    }
 }
 
 impl Drop for ExtInode {
@@ -7287,6 +7507,9 @@ impl ExtInode {
             }
             last
         };
+        if last && !self.shed.get() && self.fs.orphans.borrow().contains(&self.ino) && self.fs.read_inode(self.ino).is_ok_and(|r| r.links() == 0 && self.fs.heavy(&r)) && self.shed_later(self.ino) {
+            return;
+        }
         if last && self.fs.orphans.borrow_mut().remove(&self.ino) {
             self.fs.linkable.borrow_mut().remove(&self.ino);
             // 消したファイルの後片づけ (ブロックと inode を返す)。最後の参照がなくなったところ (unlinkat の中など) で動く
@@ -7301,6 +7524,14 @@ impl ExtInode {
 }
 
 impl ExtInode {
+    /// 消したファイル ino (orphans に入れた。だれも使っていない) の中身を、あとですこしずつ返してもらう。true ならたのんだ
+    fn shed_later(&self, ino: u32) -> bool {
+        crate::smp::holding() && !self.fs.ro && {
+            crate::vfs::later(Rc::new(ExtInode::counted(&self.fs, ino)));
+            true
+        }
+    }
+
     /// 作るたびに数え、Drop で減らす
     // [lockless]
     fn make(fs: &Rc<ExtFs>, ino: u32) -> InodeRef {
@@ -7314,7 +7545,7 @@ impl ExtInode {
         let _b = book();
         *fs.users.borrow_mut().entry(ino).or_insert(0) += 1;
         // lockless-ok: Rc<ExtFs> の数を変えるのは、みな帳簿 (book) の中か ext4 のロックをひとりで持って (ExtInode の Drop)
-        ExtInode { fs: ManuallyDrop::new(fs.clone()), ino, meta: Cell::new(None) }
+        ExtInode { fs: ManuallyDrop::new(fs.clone()), ino, meta: Cell::new(None), shed: Cell::new(false) }
     }
 
     fn at(&self, ino: u32) -> InodeRef {
@@ -7424,14 +7655,12 @@ impl ExtInode {
         self.fs.write_inode(self.ino, &r)
     }
 
-    /// fallocate の 1 回分 (ext4 のロックの中で): mode のことを at から。はじめ (at == off) に、穴をあけるところも。答えは、どこまで
-    /// したか
+    /// fallocate の 1 回分 (ext4 のロックの中で): mode のことを at から、HOLD_NS くらいまで。答えは、どこまでしたか
     fn fallocate_from(&self, mode: u32, off: u64, at: u64, end: u64, modified: &dyn Fn() -> Result<(), i64>) -> Result<u64, i64> {
         const KEEP_SIZE: u32 = 0x01;
         const PUNCH_HOLE: u32 = 0x02;
         const ZERO_RANGE: u32 = 0x10;
-        let first = at == off;
-        if first {
+        if at == off {
             self.not_swapfile()?;
             modified()?;
         }
@@ -7443,35 +7672,21 @@ impl ExtInode {
             }
             r.touch();
             let (size, bs) = (r.size(), self.fs.bsize as u64);
-            // extent のないファイル (ブロックの表) は、どれもできない
-            if r.flags() & EXTENTS_FL == 0 {
+            // extent のないファイル (ブロックの表) は、穴あけだけ
+            if r.flags() & EXTENTS_FL == 0 && mode & PUNCH_HOLE == 0 {
                 self.fs.write_inode(self.ino, &r)?;
                 return Err(-EOPNOTSUPP);
             }
-            // 穴をあける (0 にする) ところのまるごとのページは、写しているところから外す (Linux の truncate_pagecache_range)
-            let drop_pages = |from: u64, to: u64| {
-                if from < to {
-                    let (first, last) = ((from as usize).div_ceil(PGSIZE), (to as usize) / PGSIZE);
-                    if first < last {
-                        crate::vm::drop_file_pages(self.id(), first, last - 1, false);
-                    }
-                }
-            };
-            let alloc = |r: &mut Raw| self.fs.ext_prealloc(self.ino, r, at / bs, end.div_ceil(bs)).map(|lb| (lb * bs).min(end));
+            let alloc = |r: &mut Raw, at: u64, end: u64| self.fs.ext_prealloc(self.ino, r, at / bs, end.div_ceil(bs)).map(|lb| (lb * bs).min(end));
             let res = match mode & !KEEP_SIZE {
                 // 大きさより先は見ない。終わりは大きさのあるページの終わりまで (ext4_punch_hole)
-                PUNCH_HOLE if off < size => {
+                PUNCH_HOLE => {
                     let to = end.min(size.next_multiple_of(PGSIZE as u64));
-                    drop_pages(off, to);
-                    self.fs.punch(self.ino, &mut r, off, to).map(|_| end)
+                    self.punch_some(&mut r, at, to, |_, _, to| Ok(to)).map(|at| if at >= to { end } else { at })
                 }
-                PUNCH_HOLE => Ok(end),
                 // 0 にして (まるごとのブロックは外し、はしは中を 0 に)、穴になったところに未初期化のブロック
-                ZERO_RANGE if first => {
-                    drop_pages(off, end);
-                    self.fs.punch(self.ino, &mut r, off, end).and_then(|_| alloc(&mut r))
-                }
-                _ => alloc(&mut r),
+                ZERO_RANGE => self.punch_some(&mut r, at, end, alloc),
+                _ => alloc(&mut r, at, end),
             };
             if let Ok(to) = res
                 && mode & (KEEP_SIZE | PUNCH_HOLE) == 0
@@ -7487,6 +7702,82 @@ impl ExtInode {
         });
         crate::vm::file_changed(self.id());
         res
+    }
+
+    /// [at, to) バイトに、はしから、HOLD_NS くらいまで穴をあける。すこしあけるごとに then (そのはじめと終わり。答えは、どこまで
+    /// したか)。答えは、どこまでしたか
+    fn punch_some(&self, r: &mut Raw, mut at: u64, to: u64, then: impl Fn(&mut Raw, u64, u64) -> Result<u64, i64>) -> Result<u64, i64> {
+        let (fs, bs) = (&self.fs, self.fs.bsize as u64);
+        let until = crate::timer::uptime_ns() + HOLD_NS;
+        let mut first = true;
+        while at < to && (first || crate::timer::uptime_ns() < until) {
+            let span = || fs.span(r, at / bs, to.div_ceil(bs));
+            let end = match if first { span() } else { crate::proc::noio(span) } {
+                Ok(lb) => (lb * bs).next_multiple_of(PGSIZE as u64).min(to),
+                // つぎに見るものがキャッシュにない: とちゅうまで (ready が、眠って読む)
+                Err(e) if !first && e == -NOIO_EAGAIN => break,
+                Err(e) => return Err(e),
+            };
+            // まるごとのページは、写しているところから外す (Linux の truncate_pagecache_range)
+            let (a, b) = ((at as usize).div_ceil(PGSIZE), end as usize / PGSIZE);
+            if a < b {
+                crate::vm::drop_file_pages(self.id(), a, b - 1, false);
+            }
+            fs.punch(self.ino, r, at, end)?;
+            let did = then(r, at, end)?;
+            at = did;
+            if did < end {
+                break;
+            }
+            first = false;
+        }
+        Ok(at)
+    }
+
+    /// uncache の 1 回分: off から end バイトまでを、HOLD_NS くらい。答えは、つづきのはじめ (終わったら None)
+    fn uncache_some(&self, off: u64, end: u64) -> Option<u64> {
+        let _e = fs_lock();
+        let fs = &self.fs;
+        let mut r = self.raw().ok()?;
+        if r.mode() & S_IFMT != S_IFREG || r.flags() & INLINE_DATA_FL != 0 {
+            return None;
+        }
+        let (bs, size) = (fs.bsize as u64, r.size());
+        // まるごと入るブロックだけ (かかっているだけのものは外さない: Linux と同じ)。終わりのブロックは、ファイルの終わりまで
+        let (mut fb, stop) = (off.div_ceil(bs), end.min(size.next_multiple_of(bs)) / bs);
+        let root = (r.flags() & EXTENTS_FL != 0).then(|| r.0[40..100].to_vec());
+        let until = crate::timer::uptime_ns() + HOLD_NS;
+        for k in 1.. {
+            // 穴は飛ばし、extent はキャッシュにあるものだけ見る (大きな穴あきのファイルで、ロックを持ったまま回りつづけない)。
+            // ブロックの表のファイル (ext2 / 3 の形) は 1 つずつ
+            let n = match &root {
+                Some(root) => {
+                    let (b, n) = fs.ext_next_data(root, fb).ok()??;
+                    fb = b;
+                    n.min(CUT_BLOCKS / 16)
+                }
+                None => 1,
+            };
+            if fb >= stop {
+                return None;
+            }
+            let p = fs.map(self.ino, &mut r, fb, false).ok()?;
+            if p != 0 {
+                let mut c = fs.cache.borrow_mut();
+                let have: Vec<u64> = c.map.range(p..p + n.min(stop - fb)).filter(|x| kalloc::refs(*x.1) <= 1).map(|x| *x.0).collect();
+                for b in have {
+                    // 写しているもの (参照が表だけでない) は外さない
+                    if !c.busy(b) {
+                        c.forget(b);
+                    }
+                }
+            }
+            fb += n;
+            if (n > 64 || k % 64 == 0) && crate::timer::uptime_ns() >= until {
+                break;
+            }
+        }
+        Some(fb * bs)
     }
 
     /// 書きかえる操作: 終わったらディスクへ書き出す
@@ -7673,11 +7964,16 @@ impl ExtInode {
             crate::file::shelf_forget((fs.fs, child as u64));
             // パスの覚えも (unlinkat が引けなかった書きかたのもの: 名前を変えたディレクトリの下の古いパスなど)
             crate::vfs::forget_ino((fs.fs, child as u64));
-            if fs.users.borrow().get(&child).is_some_and(|&n| n > 0) {
-                // まだ開かれている (実行中のプログラムなど): 最後に閉じられたときに片付ける
+            let used = fs.users.borrow().get(&child).is_some_and(|&n| n > 0);
+            if used || fs.heavy(&r) && crate::smp::holding() {
+                // まだ開かれている (実行中のプログラムなど): 最後に閉じられたときに片付ける。大きいものは、呼び出しの終わりに
                 fs.orphans.borrow_mut().insert(child);
                 fs.orphan_add(child, &mut r);
-                fs.write_inode(child, &r)
+                fs.write_inode(child, &r)?;
+                if !used {
+                    self.shed_later(child);
+                }
+                Ok(())
             } else {
                 fs.release(child, &mut r)
             }
@@ -7801,57 +8097,106 @@ impl ExtInode {
         Ok(())
     }
 
-    /// truncate の、ext4 のロックの中のところ。答えと、外したブロックのキャッシュのページ (ロックを放してから返す)
-    fn truncate_locked(&self, len: usize) -> (Result<(), i64>, Vec<*mut u8>) {
-        let _e = fs_lock();
-        let _p = crate::prof::span("extfs:truncate");
-        // 中身が変わる: ページキャッシュ (vm.rs) にある分を、前と後に捨てる
-        crate::vm::file_changed(self.id());
-        {
+    /// ブロックを放す操作 f を、ext4 のロックをひとりで持って。放したブロックのキャッシュのページを返すのと、そのキャッシュの片づけは、
+    /// ロックを放してから: ext4 のロックはいっしょに持って (ロックなしの書きたしを止めない)、大きなロックも放して
+    fn freeing<T>(&self, f: impl FnOnce() -> T) -> T {
+        let (r, pages) = {
+            let _e = fs_lock();
+            {
+                let mut c = self.fs.cache.borrow_mut();
+                c.defer_put = Some(Vec::new());
+                c.defer_forget = true;
+            }
+            let r = f();
             let mut c = self.fs.cache.borrow_mut();
-            c.defer_put = Some(Vec::new());
-            c.defer_forget = true;
-        }
-        let r = (|| -> Result<(), i64> {
-        self.not_swapfile()?;
-        self.write_op(|| {
-            let mut r = self.raw()?;
-            if r.mode() & S_IFMT != S_IFREG {
-                return Err(if r.mode() & S_IFMT == S_IFDIR { -EISDIR } else { -EINVAL });
-            }
-            let bs = self.fs.bsize;
-            let size = r.size() as usize;
-            let mut cut = Ok(());
-            if len < size {
-                // 写しているところから、なくなるページを外す (vm.rs。残るページの終わりの先は下で 0 に: 写しにも映る)
-                crate::vm::drop_file_pages(self.id(), len.div_ceil(PGSIZE), usize::MAX, true);
-                // 残るブロックの末尾を 0 にしておく (あとで伸ばしたとき用)。読めなければ、まだ何も変えていない
-                if len % bs != 0 {
-                    let b = self.fs.map(self.ino, &mut r, (len / bs) as u64, false)?;
-                    if b != 0 {
-                        self.fs.modify_data_block(b, |d| d[len % bs..].fill(0))?;
-                        self.fs.cache.borrow_mut().must.insert(b);
-                    }
-                }
-                // とちゅうでしくじっても、大きさを変えて、放したところまでを書く (Linux の ext4_setattr も、先に大きさを変える)
-                cut = self.fs.trunc_blocks(self.ino, &mut r, len.div_ceil(bs) as u64);
-                self.fs.late_cut(self.ino, len as u64);
-            } else if len > size {
-                // 伸ばす: 終わりのブロックの、終わりの先を 0 に (写しで書いたものがあれば消える)
-                self.fs.zero_gap(self.ino, &mut r, size, len);
-                self.fs.late_grow(self.ino, size as u64);
-            }
-            r.set_size(len as u64);
-            r.touch();
-            self.fs.write_inode(self.ino, &r)?;
-            cut
+            c.defer_forget = false;
+            (r, c.defer_put.take().unwrap_or_default())
+        };
+        let fs = &*self.fs;
+        crate::smp::unlocked(|| {
+            pages.into_iter().for_each(kalloc::put);
+            let _e = fs_lock_shared();
+            fs.drain_forgets();
+        });
+        r
+    }
+
+    /// len バイトに切りつめる (伸ばす) の 1 回分: 切りつめは後ろから、HOLD_NS くらいまで (Linux の ext4_truncate も、葉ごとに
+    /// トランザクションを分ける)。とちゅうの大きさは、そこまで切りつめたときのもの。終わったら true
+    fn cut(&self, len: usize) -> Result<bool, i64> {
+        let id = self.id();
+        // ページキャッシュ (vm.rs) のこのファイルのページは、ext4 のロックを取る前にいちど捨てておく (8 MiB で 2048 枚を表から
+        // 抜くのに 0.9 ms: ロックの中でしていたとき、切りつめのあいだの 8 割)。ロックの中の file_changed はそのまま (書きこみの
+        // 許しを取り消し、ロックなしで写しているものを待ち、そのあいだに入ったものだけを捨てる)。大きなロックも放して
+        // (ロックなしの道のもの: 32 MiB の切りつめで 3〜4 ms。4 つのプロセスが大きく書いて切りつめると、大きなロックに並んだ)
+        crate::smp::unlocked(|| crate::vm::forget_file(id));
+        self.freeing(|| {
+            let _p = crate::prof::span("extfs:truncate");
+            // 中身が変わる: ページキャッシュ (vm.rs) にある分を、前と後に捨てる
+            crate::vm::file_changed(id);
+            let r = self.not_swapfile().and_then(|_| self.write_op(|| self.cut_blocks(len)));
+            crate::vm::file_changed(id);
+            r
         })
-        })();
-        crate::vm::file_changed(self.id());
-        let mut c = self.fs.cache.borrow_mut();
-        c.defer_forget = false;
-        let pages = c.defer_put.take().unwrap_or_default();
-        (r, pages)
+    }
+
+    /// cut の中身 (ext4 のロックの中で)
+    fn cut_blocks(&self, len: usize) -> Result<bool, i64> {
+        let (fs, ino) = (&self.fs, self.ino);
+        let mut r = self.raw()?;
+        if r.mode() & S_IFMT != S_IFREG {
+            return Err(if r.mode() & S_IFMT == S_IFDIR { -EISDIR } else { -EINVAL });
+        }
+        let bs = fs.bsize;
+        let size = r.size() as usize;
+        let keep = len.div_ceil(bs) as u64;
+        let (mut at, mut done) = (len, Ok(true));
+        // 大きさが同じでも、終わりの先にとってあるもの (FALLOC_FL_KEEP_SIZE) は外す (Linux の ext4_setattr と同じ)
+        if len < size || len == size && r.flags() & EXTENTS_FL != 0 && fs.tail(&r, keep)?.is_some() {
+            // 残るブロックの末尾を 0 にしておく (あとで伸ばしたとき用)。読めなければ、まだ何も変えていない
+            if len % bs != 0 {
+                let b = fs.map(ino, &mut r, (len / bs) as u64, false)?;
+                if b != 0 {
+                    fs.modify_data_block(b, |d| d[len % bs..].fill(0))?;
+                    fs.cache.borrow_mut().must.insert(b);
+                }
+            }
+            let until = crate::timer::uptime_ns() + HOLD_NS;
+            let per = (PGSIZE / bs).max(1) as u64;
+            done = Ok(false);
+            for n in 0.. {
+                // つぎに見るものがキャッシュになければ、とちゅうまで (ready が、眠って読む)。木がこわれていれば、trunc_blocks が答える
+                let k = match if n == 0 { fs.tail(&r, keep) } else { crate::proc::noio(|| fs.tail(&r, keep)) } {
+                    Ok(k) => k.map_or(keep, |k| (k / per * per).max(keep)),
+                    Err(e) if n > 0 && e == -NOIO_EAGAIN => break,
+                    Err(_) => keep,
+                };
+                at = if k == keep { len } else { (k as usize * bs).min(size) };
+                // 写しているところから、なくなるページを外す (vm.rs。残るページの終わりの先は、上で 0 に: 写しにも映る)
+                crate::vm::drop_file_pages(self.id(), at.div_ceil(PGSIZE), usize::MAX, true);
+                if let Err(e) = fs.trunc_blocks(ino, &mut r, k) {
+                    // しくじっても、大きさを変えて、放したところまでを書く (Linux の ext4_setattr も、先に大きさを変える)
+                    (at, done) = (len, Err(e));
+                    break;
+                }
+                if k == keep {
+                    done = Ok(true);
+                    break;
+                }
+                if crate::timer::uptime_ns() >= until {
+                    break;
+                }
+            }
+            fs.late_cut(ino, at as u64);
+        } else if len > size {
+            // 伸ばす: 終わりのブロックの、終わりの先を 0 に (写しで書いたものがあれば消える)
+            fs.zero_gap(ino, &mut r, size, len);
+            fs.late_grow(ino, size as u64);
+        }
+        r.set_size(at as u64);
+        r.touch();
+        fs.write_inode(ino, &r)?;
+        done
     }
 
     /// write_at と write_append (off が None: 書きはじめは ext4 のロックの中で読んだ終わり。Linux の generic_write_checks が
@@ -8336,50 +8681,16 @@ impl Inode for ExtInode {
     /// posix_fadvise の DONTNEED: off から len バイト (0 なら終わりまで) のブロックを、まだ書いていなければキャッシュから
     /// 外す (そのあとの RWF_NOWAIT は EAGAIN: Linux と同じ)
     fn uncache(&self, off: u64, len: u64) {
-        let _e = fs_lock();
-        let Ok(mut r) = self.raw() else { return };
-        if r.mode() & S_IFMT != S_IFREG || r.flags() & INLINE_DATA_FL != 0 {
-            return;
-        }
-        let bs = self.fs.bsize as u64;
-        let size = r.size();
-        let end = if len == 0 { u64::MAX } else { off.saturating_add(len) };
-        // まるごと入るブロックだけ (かかっているだけのものは外さない: Linux と同じ)。終わりのブロックは、ファイルの終わりまで
-        let (mut fb, last) = (off.div_ceil(bs), (end.min(size.next_multiple_of(bs)) / bs).saturating_sub(1));
-        if size == 0 || last < fb || fb * bs >= size {
-            return;
-        }
-        let forget = |b: u64, n: u64| {
-            let mut c = self.fs.cache.borrow_mut();
-            let have: Vec<u64> = c.map.range(b..b + n).filter(|x| kalloc::refs(*x.1) <= 1).map(|x| *x.0).collect();
-            for b in have {
-                // 写しているもの (参照が表だけでない) は外さない
-                if !c.busy(b) {
-                    c.forget(b);
-                }
-            }
+        // ブロックの表のファイルは、はじめの 4 GiB まで (穴を飛ばせない)
+        let most = {
+            let _e = fs_lock();
+            if self.raw().is_ok_and(|r| r.flags() & EXTENTS_FL != 0) { u64::MAX } else { 4 << 30 }
         };
-        if r.flags() & EXTENTS_FL != 0 {
-            // 穴は飛ばし、extent はキャッシュにあるものだけ見る (大きな穴あきのファイルで、ロックを持ったまま回りつづけない)
-            let root = r.0[40..100].to_vec();
-            while fb <= last
-                && let Ok(Some((b, n))) = self.fs.ext_next_data(&root, fb)
-                && b <= last
-            {
-                let Ok(p) = self.fs.map(self.ino, &mut r, b, false) else { break };
-                if p != 0 {
-                    forget(p, n.min(last + 1 - b));
-                }
-                fb = b + n;
-            }
-            return;
-        }
-        // ブロックの表のファイル (ext2 / 3 の形) は 1 つずつ。はじめの 4 GiB まで
-        for fb in fb..=last.min(fb + (4 << 30) / bs) {
-            let Ok(b) = self.fs.map(self.ino, &mut r, fb, false) else { break };
-            if b != 0 {
-                forget(b, 1);
-            }
+        let end = off.saturating_add(if len == 0 { most } else { len.min(most) });
+        let mut at = off;
+        while let Some(next) = self.uncache_some(at, end) {
+            at = next;
+            crate::proc::give_way();
         }
     }
 
@@ -8508,50 +8819,41 @@ impl Inode for ExtInode {
         if mode & !(KEEP_SIZE | PUNCH_HOLE | ZERO_RANGE) != 0 {
             return Err(-EOPNOTSUPP);
         }
-        // 場所をとるのは、すこしずつ (PREALLOC_NS): あいだに ext4 のロックを放してゆずる (Linux の ext4_alloc_file_blocks も、
+        // すこしずつ (HOLD_NS): あいだに ext4 のロックを放してゆずる (Linux の ext4_alloc_file_blocks も、
         // extent ごとにトランザクションを分けて、大きさもそこまでに)
         let (end, bs) = (off + len, self.fs.bsize as u64);
         let mut at = off;
+        // (cut と同じく)
+        let id = self.id();
+        crate::smp::unlocked(|| crate::vm::forget_file(id));
         while at < end {
             if mode & PUNCH_HOLE == 0 {
                 self.fs.commit_freed((end - at) / bs);
             }
-            at = {
-                let _e = fs_lock();
+            at = self.freeing(|| {
                 let _p = crate::prof::span("extfs:fallocate");
-                self.fallocate_from(mode, off, at, end, modified)?
-            };
+                self.fallocate_from(mode, off, at, end, modified)
+            })?;
             crate::proc::give_way();
             let me = crate::proc::current();
             if at < end && (me.killed || crate::signal::fatal_pending(me)) {
                 return Err(-EINTR);
             }
             if at < end {
-                self.ready(crate::vfs::Soon::Write(Some(at as usize), bs as usize));
+                let n = (end - at) as usize;
+                self.ready(if mode & (PUNCH_HOLE | ZERO_RANGE) != 0 { crate::vfs::Soon::Punch(at as usize, n) } else { crate::vfs::Soon::Write(Some(at as usize), n.min(bs as usize)) });
             }
         }
         Ok(())
     }
 
     fn truncate(&self, len: usize) -> Result<(), i64> {
-        // ページキャッシュ (vm.rs) のこのファイルのページは、ext4 のロックを取る前にいちど捨てておく (8 MiB で 2048 枚を表から
-        // 抜くのに 0.9 ms: ロックの中でしていたとき、切りつめのあいだの 8 割)。ロックの中の file_changed はそのまま (書きこみの
-        // 許しを取り消し、ロックなしで写しているものを待ち、そのあいだに入ったものだけを捨てる)。大きなロックも放して
-        // (ロックなしの道のもの: 32 MiB の切りつめで 3〜4 ms。4 つのプロセスが大きく書いて切りつめると、大きなロックに並んだ)
-        let id = self.id();
-        crate::smp::unlocked(|| crate::vm::file_changed(id));
-        let (r, pages) = self.truncate_locked(len);
-        // 外したブロックのキャッシュのページを返すのと、そのキャッシュの片づけは、ext4 のロックをいっしょに持って (ロックなしの
-        // 書きたしを止めない)、大きなロックも放して
-        let fs = &*self.fs;
-        crate::smp::unlocked(|| {
-            pages.into_iter().for_each(kalloc::put);
-            let _e = fs_lock_shared();
-            fs.drain_forgets();
-        });
-        r
+        while !self.cut(len)? {
+            crate::proc::give_way();
+            self.ready(crate::vfs::Soon::Truncate(len));
+        }
+        Ok(())
     }
-
 
     fn readlink(&self) -> Result<String, i64> {
         let _e = fs_lock();
