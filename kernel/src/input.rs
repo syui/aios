@@ -64,8 +64,8 @@ pub struct Caps {
     /// bustype, vendor, product, version
     pub id: [u16; 4],
     pub bits: Bits,
-    /// 絶対の軸 (番号、min、max)
-    pub abs: Vec<(u16, i32, i32)>,
+    /// 絶対の軸 (番号と、min、max、fuzz、flat)
+    pub abs: Vec<(u16, [i32; 4])>,
     /// phys と uniq (バスの装置のないもの: uhid。ほかは sysfs.rs がバスの装置から)
     pub strs: Option<(String, String)>,
     /// 軸のはじめの値 (スティックの真ん中)
@@ -592,7 +592,7 @@ fn disposition(d: &mut Input, t: u16, c: u16, v: i32) -> bool {
 }
 
 /// Linux の input_defuzz_abs_event: fuzz より小さな揺れは前の値に寄せる
-fn defuzz(v: i32, old: i32, fuzz: i32) -> i32 {
+pub fn defuzz(v: i32, old: i32, fuzz: i32) -> i32 {
     if fuzz != 0 {
         if v > old - fuzz / 2 && v < old + fuzz / 2 {
             return old;
@@ -763,7 +763,7 @@ fn new(src: Src, name: String) -> Input {
                 (a, core::array::from_fn(|i| b.get(i * 4..i * 4 + 4).map_or(0, |b| i32::from_le_bytes(b.try_into().unwrap()))))
             })
             .collect(),
-        Src::Usb(c) => c.abs.iter().map(|&(a, min, max)| (a, [min, max, 0, 0, 0])).collect(),
+        Src::Usb(c) => c.abs.iter().map(|&(a, [min, max, fuzz, flat])| (a, [min, max, fuzz, flat, 0])).collect(),
     };
     if let Src::Usb(c) = &d.src {
         for &(a, v) in &c.rest {

@@ -128,7 +128,7 @@ impl Ps {
         }
         set(EV_ABS, &[0, 1, 2, 3, 4, 5, HAT0X, HAT0X + 1]);
         set(EV_FF, &FF);
-        c.abs = (0..6).map(|a| (a, 0, 255)).chain([(HAT0X, -1, 1), (HAT0X + 1, -1, 1)]).collect();
+        c.abs = (0..6).map(|a| (a, [0, 255, 0, 0])).chain([(HAT0X, [-1, 1, 0, 0]), (HAT0X + 1, [-1, 1, 0, 0])]).collect();
         c.rest = [0, 1, 3, 4].map(|a| (a, 128)).into();
         c
     }

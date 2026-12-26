@@ -410,10 +410,90 @@ static void leds(int id) {
     close(u);
 }
 
+static void axis(int fd, int code, int min, int max, int fuzz, int flat) {
+    struct input_absinfo a = {0};
+    OK(ioctl(fd, EVIOCGABS(code), &a) == 0 && a.minimum == min && a.maximum == max && a.fuzz == fuzz && a.flat == flat, "axis %x: %d to %d, fuzz %d, flat %d", code, a.minimum, a.maximum, a.fuzz, a.flat);
+}
+
+// ふつうのゲームパッド (HID の決まりだけで読めるもの) と、キーボードの電源のキー (System Control)
+static void gamepad(void) {
+    static const uint8_t GP[] = {
+        // 1: スティック 2 つ (16 ビットの X、Y、Z、Rz)、十字キー (0 から 7、ほかは真ん中)、ボタン 20、アクセルとブレーキ (10 ビット)、Start、Select
+        0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35, 0x15, 0x00, 0x27, 0xff, 0xff, 0x00, 0x00, 0x75, 0x10, 0x95, 0x04, 0x81, 0x02,
+        0x09, 0x39, 0x25, 0x07, 0x75, 0x04, 0x95, 0x01, 0x81, 0x42, 0x05, 0x09, 0x19, 0x01, 0x29, 0x14, 0x25, 0x01, 0x75, 0x01, 0x95, 0x14, 0x81, 0x02,
+        0x05, 0x02, 0x09, 0xc4, 0x09, 0xc5, 0x26, 0xff, 0x03, 0x75, 0x0a, 0x95, 0x02, 0x81, 0x02, 0x05, 0x01, 0x09, 0x3d, 0x09, 0x3e, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02,
+        0x95, 0x02, 0x81, 0x03, 0xc0,
+        // 2: 電源、スリープ、起こす
+        0x05, 0x01, 0x09, 0x80, 0xa1, 0x01, 0x85, 0x02, 0x19, 0x81, 0x29, 0x83, 0x95, 0x03, 0x81, 0x02, 0x95, 0x05, 0x81, 0x03, 0xc0,
+    };
+    int u = open("/dev/uhid", O_RDWR);
+    OK(create(u, "Test Pad", 0x46d, 0xb03c, 1, GP, sizeof GP) == 0, "create: %s", strerror(errno));
+    int fd = find("Test Pad");
+    OK(fd >= 0, "no evdev");
+    uint8_t keys[KEY_CNT / 8] = {0};
+    uint64_t abs = 0;
+    ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys);
+    ioctl(fd, EVIOCGBIT(EV_ABS, sizeof abs), &abs);
+#define HAS(c) (keys[(c) / 8] >> (c) % 8 & 1)
+    OK(HAS(BTN_GAMEPAD) && HAS(BTN_GAMEPAD + 15) && HAS(BTN_TRIGGER_HAPPY1) && HAS(BTN_TRIGGER_HAPPY4) && !HAS(BTN_TRIGGER_HAPPY5) && !HAS(BTN_MISC) && !HAS(BTN_JOYSTICK), "buttons");
+    OK(abs == (1 << ABS_X | 1 << ABS_Y | 1 << ABS_Z | 1 << ABS_RZ | 1 << ABS_GAS | 1 << ABS_BRAKE | 1 << ABS_HAT0X | 1 << ABS_HAT0Y), "axes %llx", (long long)abs);
+    axis(fd, ABS_X, 0, 65535, 255, 4095);
+    axis(fd, ABS_RZ, 0, 65535, 255, 4095);
+    axis(fd, ABS_GAS, 0, 1023, 3, 63);
+    axis(fd, ABS_HAT0X, -1, 1, 0, 0);
+    axis(fd, ABS_HAT0Y, -1, 1, 0, 0);
+    // (手本の Linux は、2 つめの装置を作りおわるまで、届いた report を捨てる)
+    usleep(100000);
+    events(fd);
+    // 右のほうへたおす。十字キーは上、それから右下、左上、真ん中
+    uint8_t d[] = {1, 0, 0xc0, 0, 0x80, 0, 0x80, 0, 0x80, 0x00, 0, 0, 0, 0, 0};
+    input(u, d, sizeof d);
+    SAME(fd, "3:0:49152 3:1:32768 3:2:32768 3:5:32768 3:11:-1 |");
+    d[9] = 3;
+    input(u, d, sizeof d);
+    SAME(fd, "3:10:1 3:11:1 |");
+    d[9] = 7;
+    input(u, d, sizeof d);
+    SAME(fd, "3:10:-1 3:11:-1 |");
+    d[9] = 8;
+    input(u, d, sizeof d);
+    SAME(fd, "3:10:0 3:11:0 |");
+    // 小さなゆれは伝えない (fuzz 255 の半分まで)、それより大きければ寄せて
+    d[1] = 100;
+    input(u, d, sizeof d);
+    SAME(fd, "");
+    d[1] = 200;
+    input(u, d, sizeof d);
+    SAME(fd, "3:0:49202 |");
+    input(u, d, sizeof d);
+    SAME(fd, "");
+    d[1] = 0, d[2] = 0x10;
+    input(u, d, sizeof d);
+    SAME(fd, "3:0:4096 |");
+    // ボタン 1、16、17、20、アクセル 1023、ブレーキ 512、Start、Select
+    d[9] = 0x18, d[11] = 0x08;
+    input(u, d, sizeof d);
+    SAME(fd, "1:130:1 1:13f:1 |");
+    d[9] = 8, d[11] = 0x90, d[12] = 0xff, d[13] = 0x03, d[14] = 0x38;
+    input(u, d, sizeof d);
+    SAME(fd, "1:130:0 1:13f:0 1:2c0:1 1:2c3:1 3:9:1023 3:a:512 1:13b:1 1:13a:1 |");
+    int f2 = part("Test Pad System Control", fd);
+    events(f2);
+    input(u, (uint8_t[]){2, 1}, 2);
+    input(u, (uint8_t[]){2, 0}, 2);
+    input(u, (uint8_t[]){2, 6}, 2);
+    input(u, (uint8_t[]){2, 0}, 2);
+    SAME(f2, "1:74:1 |1:74:0 |1:8e:1 1:8f:1 |1:8e:0 1:8f:0 |");
+    close(f2);
+    close(fd);
+    close(u);
+}
+
 int main(void) {
     mouse();
     leds(0);
     leds(1);
+    gamepad();
     dualsense();
     printf("uhid: %d failed\n", bad);
     return bad != 0;

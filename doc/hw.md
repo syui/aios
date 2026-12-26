@@ -242,7 +242,9 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   (BIOS が持っているときだけ OS の印を書く: Linux 7.4 の quirk_usb_handoff_xhci) リセットし、ルートのポートの装置を
   数えて、HID の口の report descriptor を Linux と同じ決まりで evdev にあてる
   (/dev/input/eventN。名前は「メーカー 製品」、id は BUS_USB と bcdHID)。キー (MSC_SCAN をつけて)、ボタン、相対と絶対の軸、
-  ホイール (縦と横。REL_WHEEL と REL_WHEEL_HI_RES など)、音量や再生のキー (Consumer page)、LED。割り込みは MSI-X か
+  ホイール (縦と横。REL_WHEEL と REL_WHEEL_HI_RES など)、音量や再生のキー (Consumer page)、電源やスリープのキー
+  (System Control)、LED。ゲームパッドとジョイスティック (BTN_GAMEPAD、BTN_JOYSTICK から、17 こめからは BTN_TRIGGER_HAPPY)、スティックの
+  fuzz と flat (Linux と同じ、はばの 1/256 と 1/16)、十字キー (Hat switch) は ABS_HAT0X と ABS_HAT0Y に。割り込みは MSI-X か
   INTx。/sys は上の virtio のバスのところ
   (sysusb.rs)。
   xHCI のコマンドが終わらなければ、取りやめて (CRCR の CA) 新しいリングで始めなおす (Linux の xhci_abort_cmd_ring。だめなら
@@ -277,8 +279,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   キーボードの LED (CapsLock など) は、evdev に EV_LED を書くと、ハブの thread が SET_REPORT で送る (Linux の hidinput_led_worker)。
   画面のコンソールの CapsLock は、どのキーボードの明かりもつける (kbd.rs)。つないだときとリセットのあとにも 1 度送る: LED を言われるまで
   動かないキーボードがある (usbhid_start)。いつも制御転送で、割り込みの OUT の端点は使わない (Linux は、あればそちらで)
-  まだ: ジョイスティックとペン、/sys/class/leds、
-  キーのくり返し、HID とストレージと LAN のほかの USB の装置、usbfs の isochronous の転送とほかの alternate、
+  まだ: ペンとタッチ、Xbox のコントローラー (HID でない: Linux の xpad)、/sys/class/leds、
+  HID とストレージと LAN のほかの USB の装置、usbfs の isochronous の転送とほかの alternate、
   ほかの設定、RESET、ドライバを外す DISCONNECT (EOPNOTSUPP)、ルートハブのポートを変える要求 (SetPortFeature、
   ClearPortFeature: STALL)
 - EHCI (kernel/src/drivers/usb/ehci.rs、Linux の drivers/usb/host/ehci-*.c): class 0c:03:20 の装置 (xHCI より前の PC の USB 2.0)。上の xHCI と
