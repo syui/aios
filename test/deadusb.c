@@ -303,6 +303,12 @@ int main(void) {
     modules();
     if (!until("/dev/sda", 1, 15)) printf("deadusb: no disk\n");
     usleep(300000);
+    // どこに、どの速さでつながったか (USB のハブの下なら、2-1.4.1 など)
+    char path[400] = "", speed[440];
+    long n = readlink("/sys/block/sda", path, sizeof path - 1);
+    char *end = n > 0 ? strstr(path, "/host") : 0;
+    while (end && end > path && *--end != '/');
+    if (end) *end = 0, snprintf(speed, sizeof speed, "/sys/block/%s/speed", path), printf("deadusb: at %s, %s Mb/s\n", strrchr(path, '/') + 1, get(speed));
     int many = strstr(c, "deadusb.files") != 0, r = put("/sys/block/sda/device/timeout", many ? "3\n" : "1\n");
     printf("deadusb: timeout %s s%s%s\n", get("/sys/block/sda/device/timeout"), r ? ": " : "", r ? strerror(-r) : "");
     many ? files(strstr(c, "root=/dev/sda") != 0, strstr(c, "deadusb.files=long") != 0, strstr(c, "deadusb.files=power") != 0) : strstr(c, "deadusb.cable") ? cable() : strstr(c, "deadusb.ports") ? ports() : raw();

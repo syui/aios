@@ -1,0 +1,472 @@
+QEMU (11.2.0) に、USB 3 のハブ (usb-ss-hub。ssp=on なら 10 Gbps の) を足す。QEMU の usb-hub は USB 1.1 のハブだけなので。
+test/deadusb.py の sshub で使う。つながりの切れたポート (SS.Inactive) や、抜いたときのポートのまねも (inactive)。test/qemu-inactive.patch の
+あとに (USBPort の cut を使う)
+  cd qemu-11.2.0 && patch -p1 < qemu-inactive.patch && patch -p1 < qemu-ss-hub.patch && ./configure --target-list=x86_64-softmmu,aarch64-softmmu && ninja -C build
+
+--- a/hw/usb/dev-hub-ss.c
++++ b/hw/usb/dev-hub-ss.c
+@@ -0,0 +1,453 @@
++/*
++ * aios の試験: USB 3 のハブ (usb-ss-hub)。ポートには SuperSpeed の装置だけがつながる (USB 2 の半分は usb-hub)。USB 3.2 の 10 章の
++ * とおり: ポートの状態は USB 2 と違うビット (link state、電源は 9)、使えるようにするのは、つながり (PORT_ENABLE の要求は STALL)、warm
++ * reset (BH_PORT_RESET)、SET_HUB_DEPTH をまちがえると、その先の装置へは何も届かない。ssp=on なら 10 Gbps の (SuperSpeedPlus) ハブ
++ *
++ * SPDX-License-Identifier: MIT
++ */
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/timer.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/usb/usb.h"
++#include "migration/vmstate.h"
++#include "desc.h"
++#include "qemu/module.h"
++#include "qom/object.h"
++#include "qapi/visitor.h"
++#include "qapi/qapi-builtin-type-infos.h"
++
++#define MAX_PORTS 8
++
++enum { U0 = 0, RX_DETECT = 5, SS_INACTIVE = 6 };
++enum { CONNECTION = 1 << 0, ENABLE = 1 << 1, OVER_CURRENT = 1 << 3, RESET = 1 << 4, POWER = 1 << 9 };
++enum { C_CONNECTION = 1 << 0, C_OVER_CURRENT = 1 << 3, C_RESET = 1 << 4, C_BH_RESET = 1 << 5, C_LINK = 1 << 6, C_CONFIG = 1 << 7 };
++
++typedef struct SSPort {
++    USBPort port;
++    struct USBSSHub *hub;
++    QEMUTimer *timer;
++    uint16_t status, change;
++    bool warm, dead, unplug;
++} SSPort;
++
++typedef struct USBSSHub {
++    USBDevice dev;
++    USBEndpoint *intr;
++    uint32_t num_ports;
++    bool ssp;
++    int depth;
++    uint32_t resets[2];
++    SSPort ports[MAX_PORTS];
++} USBSSHub;
++
++#define TYPE_USB_SS_HUB "usb-ss-hub"
++OBJECT_DECLARE_SIMPLE_TYPE(USBSSHub, USB_SS_HUB)
++
++static const USBDescStrings strings = { [1] = "QEMU", [2] = "QEMU USB 3 Hub", [3] = "271828" };
++
++static const USBDescIface iface_ss = {
++    .bInterfaceNumber = 0, .bNumEndpoints = 1, .bInterfaceClass = USB_CLASS_HUB,
++    .eps = (USBDescEndpoint[]) { { .bEndpointAddress = USB_DIR_IN | 0x01, .bmAttributes = USB_ENDPOINT_XFER_INT,
++            .wMaxPacketSize = 2, .bInterval = 8, .wBytesPerInterval = 2 } }
++};
++
++#define DEVICE(bcd) { \
++    .bcdUSB = bcd, .bDeviceClass = USB_CLASS_HUB, .bDeviceProtocol = 3, .bMaxPacketSize0 = 9, .bNumConfigurations = 1, \
++    .confs = (USBDescConfig[]) { { .bNumInterfaces = 1, .bConfigurationValue = 1, \
++            .bmAttributes = USB_CFG_ATT_ONE | USB_CFG_ATT_SELFPOWER | USB_CFG_ATT_WAKEUP, .nif = 1, .ifs = &iface_ss } } }
++
++static const USBDescDevice device_ss = DEVICE(0x0300), device_ssp = DEVICE(0x0310);
++
++#define ID { .idVendor = 0x0409, .idProduct = 0x55ab, .bcdDevice = 0x0101, .iManufacturer = 1, .iProduct = 2, .iSerialNumber = 3 }
++static const USBDesc desc_ss = { .id = ID, .super = &device_ss, .str = strings };
++static const USBDesc desc_ssp = { .id = ID, .super = &device_ssp, .str = strings };
++
++/* BOS (ssp=on): SuperSpeed の形と、SuperSpeedPlus の速さの表 (4 番は 5 Gbps、5 番は 10 Gbps) */
++static const uint8_t bos_ssp[] = {
++    5, 0x0f, 43, 0, 2,
++    10, 0x10, 3, 0, 8, 0, 3, 0x0a, 0x20, 0,
++    28, 0x10, 10, 0, 0x23, 0, 0, 0, 0x05, 0x11, 0, 0,
++    0x34, 0x00, 5, 0, 0xb4, 0x00, 5, 0, 0x35, 0x40, 10, 0, 0xb5, 0x40, 10, 0,
++};
++
++static void set_link(SSPort *p, int state)
++{
++    p->status = (p->status & ~(0xf << 5)) | state << 5;
++}
++
++/* 先の装置へ届くか: SET_HUB_DEPTH が正しくて、つながりが使えるとき */
++static void update_cut(SSPort *p)
++{
++    p->port.cut = !(p->status & ENABLE) || p->hub->depth != p->hub->dev.port->hubcount;
++}
++
++static void changed(SSPort *p, uint16_t change)
++{
++    p->change |= change;
++    update_cut(p);
++    usb_wakeup(p->hub->intr, 0);
++}
++
++static bool have_device(SSPort *p)
++{
++    return p->port.dev && p->port.dev->attached;
++}
++
++static void link_up(SSPort *p, uint16_t change)
++{
++    if (have_device(p) && p->status & POWER) {
++        p->status |= CONNECTION | ENABLE;
++        set_link(p, U0);
++    }
++    changed(p, change);
++}
++
++static void link_down(SSPort *p, uint16_t change)
++{
++    p->status &= ~(CONNECTION | ENABLE | RESET);
++    set_link(p, RX_DETECT);
++    timer_del(p->timer);
++    changed(p, change);
++}
++
++static void ss_attach(USBPort *port)
++{
++    USBSSHub *s = port->opaque;
++
++    link_up(&s->ports[port->index], C_CONNECTION);
++}
++
++static void ss_child_detach(USBPort *port, USBDevice *child)
++{
++    USBSSHub *s = port->opaque;
++
++    s->dev.port->ops->child_detach(s->dev.port, child);
++}
++
++static void ss_detach(USBPort *port)
++{
++    USBSSHub *s = port->opaque;
++
++    ss_child_detach(port, port->dev);
++    link_down(&s->ports[port->index], C_CONNECTION);
++}
++
++static void ss_wakeup(USBPort *port)
++{
++}
++
++static void ss_complete(USBPort *port, USBPacket *packet)
++{
++    USBSSHub *s = port->opaque;
++
++    s->dev.port->ops->complete(s->dev.port, packet);
++}
++
++static USBPortOps ss_port_ops = {
++    .attach = ss_attach, .detach = ss_detach, .child_detach = ss_child_detach, .wakeup = ss_wakeup, .complete = ss_complete,
++};
++
++static USBDevice *ss_find_device(USBDevice *dev, uint8_t addr)
++{
++    USBSSHub *s = USB_SS_HUB(dev);
++
++    for (int i = 0; i < s->num_ports; i++) {
++        USBDevice *d = s->ports[i].status & ENABLE ? usb_find_device(&s->ports[i].port, addr) : NULL;
++        if (d) {
++            return d;
++        }
++    }
++    return NULL;
++}
++
++/* 抜いたところか、リセットの終わり: 切れたつながりは、ふつうの (hot) リセットではもどらない */
++static void reset_done(void *opaque)
++{
++    SSPort *p = opaque;
++    uint16_t change = C_RESET | (p->warm ? C_BH_RESET : 0);
++    bool broken = ((p->status >> 5) & 0xf) == SS_INACTIVE;
++
++    if (p->unplug) {
++        p->unplug = false;
++        link_down(p, C_CONNECTION);
++        return;
++    }
++    p->status &= ~RESET;
++    if (broken && (!p->warm || p->dead)) {
++        changed(p, change);
++        return;
++    }
++    if (have_device(p)) {
++        usb_device_reset(p->port.dev);
++    } else {
++        set_link(p, RX_DETECT);
++        p->status &= ~CONNECTION;
++    }
++    link_up(p, change | (broken && p->warm ? C_LINK | C_CONNECTION : 0));
++}
++
++static void ss_handle_reset(USBDevice *dev)
++{
++    USBSSHub *s = USB_SS_HUB(dev);
++
++    s->depth = -1;
++    for (int i = 0; i < s->num_ports; i++) {
++        SSPort *p = &s->ports[i];
++        timer_del(p->timer);
++        p->status = POWER;
++        set_link(p, RX_DETECT);
++        p->change = 0;
++        link_up(p, have_device(p) ? C_CONNECTION : 0);
++    }
++}
++
++#define CLASS_DEV_OUT  0x2000
++#define CLASS_DEV_IN   0xa000
++#define CLASS_PORT_OUT 0x2300
++#define CLASS_PORT_IN  0xa300
++
++static void ss_handle_control(USBDevice *dev, USBPacket *pkt, int request, int value, int index, int length, uint8_t *data)
++{
++    USBSSHub *s = USB_SS_HUB(dev);
++    int n = (index & 0xff) - 1;
++    SSPort *p = n >= 0 && n < s->num_ports ? &s->ports[n] : NULL;
++
++    if (s->ssp && request == (DeviceRequest | USB_REQ_GET_DESCRIPTOR) && value >> 8 == 0x0f) {
++        pkt->actual_length = MIN(length, sizeof(bos_ssp));
++        memcpy(data, bos_ssp, pkt->actual_length);
++        return;
++    }
++    if (usb_desc_handle_control(dev, pkt, request, value, index, length, data) >= 0) {
++        return;
++    }
++    switch (request) {
++    case EndpointOutRequest | USB_REQ_CLEAR_FEATURE:
++        return;
++    case CLASS_DEV_IN | USB_REQ_GET_DESCRIPTOR:
++        if (value >> 8 == 0x2a) {
++            const uint8_t d[12] = { 12, 0x2a, s->num_ports, 0x09, 0, 50, 0, 4, 0, 0, 0, 0 };
++            pkt->actual_length = MIN(length, 12);
++            memcpy(data, d, pkt->actual_length);
++            return;
++        }
++        break;
++    case CLASS_DEV_IN | USB_REQ_GET_STATUS:
++        memset(data, 0, 4);
++        pkt->actual_length = 4;
++        return;
++    case CLASS_DEV_OUT | USB_REQ_CLEAR_FEATURE:
++        if (value <= 1) {
++            return;
++        }
++        break;
++    case CLASS_DEV_OUT | 12: /* SET_HUB_DEPTH */
++        s->depth = value;
++        if (value != dev->port->hubcount) {
++            fprintf(stderr, "usb-ss-hub %s: SET_HUB_DEPTH %d, but it is at %d\n", dev->port->path, value, dev->port->hubcount);
++        }
++        for (int i = 0; i < s->num_ports; i++) {
++            update_cut(&s->ports[i]);
++        }
++        return;
++    case CLASS_PORT_IN | USB_REQ_GET_STATUS:
++        if (p && ((value == 0 && length == 4) || (value == 2 && length == 8 && s->ssp))) {
++            stw_le_p(data, p->status);
++            stw_le_p(data + 2, p->change);
++            if (value) {
++                stl_le_p(data + 4, p->status & ENABLE ? 0x55 : 0);
++            }
++            pkt->actual_length = length;
++            return;
++        }
++        break;
++    case CLASS_PORT_OUT | USB_REQ_SET_FEATURE:
++        switch (p ? value : -1) {
++        case 4: case 28: /* PORT_RESET, BH_PORT_RESET */
++            s->resets[value == 28]++;
++            if (p->unplug) {
++                return;
++            }
++            p->warm = value == 28;
++            p->status |= RESET;
++            timer_mod(p->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + (p->warm ? 60 : 12));
++            return;
++        case 8: /* PORT_POWER */
++            if (!(p->status & POWER)) {
++                p->status = POWER;
++                set_link(p, RX_DETECT);
++                link_up(p, have_device(p) ? C_CONNECTION : 0);
++            }
++            return;
++        case 5: case 23: case 24: case 27: /* PORT_LINK_STATE, U1 と U2 の TIMEOUT, REMOTE_WAKE_MASK */
++            return;
++        }
++        break;
++    case CLASS_PORT_OUT | USB_REQ_CLEAR_FEATURE:
++        switch (p ? value : -1) {
++        case 16: p->change &= ~C_CONNECTION; return;
++        case 19: p->change &= ~C_OVER_CURRENT; return;
++        case 20: p->change &= ~C_RESET; return;
++        case 25: p->change &= ~C_LINK; return;
++        case 26: p->change &= ~C_CONFIG; return;
++        case 29: p->change &= ~C_BH_RESET; return;
++        case 8: link_down(p, 0); p->status &= ~POWER; return;
++        }
++        break;
++    }
++    if (request != (CLASS_DEV_IN | USB_REQ_GET_DESCRIPTOR)) {
++        fprintf(stderr, "usb-ss-hub %s: STALL %04x %04x %04x %04x\n", dev->port->path, request, value, index, length);
++    }
++    pkt->status = USB_RET_STALL;
++}
++
++static void ss_handle_data(USBDevice *dev, USBPacket *pkt)
++{
++    USBSSHub *s = USB_SS_HUB(dev);
++    uint8_t buf[2] = { 0 };
++    int n = DIV_ROUND_UP(s->num_ports + 1, 8);
++
++    if (pkt->pid != USB_TOKEN_IN || pkt->ep->nr != 1) {
++        pkt->status = USB_RET_STALL;
++        return;
++    }
++    for (int i = 1; i <= s->num_ports; i++) {
++        buf[i / 8] |= (s->ports[i - 1].change != 0) << (i % 8);
++    }
++    if (!buf[0] && !buf[1]) {
++        pkt->status = USB_RET_NAK;
++    } else if (pkt->iov.size < n) {
++        pkt->status = USB_RET_BABBLE;
++    } else {
++        usb_packet_copy(pkt, buf, n);
++    }
++}
++
++static void ss_unrealize(USBDevice *dev)
++{
++    USBSSHub *s = USB_SS_HUB(dev);
++
++    for (int i = 0; i < s->num_ports; i++) {
++        usb_unregister_port(usb_bus_from_device(dev), &s->ports[i].port);
++        timer_free(s->ports[i].timer);
++    }
++}
++
++static void ss_realize(USBDevice *dev, Error **errp)
++{
++    USBSSHub *s = USB_SS_HUB(dev);
++
++    if (s->num_ports < 1 || s->num_ports > MAX_PORTS) {
++        error_setg(errp, "ports (%d) out of range (1..%d)", s->num_ports, MAX_PORTS);
++        return;
++    }
++    if (dev->port->hubcount == 5) {
++        error_setg(errp, "usb hub chain too deep");
++        return;
++    }
++    if (s->ssp) {
++        dev->usb_desc = &desc_ssp;
++    }
++    usb_desc_init(dev);
++    s->intr = usb_ep_get(dev, USB_TOKEN_IN, 1);
++    for (int i = 0; i < s->num_ports; i++) {
++        SSPort *p = &s->ports[i];
++        p->hub = s;
++        p->timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, reset_done, p);
++        usb_register_port(usb_bus_from_device(dev), &p->port, s, i, &ss_port_ops, USB_SPEED_MASK_SUPER);
++        usb_port_location(&p->port, dev->port, i + 1);
++    }
++    ss_handle_reset(dev);
++}
++
++/*
++ * ポート n (1 から) のつながりが切れたことにする (qom-set PATH inactive n。qemu-inactive.patch の xhci-core の inactive と同じ数):
++ * warm reset でもどる。+0x100 なら、つながっている印も消える。+0x200 なら、warm reset でももどらない。+0x400 なら、電気の流しすぎで
++ * 切れる (電気を入れなおすと、またつながる)。+0x800 なら、抜いたとき: 50 ms のあとに、切れたつながりが、空いたポートになる (装置は
++ * もどらない)。+0x1000 なら、一度切れて、またつながった。読めば、これまでの hot reset の数と、warm reset の数の 65536 倍
++ */
++static void ss_set_inactive(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    USBSSHub *s = USB_SS_HUB(obj);
++    SSPort *p;
++    uint32_t n;
++
++    if (!visit_type_uint32(v, name, &n, errp) || (n & 0xff) > s->num_ports) {
++        return;
++    }
++    if (!(n & 0xff)) {
++        for (int i = 0; i < s->num_ports; i++) {
++            s->ports[i].dead = false;
++        }
++        return;
++    }
++    p = &s->ports[(n & 0xff) - 1];
++    p->dead = n & 0x200;
++    if (n & 0x400) {
++        link_down(p, C_OVER_CURRENT | C_CONNECTION);
++        p->status &= ~POWER;
++        return;
++    }
++    if (n & 0x1000) {
++        if (have_device(p)) {
++            usb_device_reset(p->port.dev);
++        }
++        link_down(p, 0);
++        link_up(p, C_CONNECTION);
++        return;
++    }
++    p->status &= ~(ENABLE | (n & 0x100 ? CONNECTION : 0));
++    set_link(p, SS_INACTIVE);
++    changed(p, C_LINK | (n & 0x100 ? C_CONNECTION : 0));
++    p->unplug = n & 0x800;
++    if (p->unplug) {
++        timer_mod(p->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 50);
++    }
++}
++
++static void ss_get_inactive(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    USBSSHub *s = USB_SS_HUB(obj);
++    uint32_t n = s->resets[0] | s->resets[1] << 16;
++
++    visit_type_uint32(v, name, &n, errp);
++}
++
++static const Property ss_properties[] = {
++    DEFINE_PROP_UINT32("ports", USBSSHub, num_ports, 4),
++    DEFINE_PROP_BOOL("ssp", USBSSHub, ssp, false),
++};
++
++static const VMStateDescription vmstate_ss_hub = { .name = "usb-ss-hub", .unmigratable = 1 };
++
++static void ss_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    USBDeviceClass *uc = USB_DEVICE_CLASS(klass);
++
++    uc->realize = ss_realize;
++    uc->product_desc = "QEMU USB 3 Hub";
++    uc->usb_desc = &desc_ss;
++    uc->find_device = ss_find_device;
++    uc->handle_attach = usb_desc_attach;
++    uc->handle_reset = ss_handle_reset;
++    uc->handle_control = ss_handle_control;
++    uc->handle_data = ss_handle_data;
++    uc->unrealize = ss_unrealize;
++    set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
++    dc->fw_name = "hub";
++    dc->vmsd = &vmstate_ss_hub;
++    device_class_set_props(dc, ss_properties);
++    object_class_property_add(klass, "inactive", "uint32", &uint32_type_info, ss_get_inactive, ss_set_inactive, NULL, NULL);
++}
++
++static const TypeInfo ss_info = {
++    .name = TYPE_USB_SS_HUB, .parent = TYPE_USB_DEVICE, .instance_size = sizeof(USBSSHub), .class_init = ss_class_init,
++};
++
++static void ss_register_types(void)
++{
++    type_register_static(&ss_info);
++}
++
++type_init(ss_register_types)
+--- a/hw/usb/meson.build
++++ b/hw/usb/meson.build
+@@ -35,7 +35,7 @@
+ system_ss.add(when: 'CONFIG_XLNX_USB_SUBSYS', if_true: files('xlnx-usb-subsystem.c'))
+ 
+ # emulated usb devices
+-system_ss.add(when: 'CONFIG_USB_HUB', if_true: files('dev-hub.c'))
++system_ss.add(when: 'CONFIG_USB_HUB', if_true: files('dev-hub.c', 'dev-hub-ss.c'))
+ system_ss.add(when: 'CONFIG_USB_HID', if_true: files('dev-hid.c'))
+ system_ss.add(when: 'CONFIG_USB_TABLET_WACOM', if_true: files('dev-wacom.c'))
+ system_ss.add(when: 'CONFIG_USB_STORAGE_CORE', if_true: files('dev-storage.c'))
