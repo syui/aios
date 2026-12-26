@@ -1785,6 +1785,7 @@ impl Shell {
             let mut st = 0;
             while jobs::wait_child(pid, &mut st, 0) < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {}
             self.subst_status = Some(exit_code(st));
+            jobs::reap();
         }
         let mut s = dec(&out);
         while s.ends_with('\n') {
