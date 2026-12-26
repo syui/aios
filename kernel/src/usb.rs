@@ -4,8 +4,9 @@
 //
 //   数える     つながっているルートのポートをリセットし、番地をもらい (Hcd の add)、装置と設定の descriptor と文字列
 //              (メーカーと製品の名前) を読み、SET_CONFIGURATION。しくじればリセットからくり返す (Linux の PORT_INIT_TRIES)
-//   ハブ       USB 2 のハブ (class 9) は hub descriptor を読んで、ポートに電源を入れる。上の段から順に (Linux の devnum
-//              と同じ順)、つながったポートをリセットして数える (HS のハブの下の LS と FS の装置は、そのハブの TT を通る)
+//   ハブ       ハブ (class 9。USB 3 のハブは、USB 2 と USB 3 の 2 つの装置に見える) は hub descriptor を読んで、ポートに電源を入れる。
+//              上の段から順に (Linux の devnum と同じ順)、つながったポートをリセットして数える (HS のハブの下の LS と FS の装置は、その
+//              ハブの TT を通る。USB 3 のハブには SET_HUB_DEPTH で何段目かを言い、つながりの切れたポートは warm reset でもどす)
 //   つなぐ     つないだり外したりは kthread の usb-hub (Linux の hub_wq): ルートのポートはコントローラの知らせ
 //              (Event::Port)、ハブのポートはハブの状態の変化の割り込みの端点で知り、外れた装置 (とその下) を evdev、
 //              /dev/bus/usb、/sys から消し、つながった装置を数える (devnum は Linux の choose_devnum)。usbstor.rs と
@@ -26,7 +27,7 @@
 //
 // 数えた装置の descriptor と文字列は、ルートハブとともに sysusb.rs の /sys/bus/usb に (buses)。モジュール usbhid
 // (modprobe usbhid で起こす。Linux の ehci_pci、xhci_pci と usbhid。root が USB にあれば、block.rs が起動のときに)。
-// まだ: USB 3 のハブの下の装置、multi-TT のハブの alternate 1 (TT は 1 つのハブとして使う)、isochronous の転送、ルート
+// まだ: multi-TT のハブの alternate 1 (TT は 1 つのハブとして使う)、isochronous の転送、ルート
 // ハブのポートを変える要求 (SetPortFeature、ClearPortFeature など: STALL)
 use crate::cell::Bkl;
 use crate::memlayout::v2p;
@@ -66,11 +67,25 @@ const HF_C_PORT_RESET: u16 = 20;
 /// ハブそのものの変わった印 (C_HUB_LOCAL_POWER と C_HUB_OVER_CURRENT) と、その状態の過電流
 const HF_C_HUB: [u16; 2] = [0, 1];
 const HS_OVER_CURRENT: u16 = 1 << 1;
+// USB 3 のハブのポート (USB 3.2 の 10.16.2: 下の 5 ビットは USB 2 と同じ。C_PORT_ENABLE はなく、つながりのようす (link state) がある)
+const PS_LINK: u16 = 0xf << 5;
+const HF_C_PORT_LINK_STATE: u16 = 25;
+const HF_C_PORT_CONFIG_ERROR: u16 = 26;
+const HF_BH_PORT_RESET: u16 = 28;
+const HF_C_BH_PORT_RESET: u16 = 29;
+/// USB 3 のハブのポートのリセットのあとに消す印 (Linux の hub_port_reset。warm reset は、つなぎなおしたようにも見える)
+const HF_SS_RESET_DONE: [u16; 4] = [HF_C_PORT_RESET, HF_C_BH_PORT_RESET, HF_C_PORT_LINK_STATE, HF_C_PORT_CONNECTION];
+/// USB 3 のハブが、route string のどの 4 ビットを自分のものと見るか (SET_HUB_DEPTH)
+const HUB_SET_DEPTH: u8 = 12;
+/// GET_STATUS の、SuperSpeedPlus のハブのポートの、速さの番号とレーンの数もつく形 (EXT_PORT_STATUS)
+const EXT_PORT_STATUS: u16 = 2;
 
 // 速さの番号 (xHCI の PORTSC の Port Speed と同じ: 1 full、2 low、3 high、4 super、5 super plus)
 pub const SPEED_FULL: u32 = 1;
 pub const SPEED_LOW: u32 = 2;
 pub const SPEED_HIGH: u32 = 3;
+const SPEED_SUPER: u32 = 4;
+const SPEED_SUPER_PLUS: u32 = 5;
 
 /// ポートの装置を数えるのをくり返す回数 (Linux の PORT_INIT_TRIES は 4 (古い数えかたとあわせて))
 const TRIES: usize = 3;
@@ -277,6 +292,24 @@ struct Dev {
     sys: Option<(u8, u8)>,
 }
 
+impl Dev {
+    /// USB 3 の装置か (ハブなら、USB 3 の半分: 下にも USB 3 の装置だけがつながる)
+    fn ss(&self) -> bool {
+        self.at.speed > SPEED_HIGH
+    }
+
+    /// (ハブなら) ようすが st のポートは、つながりが切れていて、warm reset でしかもどらないか (Linux の
+    /// hub_port_warm_reset_required)
+    fn broken(&self, st: u16) -> bool {
+        self.ss() && link_broken(st)
+    }
+}
+
+/// USB 3 のハブのポートのようす st は、つながりが切れているか: SS.Inactive (6) と Compliance Mode (10)
+fn link_broken(st: u16) -> bool {
+    matches!((st & PS_LINK) >> 5, 6 | 10)
+}
+
 /// コントローラひとつと、その下の装置 (Linux の struct usb_hcd と usb_bus)
 struct Host {
     hc: Box<dyn Hcd>,
@@ -400,6 +433,25 @@ fn text(b: &[u8]) -> String {
     String::from_utf16_lossy(&u).trim_end_matches('\0').trim().into()
 }
 
+/// ハブの BOS の SuperSpeedPlus の表 (bDevCapabilityType 10) で、dwExtPortStatus が ext のポートは 10 Gbps からか、5 Gbps が 2 本か
+fn ssp_rate(bos: &[u8], ext: u32) -> bool {
+    let (id, lanes) = (ext & 0xf, (ext >> 8 & 0xf) + 1);
+    let mut o = 5;
+    while o + 3 <= bos.len() && bos[o] >= 3 && o + bos[o] as usize <= bos.len() {
+        let b = &bos[o..o + bos[o] as usize];
+        o += b.len();
+        if b[1] != 0x10 || b[2] != 10 || b.len() < 12 {
+            continue;
+        }
+        let mut attrs = b[12..].chunks_exact(4).take((b[4] & 0x1f) as usize + 1).map(|a| u32::from_le_bytes([a[0], a[1], a[2], a[3]]));
+        // 番号 (0..3)、単位 (4..5: b/s から Gb/s)、片方だけの速さか (6)、約束 (14..15: 1 が SuperSpeedPlus)、数 (16..)
+        let Some(a) = attrs.find(|a| a & 0xf == id) else { return false };
+        let gbps = (a >> 16) / [1_000_000_000, 1_000_000, 1000, 1][(a >> 4 & 3) as usize];
+        return a >> 6 & 1 == 0 && a >> 14 & 3 == 1 && (gbps >= 10 || gbps >= 5 && lanes == 2);
+    }
+    false
+}
+
 impl Host {
     /// 装置 d への制御転送 (Linux の usb_control_msg)。中身は hc.buf() (len バイトまで)
     fn control(&mut self, d: usize, rt: u8, req: u8, value: u16, index: u16, len: u16) -> Result<(), i64> {
@@ -438,16 +490,28 @@ impl Host {
         }
     }
 
-    /// ハブのポートの状態を読んで、変わった印 (C_PORT_CONNECTION、C_PORT_ENABLE、C_PORT_SUSPEND、C_PORT_OVER_CURRENT、C_PORT_RESET)
-    /// を消す
+    /// ハブのポートの状態を読んで、変わった印 (C_PORT_CONNECTION、C_PORT_ENABLE、C_PORT_SUSPEND、C_PORT_OVER_CURRENT、C_PORT_RESET。
+    /// USB 3 のハブは C_BH_PORT_RESET、C_PORT_LINK_STATE、C_PORT_CONFIG_ERROR も) を消す
     fn port_clear(&mut self, d: usize, q: u8) -> Option<(u16, u16)> {
         let (st, ch) = self.port_status(d, q)?;
-        for f in 0..5 {
+        let more: &[u16] = if self.devs[d].ss() { &[HF_C_BH_PORT_RESET, HF_C_PORT_LINK_STATE, HF_C_PORT_CONFIG_ERROR] } else { &[] };
+        for (f, feature) in (HF_C_PORT_CONNECTION..HF_C_PORT_CONNECTION + 5).chain(more.iter().copied()).enumerate() {
             if ch & 1 << f != 0 {
-                let _ = self.control(d, 0x23, 1, HF_C_PORT_CONNECTION + f, q as u16, 0);
+                let _ = self.control(d, 0x23, 1, feature, q as u16, 0);
             }
         }
         Some((st, ch))
+    }
+
+    /// SuperSpeedPlus のハブのポートの装置が、ほんとうに 5 Gbps より速くつながっているか: ポートの言う速さの番号を、ハブの BOS の表で引く
+    /// (Linux の get_port_ssp_rate)
+    fn port_ssp(&mut self, d: usize, q: u8) -> bool {
+        let Some(u) = self.devs[d].sys.and_then(|(b, i)| BUSES.get()[b as usize].devs[i as usize].as_ref()) else { return false };
+        if u.dd[6] != 3 || u16::from_le_bytes([u.dd[2], u.dd[3]]) < 0x0310 || self.control(d, 0xa3, 0, EXT_PORT_STATUS, q as u16, 8).is_err() {
+            return false;
+        }
+        let b = unsafe { core::slice::from_raw_parts(self.hc.buf(), 8) };
+        ssp_rate(&u.bos, u32::from_le_bytes([b[4], b[5], b[6], b[7]]))
     }
 
     fn give(&mut self, d: usize, ep: u8) {
@@ -590,7 +654,7 @@ fn hub_ports(h: usize, d: usize) {
     for q in 1..=n {
         let host = &mut hosts()[h];
         let Some((st, _)) = host.port_status(d, q) else { continue };
-        if st & PS_CONNECTION != 0 {
+        if st & PS_CONNECTION != 0 || host.devs[d].broken(st) {
             hub_port(host, d, q);
             settle(h);
         }
@@ -610,13 +674,19 @@ fn hub_port(host: &mut Host, d: usize, q: u8) {
             Ok(()) => return,
             Err(e) => println!("{}: hub port {}.{}: {}", host.hc.name(), root, q, e),
         }
-        let _ = host.control(d, 0x23, 1, HF_PORT_ENABLE, q as u16, 0);
+        // (USB 3 は、番地 0 の装置にも route string で届けるので、いすわられてもじゃまにならない)
+        if !host.devs[d].ss() {
+            let _ = host.control(d, 0x23, 1, HF_PORT_ENABLE, q as u16, 0);
+        }
         let_resets(host);
     }
 }
 
 /// ハブ d のポート q のリセット (SET_FEATURE PORT_RESET をして、終わる (C_PORT_RESET) のを待つ)。装置の速さ
 fn hub_port_reset(host: &mut Host, d: usize, q: u8) -> Option<u32> {
+    if host.devs[d].ss() {
+        return hub_port_reset_ss(host, d, q);
+    }
     let _ = host.control(d, 0x23, 3, HF_PORT_RESET, q as u16, 0);
     let mut done = false;
     for _ in 0..50 {
@@ -644,14 +714,49 @@ fn hub_port_reset(host: &mut Host, d: usize, q: u8) -> Option<u32> {
     })
 }
 
-/// ハブ (Linux の hub_configure: USB 2 のハブ): descriptor を読み、コントローラに知らせ、状態の変化の端点を開いて、ポートに
-/// 電源を入れる。5 段まで
+/// USB 3 のハブ d のポート q のリセット (Linux の hub_port_reset と hub_port_wait_reset)。つながりが切れていれば warm reset で、ふつうの
+/// リセットのあとに切れても、もう一度。装置の速さ
+fn hub_port_reset_ss(host: &mut Host, d: usize, q: u8) -> Option<u32> {
+    let mut st = host.port_status(d, q)?.0;
+    for _ in 0..PORT_RESET_TRIES {
+        let feature = if host.devs[d].broken(st) { HF_BH_PORT_RESET } else { HF_PORT_RESET };
+        let _ = host.control(d, 0x23, 3, feature, q as u16, 0);
+        // 終わって、つながりなおすまで
+        for _ in 0..RECONNECT_MS / 10 {
+            delay_ms(10);
+            st = host.port_status(d, q)?.0;
+            if st & PS_RESET == 0 && (st & PS_CONNECTION != 0 || host.devs[d].broken(st)) {
+                break;
+            }
+        }
+        for f in HF_SS_RESET_DONE {
+            let _ = host.control(d, 0x23, 1, f, q as u16, 0);
+        }
+        st = host.port_status(d, q)?.0;
+        if !host.devs[d].broken(st) {
+            break;
+        }
+    }
+    if st & (PS_CONNECTION | PS_ENABLE) != PS_CONNECTION | PS_ENABLE {
+        // (空いたポートだったなら、何も言わない)
+        if st & PS_CONNECTION != 0 || host.devs[d].broken(st) {
+            println!("{}: hub port {}.{}: reset failed (is the cable bad?)", host.hc.name(), host.devs[d].at.root, q);
+        }
+        return None;
+    }
+    delay_ms(RECOVERY_MS);
+    Some(if host.port_ssp(d, q) { SPEED_SUPER_PLUS } else { SPEED_SUPER })
+}
+
+/// ハブ (Linux の hub_configure): descriptor を読み、コントローラに知らせ、状態の変化の端点を開いて、ポートに電源を入れる。5 段まで
 fn hub_init(host: &mut Host, d: usize, cd: &[u8]) {
     if host.devs[d].at.hub.len() >= 5 {
         return;
     }
-    let Ok(hd) = host.descriptor(d, 0xa0, 0x29, 0, 0, 71) else { return };
-    if hd[0] < 7 || hd[1] != 0x29 {
+    // descriptor は USB 2 (0x29) と USB 3 (0x2a) で形がちがう (ここで見るところは同じ)
+    let (kind, len) = if host.devs[d].ss() { (0x2a, 12) } else { (0x29, 71) };
+    let Ok(hd) = host.descriptor(d, 0xa0, kind, 0, 0, len) else { return };
+    if hd[0] < 7 || hd[1] != kind {
         return;
     }
     let (n, chars) = (hd[2].min(15), u16::from_le_bytes([hd[3], hd[4]]));
@@ -665,6 +770,11 @@ fn hub_init(host: &mut Host, d: usize, cd: &[u8]) {
             Ok(()) => host.devs[d].status = Some((ep, Retry::default())),
             Err(e) => println!("{}: hub: {}", host.hc.name(), e),
         }
+    }
+    // USB 3 のハブに、何段目かを (Linux の hub_activate。言わないと、下の装置へのパケットを、どのポートに出すのか分からない)
+    let depth = host.devs[d].at.hub.len() as u16;
+    if host.devs[d].ss() && host.control(d, 0x20, HUB_SET_DEPTH, depth, 0, 0).is_err() {
+        println!("{}: hub: set hub depth failed", host.hc.name());
     }
     for q in 1..=n {
         let _ = host.control(d, 0x23, 3, HF_PORT_POWER, q as u16, 0);
@@ -784,8 +894,7 @@ fn enumerate_dev(host: &mut Host, at: At) -> Result<(), &'static str> {
         let num = HID_NUM.fetch_add(1, Ordering::Relaxed) + 1;
         sys_hids.push(UsbHid { iface, country, version: bcd, rd, input, num });
     }
-    // USB 2 のハブ (USB 3 のハブの下はまだ)
-    if dd[4] == 9 && speed <= SPEED_HIGH {
+    if dd[4] == 9 {
         hub_init(host, d, &cd);
     }
     let (speed, dd, manufacturer, product, hids) = (speed as u8, core::array::from_fn(|k| dd[k]), manu, prod, sys_hids);
@@ -1171,29 +1280,45 @@ fn hub_change(h: usize, id: u32) {
         let mut want = path.clone();
         want.push(q);
         let mut changed = ch & PS_CONNECTION != 0;
+        // USB 3 のつながりが切れた (SS.Inactive): warm reset でしかもどらない
+        let mut broken = ch != 0 && host.devs[d].broken(st);
         if let Some(k) = BUSES.get()[b as usize].devs.iter().position(|u| u.as_ref().is_some_and(|u| u.ports() == want)) {
             // つながったままで使える: そのまま。雑音で止まったポートと、つながりが 1 度切れたディスクは、つないだままもどす
             // (Linux の port_event の「disabled by hub (EMI?), re-enabling...」は、外して数えなおす)
-            let dead = st & PS_ENABLE == 0;
-            if !changed && !(dead && ch & PS_ENABLE != 0) || st & PS_CONNECTION != 0 && !dead && answers(h, b as usize, k) {
+            if !changed && !broken && (st & PS_ENABLE != 0 || ch & PS_ENABLE == 0) {
                 continue;
             }
-            if !changed {
+            // 抜いたときも、つながりは先に切れる: 空いたポートになるか、すこし見る (Linux の port_event)
+            for _ in 0..DETECT_TRIES {
+                if !broken {
+                    break;
+                }
+                delay_ms(DETECT_MS);
+                let host = &mut hosts()[h];
+                let Some(d) = at(id) else { return };
+                let Some((now, more)) = host.port_clear(d, q) else { break };
+                (st, changed, broken) = (now, changed || more & PS_CONNECTION != 0, host.devs[d].broken(now));
+            }
+            if st & PS_CONNECTION != 0 && st & PS_ENABLE != 0 && answers(h, b as usize, k) {
+                continue;
+            }
+            if !changed && !broken {
                 println!("{}: hub port {}.{}: disabled by hub (EMI?), re-enabling...", hosts()[h].hc.name(), root, q);
             }
-            if st & PS_CONNECTION != 0 && stay(h, b as usize, k, changed) {
+            if (st & PS_CONNECTION != 0 || broken) && stay(h, b as usize, k, changed) {
                 continue;
             }
             disconnect(h, b as usize, k);
             changed = true;
         }
-        if !changed || st & PS_CONNECTION == 0 {
+        // (だれもいない、つながりの切れたポートも、hub_port の warm reset で)
+        if !broken && (!changed || st & PS_CONNECTION == 0) {
             continue;
         }
         delay_ms(100);
         let host = &mut hosts()[h];
         let Some(d) = at(id) else { return };
-        if host.port_status(d, q).is_none_or(|(s, _)| s & PS_CONNECTION == 0) {
+        if host.port_status(d, q).is_none_or(|(s, _)| s & PS_CONNECTION == 0 && !host.devs[d].broken(s)) {
             continue;
         }
         hub_port(host, d, q);
@@ -1475,7 +1600,8 @@ fn reset_step(host: &mut Host, x: usize, r: &mut Reset) -> Step<()> {
     let (id, at) = (host.devs[x].id, host.devs[x].at.clone());
     let bad = r.st.take().is_some_and(|(st, _)| st < 0);
     // (言語の一覧を答えない装置もある: 数えるときと同じく、英語で)
-    if bad && (r.stage, r.k) != (Stage::Verify, 3) && !(r.stage == Stage::Config && r.k >= 2) {
+    // (ハブのポートの、リセットのあとの印を消すのは、しくじってもよい)
+    if bad && (r.stage, r.k) != (Stage::Verify, 3) && !(matches!(r.stage, Stage::Config | Stage::Port) && r.k >= if r.stage == Stage::Port { 4 } else { 2 }) {
         return Step::Fail;
     }
     let data = unsafe { core::slice::from_raw_parts(r.buf, 255) };
@@ -1506,7 +1632,15 @@ fn reset_step(host: &mut Host, x: usize, r: &mut Reset) -> Step<()> {
         // ハブのポート: SET_FEATURE (PORT_RESET)、GET_STATUS を 10 ms おきに、CLEAR_FEATURE (C_PORT_RESET)
         (Stage::Port, k) => {
             let q = at.hub[at.hub.len() - 1];
-            let Some(up) = host.devs.iter().find(|u| u.at.root == at.root && u.at.hub[..] == at.hub[..at.hub.len() - 1]).map(|u| u.id) else { return Step::Fail };
+            let Some(hub) = host.devs.iter().find(|u| u.at.root == at.root && u.at.hub[..] == at.hub[..at.hub.len() - 1]) else { return Step::Fail };
+            let up = hub.id;
+            if hub.ss() {
+                let step = ss_port_step(host, up, r, q);
+                if matches!(step, Step::Done(())) {
+                    reset_say(r, &at);
+                }
+                return step;
+            }
             match k {
                 0 => reset_ctrl(host, up, r, [0x23, 3, HF_PORT_RESET as u8, 0, q, 0, 0, 0]),
                 2 => reset_ctrl(host, up, r, [0xa3, 0, 0, 0, q, 0, 4, 0]),
@@ -1578,6 +1712,42 @@ fn reset_step(host: &mut Host, x: usize, r: &mut Reset) -> Step<()> {
             }
             Step::Done(())
         }
+    }
+}
+
+/// USB 3 のハブ up のポート q のリセットの 1 歩 (hub_port_reset_ss と同じことを): GET_STATUS を見て、つながりが切れていれば warm reset で、
+/// GET_STATUS を 10 ms おきに、つながりなおすまで。それから、変わった印を消す
+fn ss_port_step(host: &mut Host, up: u32, r: &mut Reset, q: u8) -> Step<()> {
+    // 3 からの歩が、ひとつずつ消す
+    const RECOVER: u8 = 3 + HF_SS_RESET_DONE.len() as u8;
+    let b = unsafe { core::slice::from_raw_parts(r.buf, 4) };
+    let (st, ch) = (u16::from_le_bytes([b[0], b[1]]), u16::from_le_bytes([b[2], b[3]]));
+    match r.k {
+        0 | 2 => reset_ctrl(host, up, r, [0xa3, 0, 0, 0, q, 0, 4, 0]),
+        1 if st & PS_CONNECTION == 0 && !link_broken(st) => Step::Fail,
+        1 => {
+            // (つながりが 1 度切れていたのを、ハブの thread がまだ見ていない)
+            if ch & PS_CONNECTION != 0 {
+                crate::usbstor::power_lost(r.b, r.d);
+            }
+            let feature = if link_broken(st) { HF_BH_PORT_RESET } else { HF_PORT_RESET };
+            reset_ctrl(host, up, r, [0x23, 3, feature as u8, 0, q, 0, 0, 0])
+        }
+        // 終わったのに切れている: 次は warm reset になる
+        3 if st & PS_RESET == 0 && link_broken(st) => Step::Fail,
+        3 if st & (PS_RESET | PS_CONNECTION | PS_ENABLE) != PS_CONNECTION | PS_ENABLE => {
+            if crate::timer::uptime_ns() + (STAGE_MS - RECONNECT_MS) * 1_000_000 > r.end {
+                return Step::Fail;
+            }
+            r.k = 2;
+            Step::Wait(10)
+        }
+        k @ 3..RECOVER => reset_ctrl(host, up, r, [0x23, 1, HF_SS_RESET_DONE[k as usize - 3] as u8, 0, q, 0, 0, 0]),
+        RECOVER => {
+            r.k += 1;
+            Step::Wait(RECOVERY_MS)
+        }
+        _ => Step::Done(()),
     }
 }
 

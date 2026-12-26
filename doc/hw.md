@@ -270,7 +270,11 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   500 ms) 冷ましてから、電気を入れなおす。ルートのポートも、ハブのポートも。割り込みの転送が 1 秒しくじりつづける HID の装置は
   リセットし (Linux の hid_io_error と hid_reset。もどらないあいだは、1、2、4... 秒と間をあける。押していたキーは離したことに)、
   ハブは、下の装置ごと数えなおす (hub_irq の nerrors)。test/deadusb.py の ports
-  まだ: USB 3 のハブの下の装置、ジョイスティックとペン、LED をつける出力、
+  USB 3 のハブ (パソコンの前のポートや、モニタのハブ) は、USB 2 のハブと USB 3 のハブの 2 つに見え、USB 3 の装置は USB 3 の
+  ほうにつながる: 何段目かを SET_HUB_DEPTH で言い、ポートのつながりが切れたら (SS.Inactive) warm reset で、装置を外さずにもどす。
+  抜いたときも、つながりは先に切れるので、空いたポートになるか 0.1 秒まで見てから。10 Gbps のハブ (SuperSpeedPlus) のポートの速さは、
+  GET_STATUS の EXT_PORT_STATUS とハブの BOS の表で (get_port_ssp_rate)。起動の root のディスクも、ここでよい。test/deadusb.py の sshub
+  まだ: ジョイスティックとペン、LED をつける出力、
   キーのくり返し、HID とストレージと LAN のほかの USB の装置、usbfs の isochronous の転送とほかの alternate、
   ほかの設定、RESET、ドライバを外す DISCONNECT (EOPNOTSUPP)、ルートハブのポートを変える要求 (SetPortFeature、
   ClearPortFeature: STALL)
@@ -479,7 +483,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   test/x86-boot.py。答えなくなるディスクは test/deadusb.py (返事を止める NBD のサーバーを、ふつうの QEMU の usb-storage に。xHCI、
   EHCI、ハブの下で: 1 度だけ、いつも、エラー、待っているあいだに抜く、リセットしてももどらない、つないだとたんに答えない。
   USB の ext4 が root で、何度も答えなくなっても、中身がみな正しく e2fsck がきれいで、ほかのプロセスが止まらない)。USB 3 の
-  つながりが切れるのは、その cable と cablefs で (test/qemu-inactive.patch をあてた QEMU を AIOS_QEMU に)。同じテストは
+  つながりが切れるのは、その cable と cablefs で (test/qemu-inactive.patch をあてた QEMU を AIOS_QEMU に)。USB 3 のハブの下の
+  ハブにつないだディスクは sshub で (QEMU にないので、test/qemu-ss-hub.patch も)。同じテストは
   手本の Linux でも通る (KERNEL に linux:VMLINUZ:MODULES_DIR)。遅くてときどき黙るディスクが root で、メモリも足りないときは
   test/usbfreeze.py (ディスクにさわらない人が待たされないか、そのディスクの上のスワップの中身が入れかわらないか)。
   test/pci.c (ldiff --root) は、ホストブリッジだけと、装置を足したもの (pcie-root-port、pci-bridge、多機能の装置) で、

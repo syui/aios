@@ -9,9 +9,11 @@
 #            test/qemu-inactive.patch をあてた QEMU が要る (aarch64 のものも、同じところに)
 #   ports    ハブのポートが雑音で止まる、だまる、電気の流しすぎで切れる、つなぎなおされる: キーボードとディスクは、そのまま使えるか
 #            (電気の切れたキーボードは、数えなおして)。ルートのポートの電気が切れるのも。QEMU は cable と同じもの
+#   sshub    raw、files、cable、cablefs と power を、USB 3 のハブの下のハブ (10 Gbps のもの) につないだディスクで。QEMU は、cable のものに、
+#            test/qemu-ss-hub.patch もあてたもの
 #   power    root の ext4 に書いているとき、電気ごと切れて、ディスクの中のキャッシュ (flush していない書き) が、ところどころ消える:
 #            fsync できたと言ったものは、みなあって、ファイルシステムは、ジャーナルを当てれば正しいか。QEMU は cable と同じもの
-#   python3 test/deadusb.py KERNEL [raw] [files] [cable] [cablefs] [ports] [power] [xhci] [ehci] [hub]
+#   python3 test/deadusb.py KERNEL [raw] [files] [cable] [cablefs] [ports] [power] [xhci] [ehci] [hub] [sshub]
 #                                    KERNEL は Image (aarch64) か ELF (x86_64)。名前がなければみな (同時に。AIOS_QEMU がなければ cable のほか)
 #   python3 test/deadusb.py linux:VMLINUZ:MODULES_DIR ...                手本の Linux (initramfs で)
 #     AIOS_SHOW=1 で、カーネルの言ったことも。AIOS_SEED で files の答えないところが変わる
@@ -136,6 +138,14 @@ def raw_rule(d, typ, mb, nth):
         return "error"
 
 
+# ハブと、その n 番のポート (なければルートのポート)
+HUBS = {"hub": ["-device", "usb-hub,bus=hc.0,port=1,id=hub"], "sshub": ["-device", "usb-ss-hub,bus=hc.0,port=1,id=top", "-device", "usb-ss-hub,bus=hc.0,port=1.4,id=hub,ssp=on"]}
+
+
+def port(hc, n):
+    return {"hub": "1.%d", "sshub": "1.4.%d"}.get(hc, "%d") % n
+
+
 class Machine:
     def __init__(self, kernel, name, hc, disk_args, more="", usb_root=False):
         self.log = os.path.join(out, name + ".log")
@@ -157,7 +167,8 @@ class Machine:
             q += ["-append", "root=/dev/sda rw init=/init panic=1 " + console + more]
         else:
             q += ["-append", "root=/dev/vda rw init=/init panic=1 aios.disks=all " + console + more, "-drive", "file=%s,if=none,format=raw,snapshot=on,id=r" % root(arm), "-device", "virtio-blk-%s,drive=r" % ("device" if arm else "pci")]
-        q += ["-device", {"ehci": "usb-ehci"}.get(hc, "qemu-xhci") + ",id=hc", *(["-device", "usb-hub,bus=hc.0,port=1,id=hub"] if hc == "hub" else []), *disk_args]
+        q += ["-device", {"ehci": "usb-ehci"}.get(hc, "qemu-xhci") + ",id=hc", *HUBS.get(hc, []), *disk_args]
+        self.at = "/machine/peripheral/" + ("hub" if hc == "sshub" else "hc/xhci-core")
         open(self.log, "w").close()
         self.p = subprocess.Popen(q, stdin=subprocess.DEVNULL)
 
@@ -174,8 +185,8 @@ class Machine:
         return l.decode()
 
     def cut(self, n):
-        """USB 3 の n 番のポートのつながりを切る (qemu-inactive.patch: +0x100 は空、+0x200 は warm reset でももどらない)"""
-        return self.monitor("qom-set", path="/machine/peripheral/hc/xhci-core", property="inactive", value=n)
+        """USB 3 の n 番のポートのつながりを切る (qemu-inactive.patch と qemu-ss-hub.patch: +0x100 は空、+0x200 は warm reset でももどらない)"""
+        return self.monitor("qom-set", path=self.at, property="inactive", value=n)
 
     def glitch(self, n):
         """ハブのポートをおかしくする (qemu-inactive.patch の usb-hub の glitch)"""
@@ -183,7 +194,7 @@ class Machine:
 
     def resets(self):
         """これまでの hot reset と warm reset の数"""
-        n = json.loads(self.monitor("qom-get", path="/machine/peripheral/hc/xhci-core", property="inactive"))["return"]
+        n = json.loads(self.monitor("qom-get", path=self.at, property="inactive"))["return"]
         return n & 0xffff, n >> 16
 
     def text(self):
@@ -208,7 +219,7 @@ def init(arm):
     to = os.path.join(out, "init-" + ("arm" if arm else "x86"))
     if not os.path.exists(to):
         zig = sorted(glob.glob(os.path.join(os.environ.get("AIOS_ZIG", os.path.join(top, "build", "zig")), "*", "zig")))
-        cc = [zig[-1], "cc", "-target", ("aarch64" if arm else "x86_64") + "-linux-musl"] if zig else ["gcc"]
+        cc = [zig[-1], "cc", "-target", ("aarch64" if arm else "x86_64") + "-linux-musl"] if zig else ["aarch64-linux-gnu-gcc" if arm else "gcc"]
         subprocess.run(cc + ["-O2", "-static", "-w", "-s", "-o", to, os.path.join(here, prog + ".c")], check=True)
     return to
 
@@ -248,7 +259,7 @@ def initrd(mods, arm):
 
 
 def usb(sock, hc):
-    return ["-blockdev", "driver=nbd,node-name=d,server.type=unix,server.path=" + sock, "-device", "usb-storage,drive=d,bus=hc.0,id=u" + (",port=1.1" if hc == "hub" else "")]
+    return ["-blockdev", "driver=nbd,node-name=d,server.type=unix,server.path=" + sock, "-device", "usb-storage,drive=d,bus=hc.0,id=u" + (",port=" + port(hc, 1) if hc in HUBS else "")]
 
 
 def tell(name, text, bad):
@@ -272,9 +283,14 @@ def raw(kernel, hc):
     def each():  # 7 MiB の読みが来たら抜いて、2 秒あとに、またつなぐ
         if disk.count(READ, 7) and "del" not in state:
             state["del"] = time.time()
+            if hc == "sshub":  # ほんとうに抜いたときのように、つながりが切れてから、ポートが空く (warm reset はいらない)
+                state["resets"] = m.resets()
+                m.cut(0x801)
+                time.sleep(0.5)
+                state["after"] = m.resets()
             m.monitor("device_del", id="u")
         if "del" in state and "add" not in state and time.time() > state["del"] + 4:
-            state["add"] = m.monitor("device_add", driver="usb-storage", drive="d", bus="hc.0", id="u2", **({"port": "1.2"} if hc == "hub" else {}))
+            state["add"] = m.monitor("device_add", driver="usb-storage", drive="d", bus="hc.0", id="u2", **({"port": port(hc, 2)} if hc in HUBS else {}))
         if "two" not in state and "two more, please" in m.text():
             state["two"] = m.monitor("device_add", driver="usb-storage", drive="d2", bus="hc.0", id="u3")
             time.sleep(0.5)
@@ -311,7 +327,15 @@ def raw(kernel, hc):
     for l in ("timeout 1 s\n", "state running\n", "the disk went away: yes", "a new disk: yes", *([] if linux else ["it came back as another disk: yes"]), "done"):
         if "deadusb: " + l not in text:
             bad.append("no line: " + l.strip())
-    return tell("raw " + hc, text, bad)
+    if hc == "sshub" and state.get("resets") != state.get("after", 0):
+        bad.append("unplugged: (hot, warm) resets %s, then %s" % (state.get("resets"), state.get("after")))
+    return tell("raw " + hc, text, bad + place(hc, text))
+
+
+def place(hc, text):
+    """USB 3 のハブの下のハブのディスクは、その場所に、その速さで"""
+    g = re.search(r"deadusb: at (.*) Mb/s", text)
+    return ["the disk is at %s" % (g.group(1) if g else "nowhere")] if hc == "sshub" and (not g or g.group(1) != "2-1.4.1, 10000") else []
 
 
 def files(kernel, hc, cut=False):
@@ -341,7 +365,7 @@ def files(kernel, hc, cut=False):
 
     text = m.wait(int(os.environ.get("AIOS_LIMIT", "90")), each)
     os.unlink(sock)
-    bad = [] if "deadusb: files: 0 failed" in text else ["the guest saw an error"]
+    bad = place(bus, text) + ([] if "deadusb: files: 0 failed" in text else ["the guest saw an error"])
     if disk.stalls < 4:
         bad.append("only %d %s" % (disk.stalls, "cuts" if cut else "requests got no answer"))
     gap = re.search(r"the others waited (\d+) ms", text)
@@ -361,10 +385,10 @@ def files(kernel, hc, cut=False):
 
 def cable(kernel, hc):
     linux = kernel.startswith("linux:")
-    f = os.path.join(out, "disk-cable")
+    f = os.path.join(out, "disk-cable-" + hc)
     with open(f, "wb") as d:
         d.write(b"".join(struct.pack("<I", s) + b"\0" * 508 for s in range(16 * 2048)))
-    m = Machine(kernel, "cable", hc, ["-blockdev", "driver=file,node-name=d,filename=" + f, "-device", "usb-storage,drive=d,bus=hc.0,port=1,id=u,serial=ONE",
+    m = Machine(kernel, "cable-" + hc, hc, ["-blockdev", "driver=file,node-name=d,filename=" + f, "-device", "usb-storage,drive=d,bus=hc.0,port=%s,id=u,serial=ONE" % port(hc, 1),
                                       "-blockdev", "driver=file,node-name=d2,read-only=on,locking=off,filename=" + f], " deadusb.cable")
     done, n = set(), {}
 
@@ -378,21 +402,21 @@ def cable(kernel, hc):
             elif c in ("busy", "twice"):
                 time.sleep(1)
                 m.cut(1)
-                if c == "twice":  # もどしているところ (20 ms を 5 回待つので、warm reset のあとまで)
+                if c == "twice":  # もどしているところ (20 ms を 5 回待つので、warm reset のあとまで。ハブの warm reset は、ほんもののように 60 ms かかる)
                     for _ in range(3):
-                        time.sleep(0.12)
+                        time.sleep(0.25 if hc == "sshub" else 0.12)
                         m.cut(1)
             elif c == "empty":
                 m.cut(0x102)
                 time.sleep(1)
-                m.monitor("device_add", driver="usb-storage", drive="d2", bus="hc.0", port="2", id="u2", serial="TWO")
+                m.monitor("device_add", driver="usb-storage", drive="d2", bus="hc.0", port=port(hc, 2), id="u2", serial="TWO")
             elif c == "dead":
                 m.cut(0x201)
             elif c == "mended":
                 m.cut(0)
                 m.monitor("device_del", id="u")
                 time.sleep(0.5)
-                m.monitor("device_add", driver="usb-storage", drive="d", bus="hc.0", port="1", id="u3", serial="ONE")
+                m.monitor("device_add", driver="usb-storage", drive="d", bus="hc.0", port=port(hc, 1), id="u3", serial="ONE")
 
     text = m.wait(int(os.environ.get("AIOS_LIMIT", "90")), each)
     bad = ["no line: " + l for l in ("still the same disk: yes", "a disk in the port that was cut: yes", "the disk went away: yes", "a new disk: yes", "done") if "deadusb: %s\n" % l not in text]
@@ -406,7 +430,7 @@ def cable(kernel, hc):
             bad.append("reads, cut %s: %s" % (how, g.group(0)[9:] if g else "nothing"))
     if "busy" in n and (n["busy"][0] != n["idle"][0] or n["busy"][1] != n["idle"][1] + 1):
         bad.append("one cut: (hot, warm) resets %s, then %s" % (n["idle"], n["busy"]))
-    return tell("cable (hot, warm) resets %s" % ", ".join("%s %s" % x for x in n.items()), text, bad)
+    return tell("cable %s (hot, warm) resets %s" % (hc, ", ".join("%s %s" % x for x in n.items())), text, bad + place(hc, text))
 
 
 def cablefs(kernel, hc):
@@ -459,11 +483,12 @@ def ports(kernel, hc):
 def power(kernel, hc):
     r, bad, text, said = random.Random(int(os.environ.get("AIOS_SEED", "1"))), [], "", []
     for n in range(int(os.environ.get("AIOS_ROUNDS", "5"))):
-        f, sock = os.path.join(out, "power-%d" % n), "/tmp/deadusb-%d-power-%d" % (os.getpid(), n)
+        name = "power-%s-%d" % (hc, n)
+        f, sock = os.path.join(out, name), "/tmp/deadusb-%d-%s" % (os.getpid(), name)
         subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-E", "root_owner=0:0", "-d", tree(os.path.exists(os.path.join(out, "root-arm"))), f, "64M"], check=True, env=ENV, stderr=subprocess.DEVNULL)
         disk = Disk(sock, f, lambda *a: None, 0)
         disk.next, disk.cuts = 0, []
-        m = Machine(kernel, "power-%d" % n, hc, usb(sock, hc) + ["-global", "usb-storage.serial=ONE"], " deadusb.files=power", True)
+        m = Machine(kernel, name, hc, usb(sock, hc) + ["-global", "usb-storage.serial=ONE"], " deadusb.files=power", True)
 
         def each():
             if "deadusb: timeout" in m.text() and "deadusb: kept" not in m.text():
@@ -486,16 +511,16 @@ def power(kernel, hc):
         c = subprocess.run(["e2fsck", "-fn", f], env=ENV, capture_output=True, text=True)
         if c.returncode:
             bad.append("round %d: e2fsck: %s" % (n, c.stdout[-300:]))
-        subprocess.run(["debugfs", "-R", "rdump /w %s" % tree_out("power-%d" % n), f], env=ENV, capture_output=True)
+        subprocess.run(["debugfs", "-R", "rdump /w %s" % tree_out(name), f], env=ENV, capture_output=True)
         for p, k in kept.items():
             for i in range(k):
-                q = os.path.join(out, "dump-power-%d" % n, "w", "f%d-%d" % (p, i))
+                q = os.path.join(out, "dump-" + name, "w", "f%d-%d" % (p, i))
                 if not os.path.exists(q) or open(q, "rb").read() != bytes([97 + (p * 40 + i) % 26]) * ((i % 8 + 1) << 10):
                     bad.append("round %d: f%d-%d was synced, and is wrong" % (n, p, i))
         said.append("%d files, %s lost" % (sum(kept.values()), "+".join(map(str, disk.cuts))))
         if bad:
             break
-    return tell("power (%s)" % "; ".join(said), text, bad[:5])
+    return tell("power %s (%s)" % (hc, "; ".join(said)), text, bad[:5])
 
 
 def tree_out(hc):
@@ -513,8 +538,12 @@ def main():
         root(open(kernel, "rb").read(64)[:4] != b"\x7fELF" or open(kernel, "rb").read(64)[18] == 183)
     picked = lambda *of: set(of) & set(names) or set(of)
     kinds = picked("raw", "files", "cable", "cablefs", "ports", "power")
-    jobs = [(t, hc) for t in (raw, files) for hc in ("xhci", "ehci", "hub") if t.__name__ in kinds and hc in picked("xhci", "ehci", "hub")]
-    jobs += [(t, "xhci") for t in (cable, cablefs, ports, power) if t.__name__ in kinds and (os.environ.get("AIOS_QEMU") or t.__name__ in names)]
+    hcs = picked("xhci", "ehci", "hub", "sshub")
+    jobs = [(t, hc) for t in (raw, files) for hc in ("xhci", "ehci", "hub") if t.__name__ in kinds and hc in hcs]
+    more = [t for t in (cable, cablefs, ports, power) if t.__name__ in kinds and (os.environ.get("AIOS_QEMU") or t.__name__ in names)]
+    jobs += [(t, "xhci") for t in more if "xhci" in hcs]
+    if "sshub" in names:
+        jobs += [(t, "sshub") for t in (raw, files, *more) if t.__name__ in kinds and t != ports]
     with concurrent.futures.ThreadPoolExecutor(len(jobs)) as ex:
         bad = sum(ex.map(lambda j: j[0](kernel, j[1]), jobs))
     print("deadusb: %d failed" % bad)
