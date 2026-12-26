@@ -107,6 +107,8 @@ jobs:
           AIOS_ACCEL=kvm python3 test/slowdisk.py
           AIOS_ACCEL=kvm python3 test/slowdisk.py 25 128 -O ^has_journal
           AIOS_ACCEL=kvm python3 test/slowdisk.py map
+          # 遅い USB のディスクに書きつづける人がいても、速いルートに書いたものは、すぐディスクに届くか
+          AIOS_ACCEL=kvm AIOS_KERNEL=build/x86-boot/target/x86_64-unknown-none/release/aios python3 test/twodisks.py
 
       - name: SATA test
         # AHCI のディスク: 起こすまで触らない、起きて読み書き、捨てる、INTx、読めないセクタ
