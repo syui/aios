@@ -99,7 +99,9 @@ def main():
         def cut(b):
             if b"ext4disk: writing" in b and not t0:
                 t0.append(time.time())
-            return b"a writer died" in b or bool(t0) and time.time() - t0[0] > 8 + 5 * i
+            # (遅い機械では、fsync がいくつかすむまで)
+            dt = time.time() - t0[0] if t0 else 0
+            return b"a writer died" in b or dt > 8 + 5 * i and (b.count(b"\nSYNC w") > 3 + i or dt > 90)
 
         text = boot("write", cut)
         done = re.findall(r"^SYNC (w\d)/(\d+)/h$", text, re.M)

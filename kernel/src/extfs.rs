@@ -1938,7 +1938,6 @@ fn shrink_each(n: usize, f: impl Fn(&ExtFs, usize) -> usize) -> usize {
 }
 
 /// ディスク disk にのっている ext4 を、マウントしているか (ルートのものも)
-// [lockless]
 pub fn on_disk(disk: u8) -> bool {
     DISKS[disk as usize / 64].load(Ordering::Relaxed) >> (disk % 64) & 1 != 0
 }
