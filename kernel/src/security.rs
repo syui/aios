@@ -446,6 +446,7 @@ pub fn sb_umount(name: &str) -> Result<(), i64> {
 
 /// パスの名前: 頭に /、ディレクトリなら終わりにも / (aa_path_name の PATH_IS_DIR)
 pub fn path_name(full: &str, dir: bool) -> String {
+    let full = crate::vfs::full(full);
     let full = full.trim_matches('/');
     if full.is_empty() {
         "/".into()

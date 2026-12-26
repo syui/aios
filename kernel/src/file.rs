@@ -3,6 +3,7 @@ use crate::arch::abi;
 use crate::tty::{self, TtyRef};
 use crate::memlayout::PGSIZE;
 use crate::vfs::{self, InodeRef, S_IFMT};
+use crate::home::Spot;
 use crate::proc;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -37,7 +38,7 @@ pub enum Kind {
     Zero,
     Random,
     /// ファイルシステムの inode と、開いたときのパス (dirfd の基準に使う)
-    Inode(InodeRef, String),
+    Inode(InodeRef, Spot),
     PipeRead(Rc<PipeCell>),
     PipeWrite(Rc<PipeCell>),
     /// O_RDWR で開いた FIFO (読み書き両方の口)
@@ -65,12 +66,27 @@ pub fn closed(k: &Kind) {
 /// aios がえらんだちがい unix-gc-now。main.rs が register_release_deferred で unix.rs の gc_check を置く)
 #[inline]
 pub fn release_deferred(force: bool) {
+    crate::vfs::tidy();
     if let Some(f) = RELEASE_DEFERRED.val() {
         f(force);
     }
 }
 
 static RELEASE_DEFERRED: crate::cell::Early<Option<fn(bool)>> = crate::cell::Early::new(None);
+
+/// AF_UNIX のソケットで送っている途中の、まだ受けとられていないファイルをみな f に (main.rs が register_sent で unix.rs のものを置く)
+pub fn each_sent(f: &mut dyn FnMut(&FileRef)) {
+    if let Some(each) = SENT.val() {
+        each(f);
+    }
+}
+
+type EachSent = fn(&mut dyn FnMut(&FileRef));
+static SENT: crate::cell::Early<Option<EachSent>> = crate::cell::Early::new(None);
+
+pub fn register_sent(f: EachSent) {
+    SENT.set(Some(f));
+}
 
 pub fn register_release_deferred(f: fn(bool)) {
     RELEASE_DEFERRED.set(Some(f));
@@ -213,8 +229,8 @@ pub trait FileOps: core::any::Any {
         (vfs::ANON_MNT, false)
     }
     /// /proc/PID/fdinfo/N に足すもの
-    fn fdinfo(&self) -> String {
-        String::new()
+    fn fdinfo(&self) -> Result<String, i64> {
+        Ok(String::new())
     }
     /// 状態が変わるたびに増える数 (epoll の EPOLLET 用)
     fn event_gen(&self) -> u64 {
@@ -571,7 +587,7 @@ impl Kind {
     pub fn class(&self) -> usize {
         match self {
             Kind::Inode(_, p) => {
-                let p = p.trim_start_matches('/');
+                let p = p.text().trim_start_matches('/');
                 let top = p.split('/').next().unwrap_or("");
                 if top == "proc" || top == "sys" { 1 } else { 0 }
             }
@@ -622,8 +638,9 @@ pub struct OpenFile {
     pub kind: Kind,
     pub offset: usize,
     pub flags: u32,
-    /// ディレクトリ: getdents で読んだ一覧。続きはここから返す
-    dirents: Option<Rc<Dirents>>,
+    /// ディレクトリ: getdents で読んだ一覧 (位置から読めないもの (vfs の readdir_offsets と readdir_hashed) だけ。位置は何番めか)。はじめ
+    /// の getdents (位置 0) で読んだものを使い続ける: 読みながら消しても番号がずれず、読み飛ばさない。rewinddir で 0 に戻れば読みなおす
+    dirents: Option<Rc<Vec<vfs::DirEntry>>>,
     /// ふつうのファイルを読んでいる途中 (read_inode_file。ディスクを眠って待つことがある)。同じ開いたファイルを
     /// 読むほかの人は、終わるまで待つ (オフセットを同時に進めない)
     reading: bool, // 位置を使っている途中 (pos_hold)
@@ -657,7 +674,7 @@ pub struct OpenFile {
     /// 名前つきのパイプ (FIFO) を開いたもの: そのファイルシステムの inode と開いたパス (Linux の FIFO の file の
     /// f_inode と f_path。中身のパイプは kind で、fstat や fchmod、xattr、/proc/PID/fd、inotify はこの inode と
     /// パス: node)
-    pub fifo: Option<(InodeRef, String)>,
+    pub fifo: Option<(InodeRef, Spot)>,
     /// この口の読み書きと閉じるのは知らせない (inotify にも fanotify にも: Linux の FMODE_NONOTIFY)。fanotify が渡す fd
     /// (見張る人が読んでも、できごとが続かないように) と O_PATH のもの
     pub nonotify: bool,
@@ -676,24 +693,57 @@ pub struct OpenFile {
 /// OpenFile の serial
 static SERIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// 文字で作った中身と、次に読む位置 (Linux の seq_file の buf と read_pos)、作ったばかりでまだ読んでいないか
-type Text = Option<alloc::boxed::Box<(String, usize, bool)>>;
+/// 文字で作った中身の、いま持っている分 (Linux の seq_file の buf と read_pos)
+struct Made {
+    s: String,
+    /// s のはじめの位置と、次に読む位置
+    base: usize,
+    next: usize,
+    /// 作ったばかりで、まだ読んでいない
+    fresh: bool,
+    /// つづきを作るところ (Inode::text_part の at)。None なら s が終わりまで
+    more: Option<usize>,
+}
+type Text = Option<alloc::boxed::Box<Made>>;
 
-/// 文字で作るファイル (Inode::text) の off から読む。前の読みのつづきなら、そのとき作ったものを切って渡す: 読むたびに作ると、
-/// 大きいもの (たくさん写しているプロセスの maps や smaps) は、読む回数だけ時間がかかり、そのあいだ大きなロックを放さない。
-/// ほかの位置なら作りなおす。終わり (0) まで読んだら捨てる。文字で作るものでなければ None
-fn read_text(text: &mut Text, ino: &InodeRef, off: usize, dst: &mut [u8]) -> Option<Result<usize, i64>> {
-    if text.as_ref().is_none_or(|t| t.1 != off || off == 0 && !t.2) {
-        *text = match ino.text()? {
-            Ok(s) => Some(alloc::boxed::Box::new((s, off, true))),
+/// 文字で作るファイル (Inode::text_part) の off から want バイト (か、終わりまで) を text に。前の読みのつづきなら、そのとき作った
+/// ものを使う: 読むたびに作ると、大きいもの (たくさん写しているプロセスの maps や smaps) は、読む回数だけ時間がかかる。ほかの位置
+/// なら、はじめから作りなおす。文字で作るものでなければ None。作るあいだ眠ることがある
+fn fill(text: &mut Text, ino: &InodeRef, off: usize, want: usize) -> Option<Result<(), i64>> {
+    if text.as_ref().is_none_or(|t| t.next != off || off == 0 && !t.fresh) {
+        *text = match ino.text_part(0)? {
+            Ok((s, more)) => Some(alloc::boxed::Box::new(Made { s, base: 0, next: off, fresh: true, more })),
             Err(e) => return Some(Err(e)),
         };
     }
     let t = text.as_mut()?;
-    let rest = t.0.as_bytes().get(off..).unwrap_or(&[]);
+    while let Some(at) = t.more
+        && t.base + t.s.len() < off.saturating_add(want)
+    {
+        // もう読んだ分は捨てる
+        let read = off.saturating_sub(t.base).min(t.s.len());
+        t.s.drain(..read);
+        t.base += read;
+        match ino.text_part(at)?.and_then(|(s, more)| crate::heap::line(&mut t.s, format_args!("{}", s)).map(|()| more)) {
+            Ok(more) => t.more = more,
+            // とちゅうで読めなくなった (プロセスが片づいた): あるところまで
+            Err(_) if t.base + t.s.len() > off => t.more = None,
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    Some(Ok(()))
+}
+
+/// 文字で作るファイルの off から読む。終わり (0) まで読んだら捨てる。文字で作るものでなければ None
+fn read_text(text: &mut Text, ino: &InodeRef, off: usize, dst: &mut [u8]) -> Option<Result<usize, i64>> {
+    if let Err(e) = fill(text, ino, off, dst.len())? {
+        return Some(Err(e));
+    }
+    let t = text.as_mut()?;
+    let rest = off.checked_sub(t.base).and_then(|at| t.s.as_bytes().get(at..)).unwrap_or(&[]);
     let n = rest.len().min(dst.len());
     dst[..n].copy_from_slice(&rest[..n]);
-    (t.1, t.2) = (off + n, false);
+    (t.next, t.fresh) = (off + n, false);
     if n == 0 && !dst.is_empty() {
         *text = None;
     }
@@ -710,27 +760,72 @@ pub fn pread_inode(f: &FileRef, ino: &InodeRef, off: usize, dst: &mut [u8]) -> R
 
 pub type FileRef = Rc<RefCell<OpenFile>>;
 
-/// 開いたディレクトリの一覧 (getdents の続き)
-pub struct Dirents {
-    /// (読む位置, inode, 名前, mode)。位置の順
-    list: Vec<(u64, u64, String, u32)>,
-    /// ext4 (dir_index) のハッシュの位置 (Linux と同じ): 終わりは i64::MAX。ディレクトリが変わったら、いまの
-    /// 位置から先を読みなおす (位置は名前で決まるのでずれない)。でなければ位置は何番めか (0 が .、1 が ..)。
-    /// こちらは最初の getdents (offset 0) で読んだものを使い続ける (読みながら消しても番号がずれず、
-    /// 読み飛ばさない。rewinddir で 0 に戻れば読みなおす)
-    hashed: bool,
-    /// 読んだときのディレクトリの版 (vfs::dir_gen)
-    generation: u64,
-}
-
 /// pidfd の印 (Linux の PIDFD_THREAD = O_EXCL): そのスレッドを指す pidfd (open のときだけの印なので、ほかのファイルには残らない)
 pub const PIDFD_THREAD: u32 = 0o200;
 /// pidfd の印 (Linux の PIDFD_AUTOKILL = O_TRUNC): 最後に閉じると、そのプロセスを SIGKILL (clone3 の CLONE_PIDFD_AUTOKILL だけ)
 pub const PIDFD_AUTOKILL: u32 = 0o1000;
 
-pub fn new(kind: Kind, flags: u32) -> FileRef {
+/// 開いたものの数 (Linux の nr_files)。CPU ごとに数えて、BATCH こたまるたびに合計 (OPENED) へ: 開く・閉じるのたびに、みなで同じ行を
+/// とりあわないように
+#[repr(align(64))]
+struct Near(core::sync::atomic::AtomicIsize);
+static NEAR: [Near; crate::smp::MAXCPU] = [const { Near(core::sync::atomic::AtomicIsize::new(0)) }; crate::smp::MAXCPU];
+static OPENED: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(0);
+const BATCH: isize = 32;
+/// 開いたものの数の上限 (Linux の fs.file-max)。0 なら、はじめの値 (file_max)
+pub static FILE_MAX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn tally(n: isize) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let near = &NEAR[crate::smp::id()].0;
+    if (near.fetch_add(n, Relaxed) + n).abs() >= BATCH {
+        OPENED.fetch_add(near.swap(0, Relaxed), Relaxed);
+    }
+}
+
+/// いま開いているものの数
+pub fn opened() -> usize {
+    use core::sync::atomic::Ordering::Relaxed;
+    (OPENED.load(Relaxed) + NEAR.iter().map(|n| n.0.load(Relaxed)).sum::<isize>()).max(0) as usize
+}
+
+/// 上限 (はじめは Linux の files_maxfiles_init と同じく RAM の 10 KiB に 1 つ)
+pub fn file_max() -> usize {
+    match FILE_MAX.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => (crate::memlayout::ram_size() / 10240).max(8192),
+        n => n,
+    }
+}
+
+/// 数えなくても、上限まで間があるとわかる
+pub fn roomy() -> bool {
+    let most = OPENED.load(core::sync::atomic::Ordering::Relaxed) + BATCH * crate::smp::MAXCPU as isize;
+    most <= isize::try_from(file_max()).unwrap_or(isize::MAX)
+}
+
+/// あと more こ開いてよいか (Linux の alloc_empty_file: 上限に着いていたら、CAP_SYS_ADMIN のほかは ENFILE)
+pub fn room(more: usize) -> Result<(), i64> {
+    const ENFILE: i64 = 23;
+    if roomy() || opened() + more <= file_max() || crate::cred::current().capable_noaudit(crate::cred::CAP_SYS_ADMIN) {
+        return Ok(());
+    }
+    // いちばん多かったときをこえたら、1 行 (Linux と同じ)
+    static MOST: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    let n = opened();
+    if n > MOST.fetch_max(n, core::sync::atomic::Ordering::Relaxed) {
+        crate::println!("VFS: file-max limit {} reached", file_max());
+    }
+    Err(-ENFILE)
+}
+
+pub fn new(mut kind: Kind, flags: u32) -> FileRef {
+    tally(1);
     let mut hsm = false;
-    if let Kind::Inode(ino, path) = &kind {
+    if let Kind::Inode(ino, path) = &mut kind {
+        // nsfs の口は、どのマウントの namespace のものでもない
+        if ino.as_any().is::<crate::ns::NsInode>() {
+            *path = Spot::nowhere(String::from(path.text()));
+        }
         ino.opened();
         vfs::notify::node_opened(ino);
         hsm = flags & O_PATH == 0 && crate::vfs::notify::pre_watched(path, ino);
@@ -827,11 +922,11 @@ fn place_locked(fds: &mut [Option<proc::Fd>], shelf: &Shelf, slot: Slot, file: F
     fd
 }
 
-/// 開いたときのパスを map で書きかえる (proc::rename_paths)。変わる (apply なら変えた) なら true。使っている途中 (借りている) のものは
-/// そのまま
-pub fn rename_path(f: &FileRef, map: proc::Rename, apply: bool) -> bool {
+/// 開いたものの、開いたときのところを、map で書きかえる (proc::turn)。変わる (apply なら変えた) なら true。使っている途中 (借りて
+/// いる) のものはそのまま
+pub fn turn(f: &FileRef, map: &dyn Fn(&Spot, (usize, u64)) -> Option<Spot>, apply: bool) -> bool {
     let Ok(of) = f.try_borrow() else { return false };
-    let Some(new) = of.node().and_then(|(i, p)| map(p, Some(i.id()), false)) else { return false };
+    let Some(new) = of.node().and_then(|(i, s)| map(s, i.id())) else { return false };
     drop(of);
     if !apply {
         return true;
@@ -1087,9 +1182,10 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
         drop(gate);
         return pass(5);
     }
+    let ver = vfs::mounts_ver();
     let i = shelf.iter().position(|s| {
         let of = unsafe { &*s.file.as_ptr() };
-        s.epoch == epoch && of.flags == want && matches!(&of.kind, Kind::Inode(ino, path) if ino.id().1 == st.ino && path.as_bytes() == key)
+        s.epoch == epoch && of.flags == want && matches!(&of.kind, Kind::Inode(ino, path) if ino.id().1 == st.ino && path.text().as_bytes() == key && path.clear(vfs::mnt_tag(me), ver))
     });
     let Some(i) = i else {
         drop(shelf);
@@ -1448,7 +1544,7 @@ pub fn access_perm(f: &FileRef) -> Result<(), i64> {
             return Ok(());
         }
         match &b.kind {
-            Kind::Inode(i, p) => (i.clone(), p.clone()),
+            Kind::Inode(i, p) => (i.clone(), p.here().into_owned()),
             _ => return Ok(()),
         }
     };
@@ -1467,7 +1563,7 @@ pub fn rw_perm(f: &FileRef, write: bool, pos: u64, count: usize) -> Result<(), i
             return Ok(());
         }
         match &b.kind {
-            Kind::Inode(i, p) => (i.clone(), p.clone(), b.hsm),
+            Kind::Inode(i, p) => (i.clone(), p.here().into_owned(), b.hsm),
             _ => return Ok(()),
         }
     };
@@ -1491,7 +1587,7 @@ pub fn mmap_perm(f: &FileRef, off: usize, len: usize) -> Result<(), i64> {
             return Ok(());
         }
         match &b.kind {
-            Kind::Inode(i, p) => (i.clone(), p.clone()),
+            Kind::Inode(i, p) => (i.clone(), p.here().into_owned()),
             _ => return Ok(()),
         }
     };
@@ -1553,7 +1649,7 @@ pub fn read_opt(f: &FileRef, dst: &mut [u8], dontwait: bool) -> Result<usize, i6
             let inode = {
                 let b = f.borrow();
                 match &b.kind {
-                    Kind::Inode(ino, path) if ino.page_cacheable() || ino.sleeps() => Some((ino.clone(), path.clone())),
+                    Kind::Inode(ino, path) if ino.page_cacheable() || ino.sleeps() => Some((ino.clone(), path.here().into_owned())),
                     _ => None,
                 }
             };
@@ -1564,7 +1660,8 @@ pub fn read_opt(f: &FileRef, dst: &mut [u8], dontwait: bool) -> Result<usize, i6
                         return if f.borrow().readable() { at_offset(f, |off| o.read_at(off, dst)) } else { Err(-EBADF) };
                     }
                     // 文字で作る中身は、口を借りずに先に作る (ほかのプロセスのメモリを読むものは眠ることがある)
-                    text_ahead(f)?;
+                    let _pos = if matches!(f.borrow().kind, Kind::Inode(..)) { Some(pos_hold(f)?) } else { None };
+                    text_ahead(f, dst.len())?;
                     f.borrow_mut().read(dst)
                 }
             }
@@ -1584,19 +1681,18 @@ pub fn hold_pos(f: &FileRef, g: impl FnOnce()) {
     proc::wakeup(Rc::as_ptr(f) as *const u8 as usize);
 }
 
-/// /proc などの文字の中身を、読むところの分がまだなければ作って、開いた口に持たせておく (read_text がそのまま切って渡す)
-fn text_ahead(f: &FileRef) -> Result<(), i64> {
-    let (ino, off) = {
-        let b = f.borrow();
+/// /proc などの文字の中身を、いまの位置から want バイトの分、先に作って、開いた口に持たせておく (read_text がそのまま切って渡す)
+fn text_ahead(f: &FileRef, want: usize) -> Result<(), i64> {
+    let (ino, off, mut text) = {
+        let b = &mut *f.borrow_mut();
         match &b.kind {
-            Kind::Inode(ino, _) if b.offset == 0 || b.text.as_ref().is_none_or(|t| t.1 != b.offset) => (ino.clone(), b.offset),
+            Kind::Inode(ino, _) => (ino.clone(), b.offset, b.text.take()),
             _ => return Ok(()),
         }
     };
-    if let Some(s) = ino.text() {
-        f.borrow_mut().text = Some(alloc::boxed::Box::new((s?, off, true)));
-    }
-    Ok(())
+    let r = fill(&mut text, &ino, off, want);
+    f.borrow_mut().text = text;
+    r.unwrap_or(Ok(()))
 }
 
 /// 開いたファイル f の位置で io をして、できた分だけ進める。借りずにするので、io は眠ってよい。同じ開いたファイルの位置を使う
@@ -1716,7 +1812,7 @@ pub fn write_opt2(f: &FileRef, src: &[u8], dontwait: bool, append: Option<bool>)
         None => {
             // 答えを待って眠るもの (FUSE): 借りたまま眠らない
             let sleepy = match &f.borrow().kind {
-                Kind::Inode(ino, path) if ino.sleeps() => Some((ino.clone(), path.clone())),
+                Kind::Inode(ino, path) if ino.sleeps() => Some((ino.clone(), path.here().into_owned())),
                 _ => None,
             };
             if let Some((ino, path)) = sleepy {
@@ -1781,6 +1877,7 @@ fn fifo_used(f: &OpenFile, n: usize, write: bool) {
     if n == 0 {
         return;
     }
+    let path = &*path.here();
     if !write {
         vfs::file_accessed(ino, path, f.flags);
     } else {
@@ -1982,12 +2079,12 @@ impl OpenFile {
                     self.seen_event = ev;
                 }
                 if n > 0 && !self.nonotify {
-                    crate::vfs::notify::file_event(path, ino, crate::vfs::notify::IN_ACCESS);
+                    crate::vfs::notify::file_event(&path.here(), ino, crate::vfs::notify::IN_ACCESS);
                 }
                 // atime (ext4 はふつう read_inode_file で。ここは開いたファイルを借りたままなので、書くと眠るかもしれない
                 // ext4 は見ない: module.rs の finit_module)
                 if !dst.is_empty() && !ino.page_cacheable() {
-                    vfs::file_accessed(ino, path, self.flags);
+                    vfs::file_accessed(ino, &path.here(), self.flags);
                 }
                 Ok(n)
             }
@@ -2058,7 +2155,7 @@ impl OpenFile {
                 };
                 self.offset += n;
                 if !self.nonotify {
-                    crate::vfs::notify::file_event(path, ino, crate::vfs::notify::IN_MODIFY);
+                    crate::vfs::notify::file_event(&path.here(), ino, crate::vfs::notify::IN_MODIFY);
                 }
                 Ok(n)
             }
@@ -2132,10 +2229,10 @@ impl OpenFile {
     /// マウントの表で (vfs::mount_of)。名前のないもの (パイプ、ソケット、anon_inode、pidfd) は Linux の中のマウントの番号
     pub fn mount(&self) -> (u64, bool) {
         if let Some((_, path)) = &self.fifo {
-            return vfs::mount_of(path.trim_start_matches('/'));
+            return vfs::mount_of(&path.here());
         }
         match &self.kind {
-            Kind::Inode(_, path) => vfs::mount_of(path.trim_start_matches('/')),
+            Kind::Inode(_, path) => vfs::mount_of(path.here().trim_start_matches('/')),
             Kind::PidFd(_) => (vfs::PIDFS_MNT, false),
             Kind::PipeRead(_) | Kind::PipeWrite(_) | Kind::PipeRw(_) => (vfs::PIPE_MNT, false),
             Kind::Landlock(_) | Kind::SeccompNotify(_) => (vfs::ANON_MNT, false),
@@ -2146,16 +2243,16 @@ impl OpenFile {
     }
 
     /// /proc/PID/fdinfo/N の中身 (Linux の seq_show と、ものごとの show_fdinfo)。cloexec はその fd の FD_CLOEXEC
-    pub fn fdinfo(&self, cloexec: bool) -> String {
+    pub fn fdinfo(&self, cloexec: bool) -> Result<String, i64> {
         const O_CLOEXEC: u32 = 0o2000000;
         let flags = self.linux_flags() | if cloexec { O_CLOEXEC } else { 0 };
         let mut s = alloc::format!("pos:\t{}\nflags:\t0{:o}\nmnt_id:\t{}\nino:\t{}\n", self.offset, flags, self.mount().0, self.stat().ino);
         match &self.kind {
             Kind::PidFd(pid) => s.push_str(&crate::pidfd::fdinfo(*pid, self.flags & PIDFD_THREAD != 0)),
-            Kind::Ops(o) => s.push_str(&o.fdinfo()),
+            Kind::Ops(o) => crate::heap::line(&mut s, format_args!("{}", o.fdinfo()?))?,
             _ => {}
         }
-        s
+        Ok(s)
     }
 
     /// 状態が変わるたびに増える数 (epoll の EPOLLET 用)。数えていないものは 0
@@ -2179,6 +2276,22 @@ impl OpenFile {
         }
     }
 
+    /// マウントの表にいないファイルシステムのもの (パイプ、ソケット、名前のない inode) の、statfs の f_type。ほかは None
+    pub fn own_fs(&self) -> Option<u64> {
+        const PIPEFS: u64 = 0x5049_5045;
+        const SOCKFS: u64 = 0x534f_434b;
+        const PIDFS: u64 = 0x5049_4446;
+        const ANON_INODE: u64 = 0x0904_1934;
+        match &self.kind {
+            _ if self.fifo.is_some() => None,
+            Kind::PipeRead(_) | Kind::PipeWrite(_) | Kind::PipeRw(_) => Some(PIPEFS),
+            Kind::PidFd(_) => Some(PIDFS),
+            _ if self.anon() => Some(ANON_INODE),
+            Kind::Ops(o) if o.stat().mode & S_IFMT == vfs::S_IFSOCK => Some(SOCKFS),
+            _ => None,
+        }
+    }
+
     /// 名前のない inode のもの (Linux の anon_inode と pidfs: inotify、eventfd、timerfd、signalfd、epoll、fanotify、
     /// pidfd など。/proc/PID/fd が anon_inode:...)。属性は変えられない (anon_inode_setattr と pidfs_setattr が
     /// EOPNOTSUPP)
@@ -2192,7 +2305,7 @@ impl OpenFile {
 
     /// ファイルシステムの inode と開いたときのパス: Kind::Inode と、名前つきのパイプ (FIFO) を開いたもの (fifo)。
     /// fd で inode の属性を見る・変えるもの (fstatfs、fchmod、fchown、futimens、xattr、AT_EMPTY_PATH) はこれで
-    pub fn node(&self) -> Option<(&InodeRef, &String)> {
+    pub fn node(&self) -> Option<(&InodeRef, &Spot)> {
         match (&self.kind, &self.fifo) {
             (Kind::Inode(i, p), _) | (_, Some((i, p))) => Some((i, p)),
             _ => None,
@@ -2202,7 +2315,7 @@ impl OpenFile {
     /// 何を開いているか (/proc/PID/fd/N の readlink)
     pub fn describe(&self) -> String {
         if let Some((_, path)) = &self.fifo {
-            return alloc::format!("/{}", path);
+            return alloc::format!("/{}", crate::home::plain(path.text()));
         }
         match &self.kind {
             Kind::Tty(t) => tty::name(t, false),
@@ -2211,8 +2324,8 @@ impl OpenFile {
             Kind::Zero => "/dev/zero".into(),
             Kind::Random => "/dev/urandom".into(),
             // nsfs の口は "uts:[N]" (Linux の ns_dname)
-            Kind::Inode(ino, path) if ino.as_any().is::<crate::ns::NsInode>() => path.clone(),
-            Kind::Inode(_, path) => alloc::format!("/{}", path),
+            Kind::Inode(ino, path) if ino.as_any().is::<crate::ns::NsInode>() => path.text().into(),
+            Kind::Inode(_, path) => alloc::format!("/{}", crate::home::plain(path.text())),
             Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => alloc::format!("pipe:[{}]", p.ino),
             Kind::Ops(o) => o.describe(),
             Kind::PidFd(_) => "anon_inode:[pidfd]".into(),
@@ -2468,7 +2581,7 @@ impl OpenFile {
         Ok(self.offset)
     }
 
-    /// linux_dirent64 を詰める。offset は次に読む位置 (Dirents)
+    /// linux_dirent64 を詰める。offset は次に読む位置 (名前のハッシュか、並びの番号)
     pub fn getdents(&mut self, out: &mut Vec<u8>, max: usize) -> Result<(), i64> {
         let Kind::Inode(dir, path) = &self.kind else { return Err(-ENOTDIR) };
         if !dir.meta().is_dir() {
@@ -2478,78 +2591,25 @@ impl OpenFile {
         if dir.meta().nlink == 0 {
             return Err(-vfs::ENOENT);
         }
-        // tmpfs: 全部をコピーせずに、名前の位置 (offset) から (Linux 6.18 の tmpfs と同じ位置と順)
-        let (d, p) = (dir.clone(), path.clone());
+        // 位置から読めるものは、全部をコピーせずに
+        let (d, p) = (dir.clone(), path.here().into_owned());
         if let Some(r) = self.getdents_stream(d, p, out, max) {
             return r;
         }
         let Kind::Inode(dir, path) = &self.kind else { return Err(-ENOTDIR) };
-        // ハッシュの位置なら、ディレクトリが変わったら読みなおす (Linux と同じく、まだ読んでいない位置に入った名前も
-        // 見える)。大きなものは読みなおさずに、返す名前がまだあるかだけ確かめる (rm -rf のように消しながら読むと、
-        // 毎回全部を読むことになるので)
-        const RELOAD_MAX: usize = 512;
-        let changed = |d: &Dirents| d.hashed && d.generation != vfs::dir_gen(dir.id());
-        let fresh = match &self.dirents {
-            Some(d) if self.offset != 0 => changed(d) && d.list.len() <= RELOAD_MAX,
-            _ => true,
-        };
-        if fresh {
-            let generation = vfs::dir_gen(dir.id());
-            let d = match dir.readdir_cookies() {
-                Some(r) => Dirents { list: r?.into_iter().map(|(p, e)| (p, e.ino, e.name, e.mode)).collect(), hashed: true, generation },
-                None => {
-                    let parent = vfs::resolve("", &vfs::normalize(path, ".."), true).unwrap_or_else(|_| dir.clone());
-                    let mut list = Vec::new();
-                    list.push((0, dir.meta().ino, String::from("."), vfs::S_IFDIR));
-                    list.push((1, parent.meta().ino, String::from(".."), vfs::S_IFDIR));
-                    for (i, e) in dir.readdir()?.into_iter().enumerate() {
-                        list.push((i as u64 + 2, e.ino, e.name, e.mode));
-                    }
-                    Dirents { list, hashed: false, generation }
-                }
-            };
-            self.dirents = Some(Rc::new(d));
+        if self.offset == 0 || self.dirents.is_none() {
+            let up = vfs::dotdot(&path.here(), dir);
+            let dot = |name: &str, i: &InodeRef| vfs::DirEntry { name: String::from(name), ino: i.meta().ino, mode: vfs::S_IFDIR };
+            let mut list = dir.readdir()?;
+            list.splice(0..0, [dot(".", dir), dot("..", &up)]);
+            self.dirents = Some(Rc::new(list));
         }
-        let d = self.dirents.clone().unwrap();
-        let check = changed(&d);
-        // 終わりの位置 (ハッシュなら Linux の EXT4_HTREE_EOF_64BIT)
-        let end = if d.hashed { i64::MAX as u64 } else { d.list.len() as u64 };
-        let pos = self.offset as u64;
-        if pos >= end {
-            return Ok(());
-        }
-        let first = d.list.partition_point(|e| e.0 < pos);
-        // 終わりまで返したら (残りが消えていたものだけでも) 位置は終わり
-        let mut all = true;
-        for k in first..d.list.len() {
-            let (_, ino, name, mode) = &d.list[k];
-            let (ino, mode) = match check {
-                false => (*ino, *mode),
-                true => match dir.lookup(name) {
-                    Ok(i) => (i.meta().ino, i.meta().mode),
-                    Err(_) => continue,
-                },
-            };
-            let next = d.list.get(k + 1).map_or(end, |e| e.0);
-            let reclen = (19 + name.len() + 1 + 7) & !7;
-            if out.len() + reclen > max {
-                if out.is_empty() {
-                    return Err(crate::why::inval());
-                }
-                all = false;
-                break;
+        let list = self.dirents.clone().unwrap();
+        while let Some(e) = list.get(self.offset) {
+            if !put_dirent(out, max, e.ino, &e.name, e.mode, self.offset as u64 + 1) {
+                return if out.is_empty() { Err(crate::why::inval()) } else { Ok(()) };
             }
-            let start = out.len();
-            out.extend_from_slice(&ino.to_le_bytes());
-            out.extend_from_slice(&(next as i64).to_le_bytes());
-            out.extend_from_slice(&(reclen as u16).to_le_bytes());
-            out.push(dtype(mode));
-            out.extend_from_slice(name.as_bytes());
-            out.resize(start + reclen, 0);
-            self.offset = next as usize;
-        }
-        if all {
-            self.offset = end as usize;
+            self.offset += 1;
         }
         Ok(())
     }
@@ -2557,62 +2617,58 @@ impl OpenFile {
 
 impl OpenFile {
     fn getdents_stream(&mut self, dir: InodeRef, path: String, out: &mut Vec<u8>, max: usize) -> Option<Result<(), i64>> {
-        use crate::tmpfs::DIR_OFFSET_EOD;
-        // 使えるか (空の f で読んでみる)
-        dir.readdir_offsets(DIR_OFFSET_EOD, &mut |_, _, _, _| false)?.ok()?;
+        // 使えるか (終わりの位置で読んでみる)。hashed は . と .. もふくむ
+        let (hashed, end) = match dir.readdir_offsets(crate::tmpfs::DIR_OFFSET_EOD, &mut |_, _, _, _| false) {
+            Some(_) => (false, crate::tmpfs::DIR_OFFSET_EOD),
+            None => {
+                let _ = dir.readdir_hashed(i64::MAX as u64, &mut |_, _, _, _| false)?;
+                (true, i64::MAX as u64)
+            }
+        };
         // Linux の filldir64 と同じく、項目の d_off は次の項目の位置 (入れるときに前のものを書きかえる)、最後の
         // ものは読み終えたときの位置
         let mut prev: Option<usize> = None;
         let mut put = |out: &mut Vec<u8>, ino: u64, name: &str, mode: u32, pos: u64| -> bool {
-            let reclen = (19 + name.len() + 1 + 7) & !7;
-            if out.len() + reclen > max {
+            let start = out.len();
+            if !put_dirent(out, max, ino, name, mode, 0) {
                 return false;
             }
-            if let Some(p) = prev {
+            if let Some(p) = prev.replace(start) {
                 out[p + 8..p + 16].copy_from_slice(&(pos as i64).to_le_bytes());
             }
-            let start = out.len();
-            prev = Some(start);
-            out.extend_from_slice(&ino.to_le_bytes());
-            out.extend_from_slice(&0i64.to_le_bytes());
-            out.extend_from_slice(&(reclen as u16).to_le_bytes());
-            out.push(dtype(mode));
-            out.extend_from_slice(name.as_bytes());
-            out.resize(start + reclen, 0);
             true
         };
-        // . が位置 0、.. が 1 (dir_emit_dots)。名前はそれぞれの offset、読み終えたら DIR_OFFSET_EOD
+        // . が位置 0、.. が 1 (dir_emit_dots)。名前はそれぞれの offset、読み終えたら end
         let mut pos = self.offset as u64;
         let mut full = false;
-        if pos == 0 {
+        if pos == 0 && !hashed {
             full = !put(out, dir.meta().ino, ".", vfs::S_IFDIR, 0);
             if !full {
                 pos = 1;
             }
         }
-        if pos == 1 && !full {
-            let parent = vfs::resolve("", &vfs::normalize(&path, ".."), true).unwrap_or_else(|_| dir.clone());
+        if pos == 1 && !full && !hashed {
+            let parent = vfs::dotdot(&path, &dir);
             full = !put(out, parent.meta().ino, "..", vfs::S_IFDIR, 1);
             if !full {
                 pos = 2;
             }
         }
         // 終わりの位置かその先 (lseek で) は読まない (Linux の offset_readdir: ctx->pos < DIR_OFFSET_EOD のときだけ)
-        if !full && pos < DIR_OFFSET_EOD {
-            let r = dir.readdir_offsets(pos, &mut |off, name, ino, mode| {
+        if !full && pos < end {
+            let (start, before) = (pos, out.len());
+            let mut give = |off: u64, name: &str, ino: u64, mode: u32| {
                 pos = off;
-                if put(out, ino, name, mode, off) {
-                    true
-                } else {
-                    full = true;
-                    false
-                }
-            })?;
-            if let Err(e) = r {
-                return Some(Err(e));
-            }
-            if !full {
-                pos = DIR_OFFSET_EOD;
+                full = !put(out, ino, name, mode, off);
+                !full
+            };
+            let r = if hashed { dir.readdir_hashed(start, &mut give) } else { dir.readdir_offsets(start, &mut give) };
+            match r? {
+                Ok(()) if !full => pos = end,
+                Ok(()) => {}
+                // 読めたところまでは渡す (Linux の getdents64)。しくじりは、つぎの呼び出しで
+                Err(_) if out.len() != before => pos += 1,
+                Err(e) => return Some(Err(e)),
             }
         }
         if let Some(p) = prev {
@@ -2625,6 +2681,21 @@ impl OpenFile {
         }
         Some(Ok(()))
     }
+}
+
+/// linux_dirent64 を 1 つ、out の終わりに (next は次の項目の位置)。max バイトに入らなければ false
+fn put_dirent(out: &mut Vec<u8>, max: usize, ino: u64, name: &str, mode: u32, next: u64) -> bool {
+    let (start, reclen) = (out.len(), (19 + name.len() + 1 + 7) & !7);
+    if start + reclen > max {
+        return false;
+    }
+    out.extend_from_slice(&ino.to_le_bytes());
+    out.extend_from_slice(&next.to_le_bytes());
+    out.extend_from_slice(&(reclen as u16).to_le_bytes());
+    out.push(dtype(mode));
+    out.extend_from_slice(name.as_bytes());
+    out.resize(start + reclen, 0);
+    true
 }
 
 // [lockless]
@@ -2643,6 +2714,7 @@ fn dtype(mode: u32) -> u8 {
 
 impl Drop for OpenFile {
     fn drop(&mut self) {
+        tally(-1);
         reuse_off(self);
         use core::sync::atomic::Ordering::Relaxed;
         // flock のロックと OFD ロック、リースは OpenFile ごと (その場所で見分ける): 最後の参照が閉じたら外す
@@ -2655,7 +2727,7 @@ impl Drop for OpenFile {
         {
             use crate::vfs::notify::{IN_CLOSE_NOWRITE, IN_CLOSE_WRITE};
             let ev = if self.writable() { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE };
-            crate::vfs::notify::file_event(path, ino, ev);
+            crate::vfs::notify::file_event(&path.here(), ino, ev);
         }
         if let Some((ino, _)) = &self.fifo {
             crate::vfs::notify::node_closed(ino);
@@ -2672,7 +2744,7 @@ impl Drop for OpenFile {
             Kind::Inode(ino, path) => {
                 if !self.nonotify && OPEN_WATCHED.load(Relaxed) != 0 {
                     let ev = if self.writable() { crate::vfs::notify::IN_CLOSE_WRITE } else { crate::vfs::notify::IN_CLOSE_NOWRITE };
-                    crate::vfs::notify::file_event(path, ino, ev);
+                    crate::vfs::notify::file_event(&path.here(), ino, ev);
                 }
                 crate::vfs::notify::node_closed(ino);
                 ino.released();
@@ -2719,8 +2791,16 @@ fn pipe_released(p: &Rc<PipeCell>) {
     }
 }
 
-/// パイプの大きさ (Linux と同じ既定値と、F_SETPIPE_SZ で広げられる上限)
+/// パイプの大きさ (Linux と同じ既定値と、ふつうの人が F_SETPIPE_SZ で広げられる上限 fs.pipe-max-size)
 pub const PIPE_SIZE: usize = 64 * 1024;
+pub static PIPE_MAX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1024 * 1024);
+/// ふつうの人が持っているパイプのページがこれをこえると、新しいパイプは 2 ページだけ (fs.pipe-user-pages-soft)。0 は限りなし
+pub static PIPE_SOFT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(16384);
+
+/// 頼まれたパイプの大きさを 2 の累乗のページに (Linux の round_pipe_size)。2 GiB をこえれば EINVAL
+pub fn round_pipe(n: u32) -> Result<usize, i64> {
+    if n > 1 << 31 { Err(crate::why::inval()) } else { Ok((n as usize).max(PGSIZE).next_power_of_two()) }
+}
 
 /// 大きなロックなしの read/write (Pipe::fast_rw) の数: [0] はうまくいったもの、ほかはふつうの道へ行ったわけ
 /// (2 大きさ、3 fd の表をほかのスレッドが変えている途中、4 パイプでない、5 6 ... は fast_rw_inner を見よ)。7 は、うまくいった
@@ -2731,7 +2811,6 @@ pub static FAST_RW: [core::sync::atomic::AtomicU64; 14] = [const { core::sync::a
 /// 位置を使っている途中 (pos_slow)、5 ext4 のファイルでない、6 ページキャッシュにない、7 atime を変えるかもしれない
 /// (vfs::atime_fresh))。/proc/bkl に出す
 pub static FAST_READ: [core::sync::atomic::AtomicU64; 8] = [const { core::sync::atomic::AtomicU64::new(0) }; 8];
-pub const PIPE_MAX: usize = 1024 * 1024;
 
 /// パイプの中身: Linux の pipe_buffer と同じく、ページ (4KiB) ひとつずつの箱の列。箱の数はパイプの大きさ / 4KiB
 /// まで (Linux の max_usage。POLLOUT は箱があいていること)。write は、書く長さの 4KiB の端数が前の箱にまるごと
@@ -2760,7 +2839,12 @@ impl PageQueue {
     /// 新しい箱のページ (書いたところしか読まないので、0 にしなくてよい)
     // [lockless]
     pub fn page(&mut self) -> Option<*mut u8> {
-        self.spare.take().or_else(crate::kalloc::alloc_dirty)
+        self.spare.take().or_else(|| {
+            let p = crate::kalloc::alloc_dirty()?;
+            // 書いた人の箱のもの (Linux の __GFP_ACCOUNT)
+            crate::memcg::charge(p, crate::memcg::KPAGE, crate::memcg::Limit::None);
+            Some(p)
+        })
     }
 
     /// 読みきった箱のページを返す
@@ -2890,6 +2974,8 @@ impl Drop for PageQueue {
 pub struct Pipe {
     pub data: PageQueue,
     pub cap: usize,
+    /// 作った人の、パイプのページの数 (cap のぶん)
+    count: crate::ns::Count,
     pub readers: usize,
     pub writers: usize,
     /// FIFO が読み/書きで開かれた回数 (相手がすぐ閉じても、来たことはわかる)
@@ -3002,10 +3088,11 @@ pub fn fast_getcwd(me: &proc::Proc, buf: usize, len: usize) -> Option<i64> {
     let _gate = if files.private() { None } else { Some(files.get().gate.read()?) };
     let t = files.get();
     // chroot の中と、たしかめてからディレクトリが消えたときは大きなロックの道で (sysfile::getcwd)
-    if !t.root.is_empty() || t.cwd_seen.get() != crate::vfs::dirs_gone() {
+    // (名前で見えないディレクトリ (home.rs) も)
+    if !t.at_root() || t.cwd_seen.get() != crate::vfs::dirs_gone() || !t.cwd_spot().clear(crate::vfs::mnt_tag(me), crate::vfs::mounts_ver()) {
         return None;
     }
-    let cwd = t.cwd.as_bytes();
+    let cwd = t.cwd_spot().text().as_bytes();
     let n = cwd.len() + 2;
     if n > len {
         return None;
@@ -3251,7 +3338,7 @@ fn fast_getdents_inner(me: &proc::Proc, fd: u64, va: usize, len: usize) -> Resul
         out.extend_from_slice(name);
         out.resize(start + reclen, 0);
     }
-    if !out.is_empty() && !me.pt().copy_out_nofault(va, &out) {
+    if !me.pt().copy_out_fast(va, &out) {
         return Err(4);
     }
     // 位置を進めるのは、いまも同じ口のときだけ。読んでいるあいだに閉じられていれば、ふつうの道が答える (そこにあるものか EBADF)
@@ -3383,34 +3470,34 @@ pub fn wake_key(key: usize) {
 /// poll / select が待っているあいだ、見ているパイプに印をつける (watchers)。大きなロックなしの read/write
 /// (fast_rw) は、印のあるパイプでは起こしを頼む。readiness を見る前につけること
 /// AF_UNIX のソケットも (unix::fast_rw)
-pub struct PollWatch(Vec<Rc<PipeCell>>, Vec<Rc<dyn FileOps>>);
+pub struct PollWatch(crate::heap::Bag<Rc<PipeCell>>, crate::heap::Bag<Rc<dyn FileOps>>);
 
 impl PollWatch {
-    pub fn new<'a>(files: impl Iterator<Item = &'a FileRef>) -> Self {
-        let (mut v, mut us) = (Vec::new(), Vec::new());
-        for f in files {
-            match &f.borrow().kind {
-                Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => {
-                    p.borrow_mut().watchers += 1;
-                    v.push(p.clone());
-                }
-                Kind::Ops(o) => {
-                    o.watch(true);
-                    us.push(o.clone());
-                }
-                _ => {}
+    pub fn new() -> Self {
+        PollWatch(crate::heap::Bag::new(), crate::heap::Bag::new())
+    }
+
+    pub fn add(&mut self, f: &FileRef) {
+        match &f.borrow().kind {
+            Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => {
+                p.borrow_mut().watchers += 1;
+                self.0.push(p.clone());
             }
+            Kind::Ops(o) => {
+                o.watch(true);
+                self.1.push(o.clone());
+            }
+            _ => {}
         }
-        PollWatch(v, us)
     }
 }
 
 impl Drop for PollWatch {
     fn drop(&mut self) {
-        for p in &self.0 {
+        for p in self.0.iter() {
             p.borrow_mut().watchers -= 1;
         }
-        for o in &self.1 {
+        for o in self.1.iter() {
             o.watch(false);
         }
     }
@@ -3496,10 +3583,69 @@ impl core::ops::DerefMut for PipeGuard<'_> {
 }
 
 impl Pipe {
-    pub fn new() -> (Kind, Kind) {
-        let q = PageQueue::new();
-        let p = Rc::new(PipeCell::new(Pipe { data: q, cap: PIPE_SIZE, readers: 1, writers: 1, r_opened: 1, w_opened: 1, generation: 0, wrote: 0, taken: 0, sleepers: 0, watchers: 0, epolled: false, fasync: false, taking: false, packets: false }));
-        (Kind::PipeRead(p.clone()), Kind::PipeWrite(p))
+    pub fn new() -> Result<(Kind, Kind), i64> {
+        let p = Self::alloc(1)?;
+        Ok((Kind::PipeRead(p.clone()), Kind::PipeWrite(p)))
+    }
+
+    /// 読む口と書く口が ends こずつのパイプ。ふつうの人は、持っているページの数で小さくなり、しまいには ENFILE (Linux の alloc_pipe_info)
+    fn alloc(ends: usize) -> Result<Rc<PipeCell>, i64> {
+        const ENFILE: i64 = 23;
+        let mut count = crate::ns::Count::of(crate::cred::current(), crate::ns::PIPES);
+        let mut cap = PIPE_SIZE;
+        let held = count.put((cap / PGSIZE) as u32);
+        if Self::over_soft(held) {
+            cap = 2 * PGSIZE;
+            if Self::over_hard(count.put(2)) {
+                return Err(-ENFILE);
+            }
+        }
+        let n = ends as u64;
+        Ok(Rc::new(PipeCell::new(Pipe { data: PageQueue::new(), cap, count, readers: ends, writers: ends, r_opened: n, w_opened: n, generation: 0, wrote: 0, taken: 0, sleepers: 0, watchers: 0, epolled: false, fasync: false, taking: false, packets: false })))
+    }
+
+    /// 持っているパイプのページ held が、soft か hard をこえた、ふつうの人か (Linux の too_many_pipe_buffers_* と pipe_is_unprivileged_user)
+    fn over_soft(held: u32) -> bool {
+        let soft = PIPE_SOFT.load(core::sync::atomic::Ordering::Relaxed);
+        soft != 0 && held as usize > soft && Self::plain() || Self::over_hard(held)
+    }
+
+    fn over_hard(held: u32) -> bool {
+        let hard = crate::ns::init_max(crate::ns::PIPES);
+        hard != 0 && held > hard && Self::plain()
+    }
+
+    fn plain() -> bool {
+        let c = crate::cred::current();
+        !c.capable(crate::cred::CAP_SYS_RESOURCE) && !c.capable(crate::cred::CAP_SYS_ADMIN)
+    }
+
+    /// F_SETPIPE_SZ (Linux の pipe_set_size): ふつうの人は fs.pipe-max-size まで、持っているページの数が多ければ広げられない (EPERM)。
+    /// 使っている箱が入らなければ EBUSY
+    pub fn set_size(&mut self, arg: u32) -> Result<i64, i64> {
+        const EPERM: i64 = 1;
+        const ENOMEM: i64 = 12;
+        const EBUSY: i64 = 16;
+        let want = round_pipe(arg)?;
+        let grow = want > self.cap;
+        if grow && want > PIPE_MAX.load(core::sync::atomic::Ordering::Relaxed) && !crate::cred::current().capable(crate::cred::CAP_SYS_RESOURCE) {
+            return Err(-EPERM);
+        }
+        // (Linux は箱の表をひとかたまりで取るので、kmalloc の上限で ENOMEM)
+        if want > 256 << 20 {
+            return Err(-ENOMEM);
+        }
+        let held = self.count.put((want / PGSIZE) as u32);
+        let r = if grow && Self::over_soft(held) {
+            Err(-EPERM)
+        } else if want / PGSIZE < self.used_slots() {
+            Err(-EBUSY)
+        } else {
+            self.cap = want;
+            Ok(want as i64)
+        };
+        self.count.put((self.cap / PGSIZE) as u32);
+        r
     }
 
     pub fn len(&self) -> usize {
@@ -3604,9 +3750,8 @@ impl Pipe {
     }
 
     /// 誰も開いていない FIFO 用
-    pub fn empty() -> Rc<PipeCell> {
-        let q = PageQueue::new();
-        Rc::new(PipeCell::new(Pipe { data: q, cap: PIPE_SIZE, readers: 0, writers: 0, r_opened: 0, w_opened: 0, generation: 0, wrote: 0, taken: 0, sleepers: 0, watchers: 0, epolled: false, fasync: false, taking: false, packets: false }))
+    pub fn empty() -> Result<Rc<PipeCell>, i64> {
+        Self::alloc(0)
     }
 
     /// 大きなロックなしの read / write (syscall::fast)。パイプで、眠らずにすむときだけ。ほかは None で

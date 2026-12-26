@@ -30,6 +30,7 @@
 // 選ぶのは clock: AF (アクセスフラグ) を落としておき、次に見たときにまだ落ちていれば追い出す。
 // AF が落ちたページに触れるとアクセスフラグのフォールトになり、fault_page が立てなおす。
 use crate::cell::Bkl;
+use crate::heap::Bag;
 use crate::lastwords::Wait;
 use crate::kalloc;
 use crate::smp::MAXCPU;
@@ -318,8 +319,8 @@ pub fn sync_sleepy(fs: Option<usize>) -> Result<(), i64> {
 
 /// msync の前半 (PageTable::msync) が集めたもの: 書き出す (ファイル, はじめのページ, 終わりのページ)、fsync するファイル
 pub struct Msync {
-    ranges: Vec<((usize, u64), usize, usize)>,
-    inos: Vec<InodeRef>,
+    ranges: Bag<((usize, u64), usize, usize)>,
+    inos: BTreeMap<(usize, u64), InodeRef>,
     gap: bool,
     einval: bool,
 }
@@ -335,7 +336,7 @@ pub fn msync_finish(m: Msync) -> Result<(), i64> {
             serr.get_or_insert(e);
         }
     }
-    for i in m.inos {
+    for i in m.inos.into_values() {
         if let Err(e) = i.fsync_file(true).unwrap_or_else(|| i.sync()) {
             serr.get_or_insert(e);
         }
@@ -1242,6 +1243,10 @@ pub fn fast_mmap_file(me: &crate::proc::Proc, fd: u64, len: usize, prot: u64, of
     if of.hsm || of.locked || held(&crate::file::OPEN_WATCHED) || held(&crate::file::LEASES) {
         return None;
     }
+    // 名前で見えないもの (home.rs) は、写しに開いたものを持たせる (Vma::file): ふつうの道
+    if !path.clear(crate::vfs::mnt_tag(me), crate::vfs::mounts_ver()) || path.text().len() > crate::home::LONG {
+        return None;
+    }
     // 実行できるように写すなら、noexec のマウントのものか (EPERM) はふつうの道で
     if prot & PROT_EXEC as u64 != 0 && crate::vfs::NOEXEC_SEEN.load(core::sync::atomic::Ordering::Relaxed) {
         return None;
@@ -1255,7 +1260,7 @@ pub fn fast_mmap_file(me: &crate::proc::Proc, fd: u64, len: usize, prot: u64, of
         return None;
     }
     // lockless-ok: 新しい Rc<str> (まだだれも持っていない)
-    let name: alloc::rc::Rc<str> = alloc::rc::Rc::from(path.as_str());
+    let name: alloc::rc::Rc<str> = alloc::rc::Rc::from(path.text());
     let len = pg_up(len);
     // ファイルの終わりはふれたときの大きさで見る (sys_mmap と同じく fend は終わりなし)
     let back = Backing::File { ino: dup, off, fend: usize::MAX, ver: meta_ver(&meta) };
@@ -1517,9 +1522,9 @@ fn forget_unmapped(k: &FileKey) {
 /// release_shared を鍵の範囲 (PageTable::shared_ranges) ごとに、表から 64 ずつ取り出して。鍵をみな Vec に並べない:
 /// 3.4 GB のモデルを写したものの munmap では何十万もの鍵になり、メモリが足りないときにその 12 MB がヒープから
 /// 取れずにカーネルが止まった
-fn release_shared_ranges(ranges: &[(FileKey, FileKey)]) {
+fn release_shared_ranges(ranges: impl IntoIterator<Item = (FileKey, FileKey)>) {
     let mut buf = [(0usize, 0u64, 0usize); 64];
-    for &(lo, hi) in ranges {
+    for (lo, hi) in ranges {
         let mut from = lo;
         loop {
             let mut n = 0;
@@ -1565,7 +1570,7 @@ pub fn drop_unmapped() {
         UNMAPPED_N.store(0, Ordering::Relaxed);
         (core::mem::take(&mut u.vmas), core::mem::take(&mut u.ranges))
     };
-    release_shared_ranges(&ranges);
+    release_shared_ranges(ranges);
     if crate::heap::POISON.load(Ordering::Relaxed) {
         let files = vmas.iter().filter(|v| matches!(v.back, Backing::File { .. })).count();
         DROPPED_UNMAPPED[crate::smp::id()].fetch_add(files, Ordering::Relaxed);
@@ -1691,6 +1696,22 @@ pub const RA_RANDOM: u8 = 1;
 pub const RA_SEQ: u8 = 2;
 
 impl Vma {
+    /// 外したら、そのまま捨ててよい (名前も、写したものも、開いたものも持たない)
+    // [lockless]
+    fn bare(&self) -> bool {
+        self.name.is_none() && self.file.is_none() && matches!(self.back, Backing::Anon)
+    }
+
+    /// start から始まるこの領域のページの、写しの表での鍵の範囲 (MAP_SHARED のものと、MAP_PRIVATE の穴の 0 のページ)。
+    /// release_shared_ranges で、表にあるものだけを返す (領域のページをみな数えると、大きな MAP_SHARED があれば、munmap と exec
+    /// (fork した写しを捨てる) のたびに何万もの鍵を作って 1 つずつ表を引く)
+    // [lockless]
+    fn keys(&self, start: usize) -> Option<(FileKey, FileKey)> {
+        let Backing::File { ino, off, .. } = &self.back else { return None };
+        let (fs, id) = ino.id();
+        Some(((fs, id, off / PGSIZE), (fs, id, (off + (self.end - PGSIZE - start)) / PGSIZE + 1)))
+    }
+
     /// start から始まるこの領域の、file の off から写したところのフォルトの先読みの知らせ
     fn fault_ra(&self, start: usize, off: usize) -> crate::vfs::FaultRa {
         crate::vfs::FaultRa {
@@ -2371,6 +2392,224 @@ fn rss_kind(e: u64) -> Option<usize> {
     }
 }
 
+/// smaps の VmFlags (Linux の show_smap_vma_flags と同じ 2 文字。aios の領域から分かるもの)
+fn vm_flags(v: &Vma) -> alloc::string::String {
+    let w = v.prot & PROT_WRITE != 0;
+    let all = [
+        (v.prot & PROT_READ != 0, "rd"),
+        (w, "wr"),
+        (v.prot & PROT_EXEC != 0, "ex"),
+        (v.shared, "sh"),
+        (true, "mr"),
+        (!v.shared || w, "mw"),
+        (true, "me"),
+        (v.shared, "ms"),
+        (matches!(v.back, Backing::Pages { .. }), "pf"),
+        (v.locked, "lo"),
+        (v.ra == RA_SEQ, "sr"),
+        (v.ra == RA_RANDOM, "rr"),
+        (v.dontcopy, "dc"),
+        (v.onfault, "lf"),
+        (v.acct || !v.shared && w && !v.noreserve, "ac"),
+        (v.noreserve, "nr"),
+        (v.wipe, "wf"),
+        (v.sealed, "sl"),
+    ];
+    let mut f = alloc::string::String::from("VmFlags: ");
+    for (_, name) in all.iter().filter(|x| x.0) {
+        f.push_str(name);
+        f.push(' ');
+    }
+    f
+}
+
+/// 領域のページの数 (smaps と smaps_rollup。バイト。pss は 1 ページを写している数で割って、12 ビットの端数つき: Linux と同じ)
+#[derive(Default)]
+struct Usage {
+    rss: u64,
+    shared: [u64; 2],
+    private: [u64; 2],
+    referenced: u64,
+    anon: u64,
+    swap: u64,
+    pss: u64,
+    pss_dirty: u64,
+    pss_anon: u64,
+    pss_shmem: u64,
+    pss_locked: u64,
+}
+
+impl Usage {
+    /// s から始まる領域 v の、va の PTE e を数える。何人で写しているか (mapcount) は kalloc の参照の数から (page_use): 2 以上なら
+    /// Shared、1 なら Private。dirty は、無名のページ (と、ファイルを写した領域で COW したページ) はいつも、ファイルのページは
+    /// キャッシュの dirty か書ける PTE。Referenced は PTE の AF
+    fn add(&mut self, v: &Vma, s: usize, va: usize, e: u64) {
+        let pg = PGSIZE as u64;
+        if is_swap(e) {
+            self.swap += pg;
+            return;
+        }
+        let (file, mapcount, dirty) = page_use(v, s, va, e);
+        let share = (pg << 12) / mapcount;
+        self.rss += pg;
+        self.pss += share;
+        *(if mapcount >= 2 { &mut self.shared } else { &mut self.private }).get_mut(dirty as usize).unwrap() += pg;
+        if !file {
+            self.anon += pg;
+            self.pss_anon += share;
+        } else if v.shmem {
+            self.pss_shmem += share;
+        }
+        if e & PTE_AF != 0 {
+            self.referenced += pg;
+        }
+        if dirty {
+            self.pss_dirty += share;
+        }
+        if v.locked {
+            self.pss_locked += share;
+        }
+    }
+
+    /// kB の行 (Linux の __show_smap)。roll (smaps_rollup) なら Pss を無名 / ファイル / 共有メモリにも分ける。透明な大きいページ、
+    /// KSM、hugetlb、MADV_FREE で捨てられるページ (aios の MADV_FREE は何もしない) は aios にないので 0。redis は起きるとき、fork した
+    /// 子で書いた無名のページの Shared_Dirty を見て (arm64 の古いカーネルのバグを調べる)、読めなければ起きない
+    fn rows(&self, roll: bool) -> alloc::string::String {
+        use core::fmt::Write;
+        let (kb, pss) = (|b: u64| b >> 10, |b: u64| b >> 22);
+        let head = [("Rss:", kb(self.rss)), ("Pss:", pss(self.pss)), ("Pss_Dirty:", pss(self.pss_dirty))];
+        let split = [
+            ("Pss_Anon:", pss(self.pss_anon)),
+            ("Pss_File:", pss(self.pss - self.pss_anon - self.pss_shmem)),
+            ("Pss_Shmem:", pss(self.pss_shmem)),
+        ];
+        let rest = [
+            ("Shared_Clean:", kb(self.shared[0])),
+            ("Shared_Dirty:", kb(self.shared[1])),
+            ("Private_Clean:", kb(self.private[0])),
+            ("Private_Dirty:", kb(self.private[1])),
+            ("Referenced:", kb(self.referenced)),
+            ("Anonymous:", kb(self.anon)),
+            ("KSM:", 0),
+            ("LazyFree:", 0),
+            ("AnonHugePages:", 0),
+            ("ShmemPmdMapped:", 0),
+            ("FilePmdMapped:", 0),
+            ("Shared_Hugetlb:", 0),
+            ("Private_Hugetlb:", 0),
+            ("Swap:", kb(self.swap)),
+            ("SwapPss:", kb(self.swap)),
+            // mlock した領域は Pss (Linux の pss_locked)
+            ("Locked:", pss(self.pss_locked)),
+        ];
+        let mut out = alloc::string::String::new();
+        for (k, n) in head.iter().chain(split.iter().filter(|_| roll)).chain(&rest) {
+            let _ = writeln!(out, "{:<16}{:>8} kB", k, n);
+        }
+        out
+    }
+}
+
+type Mapped = crate::proc::Shared<crate::proc::Mm>;
+
+/// mm の領域を番地 from から順に見て、each へ (表、頭、領域、数えたもの)。each が true を返したら、つづきの番地を返して止まる
+/// (None なら、終わりまで見た)。pages ならページを数える (sum なら、領域をまたいで足していく)。
+/// 少し見るたびに表を放し、長ければ大きなロックをゆずる (proc::give_way): 領域が何万もあるもの、大きなものを見るあいだ、ほかを
+/// 止めない。そのあいだに外された領域は、見たところまで (Linux の m_next も、領域ごとに引きなおす)
+fn walk(mm: &Mapped, from: usize, (pages, sum): (bool, bool), mut each: impl FnMut(&PageTable, usize, &Vma, &Usage) -> Result<bool, i64>) -> Result<Option<usize>, i64> {
+    let (mut next, mut s, mut va, mut u) = (from, usize::MAX, 0, Usage::default());
+    loop {
+        {
+            let pt = &mm.get().pt;
+            let _h = pt.hold();
+            // 1 度に見るもの (ページの数で。領域 1 つは 16 ページぶん)
+            let mut room = 4096usize;
+            while room > 0 {
+                let Some((&a, v)) = pt.vmas.range(next..).next() else { return Ok(None) };
+                if a != s {
+                    (next, s, va) = (a, a, a);
+                    if !sum {
+                        u = Usage::default();
+                    }
+                }
+                if pages && !matches!(v.back, Backing::Pages { .. }) && pt.next_table(&mut va, v.end).is_some() {
+                    let end = v.end.min(va + room * PGSIZE);
+                    pt.each_entry(va, end, |va, pte| u.add(v, a, va, unsafe { *pte }));
+                    room -= (end - va) / PGSIZE;
+                    va = end;
+                    if va < v.end {
+                        continue;
+                    }
+                }
+                let stop = each(pt, a, v, &u)?;
+                (next, s) = (v.end, usize::MAX);
+                room = room.saturating_sub(16);
+                if stop {
+                    return Ok(Some(next));
+                }
+            }
+        }
+        crate::proc::give_way();
+    }
+}
+
+/// maps と smaps を 1 度に作る長さ (これをこえたら、つづきは次に読むときに)
+const MAPS_PART: usize = 32 << 10;
+
+/// /proc/PID/maps の、番地 from からの行と、つづきの番地 (None なら終わり)
+pub fn maps_text(mm: &Mapped, n: MapNames, from: usize) -> Result<(alloc::string::String, Option<usize>), i64> {
+    let mut out = alloc::string::String::new();
+    let more = walk(mm, from, (false, false), |pt, s, v, _| {
+        crate::heap::line(&mut out, format_args!("{}\n", pt.map_line(s, v, n)))?;
+        Ok(out.len() >= MAPS_PART)
+    })?;
+    Ok((out, more))
+}
+
+/// /proc/PID/smaps (Linux の fs/proc/task_mmu.c の show_smap と同じ形): maps の行のあとに、領域のページの数を kB で。ページを
+/// 持たないもの (/dev/fb0 などの Pages: Linux の VM_PFNMAP) は 0
+pub fn smaps_text(mm: &Mapped, n: MapNames, from: usize) -> Result<(alloc::string::String, Option<usize>), i64> {
+    let mut out = alloc::string::String::new();
+    let more = walk(mm, from, (true, false), |pt, s, v, u| {
+        let size = (v.end - s) >> 10;
+        crate::heap::line(
+            &mut out,
+            format_args!(
+                "{}\n{:<16}{:>8} kB\n{:<16}{:>8} kB\n{:<16}{:>8} kB\n{}{:<16}{:>8}\n{}\n",
+                pt.map_line(s, v, n),
+                "Size:",
+                size,
+                "KernelPageSize:",
+                4,
+                "MMUPageSize:",
+                4,
+                u.rows(false),
+                "THPeligible:",
+                0,
+                vm_flags(v)
+            ),
+        )?;
+        Ok(out.len() >= MAPS_PART)
+    })?;
+    Ok((out, more))
+}
+
+/// /proc/PID/smaps_rollup (Linux の show_smaps_rollup): はじめの領域のはじめから終わりの領域の終わりまでを 1 行目
+/// (---p 00000000 00:00 0 と [rollup])、smaps の数をみな足したもの
+pub fn smaps_rollup_text(mm: &Mapped) -> Result<alloc::string::String, i64> {
+    let (mut first, mut last, mut rows) = (None, 0, alloc::string::String::new());
+    walk(mm, 0, (true, true), |pt, s, v, u| {
+        first.get_or_insert(s);
+        last = v.end;
+        if pt.vmas.range(v.end..).next().is_none() {
+            rows = u.rows(true);
+        }
+        Ok(false)
+    })?;
+    let Some(first) = first else { return Ok(rows) };
+    Ok(alloc::format!("{:<73}[rollup]\n{}", alloc::format!("{:08x}-{:08x} ---p 00000000 00:00 0 ", first, last), rows))
+}
+
 /// PTE e (s から始まる領域 v の va) のページの (ファイルのページか、いくつの写しにあるか、書いてあるか)。写しの数は、参照から、
 /// 写しの表とページキャッシュとファイルシステムの持つぶんを引いたもの
 fn page_use(v: &Vma, s: usize, va: usize, e: u64) -> (bool, u64, bool) {
@@ -2580,6 +2819,35 @@ fn flush_va_unlocked(root: usize, va: usize) {
     flush_va_in(root, va);
 }
 
+/// TLB から消すもの。多ければ (flush_pages) みな消すので、覚えるのは、そうと分かるところまで
+struct Vas {
+    list: [usize; Vas::MAX + 1],
+    n: usize,
+}
+
+impl Vas {
+    /// flush_pages_in と TLBI_BATCH の、1 つずつ消す数の上限
+    const MAX: usize = 64;
+
+    // [lockless]
+    fn new() -> Self {
+        Vas { list: [0; Vas::MAX + 1], n: 0 }
+    }
+
+    // [lockless]
+    fn push(&mut self, va: usize) {
+        if self.n <= Vas::MAX {
+            self.list[self.n] = va;
+            self.n += 1;
+        }
+    }
+
+    // [lockless]
+    fn flush(&self, root: usize) {
+        flush_pages_in(root, &self.list[..self.n]);
+    }
+}
+
 // [lockless]
 fn flush_pages_in(root: usize, vas: &[usize]) {
     if vas.is_empty() {
@@ -2628,7 +2896,7 @@ impl PageTable {
         if self.mutators.load(Ordering::SeqCst) != 0 || self.fast_users.load(Ordering::SeqCst) != 0 {
             return;
         }
-        if self.shared_ranges(0, MAXVA).iter().any(|&(lo, hi)| shared_file().range(lo..hi).next().is_some()) {
+        if self.shared_ranges().any(|(lo, hi)| shared_file().range(lo..hi).next().is_some()) {
             return;
         }
         let root = core::mem::replace(&mut self.root, core::ptr::null_mut());
@@ -2808,33 +3076,43 @@ impl PageTable {
         Some(unsafe { t.add(index(va, 1)) })
     }
 
-    /// [start, end) の L3 の PTE の場所をみな (空のものも)。L3 のテーブル (2 MiB ぶん、512 個) は 1 度だけたどって、
-    /// その中は並びのまま見る (ページごとに上から 4 段たどると、Firefox の大きな munmap が 1 回 0.5 ms かかった)。
+    /// va から end までで、はじめの L3 のテーブル (2 MiB ぶん、512 個)。va は、その中のはじめの番地へ。なければ None。
     /// テーブルのないところは飛ばす: L2 のテーブルがなければ 1 GiB を、L3 のがなければ 2 MiB をまとめて (JS や wasm の
     /// 何 GiB もの予約を外すとき、2 MiB ずつたどらない)
     // [lockless]
-    fn each_slot(&self, start: usize, end: usize, mut f: impl FnMut(usize, *mut u64)) {
-        let mut va = pg_down(start);
-        while va < end && va < MAXVA {
-            let Some(l1) = self.l1_slot(va).map(|p| unsafe { *p }) else {
-                va = (va & !0x7f_ffff_ffff) + 0x80_0000_0000;
+    #[inline]
+    fn next_table(&self, va: &mut usize, end: usize) -> Option<*mut u64> {
+        while *va < end && *va < MAXVA {
+            let Some(l1) = self.l1_slot(*va).map(|p| unsafe { *p }) else {
+                *va = (*va & !0x7f_ffff_ffff) + 0x80_0000_0000;
                 continue;
             };
             if l1 & PTE_VALID == 0 {
-                va = (va & !0x3fff_ffff) + 0x4000_0000;
+                *va = (*va & !0x3fff_ffff) + 0x4000_0000;
                 continue;
             }
+            let l2 = unsafe { *table_at(l1).add(index(*va, 2)) };
+            if l2 & PTE_VALID != 0 {
+                return Some(table_at(l2));
+            }
+            *va = (*va & !0x1f_ffff) + 0x20_0000;
+        }
+        None
+    }
+
+    /// [start, end) の L3 の PTE の場所をみな (空のものも)。L3 のテーブルは 1 度だけたどって、その中は並びのまま見る
+    /// (ページごとに上から 4 段たどると、Firefox の大きな munmap が 1 回 0.5 ms かかった)
+    // [lockless]
+    fn each_slot(&self, start: usize, end: usize, mut f: impl FnMut(usize, *mut u64)) {
+        let mut va = pg_down(start);
+        while let Some(first) = self.next_table(&mut va, end) {
             let chunk = va & !0x1f_ffff;
             let next = chunk + 0x20_0000;
-            let l2 = unsafe { *table_at(l1).add(index(va, 2)) };
-            if l2 & PTE_VALID != 0 {
-                let first = table_at(l2);
-                let stop = end.min(next);
-                let mut i = (va - chunk) / PGSIZE;
-                while chunk + i * PGSIZE < stop {
-                    f(chunk + i * PGSIZE, unsafe { first.add(i) });
-                    i += 1;
-                }
+            let stop = end.min(next);
+            let mut i = (va - chunk) / PGSIZE;
+            while chunk + i * PGSIZE < stop {
+                f(chunk + i * PGSIZE, unsafe { first.add(i) });
+                i += 1;
             }
             va = next;
         }
@@ -2914,22 +3192,9 @@ impl PageTable {
         self.vmas.insert(addr, hi);
     }
 
-    /// [start, end) に写しているファイルのページの、写しの表での鍵の範囲 (領域ごとに 1 つ。MAP_SHARED のものと、
-    /// MAP_PRIVATE の穴の 0 のページ)。release_shared_ranges で、表にあるものだけを返す
-    // [lockless]
-    fn shared_ranges(&self, start: usize, end: usize) -> Vec<(FileKey, FileKey)> {
-        let mut ranges = Vec::new();
-        for (&s, v) in self.vmas_in(start, end) {
-            if let Backing::File { ino, off, .. } = &v.back {
-                // 表を range で引く (領域のページをみな数えると、大きな MAP_SHARED があれば、munmap と exec (fork した
-                // 写しを捨てる) のたびに何万もの鍵を作って 1 つずつ表を引く)
-                let (fs, id) = ino.id();
-                let first = (off + (s.max(start) - s)) / PGSIZE;
-                let last = (off + (v.end.min(end) - PGSIZE - s)) / PGSIZE + 1;
-                ranges.push(((fs, id, first), (fs, id, last)));
-            }
-        }
-        ranges
+    /// 写しているファイルのページの、写しの表での鍵の範囲 (Vma::keys) をみな
+    fn shared_ranges(&self) -> impl Iterator<Item = (FileKey, FileKey)> + '_ {
+        self.vmas.iter().filter_map(|(&s, v)| v.keys(s))
     }
 
     /// msync の前半 (表を借りて): 範囲の写したファイルの、書いたページを書いていないことにして書くもの (Msync) を集める。
@@ -2937,7 +3202,7 @@ impl PageTable {
     /// 放して: FUSE は答えを待って眠る)。すきまがあれば ENOMEM、MS_SYNC で共有のカーネルのページ (フレームバッファ、音、
     /// TCP: Linux では fsync のないファイル) にあたれば EINVAL (Linux の vfs_fsync_range)
     pub fn msync(&self, start: usize, end: usize, sync: bool) -> Msync {
-        let mut m = Msync { ranges: Vec::new(), inos: Vec::new(), gap: false, einval: false };
+        let mut m = Msync { ranges: Bag::new(), inos: BTreeMap::new(), gap: false, einval: false };
         let mut va = start;
         while va < end {
             let Some((s, v)) = self.find(va) else {
@@ -2959,9 +3224,7 @@ impl PageTable {
                 let last = (off + (v.end.min(end) - s) - 1) / PGSIZE;
                 m.ranges.push((ino.id(), first, last));
                 // fsync はその写しの開いたもので (FUSE の FSYNC の fh)
-                if !m.inos.iter().any(|i| alloc::rc::Rc::ptr_eq(i, ino)) {
-                    m.inos.push(ino.clone());
-                }
+                m.inos.entry(ino.id()).or_insert_with(|| ino.clone());
             }
             va = v.end;
         }
@@ -2972,7 +3235,7 @@ impl PageTable {
     /// にまた書けばフォルトで印がつく。Linux の page_mkclean)。take_dirty から、すべてのアドレス空間に
     fn wrprotect_file_range(&mut self, id: (usize, u64), first: usize, last: usize) {
         let _m = self.mutating();
-        let mut ranges = Vec::new();
+        let mut ranges = Bag::new();
         for (&s, v) in &self.vmas {
             if v.shared
                 && let Backing::File { ino, off, .. } = &v.back
@@ -2990,7 +3253,7 @@ impl PageTable {
                 }
             }
         }
-        let mut vas = Vec::new();
+        let mut vas = Vas::new();
         for (lo, hi) in ranges {
             self.each_entry(lo, hi, |va, pte| unsafe {
                 if *pte & PTE_VALID != 0 && writable(*pte) {
@@ -2999,17 +3262,15 @@ impl PageTable {
                 }
             });
         }
-        if !vas.is_empty() {
-            fence(Ordering::SeqCst);
-            flush_pages_in(self.root_pa(), &vas);
-        }
+        fence(Ordering::SeqCst);
+        vas.flush(self.root_pa());
     }
 
     /// ファイル id のページ [first, last] を写しているところを外す (領域は残す。次に触れたら作りなおすか SIGBUS)。
     /// drop_file_pages から、すべてのアドレス空間に
     fn drop_file_range(&mut self, id: (usize, u64), first: usize, last: usize) {
         let _m = self.mutating();
-        let mut ranges = Vec::new();
+        let mut ranges = Bag::new();
         for (&s, v) in &self.vmas {
             if let Backing::File { ino, off, .. } = &v.back
                 && ino.id() == id
@@ -3129,6 +3390,20 @@ impl PageTable {
         }
     }
 
+    /// [start, end) の領域を表から外して、持つもののある (Vma::bare でない) ものを返す
+    #[inline(never)]
+    fn take_areas(&mut self, start: usize, end: usize) -> Bag<(usize, Vma)> {
+        let (mut gone, mut held) = (0, Bag::new());
+        for (s, v) in self.vmas.extract_if(start..end, |_, _| true) {
+            gone += if v.acct { (v.end - s) / PGSIZE } else { 0 };
+            if !v.bare() {
+                held.push((s, v));
+            }
+        }
+        self.charge(-(gone as isize));
+        held
+    }
+
     fn unmap_inner(&mut self, start: usize, end: usize) {
         let _m = self.mutating();
         let (start, end) = (pg_down(start), pg_up(end));
@@ -3142,13 +3417,9 @@ impl PageTable {
         }
         self.split(start);
         self.split(end);
-        let files = self.shared_ranges(start, end);
-        let keys: Vec<usize> = self.vmas.range(start..end).map(|(&k, _)| k).collect();
         // 領域が持つもの (開いたファイル、装置のメモリの写し) は、PTE と TLB を消したあと、いちばんおしまいに放す: 最後の
         // 1 つなら閉じるので眠ることがあり (FUSE)、途中で眠ると、ほかのスレッドが変えた表を古い鍵で変えてしまう
-        let mut gone = 0;
-        let held: Vec<Vma> = keys.iter().filter_map(|k| self.vmas.remove(k).inspect(|v| gone += if v.acct { (v.end - k) / PGSIZE } else { 0 })).collect();
-        self.charge(-(gone as isize));
+        let held = self.take_areas(start, end);
         // PTE を消して TLB を消してから、ページを返す (ほかの CPU がまだ使っているかもしれない)。GATHER 枚ずつ
         self.update_hiwater();
         let mut g = Gather::new(self.root_pa());
@@ -3163,7 +3434,7 @@ impl PageTable {
         });
         g.flush(self);
         drop(_m);
-        release_shared_ranges(&files);
+        release_shared_ranges(held.iter().filter_map(|(s, v)| v.keys(*s)));
         drop(held);
     }
 
@@ -3172,16 +3443,10 @@ impl PageTable {
     pub fn discard(&mut self, start: usize, end: usize) {
         let _m = self.mutating();
         self.update_hiwater();
-        let mut shared = Vec::new();
-        for (&s, v) in self.vmas_in(start, end) {
-            if v.shared && !v.shmem {
-                shared.push((s.max(start), v.end.min(end)));
-            }
-        }
         let mut g = Gather::new(self.root_pa());
-        self.each_entry(start, end, |va, pte| unsafe {
-            // 共有のメモリは捨てない (ほかのプロセスが使っている)
-            if !shared.iter().any(|&(s, e)| s <= va && va < e) {
+        // 共有のメモリは捨てない (ほかのプロセスが使っている)
+        for (&s, v) in self.vmas_in(start, end).filter(|(_, v)| !v.shared || v.shmem) {
+            self.each_entry(s.max(start), v.end.min(end), |va, pte| unsafe {
                 if is_swap(*pte) {
                     swap::free(slot_of(*pte));
                     self.recount(*pte, 0);
@@ -3189,8 +3454,8 @@ impl PageTable {
                     g.add(self, *pte, va);
                 }
                 *pte = 0;
-            }
-        });
+            });
+        }
         g.flush(self);
     }
 
@@ -3217,61 +3482,51 @@ impl PageTable {
         self.split(start);
         self.split(end);
         self.charge(grow as isize);
-        let mut shared_at = Vec::new();
-        for (&s, v) in self.vmas.range_mut(start..end) {
+        // 領域を 1 つずつ (ならべると、何十万もある)
+        let mut at = start;
+        while let Some((&s, v)) = self.vmas.range_mut(at..end).next() {
             // ファイルを写したところが実行できるようになる: 写っているページの命令キャッシュをあわせる (ページキャッシュの
             // ページは、実行できるように写すときにだけあわせている: file_page)
             let exec_now = prot & PROT_EXEC != 0 && v.prot & PROT_EXEC == 0 && matches!(v.back, Backing::File { .. });
             v.acct |= fresh(v);
             v.prot = prot;
-            shared_at.push((s, v.end, v.shared, exec_now));
-        }
-        for (s, e, shared, exec_now) in shared_at {
+            let (e, shared, acct) = (v.end, v.shared, v.acct && matches!(v.back, Backing::Anon));
+            let file = match &v.back {
+                Backing::File { ino, off, .. } if prot & PROT_WRITE != 0 && shared && !v.shmem => Some((ino.clone(), *off)),
+                _ => None,
+            };
+            at = e;
+            let mut any = false;
             self.each_pte(s, e, |_, pte| unsafe {
+                any = true;
                 if exec_now {
                     sync_icache(page_of(*pte) as usize, PGSIZE);
                 }
                 *pte = remake_pte(*pte, prot, shared)
             });
-        }
-        // 書けなくした無名のところに、ページがまだ 1 つもなければ、約束を返す (Linux は anon_vma がまだないもの)
-        if prot & PROT_WRITE == 0 {
-            let given: Vec<(usize, usize)> = self.vmas.range(start..end).filter(|(_, v)| v.acct && matches!(v.back, Backing::Anon)).map(|(&s, v)| (s, v.end)).collect();
-            for (s, e) in given {
-                let mut any = false;
+            // 書けなくした無名のところに、ページがまだ 1 つもなければ、約束を返す (Linux は anon_vma がまだないもの)
+            if prot & PROT_WRITE == 0 && acct && !any {
                 self.each_entry(s, e, |_, _| any = true);
                 if !any && let Some(v) = self.vmas.get_mut(&s) {
                     v.acct = false;
                     self.charge(-(((e - s) / PGSIZE) as isize));
                 }
             }
-        }
-        // 共有のファイルのページが書けるようになった: 写っているものはもう書いたものとして扱う (書き出す印と更新時刻)。
-        // 穴の 0 のページは書けないままに (書いたときにブロックをとる: fault_page)
-        if prot & PROT_WRITE != 0 {
-            let areas: Vec<(usize, usize, InodeRef, usize)> = self
-                .vmas
-                .range(start..end)
-                .filter(|(_, v)| v.shared && !v.shmem)
-                .filter_map(|(&s, v)| match &v.back {
-                    Backing::File { ino, off, .. } => Some((s, v.end, ino.clone(), *off)),
-                    _ => None,
-                })
-                .collect();
-            for (s, e, ino, off) in areas {
-                self.each_pte(s, e, |va, pte| {
-                    let foff = off + (va - s);
-                    if let Some(c) = shared_file().get_mut(&file_key(&ino, foff)) {
-                        if c.hole {
-                            unsafe { *pte = make_pte(pte_pa(*pte), ro(prot), false) | *pte & PTE_KIND };
-                        } else if !c.dirty {
-                            c.dirty = true;
-                            c.dirtied = crate::timer::ticks();
-                            let _ = ino.page_written(foff, true);
-                        }
+            // 共有のファイルのページが書けるようになった: 写っているものはもう書いたものとして扱う (書き出す印と更新時刻)。
+            // 穴の 0 のページは書けないままに (書いたときにブロックをとる: fault_page)
+            let Some((ino, off)) = file else { continue };
+            self.each_pte(s, e, |va, pte| {
+                let foff = off + (va - s);
+                if let Some(c) = shared_file().get_mut(&file_key(&ino, foff)) {
+                    if c.hole {
+                        unsafe { *pte = make_pte(pte_pa(*pte), ro(prot), false) | *pte & PTE_KIND };
+                    } else if !c.dirty {
+                        c.dirty = true;
+                        c.dirtied = crate::timer::ticks();
+                        let _ = ino.page_written(foff, true);
                     }
-                });
-            }
+                }
+            });
         }
         flush_all_in(self.root_pa());
         self.quiesce();
@@ -3308,15 +3563,19 @@ impl PageTable {
     /// start から始まる領域に名前 (写したファイルのパス) をつける
     pub fn set_name(&mut self, start: usize, name: &str) {
         let _m = self.mutating();
+        // 長い名前は、同じファイルを写したものと分けあう
+        let same = || self.vmas.values().filter_map(|v| v.name.as_ref()).find(|n| ***n == *name).cloned();
+        let name = Some(name).filter(|n| n.len() > crate::home::LONG).and_then(|_| same()).unwrap_or_else(|| alloc::rc::Rc::from(name));
         if let Some(v) = self.vmas.get_mut(&start) {
-            v.name = Some(alloc::rc::Rc::from(name));
+            v.name = Some(name);
             self.named += 1;
         }
     }
 
-    /// 名前を f で書きかえる (proc::rename_paths)。dirs (dir_bit) のどれかの下の名前がなければなめない (空ならいつもなめる)。
+    /// 名前を f で書きかえる (proc::turn)。dirs (dir_bit) のどれかの下の名前がなければなめない (空ならいつもなめる)。
     /// 写しが持っている開いたもの (Vma::file) は open に。変わる (apply なら変えた) ものがあれば true
-    pub fn rename_vmas(&mut self, dirs: &[u8], f: crate::proc::Rename, open: &mut dyn FnMut(&crate::file::FileRef) -> bool, apply: bool) -> bool {
+    #[allow(clippy::type_complexity)]
+    pub fn rename_vmas(&mut self, dirs: &[u8], f: &dyn Fn(&str, (usize, u64)) -> Option<alloc::string::String>, open: &mut dyn FnMut(&crate::file::FileRef) -> bool, apply: bool) -> bool {
         let _m = self.mutating();
         if self.name_dirs.0 != self.named {
             let mut sum = [0u64; 4];
@@ -3329,12 +3588,16 @@ impl PageTable {
             return false;
         }
         let mut hit = false;
+        let mut last: alloc::rc::Rc<str> = alloc::rc::Rc::from("");
         for v in self.vmas.values_mut() {
             let Backing::File { ino, .. } = &v.back else { continue };
-            if let Some(new) = v.name.as_deref().and_then(|n| f(n, Some(ino.id()), false)) {
+            if let Some(new) = v.name.as_deref().and_then(|n| f(n, ino.id())) {
                 hit = true;
                 if apply {
-                    v.name = Some(alloc::rc::Rc::from(new));
+                    if *last != *new {
+                        last = alloc::rc::Rc::from(new);
+                    }
+                    v.name = Some(last.clone());
                 }
             }
             if let Some(of) = &v.file {
@@ -3413,7 +3676,7 @@ impl PageTable {
                 p(PROT_WRITE, 'w'),
                 p(PROT_EXEC, 'x'),
                 if v.shared { 's' } else { 'p' },
-                v.name.as_deref().unwrap_or("(anon)")
+                v.name.as_deref().map_or("(anon)", crate::home::plain)
             )
         };
         if let Some((s, v)) = self.find(va) {
@@ -3434,19 +3697,6 @@ impl PageTable {
         self.vmas.iter().map(|(&s, v)| (s, v))
     }
 
-    /// パスは / から (中では先頭の / なしで持っている。VLC などは自分の行の最初の / から先を自分のディレクトリと見る)。
-    /// /proc/PID/maps (Linux の show_map_vma と同じ形): ファイルを写した領域は major:minor と inode の番号、名前の前は
-    /// 73 けた目までそろえる。名前のない領域は n の [heap] (brk の範囲にかかるもの)、[stack] (はじめのスタックの番地を
-    /// ふくむもの)、[vdso]
-    pub fn maps_text_named(&self, n: MapNames) -> alloc::string::String {
-        let mut out = alloc::string::String::new();
-        for (&s, v) in self.vmas.iter() {
-            out.push_str(&self.map_line(s, v, n));
-            out.push('\n');
-        }
-        out
-    }
-
     /// perf の MMAP の記録のための領域 (at があればそれを含むものだけ)
     pub fn map_recs(&self, n: MapNames, at: Option<usize>) -> alloc::vec::Vec<MapRec> {
         let mut out = alloc::vec::Vec::new();
@@ -3460,7 +3710,7 @@ impl PageTable {
                 Backing::Anon => (s as u64, (0, 0), 0, None),
             };
             let name = match v.name.as_deref() {
-                Some(f) => alloc::format!("/{}", f.trim_start_matches('/')),
+                Some(f) => alloc::format!("/{}", crate::home::plain(f.trim_start_matches('/'))),
                 None if s < n.brk && v.end > n.start_brk => "[heap]".into(),
                 None if s <= n.start_stack && v.end >= n.start_stack && n.start_stack != 0 => "[stack]".into(),
                 None if s == n.vdso && n.vdso != 0 => "[vdso]".into(),
@@ -3472,7 +3722,11 @@ impl PageTable {
         out
     }
 
-    fn map_line(&self, s: usize, v: &Vma, n: MapNames) -> alloc::string::String {
+    /// /proc/PID/maps の 1 行 (Linux の show_map_vma と同じ形): パスは / から (中では先頭の / なしで持っている。VLC などは自分の
+    /// 行の最初の / から先を自分のディレクトリと見る)。ファイルを写した領域は major:minor と inode の番号、名前の前は
+    /// 73 けた目までそろえる。名前のない領域は n の [heap] (brk の範囲にかかるもの)、[stack] (はじめのスタックの番地を
+    /// ふくむもの)、[vdso]
+    pub fn map_line(&self, s: usize, v: &Vma, n: MapNames) -> alloc::string::String {
         let (off, dev, ino) = match &v.back {
             Backing::File { off, ino, .. } => (*off, crate::vfs::fs_dev(ino.id().0), ino.meta().ino),
             _ => (0, (0, 0), 0),
@@ -3498,96 +3752,6 @@ impl PageTable {
             l.push_str(&name);
         }
         l
-    }
-
-    /// /proc/PID/smaps (Linux の fs/proc/task_mmu.c の show_smap と同じ形): maps の行のあとに、領域のページの数を kB で。
-    /// 何人で写しているか (mapcount) は kalloc の参照の数から (page_use)。2 以上なら Shared、1 なら Private。Pss は 1 ページを写している数で割ったもの (Linux と同じく 12 ビットの端数を
-    /// もって足す)。dirty は、無名のページ (と、ファイルを写した領域で COW したページ) はいつも、ファイルのページは
-    /// キャッシュの dirty か書ける PTE。Referenced は PTE の AF。スワップに出したものは Swap と SwapPss。
-    /// ページを持たないもの (/dev/fb0 などの Pages: Linux の VM_PFNMAP) は 0。透明な大きいページ、KSM、hugetlb、mlock、
-    /// MADV_FREE で捨てられるページ (aios の MADV_FREE は何もしない) は aios にないので 0。redis は起きるとき、fork した子で
-    /// 書いた無名のページの Shared_Dirty を見て (arm64 の古いカーネルのバグを調べる)、読めなければ起きない
-    /// /proc/PID/smaps_rollup (Linux の show_smaps_rollup): はじめの領域のはじめから終わりの領域の終わりまでを 1 行目
-    /// (---p 00000000 00:00 0 と [rollup])、smaps の数をみな足したもの。Pss は無名 / ファイル / 共有メモリに分ける
-    pub fn smaps_rollup_text(&self) -> alloc::string::String {
-        use core::fmt::Write;
-        let (first, last) = match (self.vmas.keys().next(), self.vmas.values().last()) {
-            (Some(&s), Some(v)) => (s, v.end),
-            _ => return alloc::string::String::new(),
-        };
-        // (rss, sc, sd, pc, pd, rf, anon, swap) はバイト、(pss, pss_dirty, pss_anon, pss_file, pss_locked, pss_shmem) は 12 ビットの
-        // 端数つき
-        let mut t = [0u64; 14];
-        for (&s, v) in &self.vmas {
-            if matches!(v.back, Backing::Pages { .. }) {
-                continue;
-            }
-            self.each_entry(s, v.end, |va, pte| {
-                let e = unsafe { *pte };
-                let pg = PGSIZE as u64;
-                if is_swap(e) {
-                    t[7] += pg;
-                    return;
-                }
-                let (file, mapcount, dirty) = page_use(v, s, va, e);
-                t[0] += pg;
-                if !file {
-                    t[6] += pg;
-                }
-                if e & PTE_AF != 0 {
-                    t[5] += pg;
-                }
-                let share = (pg << 12) / mapcount;
-                t[8] += share;
-                if dirty {
-                    t[9] += share;
-                }
-                t[if !file { 10 } else if v.shmem { 13 } else { 11 }] += share;
-                if v.locked {
-                    t[12] += share;
-                }
-                match (mapcount >= 2, dirty) {
-                    (true, true) => t[2] += pg,
-                    (true, false) => t[1] += pg,
-                    (false, true) => t[4] += pg,
-                    (false, false) => t[3] += pg,
-                }
-            });
-        }
-        let mut out = alloc::format!("{:08x}-{:08x} ---p 00000000 00:00 0 ", first, last);
-        while out.len() < 73 {
-            out.push(' ');
-        }
-        out.push_str("[rollup]\n");
-        let kb = |b: u64| b >> 10;
-        let rows: [(&str, u64); 22] = [
-            ("Rss:", kb(t[0])),
-            ("Pss:", t[8] >> 22),
-            ("Pss_Dirty:", t[9] >> 22),
-            ("Pss_Anon:", t[10] >> 22),
-            ("Pss_File:", t[11] >> 22),
-            ("Pss_Shmem:", t[13] >> 22),
-            ("Shared_Clean:", kb(t[1])),
-            ("Shared_Dirty:", kb(t[2])),
-            ("Private_Clean:", kb(t[3])),
-            ("Private_Dirty:", kb(t[4])),
-            ("Referenced:", kb(t[5])),
-            ("Anonymous:", kb(t[6])),
-            ("KSM:", 0),
-            ("LazyFree:", 0),
-            ("AnonHugePages:", 0),
-            ("ShmemPmdMapped:", 0),
-            ("FilePmdMapped:", 0),
-            ("Shared_Hugetlb:", 0),
-            ("Private_Hugetlb:", 0),
-            ("Swap:", kb(t[7])),
-            ("SwapPss:", kb(t[7])),
-            ("Locked:", t[12] >> 22),
-        ];
-        for (k, n) in rows {
-            let _ = writeln!(out, "{:<16}{:>8} kB", k, n);
-        }
-        out
     }
 
     /// /proc/PID/mem (Linux の access_remote_vm。FOLL_FORCE なし: 手本の Linux の PROC_MEM_NO_FORCE と同じ): 領域の許しの
@@ -3680,121 +3844,20 @@ impl PageTable {
     }
 
     /// ファイルを写した領域の (はじめ, 終わり) (/proc/PID/map_files の中)
-    pub fn file_maps(&self) -> Vec<(usize, usize)> {
-        self.vmas.iter().filter(|(_, v)| matches!(v.back, Backing::File { .. })).map(|(&s, v)| (s, v.end)).collect()
+    pub fn file_maps(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.vmas.iter().filter(|(_, v)| matches!(v.back, Backing::File { .. })).map(|(&s, v)| (s, v.end))
     }
 
-    /// ちょうど s から e の、ファイルを写した領域 (map_files の 1 つ): (読める, 書ける (共有で書ける), パス, inode)。領域は番地で
-    /// 引く (1 つ見るたびにみなを並べると、写したものの数の 2 乗かかる)
-    pub fn file_map(&self, s: usize, e: usize) -> Option<(bool, bool, alloc::string::String, InodeRef)> {
+    /// ちょうど s から e の、ファイルを写した領域 (map_files の 1 つ): (読める, 書ける (共有で書ける), いまのプロセスの文字でのパス,
+    /// inode)。ns は写している人のマウントの namespace。領域は番地で引く (1 つ見るたびにみなを並べると、写したものの数の 2 乗かかる)
+    pub fn file_map(&self, ns: &Option<alloc::rc::Rc<crate::vfs::MountNs>>, s: usize, e: usize) -> Option<(bool, bool, alloc::string::String, InodeRef)> {
         let v = self.vmas.get(&s).filter(|v| v.end == e)?;
         let Backing::File { ino, .. } = &v.back else { return None };
-        let path = v.name.as_deref().map_or(alloc::string::String::new(), |n| alloc::format!("/{}", n.trim_start_matches('/')));
+        let path = match v.file.as_ref().and_then(|f| f.try_borrow().ok()?.node().map(|(_, s)| s.here().into_owned())) {
+            Some(p) => p,
+            None => crate::vfs::from_ns_on(ns, v.name.as_deref().map_or("", |n| n.trim_start_matches('/')), ino.id().0),
+        };
         Some((v.prot & PROT_READ != 0, v.shared && v.prot & PROT_WRITE != 0, path, ino.clone()))
-    }
-
-    pub fn smaps_text(&self, names: MapNames) -> alloc::string::String {
-        use core::fmt::Write;
-        let mut out = alloc::string::String::new();
-        let maps = self.maps_text_named(names);
-        for ((&s, v), line) in self.vmas.iter().zip(maps.lines()) {
-            // (Rss、Shared_Clean、Shared_Dirty、Private_Clean、Private_Dirty、Referenced、Anonymous、Swap) はバイト、
-            // pss と pss_dirty は 12 ビットの端数つき
-            let (mut rss, mut sc, mut sd, mut pc, mut pd, mut rf, mut anon, mut swap) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
-            let (mut pss, mut pss_dirty) = (0u64, 0u64);
-            if !matches!(v.back, Backing::Pages { .. }) {
-                self.each_entry(s, v.end, |va, pte| {
-                    let e = unsafe { *pte };
-                    let pg = PGSIZE as u64;
-                    if is_swap(e) {
-                        swap += pg;
-                        return;
-                    }
-                    let (file, mapcount, dirty) = page_use(v, s, va, e);
-                    rss += pg;
-                    if !file {
-                        anon += pg;
-                    }
-                    if e & PTE_AF != 0 {
-                        rf += pg;
-                    }
-                    let share = (pg << 12) / mapcount;
-                    pss += share;
-                    if dirty {
-                        pss_dirty += share;
-                    }
-                    match (mapcount >= 2, dirty) {
-                        (true, true) => sd += pg,
-                        (true, false) => sc += pg,
-                        (false, true) => pd += pg,
-                        (false, false) => pc += pg,
-                    }
-                });
-            }
-            out.push_str(line);
-            out.push('\n');
-            let kb = |b: u64| b >> 10;
-            let rows: [(&str, u64); 22] = [
-                ("Size:", kb((v.end - s) as u64)),
-                ("KernelPageSize:", 4),
-                ("MMUPageSize:", 4),
-                ("Rss:", kb(rss)),
-                ("Pss:", pss >> 22),
-                ("Pss_Dirty:", pss_dirty >> 22),
-                ("Shared_Clean:", kb(sc)),
-                ("Shared_Dirty:", kb(sd)),
-                ("Private_Clean:", kb(pc)),
-                ("Private_Dirty:", kb(pd)),
-                ("Referenced:", kb(rf)),
-                ("Anonymous:", kb(anon)),
-                ("KSM:", 0),
-                ("LazyFree:", 0),
-                ("AnonHugePages:", 0),
-                ("ShmemPmdMapped:", 0),
-                ("FilePmdMapped:", 0),
-                ("Shared_Hugetlb:", 0),
-                ("Private_Hugetlb:", 0),
-                ("Swap:", kb(swap)),
-                ("SwapPss:", kb(swap)),
-                // mlock した領域は Pss (Linux の pss_locked)
-                ("Locked:", if v.locked { pss >> 22 } else { 0 }),
-            ];
-            for (k, n) in rows {
-                let _ = writeln!(out, "{:<16}{:>8} kB", k, n);
-            }
-            let _ = writeln!(out, "{:<16}{:>8}", "THPeligible:", 0);
-            // VmFlags (Linux の show_smap_vma_flags と同じ 2 文字。aios の領域から分かるもの)
-            let mut f = alloc::string::String::from("VmFlags: ");
-            let w = v.prot & PROT_WRITE != 0;
-            for (on, name) in [
-                (v.prot & PROT_READ != 0, "rd"),
-                (w, "wr"),
-                (v.prot & PROT_EXEC != 0, "ex"),
-                (v.shared, "sh"),
-                (true, "mr"),
-                (!v.shared || w, "mw"),
-                (true, "me"),
-                (v.shared, "ms"),
-                (matches!(v.back, Backing::Pages { .. }), "pf"),
-                (v.locked, "lo"),
-                (v.ra == RA_SEQ, "sr"),
-                (v.ra == RA_RANDOM, "rr"),
-                (v.dontcopy, "dc"),
-                (v.onfault, "lf"),
-                (v.acct || !v.shared && w && !v.noreserve, "ac"),
-                (v.noreserve, "nr"),
-                (v.wipe, "wf"),
-                (v.sealed, "sl"),
-            ] {
-                if on {
-                    f.push_str(name);
-                    f.push(' ');
-                }
-            }
-            out.push_str(&f);
-            out.push('\n');
-        }
-        out
     }
 
     /// mremap で動かす (Linux の move_vma と move_page_tables): [old, old + old_len) (1 つの領域の中) を dst へ。dst からの
@@ -4676,6 +4739,21 @@ impl PageTable {
         self.reading().copy_out(dst, src)
     }
 
+    /// copy_out_nofault を、長くても (1 ページずつ)、まだ写っていなくても (fast_fault で写して)。false なら、はじめのほうは書いたかもしれない
+    // [lockless]
+    pub fn copy_out_fast(&self, dst: usize, src: &[u8]) -> bool {
+        let mut done = 0;
+        while done < src.len() {
+            let at = dst + done;
+            let part = &src[done..src.len().min(done + PGSIZE - at % PGSIZE)];
+            if !self.copy_out_nofault(at, part) && !(self.fast_fault(at, true, false) && self.copy_out_nofault(at, part)) {
+                return false;
+            }
+            done += part.len();
+        }
+        true
+    }
+
     /// copy_out_nofault の、門に入っているもの (Reading::copy_out)
     // [lockless]
     fn copy_out_entered(&self, dst: usize, src: &[u8]) -> bool {
@@ -5143,8 +5221,12 @@ impl PageTable {
     // [lockless]
     fn unmap_fast_inner(&mut self, start: usize, end: usize) -> Option<()> {
         let whole = |s: usize, v: &Vma| s >= start && v.end <= end;
+        // drop_unmapped に渡すものが多ければ、ふつうの道で
+        let mut left = 64;
         let plain = self.vmas_in(start, end).all(|(&s, v)| {
-            !v.shared
+            left -= !v.bare() as i32;
+            left >= 0
+                && !v.shared
                 && !v.sealed
                 && match v.back {
                     Backing::Anon => v.name.is_none() || whole(s, v),
@@ -5166,23 +5248,20 @@ impl PageTable {
         if self.vmas.range(..end).next_back().is_some_and(|(_, v)| v.end > start) {
             self.split(start);
             self.split(end);
-            let ranges = self.shared_ranges(start, end);
-            let keys: Vec<usize> = self.vmas.range(start..end).map(|(&k, _)| k).collect();
             // Rc を持つもの (ファイル、名前) は、捨てずに drop_unmapped へ
-            let mut held: Vec<Vma> = Vec::new();
-            let mut gone = 0;
-            for k in keys {
-                let Some(v) = self.vmas.remove(&k) else { continue };
+            let (mut gone, mut held, mut ranges) = (0, Vec::new(), Vec::new());
+            for (s, v) in self.vmas.extract_if(start..end, |_, _| true) {
                 if v.acct {
-                    gone += (v.end - k) / PGSIZE;
+                    gone += (v.end - s) / PGSIZE;
                 }
-                if v.name.is_some() || !matches!(v.back, Backing::Anon) {
+                if !v.bare() {
+                    ranges.extend(v.keys(s));
                     held.push(v);
                 }
             }
             self.charge(-(gone as isize));
-            let mut pages: Vec<*mut u8> = Vec::new();
-            let mut vas: Vec<usize> = Vec::new();
+            let mut pages: Bag<*mut u8> = Bag::new();
+            let mut vas = Vas::new();
             self.update_hiwater();
             self.each_entry(start, end, |va, pte| unsafe {
                 pages.push(page_of(*pte));
@@ -5193,7 +5272,7 @@ impl PageTable {
             });
             // PTE を消してから、どの CPU が表を載せているかを見る (flush_va_unlocked と同じ)
             fence(Ordering::SeqCst);
-            flush_pages_in(self.root_pa(), &vas);
+            vas.flush(self.root_pa());
             for p in pages {
                 kalloc::put(p);
             }
@@ -5247,8 +5326,8 @@ impl PageTable {
     pub fn fork(&mut self) -> Option<PageTable> {
         let _m = self.mutating();
         let mut new = PageTable::new()?;
-        new.adopt(self.child_vmas(), self)?;
-        let ok = self.copy_ptes(&new, &self.areas(), false);
+        new.adopt(self.child_vmas()?, self)?;
+        let ok = self.copy_ptes(&new, &self.areas()?, false);
         flush_all_in(self.root_pa());
         if !ok {
             return None;
@@ -5273,23 +5352,24 @@ impl PageTable {
     /// 領域ごとの (先頭, 終わり, prot, 共有か) (fork が PTE を写すときに見るもの)。fork でこわす領域 (wipe) は入れない:
     /// 子は 0 のページから。共有メモリ (shmem) も: 子は、さわったときに写す (Linux の vma_needs_copy)
     // [lockless]
-    fn areas(&self) -> Vec<(usize, usize, u8, bool)> {
-        self.vmas.iter().filter(|(_, v)| !v.wipe && !v.dontcopy && !v.shmem).map(|(&s, v)| (s, v.end, v.prot, v.shared)).collect()
+    fn areas(&self) -> Option<Vec<(usize, usize, u8, bool)>> {
+        let mut v = Vec::new();
+        crate::heap::room_in(&mut v, self.vmas.len()).ok()?;
+        v.extend(self.vmas.iter().filter(|(_, v)| !v.wipe && !v.dontcopy && !v.shmem).map(|(&s, v)| (s, v.end, v.prot, v.shared)));
+        Some(v)
     }
 
     /// fork した子に渡す領域 (MADV_DONTFORK のものはのぞく)。mlock は受けつがない (Linux の dup_mmap も VM_LOCKED と
     /// VM_LOCKONFAULT を落とす)
-    fn child_vmas(&self) -> BTreeMap<usize, Vma> {
-        self.vmas
-            .iter()
-            .filter(|(_, v)| !v.dontcopy)
-            .map(|(&s, v)| {
-                let mut c = v.clone();
-                c.locked = false;
-                c.onfault = false;
-                (s, c)
-            })
-            .collect()
+    fn child_vmas(&self) -> Option<BTreeMap<usize, Vma>> {
+        crate::heap::may(self.vmas.len() * core::mem::size_of::<Vma>()).ok()?;
+        // (collect は、並べなおすための大きなひとかたまりを取る)
+        let mut new = self.vmas.clone();
+        new.retain(|_, v| {
+            (v.locked, v.onfault) = (false, false);
+            !v.dontcopy
+        });
+        Some(new)
     }
 
     /// /proc/PID/status と statm の数 (Linux の task_mem。ページの数): [RssAnon, RssFile, RssShmem, VmData, VmStk, VmExe,
@@ -5715,7 +5795,7 @@ impl PageTable {
             return None;
         }
         let r = PageTable::new().and_then(|new| {
-            let areas = self.areas();
+            let areas = self.areas()?;
             let ok = self.copy_ptes(&new, &areas, true);
             // 親の PTE を書きこみ禁止にしたので、しくじっても消す
             fence(Ordering::SeqCst);
@@ -5729,12 +5809,12 @@ impl PageTable {
     /// prefork で作っておいた表を使って fork を終える (大きなロックの中で)。そのあとに領域が変わっていれば (ないはず
     /// だが) 捨てて、いつもの fork
     pub fn fork_from(&mut self, pre: Prefork) -> Option<PageTable> {
-        if self.areas() != pre.areas {
+        if self.areas()? != pre.areas {
             drop(pre);
             return self.fork();
         }
         let mut new = pre.pt;
-        new.adopt(self.child_vmas(), self)?;
+        new.adopt(self.child_vmas()?, self)?;
         Some(new)
     }
 
@@ -5800,7 +5880,7 @@ impl PageTable {
         let hand = self.fclock;
         let file = |v: &Vma| matches!(v.back, Backing::File { .. }) && !v.locked && !v.shmem;
         // ファイルを写した領域を、針のところから一周 (領域の先頭, 見はじめ, 終わり)
-        let mut ranges = Vec::new();
+        let mut ranges = Bag::new();
         for (&s, v) in &self.vmas {
             if file(v) && v.end > hand {
                 ranges.push((s, s.max(hand), v.end));
@@ -5894,7 +5974,7 @@ impl PageTable {
     pub fn swap_out_of(&mut self, want: usize, only: u16) -> usize {
         let _m = self.mutating();
         // 自分だけの領域を、針のところから一周
-        let mut ranges = Vec::new();
+        let mut ranges = Bag::new();
         let hand = self.clock;
         for (&s, v) in &self.vmas {
             if !v.shared && !v.locked && v.end > hand {
@@ -6055,9 +6135,8 @@ impl Drop for PageTable {
         }
         unload(self.root_pa());
         let _m = self.mutating();
-        let files = self.shared_ranges(0, MAXVA);
         free_level(self.root, ROOT_LEVEL, false);
-        release_shared_ranges(&files);
+        release_shared_ranges(self.shared_ranges());
     }
 }
 

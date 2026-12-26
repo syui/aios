@@ -284,7 +284,7 @@ fn source(pathp: usize) -> Result<(Source, String), i64> {
         return Err(-cred::EPERM);
     }
     let path = crate::sysfile::user_str(pathp)?;
-    let ino = crate::sysfile::at(crate::sysfile::AT_FDCWD, pathp, 0)?;
+    let (_, ino) = crate::sysfile::at_full(crate::sysfile::AT_FDCWD, &path, 0)?;
     match ino.meta().mode & vfs::S_IFMT {
         vfs::S_IFBLK => {
             let (ma, mi) = crate::fs::dev_of(&ino).ok_or_else(|| crate::why::inval())?;
@@ -293,7 +293,7 @@ fn source(pathp: usize) -> Result<(Source, String), i64> {
             Ok((Source::Part(p), n))
         }
         vfs::S_IFREG => {
-            let name = if path.starts_with('/') { path } else { alloc::format!("/{}/{}", crate::proc::current().files().cwd, path).replace("//", "/") };
+            let name = if path.starts_with('/') { path } else { alloc::format!("/{}/{}", crate::home::plain(&crate::proc::current().files().cwd()), path).replace("//", "/") };
             Ok((Source::File(ino), name))
         }
         _ => Err(crate::why::inval()),

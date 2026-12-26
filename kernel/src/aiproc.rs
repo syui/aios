@@ -74,6 +74,33 @@ pub fn allowed() -> bool {
     (c.euid == 0 || c.in_group(WHEEL)) && c.ns.user.is_none()
 }
 
+/// だれのことを書いたものか (しくじったわけ、落ちたプログラムの記録): 実 uid と、いた user と PID の namespace
+#[derive(Clone, Copy, PartialEq)]
+pub struct Who {
+    uid: u32,
+    user: u32,
+    pid: u32,
+}
+
+impl Who {
+    pub const NONE: Who = Who { uid: 0, user: 0, pid: 0 };
+
+    pub fn of(p: &proc::Proc) -> Who {
+        Who { uid: p.cred.uid, user: p.cred.ns.user_id() as u32, pid: p.pid_ns.as_ref().map_or(0, |n| n.id as u32) }
+    }
+
+    /// いま読む人。None は、みな見てよい人 (allowed)
+    pub fn reader() -> Option<Who> {
+        if allowed() { None } else { proc::try_current().map(|p| Who::of(p)).or(Some(Who::NONE)) }
+    }
+
+    /// r が見てよいか: 同じ uid で、r が箱 (user か PID の namespace) の中の人なら、その箱のもの。箱の中のものは、箱を動かした人の uid の
+    /// ままなので、uid だけでは、外のその人のものがみな見えてしまう (パス、落ちたプログラムのスタックの中身)
+    pub fn seen_by(&self, r: &Who) -> bool {
+        self.uid == r.uid && (r.user == crate::ns::INIT_USER as u32 || r.user == self.user) && (r.pid == 0 || r.pid == self.pid)
+    }
+}
+
 /// /proc/ai/fd/PID
 pub fn fds_json(tgid: u32) -> Result<String, i64> {
     let l = crate::proc::find_leader(tgid).ok_or(-2)?;
@@ -106,7 +133,6 @@ pub fn mem_json() -> String {
     let pg = crate::memlayout::PGSIZE;
     let (hsize, hused, hpeak, hblocks, hbig, hfree, hfails) = crate::heap::stats();
     let (hgrown, hreclaims, hreserve, hemerg) = crate::heap::stats_more();
-    let (tino, tino_limit) = crate::tmpfs::inodes();
     let (swt, swf) = crate::swap::totals();
     let (tmp, tmp_limit) = crate::tmpfs::stats();
     let (shp, shd) = crate::vm::shared_stats();
@@ -130,7 +156,7 @@ pub fn mem_json() -> String {
     let (blocks, hot) = crate::kalloc::orders();
     let procs: alloc::vec::Vec<String> = procs.iter().map(|(pid, name, rss, vs)| format!("{{\"pid\":{},\"name\":\"{}\",\"rss\":{},\"vsize\":{}}}", pid, esc(name), rss, vs)).collect();
     format!(
-        "{{\"page\":{},\"ram\":{{\"total\":{},\"free\":{},\"min_free\":{},\"blocks\":[{}],\"hot\":{}}},\"kernel\":{{\"heap\":{{\"size\":{},\"used\":{},\"peak\":{},\"free\":{},\"free_blocks\":{},\"largest_free\":{},\"fails\":{},\"grown\":{},\"reclaims\":{},\"reserve_used\":{},\"emergencies\":{},\"oom_kills\":{},\"memcg_oom_kills\":{}}},\"stacks\":{}}},\"page_cache\":{},\"shared\":{{\"pages\":{},\"dirty\":{}}},\"tmpfs\":{{\"pages\":{},\"limit\":{},\"inodes\":{},\"inodes_limit\":{}}},\"swap\":{{\"total\":{},\"used\":{},\"in\":{},\"out\":{}}},\"faults\":{{\"all\":{},\"fast\":{}}},\"procs\":[{}]}}\n",
+        "{{\"page\":{},\"ram\":{{\"total\":{},\"free\":{},\"min_free\":{},\"blocks\":[{}],\"hot\":{}}},\"kernel\":{{\"heap\":{{\"size\":{},\"used\":{},\"peak\":{},\"free\":{},\"free_blocks\":{},\"largest_free\":{},\"fails\":{},\"grown\":{},\"reclaims\":{},\"reserve_used\":{},\"emergencies\":{},\"oom_kills\":{},\"memcg_oom_kills\":{}}},\"stacks\":{}}},\"page_cache\":{},\"shared\":{{\"pages\":{},\"dirty\":{}}},\"tmpfs\":{{\"pages\":{},\"limit\":{},\"inodes\":{}}},\"swap\":{{\"total\":{},\"used\":{},\"in\":{},\"out\":{}}},\"faults\":{{\"all\":{},\"fast\":{}}},\"procs\":[{}]}}\n",
         pg,
         crate::memlayout::ram_size() / pg,
         crate::kalloc::nfree(),
@@ -156,8 +182,7 @@ pub fn mem_json() -> String {
         shd,
         tmp,
         tmp_limit,
-        tino,
-        tino_limit,
+        crate::tmpfs::inodes(),
         swt,
         swt - swf,
         crate::swap::PSWPIN.load(Relaxed),
@@ -362,8 +387,8 @@ pub fn ai_threads() -> alloc::string::String {
         );
         if p.state == State::Sleeping {
             line.push_str(&alloc::format!(",\"slept_s\":{:.2}", now.saturating_sub(p.slept_at) as f64 / hz as f64));
-            if p.wake_at != 0 {
-                line.push_str(&alloc::format!(",\"timeout_s\":{:.2}", p.wake_at.saturating_sub(now) as f64 / hz as f64));
+            if p.wake_ns != 0 {
+                line.push_str(&alloc::format!(",\"timeout_s\":{:.2}", p.wake_ns.saturating_sub(crate::timer::uptime_ns()) as f64 / 1e9));
             }
             line.push_str(",\"wait\":");
             line.push_str(&wait_json(p));
@@ -456,14 +481,14 @@ fn wait_json(p: &mut proc::Proc) -> alloc::string::String {
     }
     if p.chan == proc::poll_chan() {
         // epoll など: 印 (poll_keys) を、そのプロセスの fd に戻す (want はわからない。epoll は true)
-        let Some(keys) = p.poll_keys.clone() else { return "{\"poll\":\"any\"}".into() };
+        let Some(keys) = p.poll_keys.clone().filter(|k| k.keys.is_some()) else { return "{\"poll\":\"any\"}".into() };
         let mut fds = alloc::vec::Vec::new();
         if let Some(files) = p.files.as_ref() {
             let t = files.get();
             for i in 0..t.fds.len() {
                 let Some((f, _)) = t.get_other(i as u64) else { continue };
                 let Ok(of) = f.try_borrow() else { continue };
-                if of.poll_keys().is_some_and(|k| k.iter().any(|k| keys.contains(k))) {
+                if of.poll_keys().is_some_and(|k| k.iter().any(|&k| keys.has(k))) {
                     fds.push(alloc::format!("{}", i));
                 }
             }
@@ -516,8 +541,9 @@ pub fn raw_dump(tid: u32) {
 pub fn heap_json() -> alloc::string::String {
     let (size, used, peak, n, big, _, fails) = heap::stats();
     let (grown, reclaims, reserve_used, emergencies) = heap::stats_more();
+    let top = heap::hoard(|_| true);
     let mut s = alloc::format!(
-        "{{\"size\":{},\"used\":{},\"peak\":{},\"free_blocks\":{},\"largest_free\":{},\"fails\":{},\"grown\":{},\"reclaims\":{},\"reserve_used\":{},\"emergencies\":{},\"oom_kills\":{},\"memcg_oom_kills\":{},\"cached\":{}}}\n",
+        "{{\"size\":{},\"used\":{},\"peak\":{},\"free_blocks\":{},\"largest_free\":{},\"fails\":{},\"grown\":{},\"reclaims\":{},\"reserve_used\":{},\"emergencies\":{},\"oom_kills\":{},\"memcg_oom_kills\":{},\"cached\":{},\"most\":{{\"pid\":{},\"bytes\":{}}}}}\n",
         size,
         used,
         peak,
@@ -530,7 +556,9 @@ pub fn heap_json() -> alloc::string::String {
         emergencies,
         crate::oom::kills()[0],
         crate::oom::kills()[1],
-        heap::cached()
+        heap::cached(),
+        top.tgid,
+        top.bytes
     );
     heap::sites_json(&mut s);
     s

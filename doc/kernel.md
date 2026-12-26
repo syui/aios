@@ -194,7 +194,7 @@ extra が要るときは、core に入り口 (フック、登録の表、FileOps
 | 調べもの | debug.rs の入り口 (trace_switch、span、should_failslab など: Linux の trace_*() と should_fail*())。止まっていれば TRACE_ON・PROF_ON・FAIL_ON を 1 回見るだけ。/proc/ai の JSON の文字列 (esc) も | register_trace・register_prof・register_fail。印は /proc/ai/ctl で立てる |
 | 見せるだけのもの | 数えるのは core | 見せ方は procfs、aiproc、sysfs、lockstat |
 | 割り込み | trap.rs は表を引くだけ (名前を知っているのはタイマ、IPI、uart) | 装置が起こすときに irq::request (Linux の request_irq) |
-| tick ごとの仕事 | timer.rs は置いた順に呼ぶ | timer::every (timerfd の期限、来なかったディスクの割り込み、5 tick ごとの smoltcp の poll と TCP の再送) |
+| tick ごとの仕事 | timer.rs は置いた順に呼ぶ | timer::every (CPU の時計の期限、来なかったディスクの割り込み、5 tick ごとの smoltcp の poll と TCP の再送) |
 | メモリの回収 | vm.rs (reclaim、balance: Linux の vmscan.c) | スワップ (swap.rs) は vm::Swap の向こう (register_swap)、ext4 のブロックのキャッシュは vm::register_shrinker |
 | ext4 のロック、/proc/bkl の数 | smp.rs (眠るときに手放すので大きなロックのとなり) | 中の分け方は extfs.rs。数えるのは装置やソケット |
 | ファイルシステム | vfs::mount_nodev (知らない種類は ENODEV)、block::mount_root (ディスクのルートと boot の区画) | main.rs が vfs::register_filesystem (proc、sysfs、securityfs、efivarfs) |
@@ -262,18 +262,38 @@ membarrier でも、順番のテストはまず落ちないので)。
 2. **捨てる**: だれも写していないページキャッシュを捨て、まとまった空きでもう一度足しにいく
 3. **耐えるところ** (`heap::fallible` の区間: read / write / splice の入れ物、exec の引数) には null を返し、ユーザーには ENOMEM
 4. **耐えないところ** (`Vec::push` など) には **予備** (2 MiB) から渡し、次のシステムコールの入り口で kernel/src/oom.rs が、
-   いちばんメモリ (rss) を持っているプロセス (init のほか) を SIGKILL で終わらせる (alloc の中では、表を変えている途中かも
-   しれないので殺せない)。空きが戻れば `heap: back to normal`。予備もなければ panic (使っている量と割れぐあいを出す)
+   ヒープをいちばん多く取ったまま持っているプロセス (init のほか) を SIGKILL で終わらせる (alloc の中では、表を変えている途中かも
+   しれないので殺せない)。終わるまで、ほかのものは入り口で 10 ms ずつ待つ。空きが戻れば `heap: back to normal`。予備もなければ panic
+   (使っている量と割れぐあいを出す)
+
+だれが持っているかは **札** で分かる: ブロックのヘッダの 2 語目 (前は空いていた) に、取ったときに走っていたものの箱 (memcg の番号)、uid、
+プロセスの番号を書いておく (`heap::run_as`)。箱の中のものだけ、取るときと返すときに箱へ数える (memory.max。下の「memory」)。ほかは書く
+だけで、足りなくなったときにヒープを 2 度歩いてさがす (`heap::hoard`。100 万ブロックで 10 ms ほど)。ソケットのメッセージやメモリの領域のように、カーネルの中にだけたまるものは rss に出ないので、rss で選ぶと、
+ためたものより先に、ふつうに使っているものが殺された。そのプロセスがもういないか、同じ uid のみなで少しずつためていれば、その (箱, uid) の
+組でいちばん大きいものを。inotify のできごとは、起こした人でなく、読まずにいる人の札で取る (`heap::as_tag`)。割り込みの中とカーネルの
+スレッド、みなで使う覚え (パスの覚え、ext4 の表: `heap::common`。大きさの上限はそれぞれが持つ) は札なし。
+
+予備 (2 MiB) に入らない大きなかたまりは、しくじれる形でだけ取る (`heap::room_in`、`heap::may`): ソケットの列は ENOBUFS、fork で写す領域と
+fd の表は ENOMEM、レコードロックは ENOLCK。
 
 取れなくなる前にも足す (`heap::crowded`): ヒープの 3/4 をこえて使っていたら、ページキャッシュの表とパスの覚えは入れるのを
 やめるが、RAM の 1/8 より多く空いていれば、その前に大きさの 1/8 ずつ足す (上限は同じ)。前はいまの大きさとだけくらべたので、
 tmpfs に大きな木があると、RAM が空いていてもページキャッシュを捨てつづけた (vm-check の ai-heap-crowded)。
 
-OOM で殺したものがページを返しおわるまで (vm::RELEASING が 0 でないあいだ) は、次を選ばない (Linux の oom_evaluate_task の
-MMF_OOM_SKIP と同じ。test/oomfault は Linux と同じ ok)。tmpfs の inode は上限 (ヒープの大きさ / 1 KiB) で ENOSPC (Linux の
-`nr_inodes`)。
+特権のない人が長く持てるものには、数か量の上限がある: 開いたもの (fs.file-max: RAM の 10 KiB に 1 つ。こえると ENFILE。CAP_SYS_ADMIN は
+こえてよい。file::room。数は CPU ごとに数えて 32 こずつ合計へ: `fs.file-nr`)、長いパス (home::may_hold)、マウント (vfs::room)、パスの覚え
+(数とバイトの両方。ヒープの 1/16: vfs::paths_full)。1 人ごと (ns::Count。namespace の数と同じ表) には、inotify とその見張り
+(fs.inotify.max_user_instances と max_user_watches)、epoll の登録 (fs.epoll.max_user_watches)、パイプのページ (fs.pipe-user-pages-soft
+をこえると新しいパイプは 2 ページ、-hard で ENFILE: aios がえらんだちがい pipe-hard)、プロセスごとに POSIX のタイマー (RLIMIT_SIGPENDING)。
+どれも、こえた呼び出しがエラーになるだけで、oom も予備も使わない。test/filemax.c、test/deeppath.c、test/mountmax.c、test/kmem.c。
 
-- 様子: `/proc/ai/mem` の `heap` (`grown`、`reclaims`、`reserve_used`、`emergencies`、`oom_kills`、箱が自分の上限をこえた `memcg_oom_kills`) と `tmpfs` の `inodes`
+プロセスが終わってものこるもの (tmpfs の名前、SysV のメッセージとセマフォ) は、ヒープの上限の 3/4 まで (`heap::keep`。こえると tmpfs は
+ENOSPC、SysV は ENOMEM)。のこりの 1/4 は、持ち主を終わらせれば返るものだけになるので、足りなくなっても殺せば空く。
+
+OOM で殺したものがページを返しおわるまで (vm::RELEASING が 0 でないあいだ) は、次を選ばない (Linux の oom_evaluate_task の
+MMF_OOM_SKIP と同じ。test/oomfault は Linux と同じ ok)。
+
+- 様子: `/proc/ai/mem` の `heap` (`grown`、`reclaims`、`reserve_used`、`emergencies`、`oom_kills`、箱が自分の上限をこえた `memcg_oom_kills`) と `tmpfs` の `inodes`。いちばん多く持っているプロセスは `/proc/ai/heap` の `most`
 - わざと起こす: `fail ... heap` と `fail ... oom` (vm-check の ai-heap-enomem と ai-oom)、`ctl` の `heap hog N` (N MiB を
   取って持つ。`heap hog 0` で返す: ai-heap-grow)
 
@@ -403,7 +423,13 @@ io.latency (systemd の IODeviceLatencyTargetSec)、blk-ioprio.c の io.prio.cla
 - 数える (memcg.rs): ページ (kalloc の番号) ごとに持ち主の入れものと種類を持ち (Linux の folio の memcg_data)、kalloc::free が
   外す。数えるのは無名のページ、ユーザーのページ表、tmpfs、ext4 のキャッシュのページ (ディスクから読んだか、書くために作った
   タスクの入れものに: Linux の filemap_add_folio。プロセスが終わっても残る)、カーネルのスタック (16 KiB: 新しいタスクが入る
-  入れものでなく、作ったタスクの入れものに。終わると外す: Linux の memcg_charge_kernel_stack)。slab は数えない (ちがい)。
+  入れものでなく、作ったタスクの入れものに。終わると外す: Linux の memcg_charge_kernel_stack)、パイプの中身のページ、カーネルの
+  ヒープ (memory.stat の slab。Linux の kmem: ソケットとそのメッセージ、inotify と epoll の登録、メモリの領域、fd の表、tmpfs の
+  名前など)。ヒープは箱の札のブロックのバイトを足し引きし、4 KiB をまたぐごとに 1 ページ (Linux の obj_cgroup)。取っている途中では
+  やめられないので上限を見ずに足し、high か max をこえたら、ユーザーへ戻る前に回収し、だめなら箱の中で OOM。1/8 より多くがヒープなら、
+  それをためているものを選ぶ。64 KiB より大きいひとかたまりと、終わってものこるもの (tmpfs の名前、SysV のメッセージ) は、先に見て
+  エラーに (`memcg::full`)。箱を消してものこったブロック (番号の表は 1024 こまで) は、まとめて親のものにする (`heap::adopt`)。
+  test/kmembox.c。
   charge は 1 ページずつ (aios がえらんだちがい (memcg-exact-charge): Linux は CPU ごとに 64 ページまとめて先にとっておく)。
   移っても charge はもとのまま (Linux の v2 と同じ)
 - 回収 (vm.rs の reclaim_memcg: Linux の try_to_free_mem_cgroup_pages のファイルのページ): その入れものと子孫が charge した、

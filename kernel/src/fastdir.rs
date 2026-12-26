@@ -166,7 +166,8 @@ pub fn fast_create(me: &Proc, dirfd: i64, pathp: usize, flags: u64, mode: u64) -
         note(2);
         return None;
     }
-    let Some(fs) = usable(me) else {
+    // 開いたものが多ければ、数えるふつうの道 (file::room)
+    let Some(fs) = usable(me).filter(|_| file::roomy()) else {
         note(2);
         return None;
     };
@@ -197,6 +198,7 @@ pub fn fast_create(me: &Proc, dirfd: i64, pathp: usize, flags: u64, mode: u64) -
     // 作る前の (親, 名前) の箱の版 (作ったあとに statc::learn_new で、新しい名前を表に書くかどうか)
     let before = crate::statc::box_ver(crate::statc::name_box((fs.fs_id(), dir), crate::vfs::name_hash(name)));
     let guard = crate::smp::fs_lock_shared();
+    let seen = crate::vfs::mounts_ver();
     let made = if !still(epoch) { None } else { fs.fast_create(dir as u32, name, mode, &me.cred) };
     let Some((ino, st, ver)) = made else {
         drop(guard);
@@ -208,7 +210,7 @@ pub fn fast_create(me: &Proc, dirfd: i64, pathp: usize, flags: u64, mode: u64) -
     let id = ino.id();
     let key = core::str::from_utf8(&norm[..klen]).unwrap_or("");
     let full = if key.is_empty() { alloc::string::String::from(name) } else { alloc::format!("{}/{}", key, name) };
-    let f = file::new(Kind::Inode(ino, full), crate::sysfile::file_flags(flags));
+    let f = file::new(Kind::Inode(ino, crate::home::Spot::fast(full, mnt, crate::vfs::mnt_tag(me), seen)), crate::sysfile::file_flags(flags));
     file::fast_install(t, fd, f, flags & O_CLOEXEC != 0);
     drop(guard);
     // 書きかえたあとに (ext4 のロックの外でよい: 版を進めるのは、書きかえたあとならいつでも)
@@ -235,8 +237,9 @@ pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], ino: u64, flags: u64, 
         _ => crate::cred::R | crate::cred::W,
     };
     let write = perm & crate::cred::W != 0;
-    // 読むだけのマウントのものはふつうの道が EROFS を、動かしているかもしれないプログラムは ETXTBSY を
-    if write && (!writable(mnt) || crate::proc::maybe_executing((fs.fs_id(), ino))) {
+    // 読むだけのマウントのものはふつうの道が EROFS を、動かしているかもしれないプログラムは ETXTBSY を。マウントがわからないものも
+    // ふつうの道で
+    if mnt == 0 || !file::roomy() || write && (!writable(mnt) || crate::proc::maybe_executing((fs.fs_id(), ino))) {
         return None;
     }
     let (parent, name) = match key.iter().rposition(|&b| b == b'/') {
@@ -250,13 +253,14 @@ pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], ino: u64, flags: u64, 
     // 印を落とす: file::shelf_forget)。fd を置くときに通る門は、ext4 のロックより先に (順は proc::Gate)
     let _gate = file::gate_wait(me.files.as_ref()?);
     let _e = crate::smp::fs_lock_shared();
+    let ver = crate::vfs::mounts_ver();
     if !still(epoch) {
         return None;
     }
     // O_DIRECTORY (opendir) はディレクトリを (呼ぶ側の file::fast_open が、表でディレクトリと確かめたもの)
     let want_dir = flags & crate::arch::abi::O_DIRECTORY as u64 != 0;
     let ino = fs.fast_open(dir as u32, name, ino as u32, perm, want_dir, &me.cred)?;
-    let f = file::new(Kind::Inode(ino, alloc::string::String::from(path)), crate::sysfile::file_flags(flags));
+    let f = file::new(Kind::Inode(ino, crate::home::Spot::fast(alloc::string::String::from(path), mnt, crate::vfs::mnt_tag(me), ver)), crate::sysfile::file_flags(flags));
     // 閉じたら棚にしまってよいのは、読むだけの口のふつうのファイル (ふつうの道の open_found と同じ)
     if !write && !want_dir {
         file::reuse_on(&f);

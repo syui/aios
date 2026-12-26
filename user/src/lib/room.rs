@@ -486,20 +486,27 @@ fn restrict() -> R<()> {
     seccomp::restrict(&deny, &[]).map_err(|e| e.to_string())
 }
 
-/// 外のプロセスやカーネルのようすが見えるもの (aios では、だれでも読める)。部屋では空に見せる
-const HIDE: [&str; 7] = ["kmsg", "threads", "strace", "sysstat", "bkl", "ai", "asound"];
+/// 外のプロセスやカーネルのようすが見えるもの。部屋と image の箱では空に見せる (音のほかは、カーネルが箱の /proc に出さない。古い
+/// カーネルのために見る)
+const HIDE: [&str; 6] = ["asound", "threads", "strace", "sysstat", "bkl", "ai"];
 
-/// 部屋の 1 番: /proc をつけて、根を入れかえ、外の / を外す
-fn turn(root: &Path, text: &std::ffi::CStr) -> R<()> {
-    mount(Some("proc"), &root.join("proc"), Some("proc"), libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC).map_err(at("mount /proc"))?;
+/// proc (マウントしたばかりの /proc) の HIDE の上に、空のものをかぶせる
+pub fn hide(proc: &Path) -> R<()> {
     for h in HIDE {
-        let p = root.join("proc").join(h);
+        let p = proc.join(h);
         if p.is_dir() {
             mount(Some("tmpfs"), &p, Some("tmpfs"), libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC).map_err(at(h))?;
         } else if p.exists() {
             mount(Some("/dev/null"), &p, None, libc::MS_BIND).map_err(at(h))?;
         }
     }
+    Ok(())
+}
+
+/// 部屋の 1 番: /proc をつけて、根を入れかえ、外の / を外す
+fn turn(root: &Path, text: &std::ffi::CStr) -> R<()> {
+    mount(Some("proc"), &root.join("proc"), Some("proc"), libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC).map_err(at("mount /proc"))?;
+    hide(&root.join("proc"))?;
     // 外の / は、いったん /run (空の tmpfs) の下へ。(".", ".") にすると、aios では部屋の /proc と /dev もいっしょに外れる (todo の pivot-dot)
     let old = root.join("run/old");
     fs::create_dir(&old).map_err(at("/run/old"))?;

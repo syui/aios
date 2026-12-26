@@ -249,6 +249,8 @@ struct SharedRef<'a, T> {
 struct SharedMut<'a, T> {
     r: crate::cell::RefMut<'a, T>,
     _b: BookGuard,
+    /// 表が取るものは、書いた人のものでない
+    _c: crate::heap::Common,
 }
 
 impl<T> Shared<T> {
@@ -269,14 +271,14 @@ impl<T> Shared<T> {
 
     fn borrow_mut(&self) -> SharedMut<'_, T> {
         let b = self.1.take();
-        SharedMut { r: self.0.borrow_mut(), _b: b }
+        SharedMut { r: self.0.borrow_mut(), _b: b, _c: crate::heap::common() }
     }
 
     /// borrow_mut と同じだが、だれかが借りている途中なら None (ExtFs::shrink: メモリを空けるところは、ext4 の中から
     /// 来ているかもしれない)
     fn try_borrow_mut(&self) -> Option<SharedMut<'_, T>> {
         let b = self.1.take();
-        Some(SharedMut { r: self.0.try_borrow_mut().ok()?, _b: b })
+        Some(SharedMut { r: self.0.try_borrow_mut().ok()?, _b: b, _c: crate::heap::common() })
     }
 }
 
@@ -516,14 +518,25 @@ fn now_secs() -> u32 {
 
 /// こわれているところを見つけた (Linux の EFSCORRUPTED)
 const EUCLEAN: i64 = 117;
+/// s_state の「こわれている」 (Linux の EXT4_ERROR_FS)
+const ERROR_FS: u16 = 2;
 
-/// こわれているところを見つけるたびに: はじめの 10 こは、どこで見つけたかを知らせる (Linux の "EXT4-fs error")
+/// こわれているところを見つけた数 (まだスーパーブロックに書いていないもの: note_broken) と、さいごのものの場所と時刻
+static BROKEN: AtomicUsize = AtomicUsize::new(0);
+static BROKEN_AT: core::sync::atomic::AtomicPtr<core::panic::Location<'static>> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static BROKEN_TIME: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// こわれているところを見つけるたびに: どこで見つけたかを知らせて (Linux の "EXT4-fs error"。aios health がこの行を見る)、
+/// 次の書き出しでスーパーブロックに書きのこす
 // [lockless]
 #[track_caller]
 fn broken() -> i64 {
-    static SEEN: AtomicUsize = AtomicUsize::new(0);
-    if SEEN.fetch_add(1, Ordering::Relaxed) < 10 {
-        let at = core::panic::Location::caller();
+    static SAY: crate::kmsg::Ratelimit = crate::kmsg::Ratelimit::new();
+    let at = core::panic::Location::caller();
+    BROKEN_AT.store(at as *const _ as *mut _, Ordering::Relaxed);
+    BROKEN_TIME.store(now_secs(), Ordering::Relaxed);
+    BROKEN.fetch_add(1, Ordering::Release);
+    if SAY.ok("extfs") {
         println!("extfs: error: corrupted file system ({})", at);
     }
     -EUCLEAN
@@ -1965,6 +1978,14 @@ impl ExtFs {
         } else if incompat & INCOMPAT_RECOVER != 0 {
             println!("extfs: journal needs recovery");
         }
+        {
+            // 前に見つけたこわれ (note_broken か、ほかの OS)。Linux も "mounting fs with errors, running e2fsck is recommended"
+            let sb = fs.sb.borrow();
+            if u16_at(&sb, 0x3a) & ERROR_FS != 0 {
+                let func: String = sb[0x1e0..0x200].iter().take_while(|&&c| c != 0).map(|&c| if c.is_ascii_graphic() { c as char } else { '?' }).collect();
+                println!("extfs: the file system has errors ({} since the last fsck, the last at {}:{}): run e2fsck", u32_at(&sb, 0x194), func, u32_at(&sb, 0x1d4));
+            }
+        }
         let kind = if fs.extents { "ext4" } else { "ext2" };
         println!("extfs: {} {} MiB, {} groups{}{}", kind, blocks * bsize as u64 / (1024 * 1024), groups, if csum { ", metadata_csum" } else { "" }, if fs.ro { ", read-only" } else { "" });
         if fs.awu.0 != 0 {
@@ -2225,7 +2246,7 @@ impl ExtFs {
                 p
             }
             // ファイルシステムの外 (こわれた番号。読めたものしかキャッシュにはないので、見るのはここだけでよい)
-            None if b >= self.blocks => return Err(-EIO),
+            None if b >= self.blocks => return Err(broken()),
             // ディスクを読まない区間 (proc::noio: preadv2 の RWF_NOWAIT): キャッシュになければ EAGAIN
             None if crate::proc::noio_on() => return Err(-NOIO_EAGAIN),
             // たどりなおせる道 (proc::io_restart): 読みたいところを書きとめて、ほどく
@@ -2346,7 +2367,7 @@ impl ExtFs {
     // [lockless]
     fn with_block_new_adopt<T>(&self, b: u64, adopt: Option<(u32, u64)>, f: impl FnOnce(&mut [u8]) -> T) -> Result<T, i64> {
         if b >= self.blocks {
-            return Err(-EIO);
+            return Err(broken());
         }
         // 写しの表は大きなロックのもの。大きなロックなしの書きたし (fast_append) がとるのは終わりの先のブロックだけで、
         // 終わりの先は写せない (SIGBUS。切りつめたところは drop_file_pages が外す) ので、引きとる穴のページはない
@@ -2664,6 +2685,33 @@ impl ExtFs {
         let mut sb = self.sb.borrow_mut();
         let v = (u32_at(&sb, 16) as i64 + delta) as u32;
         put32(&mut sb, 16, v);
+        drop(sb);
+        self.adirty.borrow_mut().sb = true;
+    }
+
+    /// 見つけたこわれをスーパーブロックに (Linux の ext4_update_super): s_state の EXT4_ERROR_FS、s_error_count、はじめとさいごの
+    /// 時刻と場所。次の e2fsck は -f がなくても全部を調べて、直せば消す
+    fn note_broken(&self) {
+        if BROKEN.load(Ordering::Relaxed) == 0 || self.ro {
+            return;
+        }
+        let n = BROKEN.swap(0, Ordering::Acquire);
+        // SAFETY: broken が、数を足す前に入れた 'static の場所
+        let Some(at) = (unsafe { BROKEN_AT.load(Ordering::Relaxed).as_ref() }) else { return };
+        let name = at.file().rsplit('/').next().unwrap_or("").as_bytes();
+        let mut sb = self.sb.borrow_mut();
+        let (state, old) = (u16_at(&sb, 0x3a), u32_at(&sb, 0x194));
+        put16(&mut sb, 0x3a, state | ERROR_FS);
+        put32(&mut sb, 0x194, old.saturating_add(n as u32));
+        // (時刻、行、場所) の置き場: はじめのものと、さいごのもの
+        for (time, line, func) in [(0x198, 0x1c8, 0x1a8), (0x1cc, 0x1d4, 0x1e0)].into_iter().skip((old != 0) as usize) {
+            put32(&mut sb, time, BROKEN_TIME.load(Ordering::Relaxed));
+            put32(&mut sb, line, at.line());
+            let f = &mut sb[func..func + 32];
+            f.fill(0);
+            let k = name.len().min(31);
+            f[..k].copy_from_slice(&name[..k]);
+        }
         drop(sb);
         self.adirty.borrow_mut().sb = true;
     }
@@ -4196,6 +4244,7 @@ impl ExtFs {
         // 先取りはコミットに入れない (どのファイルのものでもないブロックが、ビットマップで使っていることにならないように)
         self.unreserve_all();
         self.flush_kicked.store(false, Ordering::Relaxed);
+        self.note_broken();
         self.take_fast_writes();
         if sleep {
             self.late_deepen();
@@ -5915,9 +5964,6 @@ impl ExtFs {
     /// ディレクトリのブロックを書きかえる。チェックサムは写すときに (settle_csum)
     // [lockless]
     fn modify_dir_block(&self, dir: u32, generation: u32, b: u64, f: impl FnOnce(&mut [u8])) -> Result<(), i64> {
-        // ディレクトリの中身が変わる: inode の版を進める (大きなロックなしの getdents64 の並びの覚え DIR_LISTS が古くなる。
-        // .. を書きかえるだけの set_dotdot のように、inode を書かないものもある)
-        crate::statc::ino_bump((self.fs, dir as u64));
         self.modify_block(b, f)?;
         if self.csum {
             self.cache.borrow_mut().lazy_csum.insert(b, (dir, generation, Later::Dir));
@@ -6129,7 +6175,7 @@ impl ExtFs {
     fn set_dotdot(&self, dir: u32, parent: u32) -> Result<(), i64> {
         let r = self.read_inode(dir)?;
         let ents = self.dir_entries(dir)?;
-        let e = ents.iter().find(|e| e.4 == "..").ok_or(-EIO)?;
+        let e = ents.iter().find(|e| e.4 == "..").ok_or_else(|| broken())?;
         let done = self.modify_dir_block(dir, r.gen_no(), e.0, |d| put32(d, e.1, parent));
         self.name_gone(dir, "..");
         done
@@ -6736,10 +6782,10 @@ impl ExtFs {
         })
     }
 
-    /// 大きなロックなしの getdents64 (fastdir::readdir): ディレクトリ dir の項目を、ふつうの道 (readdir_cookies) と同じ
+    /// 大きなロックなしの getdents64 (fastdir::readdir): ディレクトリ dir の項目を、ふつうの道 (readdir_hashed) と同じ
     /// 位置と並び (ハッシュの順) で、位置 pos から先を (位置, inode, 種類 (mode)、名前の始まり, 名前の長さ) に。名前は
     /// names に続けて書く。linux_dirent64 で max バイトに入るぶんと、入らなかったはじめの 1 つ (次の位置) まで。
-    /// 名前の多いディレクトリの並びは覚えておく (DIR_LISTS)。pos が終わり (i64::MAX) なら読まない。開いた口はもうあるので、許しは見ない (Linux の getdents
+    /// 開いた口はもうあるので、許しは見ない (Linux の getdents
     /// も)。消したディレクトリ (nlink 0: ふつうの道が ENOENT)、ディレクトリでないもの (ENOTDIR)、ハッシュの順に読まない
     /// もの、名前が UTF-8 でないもの、読むブロックがキャッシュにないものは None。ディレクトリのロックの中で読むので、
     /// 作る・消すものとすれちがわない (ふつうの道で作る・消す・名前を変えるものは、ext4 のロックをひとりで持つ)
@@ -6751,24 +6797,16 @@ impl ExtFs {
             if dm.mode & S_IFMT != S_IFDIR || dm.nlink == 0 {
                 return None;
             }
-            if pos >= i64::MAX as u64 {
-                return Some(Vec::new());
-            }
-            // 版はディレクトリのロックの中で読む (変えるものは、このロックか ext4 のロックをひとりで持つ)
-            let key = (self.fs, dir, crate::statc::ino_ver((self.fs, dir as u64)));
-            let raw = match dir_list_take(key, pos, max, names) {
-                Some(raw) => raw,
-                None => {
-                    let mut all = Vec::new();
-                    let v = self.readdir_hashed_raw(dir, &mut all).ok()??;
-                    let raw = window(&v, &all, pos, max, names);
-                    if v.len() > DIR_LIST_MIN {
-                        dir_list_put(key, v, all);
-                    }
-                    raw
-                }
-            };
-            Some(raw.into_iter().map(|(p, ino, ft, at, len)| (p, ino, self.mode_of_ft(ino, ft), at, len)).collect())
+            let (mut out, mut used, mut odd) = (Vec::new(), 0, false);
+            self.dir_from(dir, pos, &mut |p, ino, ft, name| {
+                odd |= core::str::from_utf8(name).is_err();
+                out.push((p, ino, self.mode_of_ft(ino, ft), names.len() as u32, name.len() as u8));
+                names.extend_from_slice(name);
+                used += (19 + name.len() + 1 + 7) & !7;
+                used <= max && !odd
+            })
+            .ok()??;
+            (!odd).then_some(out)
         })
     }
 
@@ -6805,63 +6843,6 @@ impl ExtFs {
 }
 
 pub use crate::fastdir::FastUnlink;
-
-/// 大きなロックなしの getdents64 が読んだディレクトリの並びの覚え (ExtFs::fast_readdir)。musl の readdir はバッファが
-/// 2 KiB なので、大きなディレクトリは何度も呼ぶ: 呼ぶたびにみなのハッシュを作りなおすと、名前の数の 2 乗になる (5000 の
-/// 名前で 80 回)。(ファイルシステム, ディレクトリ, その inode の版) で引く: ディレクトリのブロックを変えると
-/// modify_dir_block が版を進める。名前が DIR_LIST_MIN より多いものだけ、DIR_LISTS こまで (古いものから入れかえる)
-struct DirList {
-    key: (usize, u32, u64),
-    list: Vec<htree::RawHashed>,
-    names: Vec<u8>,
-}
-
-const DIR_LISTS: usize = 8;
-const DIR_LIST_MIN: usize = 64;
-static DIR_LIST: crate::spinlock::SpinLock<([Option<DirList>; DIR_LISTS], usize)> = crate::spinlock::SpinLock::new(([const { None }; DIR_LISTS], 0));
-
-/// 覚えに key のものがあれば、位置 pos からの窓 (window)
-// [lockless]
-fn dir_list_take(key: (usize, u32, u64), pos: u64, max: usize, names: &mut Vec<u8>) -> Option<Vec<htree::RawHashed>> {
-    let d = DIR_LIST.lock();
-    let l = d.0.iter().flatten().find(|l| l.key == key)?;
-    Some(window(&l.list, &l.names, pos, max, names))
-}
-
-/// 覚える (同じディレクトリの古いものがあればそこに、なければ順に入れかえる)。捨てる並びは錠の外で落とす
-// [lockless]
-fn dir_list_put(key: (usize, u32, u64), list: Vec<htree::RawHashed>, names: Vec<u8>) {
-    let old = {
-        let mut d = DIR_LIST.lock();
-        let i = match d.0.iter().position(|l| l.as_ref().is_some_and(|l| (l.key.0, l.key.1) == (key.0, key.1))) {
-            Some(i) => i,
-            None => {
-                let i = d.1;
-                d.1 = (i + 1) % DIR_LISTS;
-                i
-            }
-        };
-        d.0[i].replace(DirList { key, list, names })
-    };
-    drop(old);
-}
-
-/// 並び list (名前は all) の位置 pos から、linux_dirent64 で max バイトに入るぶんと、入らなかったはじめの 1 つ。
-/// 名前は names に写して、その始まりで
-// [lockless]
-fn window(list: &[htree::RawHashed], all: &[u8], pos: u64, max: usize, names: &mut Vec<u8>) -> Vec<htree::RawHashed> {
-    let mut out = Vec::new();
-    let mut used = 0;
-    for &(p, ino, ft, at, len) in &list[list.partition_point(|e| e.0 < pos)..] {
-        out.push((p, ino, ft, names.len() as u32, len));
-        names.extend_from_slice(&all[at as usize..at as usize + len as usize]);
-        used += (19 + len as usize + 1 + 7) & !7;
-        if used > max {
-            break;
-        }
-    }
-    out
-}
 
 /// ロックなしの作る・消す・開く・stat (fastdir.rs) の相手 (ルートの ext4)
 impl crate::fastdir::FastFs for Rc<ExtFs> {
@@ -8193,17 +8174,13 @@ impl Inode for ExtInode {
         Ok(out)
     }
 
-    fn readdir_cookies(&self) -> Option<Result<Vec<(u64, DirEntry)>, i64>> {
+    fn readdir_hashed(&self, pos: u64, f: &mut dyn FnMut(u64, &str, u64, u32) -> bool) -> Option<Result<(), i64>> {
         let _e = fs_lock();
         let _p = crate::prof::span("extfs:readdir");
         if let Err(e) = self.dir_only() {
             return Some(Err(e));
         }
-        match self.fs.readdir_hashed(self.ino) {
-            Ok(Some(v)) => Some(Ok(v.into_iter().map(|(p, ino, name, ft)| (p, DirEntry { mode: self.fs.mode_of_ft(ino, ft), name, ino: ino as u64 })).collect())),
-            Ok(None) => None,
-            Err(e) => Some(Err(e)),
-        }
+        self.fs.dir_from(self.ino, pos, &mut |p, ino, ft, name| f(p, &String::from_utf8_lossy(name), ino as u64, self.fs.mode_of_ft(ino, ft))).transpose()
     }
 
     fn create(&self, name: &str, mode: u32, node: NewNode) -> Result<InodeRef, i64> {

@@ -15,7 +15,9 @@
 #include <string.h>
 #include <linux/capability.h>
 #include <netinet/in.h>
+#include <sched.h>
 #include <signal.h>
+#include <stddef.h>
 #include <sys/file.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
@@ -117,6 +119,7 @@ static void run(const char *prog, const char *arg, char *out, size_t n) {
     snprintf(out, n, "SIG %d", WTERMSIG(st));
 }
 
+enum { FAR = 90, NEAR = 91 };
 // prog を arg で動かし、出力をみな out に
 static void collect(const char *prog, const char *arg, char *out, size_t n) {
   int p[2];
@@ -128,6 +131,11 @@ static void collect(const char *prog, const char *arg, char *out, size_t n) {
   if (c == 0) {
     dup2(p[1], 1);
     close(p[0]);
+    // FAR はほかのマウントの namespace で開いたもの、NEAR は同じものをここで (O_PATH: exec の見なおしにかからない)
+    dup2(open(D, O_PATH | O_DIRECTORY), FAR);
+    if (unshare(CLONE_NEWNS) != 0)
+      _exit(126);
+    dup2(open(D, O_PATH | O_DIRECTORY), NEAR);
     execl(prog, prog, arg, (char *)NULL);
     _exit(127);
   }
@@ -735,6 +743,9 @@ static int child(void) {
   T("chmod-r", e(chmod(D "/r", 0644)));
   T("truncate-w", e(truncate(D "/w", 0)));
   T("truncate-r", e(truncate(D "/r", 0)));
+  T("open-near-r", e(openat(NEAR, "r", O_RDONLY)));
+  T("open-far-r", e(openat(FAR, "r", O_RDONLY)));
+  T("open-far-rw", e(openat(FAR, "rw", O_RDWR)));
   char b[128];
   line("/proc/self/attr/current", b, sizeof b);
   printf("self %s\n", b);
@@ -758,7 +769,7 @@ static int child(void) {
 static const char *want[] = {
     "open-r 0", "open-r-w 13", "open-w 0", "open-w-r 13", "open-rw 0", "open-a 0", "open-a-w 13", "open-deny 13",
     "open-x 13", "open-missing 2", "stat-x 0", "create-d 0", "create-top 13", "mkdir-d 0", "rmdir-d 0",
-    "rename-in-d 0", "rename-out 13", "unlink-d 0", "unlink-r 13", "opendir-d 0", "opendir-top 13", "open-own 0",
+    "open-near-r 0", "open-far-r 13", "open-far-rw 13", "rename-in-d 0", "rename-out 13", "unlink-d 0", "unlink-r 13", "opendir-d 0", "opendir-top 13", "open-own 0",
     "flock-k 0", "flock-r 13", "link-ok 0", "link-bad 13", "chmod-rw 0", "chmod-r 13", "truncate-w 0",
     "truncate-r 13", "self aatest (enforce)", "exec-ix aatest (enforce)", "exec-px aachild (enforce)",
     "exec-cx aatest//sub (enforce)", "exec-ux unconfined", "exec-nox ERR 13", "exec-pnomap SIG 11", "change-complain 13", "change-child 0",

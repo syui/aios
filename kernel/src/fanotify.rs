@@ -27,6 +27,7 @@
 // ファイルを見る印があった口 (OpenFile::hsm: Linux の FMODE_FSNOTIFY_HSM) のものと、パスで切りつめるもの
 use crate::cell::{Bkl, RefCell};
 use crate::file::{self, Kind};
+use crate::home::Spot;
 use crate::proc;
 use crate::vfs::{self, InodeRef};
 use alloc::collections::VecDeque;
@@ -218,7 +219,7 @@ struct Event {
     /// できごとを起こしたプロセス (FAN_REPORT_TID ならスレッド)。FAN_Q_OVERFLOW は 0
     pid: u32,
     /// そのファイル (inode と開いたときのパス) とマウント。FAN_Q_OVERFLOW は None
-    obj: Option<(InodeRef, String)>,
+    obj: Option<(InodeRef, Spot)>,
     /// マウントの番号 (マウントのできごと (MOUNT_EVENTS) は知らせる番号: vfs::unique_mnt_id のもの)
     mnt: u64,
     /// 許しを待つできごとなら、待っているプロセスと分けあう答え
@@ -467,7 +468,7 @@ pub fn init(flags: u32, event_f_flags: u32) -> Result<i64, i64> {
     }));
     l.push(Rc::downgrade(&g));
     let fl = file::O_RDWR | if flags & FAN_NONBLOCK != 0 { file::O_NONBLOCK } else { 0 };
-    let fd = proc::current().files().add(file::new(Kind::Ops(Rc::new(FanotifyFile(g))), fl), flags & FAN_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+    let fd = proc::current().files().add(file::new(Kind::Ops(Rc::new(FanotifyFile(g))), fl), flags & FAN_CLOEXEC != 0, 0)?;
     Ok(fd as i64)
 }
 
@@ -493,7 +494,7 @@ fn find(dfd: i32, pathp: usize, flags: u32) -> Result<Target, i64> {
                 if flags & FAN_MARK_ONLYDIR != 0 && !i.meta().is_dir() {
                     return Err(-ENOTDIR);
                 }
-                (Some((i.clone(), p.trim_start_matches('/').into())), (0, 0))
+                (Some((i.clone(), p.here().trim_start_matches('/').into())), (0, 0))
             }
             _ => {
                 if flags & FAN_MARK_ONLYDIR != 0 {
@@ -945,7 +946,7 @@ fn dispatch(path: Option<&str>, ino: &InodeRef, mask: u32, deliver: bool) {
             continue;
         }
         let who = if b.flags & FAN_REPORT_TID != 0 { tid } else { pid };
-        if push(&mut b, Event { mask: out, pid: who, obj: Some((ino.clone(), path.unwrap_or("").into())), mnt: at.mnt.unwrap_or(0), perm: None, fid: None }) {
+        if push(&mut b, Event { mask: out, pid: who, obj: Some((ino.clone(), path.map_or_else(|| Spot::nowhere(String::new()), |p| Spot::new(p.into())))), mnt: at.mnt.unwrap_or(0), perm: None, fid: None }) {
             woke.push(g.clone());
         }
     }
@@ -989,7 +990,7 @@ pub fn perm(path: &str, ino: &InodeRef, mask: u32, range: Option<(u64, u64)>) ->
             }
             let full = b.queue.len() >= b.max_events;
             let who = if b.flags & FAN_REPORT_TID != 0 { tid } else { pid };
-            let e = Event { mask: out, pid: who, obj: Some((ino.clone(), path.into())), mnt: at.mnt.unwrap_or(0), perm: Some(p.clone()), fid: None };
+            let e = Event { mask: out, pid: who, obj: Some((ino.clone(), Spot::new(path.into()))), mnt: at.mnt.unwrap_or(0), perm: Some(p.clone()), fid: None };
             (full, push(&mut b, e))
         };
         if woke {
@@ -1049,7 +1050,9 @@ fn audit(p: &Perm) {
 /// できごとを 1 つためる (Linux の fsnotify_insert_event と fanotify_merge)。あふれていれば FAN_Q_OVERFLOW を 1 つだけ。
 /// まだ読まれていない同じもの (同じファイル、同じプロセス) があれば、それに足す (知らせない)。ためたら true
 fn push(b: &mut Group, e: Event) -> bool {
-    if b.queue.len() >= b.max_events {
+    // 長いパスを持ちすぎるときも、いっぱいと同じ
+    let heavy = e.mask & PERM_EVENTS == 0 && e.obj.as_ref().is_some_and(|(_, s)| crate::home::may_hold(s.text(), 0).is_err());
+    if b.queue.len() >= b.max_events || heavy {
         if b.overflowed {
             return false;
         }
@@ -1072,7 +1075,7 @@ fn push(b: &mut Group, e: Event) -> bool {
 /// ものは同じ中身で、ディレクトリのものかどうかと FAN_RENAME かどうかも同じもの
 fn same(o: &Event, e: &Event) -> bool {
     match (&o.obj, &e.obj, &o.fid, &e.fid) {
-        (Some((i, p)), Some((j, q)), _, _) => o.mnt == e.mnt && i.id() == j.id() && p == q,
+        (Some((i, p)), Some((j, q)), _, _) => o.mnt == e.mnt && i.id() == j.id() && p.text() == q.text(),
         (None, None, Some(a), Some(b)) => (o.mask ^ e.mask) & (FAN_ONDIR | FAN_RENAME) == 0 && a == b,
         _ => false,
     }
@@ -1437,18 +1440,18 @@ pub fn gone(ino: &InodeRef) {
 }
 
 /// 知らせの fd を読む人の表に開く (Linux の create_fd: fd をとってから、その印なしに開く)。Err は負の errno
-fn create_fd(g: &Group, ino: &InodeRef, path: &str) -> Result<i32, i64> {
+fn create_fd(g: &Group, ino: &InodeRef, at: &Spot) -> Result<i32, i64> {
     let acc = g.f_flags & O_ACCMODE;
     let reg = ino.meta().mode & vfs::S_IFMT == vfs::S_IFREG;
     if acc != file::O_RDONLY && reg {
         if proc::executing(ino.id()) {
             return Err(-26); // ETXTBSY
         }
-        vfs::check_writable(path.trim_start_matches('/'))?;
+        vfs::check_writable(&at.here())?;
     }
-    let f = file::new(Kind::Inode(ino.clone(), path.into()), g.f_flags & !(O_CLOEXEC | O_LARGEFILE));
+    let f = file::new(Kind::Inode(ino.clone(), at.clone()), g.f_flags & !(O_CLOEXEC | O_LARGEFILE));
     f.borrow_mut().nonotify = true;
-    let fd = proc::current().files().add(f, g.f_flags & O_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+    let fd = proc::current().files().add(f, g.f_flags & O_CLOEXEC != 0, 0)?;
     Ok(fd as i32)
 }
 
@@ -1800,8 +1803,8 @@ impl file::FileOps for FanotifyFile {
     fn rw_iter(&self, _write: bool) -> Option<bool> {
         Some(false)
     }
-    fn fdinfo(&self) -> String {
-        fdinfo(&self.0)
+    fn fdinfo(&self) -> Result<String, i64> {
+        Ok(fdinfo(&self.0))
     }
     fn event_gen(&self) -> u64 {
         self.0.borrow().generation

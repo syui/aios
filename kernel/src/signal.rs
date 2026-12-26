@@ -178,7 +178,6 @@ impl AltStack {
 }
 
 /// POSIX タイマー (timer_create)
-#[derive(Clone, Copy)]
 pub struct PosixTimer {
     pub id: i32,
     /// 作ったときの時計と、いまの期限の時計 (壁の時計のものは、時刻 (TIMER_ABSTIME) なら壁の時計、長さなら起動からの時計:
@@ -203,35 +202,15 @@ pub struct PosixTimer {
     /// 受けとったときに鳴らしなおす) と、そのシグナルの印 (SigInfo の addr。settime で変わり、古いものは捨てる)
     pub queued: bool,
     pub sig_seq: u64,
+    /// 期限を待つところ
+    pub due: crate::timer::Hr,
 }
 
-/// 落ちたプロセスの知らせ (シリアルにも出る) は 5 秒に 10 こまで (Linux の printk_ratelimit: 5 * HZ に 10)。ロボットの子のように、
-/// わざと自分に SIGABRT を送って死ぬものが続くと、シリアルが詰まって遅くなり、CI のログもそれで埋まっていた。
-/// 出さなかった数は、次に出せるときに 1 行で
-static REPORT_START: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static REPORTED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-static SUPPRESSED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-const REPORT_BURST: u32 = 10;
-const REPORT_INTERVAL_NS: u64 = 5_000_000_000;
-
+/// 落ちたプロセスの知らせ (シリアルにも出る) は 5 秒に 10 こまで。ロボットの子のように、わざと自分に SIGABRT を送って死ぬものが
+/// 続くと、シリアルが詰まって遅くなり、CI のログもそれで埋まっていた
 fn report_allowed() -> bool {
-    use core::sync::atomic::Ordering::Relaxed;
-    let now = crate::timer::uptime_ns();
-    let start = REPORT_START.load(Relaxed);
-    if start == 0 || now.saturating_sub(start) >= REPORT_INTERVAL_NS {
-        REPORT_START.store(now.max(1), Relaxed);
-        REPORTED.store(0, Relaxed);
-        let missed = SUPPRESSED.swap(0, Relaxed);
-        if missed > 0 {
-            println!("signal: {} reports of processes killed by a signal suppressed", missed);
-        }
-    }
-    if REPORTED.fetch_add(1, Relaxed) < REPORT_BURST {
-        true
-    } else {
-        SUPPRESSED.fetch_add(1, Relaxed);
-        false
-    }
+    static SAY: crate::kmsg::Ratelimit = crate::kmsg::Ratelimit::new();
+    SAY.ok("signal: reports of killed processes")
 }
 
 const fn bit(sig: i32) -> u64 {
@@ -343,6 +322,15 @@ pub fn on_dequeue(f: DequeueHook) {
     ON_DEQUEUE.store(f as usize, core::sync::atomic::Ordering::Release);
 }
 
+/// SIG_IGN だったシグナルを無視しなくなったときに呼ぶもの (posix_timers)
+pub type HeardHook = fn(&mut Proc, i32);
+static ON_HEARD: crate::cell::Early<Option<HeardHook>> = crate::cell::Early::new(None);
+
+/// main.rs が posix_timers のものを置く
+pub fn on_heard(f: HeardHook) {
+    ON_HEARD.set(Some(f));
+}
+
 /// 異常で落ちるプロセスを覚えるもの (crash.rs)
 pub type FatalHook = fn(&mut Proc, &TrapFrame, i32, &SigInfo);
 static ON_FATAL: crate::cell::Early<Option<FatalHook>> = crate::cell::Early::new(None);
@@ -408,7 +396,7 @@ fn alone(p: &Proc) -> bool {
     p.sigacts.as_ref().is_none_or(|t| t.private())
 }
 
-/// from の預かる sig を to に (RT シグナルは並びごと、ためた順に)。ふつうのシグナルがどちらにもあれば、to のものだけ残す
+/// from の預かる sig を to に (並びごと、ためた順に)。ふつうのシグナルがどちらにもあれば、to のものだけ残す (タイマーのものは、みな)
 fn move_shared(from: &mut Proc, to: &mut Proc, sig: i32) {
     let b = bit(sig);
     let take = |p: &mut Proc, v: &mut Vec<SigInfo>| {
@@ -420,10 +408,14 @@ fn move_shared(from: &mut Proc, to: &mut Proc, sig: i32) {
     };
     let mut v = Vec::new();
     take(to, &mut v);
-    if sig >= SIGRTMIN_ || v.is_empty() {
-        take(from, &mut v);
-    } else {
-        take(from, &mut Vec::new());
+    let had = v.len();
+    take(from, &mut v);
+    if sig < SIGRTMIN_ && had > 0 {
+        let mut n = 0;
+        v.retain(|i| {
+            n += 1;
+            n <= had || i.code == SI_TIMER && i.addr != 0
+        });
     }
     v.sort_by_key(|i| i.seq);
     let mut v = v.into_iter();
@@ -536,6 +528,39 @@ fn discard(p: &mut Proc, mask: u64) {
     }
 }
 
+/// t にたまっている sig (shared ならプロセスに来て、t が預かっているもの)
+pub fn queued(t: &Proc, shared: bool, sig: i32) -> impl Iterator<Item = &SigInfo> {
+    let (set, first) = if shared { (t.sig_shared, t.sig_shared_info.as_deref()) } else { (t.sig_pending, Some(&t.sig_info)) };
+    let first = first.filter(|_| set & bit(sig) != 0).map(|i| &i[sig as usize]);
+    first.into_iter().chain(t.sig_more.iter().filter(move |e| e.0 == shared && e.1 == sig).map(|e| &e.2))
+}
+
+/// タイマーの出した sig (印 seq) が、まだ受けとられていなければ捨てる: プロセス (Ok) かスレッド (Err) に来たもの
+pub fn unqueue(to: Result<u32, u32>, sig: i32, seq: u64) {
+    let mine = |i: &SigInfo| i.code == SI_TIMER && i.addr == seq;
+    let shared = to.is_ok();
+    let ths = to.map_or_else(|tid| proc::find_thread(tid).into_iter().collect(), proc::threads_of);
+    for t in ths {
+        if (if shared { t.sig_shared } else { t.sig_pending }) & bit(sig) == 0 {
+            continue;
+        }
+        let at = t.sig_more.iter().position(|e| e.0 == shared && e.1 == sig && mine(&e.2));
+        let first = if shared { t.sig_shared_info.as_ref().is_some_and(|i| mine(&i[sig as usize])) } else { mine(&t.sig_info[sig as usize]) };
+        if let Some(i) = at {
+            t.sig_more.remove(i);
+        } else if first {
+            // (ほかの sig を先に取りださないように、sig だけ。つづくものが頭になる)
+            let set = if shared { (core::mem::take(&mut t.sig_pending), 0) } else { (0, core::mem::take(&mut t.sig_shared)) };
+            dequeue_one(t, bit(sig));
+            t.sig_pending |= set.0;
+            t.sig_shared |= set.1;
+        } else {
+            continue;
+        }
+        return;
+    }
+}
+
 /// ためている順のシグナルの列 (PTRACE_PEEKSIGINFO: Linux の pending の list)。shared ならプロセスに来たもの (スレッド
 /// グループのみなが預かっているもの)、でなければスレッド t に来たもの
 pub fn pending_list(t: &Proc, shared: bool) -> alloc::vec::Vec<(i32, SigInfo)> {
@@ -635,20 +660,21 @@ fn queue(t: &mut Proc, sig: i32, info: SigInfo, shared: bool) {
     }
     // もう来ているなら、はじめのものの情報を残す (Linux の legacy_queue: ふつうのシグナルは 2 つめを捨てる)。スレッドに
     // 来たものとプロセスに来たものは別にたまる
-    // RT シグナル (32 から) は来た数だけならべる (Linux の __send_signal: legacy_queue でないもの)
+    // RT シグナル (32 から) は来た数だけならべる (Linux の __send_signal: legacy_queue でないもの)。タイマーのものは、ふつうの
+    // シグナルでもタイマーごとに 1 つずつ (Linux の posixtimer_send_sigqueue。数はタイマーの数まで)
     let info = SigInfo { seq: SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed), ..info };
-    let rt = sig >= SIGRTMIN_;
+    let more = sig >= SIGRTMIN_ && t.sig_more.len() < RT_QUEUE_MAX || info.code == SI_TIMER && info.addr != 0;
     if shared {
         if t.sig_shared & b == 0 {
             t.sig_shared_info.get_or_insert_with(|| alloc::boxed::Box::new([SigInfo::ZERO; NSIG]))[sig as usize] = info;
-        } else if rt && t.sig_more.len() < RT_QUEUE_MAX {
+        } else if more {
             t.sig_more.push((true, sig, info));
         }
         t.sig_shared |= b;
     } else {
         if t.sig_pending & b == 0 {
             t.sig_info[sig as usize] = info;
-        } else if rt && t.sig_more.len() < RT_QUEUE_MAX {
+        } else if more {
             t.sig_more.push((false, sig, info));
         }
         t.sig_pending |= b;
@@ -1089,7 +1115,7 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
                         // だれが送ったかと、abort の文 (レジスタの指す文字列) だけ
                         let fault = info.code > 0;
                         if let Some((name, off)) = p.mm.as_ref().filter(|_| fault).and_then(|_| p.mm().pt.name_at(pc as usize)) {
-                            println!("pid {}: pc {:#x} is {} + {:#x}", p.pid, pc, name, off);
+                            println!("pid {}: pc {:#x} is {} + {:#x}", p.pid, pc, crate::home::plain(&name), off);
                         }
                         if p.mm.as_ref().is_some() {
                             for (r, v) in crate::trap::NOTE_REGS.iter().zip(p.last_regs) {
@@ -1103,7 +1129,7 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
                             }
                         }
                         if let Some((name, off)) = p.mm.as_ref().filter(|_| fault).and_then(|_| p.mm().pt.name_at(p.last_lr as usize)) {
-                            println!("pid {}: lr {:#x} is {} + {:#x}", p.pid, p.last_lr, name, off);
+                            println!("pid {}: lr {:#x} is {} + {:#x}", p.pid, p.last_lr, crate::home::plain(&name), off);
                         }
                         if fault && p.mm.as_ref().is_some() {
                             // 落ちたアドレスとスタックがどこか (スタックのあふれと、外を読んだのを見分ける)
@@ -1393,6 +1419,8 @@ pub fn rt_sigaction(sig: usize, act: usize, oact: usize) -> R {
             for t in proc::threads_of(p.tgid) {
                 discard(t, bit(sig as i32));
             }
+        } else if old.handler == SIG_IGN && let Some(f) = ON_HEARD.get() {
+            f(p, sig as i32);
         }
     }
     if oact != 0 {

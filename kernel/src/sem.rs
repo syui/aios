@@ -171,6 +171,11 @@ fn semget(key: i32, nsems: i64, flags: u64) -> Result<i64, i64> {
     if total + nsems > SEMMNS || t.sets.len() >= SEMMNI {
         return Err(-ENOSPC);
     }
+    // プロセスが終わってものこる。32000 こなら 256 KB のひとかたまり
+    let mut sems = Vec::new();
+    crate::heap::keep(nsems as usize * core::mem::size_of::<Sem>() + core::mem::size_of::<Set>())?;
+    crate::heap::room_in(&mut sems, nsems as usize)?;
+    sems.resize(nsems as usize, Sem::default());
     let span = (t.sets.len() * 3 / 2).max(MIN_CYCLE).min(SEMMNI);
     let start = ((t.last_idx + 1) as usize) % span;
     let idx = (0..span).map(|i| (start + i) % span).find(|i| !t.sets.contains_key(i)).ok_or(-ENOSPC)?;
@@ -182,7 +187,7 @@ fn semget(key: i32, nsems: i64, flags: u64) -> Result<i64, i64> {
     *n += 1;
     t.sets.insert(idx, Set {
         perm: Perm::new(key, t.seq, flags),
-        sems: alloc::vec![Sem::default(); nsems as usize],
+        sems,
         otime: 0,
         ctime: now(),
         chan: *n,
@@ -469,15 +474,14 @@ pub fn exit(tgid: u32) {
 }
 
 /// /proc/sysvipc/sem (Linux の sysvipc_sem_proc_show の形)
-pub fn proc_text() -> alloc::string::String {
-    use core::fmt::Write;
+pub fn proc_text() -> Result<alloc::string::String, i64> {
     let t = table();
     let mut s = alloc::string::String::from("       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n");
     for (&idx, g) in &t.sets {
         let [uid, gid, cuid, cgid] = g.perm.ids();
-        let _ = writeln!(s, "{:>10} {:>10}  {:>4o} {:>10} {:>5} {:>5} {:>5} {:>5} {:>10} {:>10}", g.perm.key, g.id(idx), g.perm.mode, g.sems.len(), uid, gid, cuid, cgid, g.otime, g.ctime);
+        crate::heap::line(&mut s, format_args!("{:>10} {:>10}  {:>4o} {:>10} {:>5} {:>5} {:>5} {:>5} {:>10} {:>10}\n", g.perm.key, g.id(idx), g.perm.mode, g.sems.len(), uid, gid, cuid, cgid, g.otime, g.ctime))?;
     }
-    s
+    Ok(s)
 }
 
 /// システムコール (main.rs が syscall::register で置く。Linux の ipc/sem.c、CONFIG_SYSVIPC)

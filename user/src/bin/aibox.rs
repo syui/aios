@@ -1101,7 +1101,7 @@ fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], ki
     if held.is_some() {
         let sys = root.join("sys");
         need(std::fs::create_dir_all(&sys), "/sys");
-        need(mount(Some("tmpfs"), &sys, Some("tmpfs"), plain), "/sys");
+        need(mount_with(Some("tmpfs"), &sys, Some("tmpfs"), plain, "mode=755"), "/sys");
         need(std::fs::create_dir_all(&cg), "/sys/fs/cgroup");
         need(read_only(&sys), "/sys (ro)");
     }
@@ -1135,6 +1135,8 @@ fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], ki
         unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) };
         if let Err(e) = mount(Some("proc"), &root.join("proc"), Some("proc"), libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) {
             eprintln!("aibox: mount /proc: {}", e);
+        } else if let Err(e) = room::hide(&root.join("proc")) {
+            fail(e);
         }
         if held.is_some() && let Err(e) = mount(Some("cgroup2"), &cg, Some("cgroup2"), plain | libc::MS_RDONLY) {
             eprintln!("aibox: mount /sys/fs/cgroup: {}", e);

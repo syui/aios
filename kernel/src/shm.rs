@@ -445,8 +445,7 @@ fn shmctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
 }
 
 /// /proc/sysvipc/shm (Linux の sysvipc_shm_proc_show の形。ipcs が読む)
-pub fn proc_text() -> alloc::string::String {
-    use core::fmt::Write;
+pub fn proc_text() -> Result<alloc::string::String, i64> {
     let t = table();
     let mut s = alloc::string::String::from(
         "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n",
@@ -454,9 +453,7 @@ pub fn proc_text() -> alloc::string::String {
     for (&idx, g) in &t.segs {
         let [uid, gid, cuid, cgid] = g.perm.ids();
         let rss = g.inode().map_or(0, |i| i.meta().blocks * 512);
-        let _ = writeln!(
-            s,
-            "{:>10} {:>10}  {:>4o} {:>21} {:>5} {:>5}  {:>5} {:>5} {:>5} {:>5} {:>5} {:>10} {:>10} {:>10} {:>21} {:>21}",
+        crate::heap::line(&mut s, format_args!("{:>10} {:>10}  {:>4o} {:>21} {:>5} {:>5}  {:>5} {:>5} {:>5} {:>5} {:>5} {:>10} {:>10} {:>10} {:>21} {:>21}\n",
             g.perm.key,
             g.id(idx),
             g.perm.mode,
@@ -473,9 +470,9 @@ pub fn proc_text() -> alloc::string::String {
             g.ctime,
             rss,
             0
-        );
+        ))?;
     }
-    s
+    Ok(s)
 }
 
 /// システムコール (main.rs が syscall::register で置く。Linux の ipc/shm.c、CONFIG_SYSVIPC)

@@ -21,6 +21,10 @@
 //              子孫が持つ、写していない書いたあとのブロックを捨てる。足りなければ入れものの中のプロセスの写しを外す)
 //   スワップ   無名のページを追い出すとき、スロットをページの持ち主の入れものに足す (memory.swap.current。swap.max を
 //              こえるなら追い出さない)。スロットの持ち主は swap.rs が覚えていて、だれも使わなくなったら外す
+//   ヒープ     カーネルのヒープ (heap.rs) のブロックは、取ったタスクの入れものに (札が番号を持つ。Linux の slab と obj_cgroup)。バイトで
+//              数え、4 KiB ごとに 1 ページを足す。上限を見ずに足して、こえたらユーザーへ戻る前に回収し、それでもこえていれば、ヒープを
+//              いちばんためているものを殺す。プロセスが終わってものこる、みんなの覚え (パスの覚えなど) はだれのものでもない。パイプの中身の
+//              ページも (KPAGE)
 //   スタック   タスクを作るときに、カーネルのスタック (proc.rs の 16 KiB) を作るタスクの入れものに足し (Linux の
 //              memcg_charge_kernel_stack)、終わるときに外す (memory.stat の kernel_stack と kernel)
 //   消えかけ   rmdir / -memory した入れものは、ページがなくなるまで番号を空けない (Linux の dying の memcg: 親の
@@ -38,6 +42,7 @@
 //              根は数えていないので、ユーザーのページの出入り 128 ごとに印をつける (ROOT_WATCH、ROOT_DUE)
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::vec::Vec;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 
@@ -59,6 +64,11 @@ pub const PGTABLE: u16 = 4;
 /// ページでない: charge_stack と uncharge_stack)
 pub const KSTACK: u16 = 5;
 
+/// カーネルのヒープのブロック (Linux の slab: kernel にも数える)。持ち主の表でなく、ブロックの札が箱を持つ (heap.rs。heap_add)
+pub const SLAB: u16 = 6;
+/// カーネルが持つページ (パイプの中身。kernel に数える)
+pub const KPAGE: u16 = 7;
+
 /// memory.stat の数 (ページ)
 pub const S_ANON: usize = 0;
 pub const S_FILE: usize = 1;
@@ -66,7 +76,8 @@ pub const S_KERNEL: usize = 2;
 pub const S_PGTABLE: usize = 3;
 pub const S_SHMEM: usize = 4;
 pub const S_KSTACK: usize = 5;
-pub const NSTAT: usize = 6;
+pub const S_SLAB: usize = 6;
+pub const NSTAT: usize = 7;
 
 /// memory.stat の、できごとの数 (Linux の memcg_vm_event_stat と pgscan / pgsteal)
 pub const V_PGFAULT: usize = 0;
@@ -119,6 +130,9 @@ pub struct Memcg {
     pub swap_max: AtomicU64,
     pub swap_high: AtomicU64,
     pub stat: [AtomicI64; NSTAT],
+    /// ここのタスクが取ったまま、まだ返していないヒープのバイト (子孫はふくまない。その 4 KiB ごとを、ページとして usage に)。
+    /// 番号を使いまわしても 0 に戻さない: 足すのと引くのが、いつも同じ数になるように
+    pub heap: AtomicI64,
     pub vm: [AtomicU64; NVM],
     pub ev: [AtomicU64; NEV],
     pub ev_local: [AtomicU64; NEV],
@@ -170,6 +184,7 @@ impl Memcg {
             swap_local_wm: AtomicU64::new(0),
             swap_max: AtomicU64::new(MAX),
             swap_high: AtomicU64::new(MAX),
+            heap: AtomicI64::new(0),
             stat: [const { AtomicI64::new(0) }; NSTAT],
             vm: [const { AtomicU64::new(0) }; NVM],
             ev: [const { AtomicU64::new(0) }; NEV],
@@ -260,7 +275,7 @@ impl Memcg {
 
     /// まだページを持つか (消えかけのものを空けてよいか)
     pub fn empty(&self) -> bool {
-        self.usage.load(Acquire) == 0 && self.swap.load(Acquire) == 0
+        self.usage.load(Acquire) == 0 && self.swap.load(Acquire) == 0 && self.heap.load(Acquire) == 0
     }
 
     /// しきい値の窓を置く (cgroup.rs: 大きなロックを持って)。置くあいだに窓を出たかもしれないので、いまの usage でも見る
@@ -486,6 +501,8 @@ pub fn over_high(s: u16) -> bool {
 // [lockless]
 fn stat_add(s: u16, kind: u16, d: i64) {
     let (a, b) = match kind {
+        SLAB => (S_SLAB, Some(S_KERNEL)),
+        KPAGE => (S_KERNEL, None),
         ANON => (S_ANON, None),
         FILE => (S_FILE, None),
         SHMEM => (S_SHMEM, Some(S_FILE)),
@@ -495,10 +512,9 @@ fn stat_add(s: u16, kind: u16, d: i64) {
     };
     let user = matches!(kind, ANON | FILE | SHMEM);
     for (_, m) in chain(s) {
-        m.stat[a].fetch_add(d, Relaxed);
-        if let Some(b) = b {
-            let new = m.stat[b].fetch_add(d, Relaxed) + d;
-            if b == S_KERNEL {
+        for i in [Some(a), b].into_iter().flatten() {
+            let new = m.stat[i].fetch_add(d, Relaxed) + d;
+            if i == S_KERNEL {
                 m.kmem_wm.fetch_max(new.max(0) as u64, Relaxed);
             }
         }
@@ -553,6 +569,68 @@ pub fn charge(page: *mut u8, kind: u16, lim: Limit) -> bool {
     if lim != Limit::High && (over_high(s) || (lim == Limit::None && over_limit(s))) {
         p.memcg_high = p.memcg_high.saturating_add(1);
     }
+    true
+}
+
+/// 箱 s のものがヒープに n バイト取った (heap.rs: ブロックに札をつけたとき)。4 KiB をまたいだら、そのページを足す (Linux の
+/// obj_cgroup_charge)。取るところは途中でやめられないので上限を見ずに足し、high か max をこえたら、ユーザーへ戻る前に回収する。
+/// ヒープは大きなロックの外からも取るので、ここから下は atomic だけで
+pub fn heap_add(s: u16, n: usize) {
+    heap_move(s, n as i64);
+}
+
+/// 箱 s の札のブロック n バイトを返した
+pub fn heap_sub(s: u16, n: usize) {
+    heap_move(s, -(n as i64));
+}
+
+#[inline]
+fn heap_move(s: u16, n: i64) {
+    const SHIFT: u32 = crate::memlayout::PGSIZE.trailing_zeros();
+    let Some(m) = get(s) else { return };
+    let old = m.heap.fetch_add(n, AcqRel);
+    // (切り捨ての割り算: ほかの CPU の足すのと引くのが前後して、しばらく負になっても合う)
+    let d = ((old + n) >> SHIFT) - (old >> SHIFT);
+    if d != 0 {
+        heap_pages(s, d);
+    }
+}
+
+fn heap_pages(s: u16, d: i64) {
+    if d < 0 {
+        uncharge(s, d.unsigned_abs());
+        stat_add(s, SLAB, d);
+        return;
+    }
+    let _ = try_charge(s, d as u64, Limit::None);
+    stat_add(s, SLAB, d);
+    if (over_high(s) || over_limit(s))
+        && let Some(p) = crate::proc::try_current()
+    {
+        p.memcg_high = p.memcg_high.saturating_add(d as u32);
+    }
+}
+
+/// s から根の手前のどこかで、捨てられるもの (ファイルのページ) のほかに bytes 足すと memory.max をこえる
+pub fn full(s: u16, bytes: usize) -> bool {
+    let n = bytes.div_ceil(crate::memlayout::PGSIZE) as u64;
+    chain(s).any(|(_, m)| {
+        let st = |i: usize| m.stat[i].load(Relaxed).max(0) as u64;
+        m.usage.load(Relaxed).saturating_sub(st(S_FILE).saturating_sub(st(S_SHMEM))) + n > m.max.load(Relaxed)
+    })
+}
+
+/// 消えかけで、ヒープのブロックのほかには何も持たない入れものが、least こ以上あるか。あれば、そのブロックを、消えていない先祖のものに
+/// (Linux の reparent_objcgs)。ヒープを 1 度歩くので、まとめて
+pub fn reparent(least: usize) -> bool {
+    let only_heap = |s: u16| get(s).is_some_and(|m| m.state.load(Acquire) == DYING && m.heap.load(Relaxed) > 0 && m.swap.load(Relaxed) == 0 && m.usage.load(Relaxed) as i64 <= m.heap.load(Relaxed) >> 12);
+    if (1..NSLOT as u16).filter(|&s| only_heap(s)).count() < least {
+        return false;
+    }
+    let to: Vec<u16> = (0..NSLOT as u16)
+        .map(|s| if s != 0 && only_heap(s) { chain(s).find(|(_, m)| m.state.load(Acquire) == LIVE).map_or(0, |(c, _)| c) } else { s })
+        .collect();
+    crate::heap::adopt(&to);
     true
 }
 

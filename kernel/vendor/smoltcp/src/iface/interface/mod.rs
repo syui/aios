@@ -467,6 +467,9 @@ impl Interface {
     }
 
     pub fn routes_mut(&mut self) -> &mut Routes {
+        // aios: another router may be one whose address is known
+        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+        self.inner.neighbor_cache.set_changed();
         &mut self.inner.routes
     }
 
@@ -622,9 +625,19 @@ impl Interface {
             return Some(Instant::from_millis(0));
         }
 
-        sockets.ask_neighbors();
+        self.ask_neighbors(sockets);
         sockets.settle(&mut self.inner);
         sockets.next_due()
+    }
+
+    /// aios: look again at the sockets that wait for neighbor discovery, but only when there may be news (an answer or a
+    /// failure): with many of them waiting, every packet for anybody would cost a walk over them all
+    fn ask_neighbors(&mut self, sockets: &mut SocketSet<'_>) {
+        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+        if !self.inner.neighbor_cache.take_changed() {
+            return;
+        }
+        sockets.ask_neighbors();
     }
 
     /// Return an _advisory wait time_ for calling [poll] the next time.
@@ -733,7 +746,7 @@ impl Interface {
         }
 
         let mut result = PollResult::None;
-        sockets.ask_neighbors();
+        self.ask_neighbors(sockets);
         sockets.settle(&mut self.inner);
         // aios: only those that have something to do
         for handle in sockets.due(self.inner.now) {
@@ -1184,6 +1197,7 @@ impl InterfaceInner {
             // aios: MAX_PROBES requests went unanswered: every packet waiting for it fails until the host calls
             // forget_failed_neighbors, then the next packet starts again
             NeighborAnswer::Failed => {
+                self.neighbor_cache.set_changed();
                 #[cfg(feature = "alloc")]
                 if !self.failed_neighbors.contains(&dst_addr) {
                     self.failed_neighbors.push(dst_addr);
@@ -1269,7 +1283,9 @@ impl InterfaceInner {
 
     fn flush_neighbor_cache(&mut self) {
         #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
-        self.neighbor_cache.flush()
+        self.neighbor_cache.flush();
+        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+        self.neighbor_cache.set_changed();
     }
 
     fn dispatch_ip<Tx: TxToken>(

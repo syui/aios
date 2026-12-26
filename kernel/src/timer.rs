@@ -190,15 +190,14 @@ pub fn sets(c: Clock) -> u64 {
 /// 中で呼ぶ
 fn was_set() {
     crate::proc::clock_was_set();
-    for (_, h) in &HRS {
+    for h in &ON_SET {
         let f = h.load(Ordering::Acquire);
         if f == 0 {
             break;
         }
-        // SAFETY: hr_hook が fn() -> u64 だけを置く
-        let f: fn() -> u64 = unsafe { core::mem::transmute::<usize, fn() -> u64>(f) };
-        let next = f();
-        hr_at(f, next, true);
+        // SAFETY: on_set が fn() だけを置く
+        let f: fn() = unsafe { core::mem::transmute::<usize, fn()>(f) };
+        f();
     }
 }
 
@@ -249,6 +248,10 @@ fn slew_some() {
     if SLEW.compare_exchange(left, left - d, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
         let new = REAL_OFF.fetch_add(d as u64, Ordering::SeqCst).wrapping_add(d as u64);
         crate::vdso::set_real_off(new);
+        // 少しずつ動いているあいだは、1 秒ごとに、壁の時計を待つものの期限も
+        if ticks() % HZ == 0 || left == d {
+            was_set();
+        }
     }
 }
 
@@ -258,7 +261,7 @@ fn slew_some() {
 pub const TICK_NS: u64 = 1_000_000_000 / HZ;
 
 /// clockid の中身
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Clock {
     /// 壁の時計 (REALTIME 0、REALTIME_COARSE 5、REALTIME_ALARM 8)
     Real,
@@ -430,7 +433,6 @@ pub fn tick() -> bool {
     let now = ticks();
     let prev = TICKS.swap(now, Ordering::Relaxed);
     slew_some();
-    crate::proc::wake_expired(now);
     if now / HZ != prev / HZ {
         crate::proc::decay_recent();
     }
@@ -453,71 +455,112 @@ pub fn tick() -> bool {
 }
 
 // ---- 精しい期限 (Linux の hrtimer) ----
-// tick より細かい期限で鳴らすもの (timerfd、POSIX タイマー、itimer)。(次の期限 (起動からの ns、0 は無し), 呼ぶもの)。
-// 呼ぶものは期限の来たものを鳴らして、のこりのいちばん近い期限 (0 は無し) を返す。どの CPU のタイマの割り込みでも、
-// 期限が来ていれば呼ぶ (trap から hr_run)。期限はそれを決めた CPU のタイマ (hr_arm) で鳴らす
-const NR_HR: usize = 4;
-static HRS: [(AtomicU64, core::sync::atomic::AtomicUsize); NR_HR] = [const { (AtomicU64::new(0), core::sync::atomic::AtomicUsize::new(0)) }; NR_HR];
+// 期限を待つもの (眠り、timerfd、POSIX タイマー、itimer、キーのくり返し) をみな、期限の順に 1 本に並べて、来たものだけを、早いもの
+// から呼ぶ。前は、割り込みのたびに、期限つきで眠っているものと、動いているタイマをみな見ていた (かかる時間が、動かしたタイマの数の
+// 2 乗で増えるので、ふつうの人が 1 万こ動かすと、ほかの人の速さが 60 分の 1 になった)。
+// 期限は、それを決めた CPU のタイマ (hr_arm) で鳴らす。どの CPU のタイマの割り込みでも、期限が来ていれば呼ぶ (hr_run)。
+// CPU の時計のものも同じ並びに、時計ごとにまとまって入る: tick のときに走っているものの時計だけを見る (cpu_run)
 
-/// くり返しのタイマで割り込みが続かないように、hr_run が次に鳴らすのは少なくともこれだけあと (ns。perf の時計と同じ)
-const HR_MIN_NS: u64 = 10_000;
+/// (時計、その時刻 (ns)、入れた順) の順。時計は Mono か Cpu だけ
+type Key = (Clock, u64, u64);
+type Queue = alloc::collections::BTreeMap<Key, (fn(usize), usize)>;
+static QUEUE: crate::cell::Bkl<Queue> = crate::cell::Bkl::new(Queue::new());
 
-/// f を精しい期限で呼ぶものとして置く (起動のとき)
-pub fn hr_hook(f: fn() -> u64) {
-    let g = EVERY_LOCK.lock();
-    let Some((_, h)) = HRS.iter().find(|e| e.1.load(Ordering::Relaxed) == 0) else { panic!("timer: more than {} hrtimer hooks", NR_HR) };
+/// 1 つの期限 (Linux の struct hrtimer)。落とすと、やめる
+pub struct Hr(Option<Key>);
+
+impl Hr {
+    pub const fn new() -> Hr {
+        Hr(None)
+    }
+
+    /// 時計 c の at ns に f(arg) を呼ぶ (前に決めたものはやめる)。もう過ぎていれば、すぐ (CPU の時計は、相手がつぎに走っている tick に)。
+    /// 壁の時計と TAI は、いまの差で起動からの時計にする: 合わせられたら、決めたほうが決めなおす (on_set)
+    pub fn set(&mut self, c: Clock, at: u64, f: fn(usize), arg: usize) {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        self.cancel();
+        let (c, at) = mono_of(c, at).map_or((c, at), |m| (Clock::Mono, m));
+        let key = (c, at, SEQ.fetch_add(1, Ordering::Relaxed));
+        self.0 = Some(key);
+        QUEUE.get().insert(key, (f, arg));
+        if c == Clock::Mono {
+            hr_arm(at.saturating_sub(uptime_ns()));
+        }
+    }
+
+    /// 起動からの at ns に。前に決めたもののほうが早ければ、そのまま
+    pub fn sooner(&mut self, at: u64, f: fn(usize), arg: usize) {
+        if self.0.is_none_or(|k| at < k.1 || !QUEUE.get().contains_key(&k)) {
+            self.set(Clock::Mono, at, f, arg);
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        if let Some(k) = self.0.take() {
+            QUEUE.get().remove(&k);
+        }
+    }
+}
+
+impl Drop for Hr {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// 1 度に呼ぶ数。何万こが同じ時刻に来ても、割り込みの中で大きなロックを長く持たないように
+const BATCH: usize = 128;
+
+/// 時計 c の期限の来たものを呼ぶ (BATCH こまで)。つぎの期限
+fn run(c: Clock, now: impl Fn() -> u64) -> Option<u64> {
+    for n in 0.. {
+        let (&k, &(f, arg)) = QUEUE.get().range((c, 0, 0)..).next().filter(|e| e.0.0 == c)?;
+        if n == BATCH || k.1 > now() {
+            return Some(k.1);
+        }
+        QUEUE.get().remove(&k);
+        f(arg);
+    }
+    None
+}
+
+/// タイマの割り込みから (どの CPU でも): 期限の来たものを呼び、次の期限でこの CPU のタイマを鳴らす。この CPU のタイマ (HR) は
+/// 期限を 1 つしか持たないので、ほかの期限で鳴ったときは、そのぶんを忘れている。1 tick より近ければここで鳴らしなおす (遠いものは、
+/// 近くなってから cpu0 の tick が)。呼びきれなかったら、ロックを待つものを先に通してから
+pub fn hr_run() {
+    const REST: u64 = 20_000;
+    let now = uptime_ns();
+    let Some(at) = run(Clock::Mono, || now) else { return };
+    let d = if at > now { at - now } else { REST };
+    if d < TICK_NS {
+        hr_arm(d);
+    }
+}
+
+/// tick ごと (timer::every、cpu0): いま走っているスレッドとそのプロセスの、CPU の時計の期限 (Linux の run_posix_cpu_timers も、tick の
+/// ときに走っているものだけ)
+pub fn cpu_run() {
+    if !QUEUE.get().last_key_value().is_some_and(|(k, _)| k.0 > Clock::Mono) {
+        return;
+    }
+    for p in crate::proc::running() {
+        for which in 0..3 {
+            for (thread, pid) in [(true, p.pid), (false, p.tgid)] {
+                let c = Clock::Cpu { thread, pid, which };
+                run(c, || clock_ns(c).unwrap_or(0));
+            }
+        }
+    }
+}
+
+/// 壁の時計か TAI を合わせたときに呼ぶもの: その時計の時刻を待つものの期限を見なおす (Linux の clock_was_set)
+const NR_SET: usize = 4;
+static ON_SET: [core::sync::atomic::AtomicUsize; NR_SET] = [const { core::sync::atomic::AtomicUsize::new(0) }; NR_SET];
+
+/// f を、時計を合わせたときに呼ぶものとして置く (起動のとき)
+pub fn on_set(f: fn()) {
+    let Some(h) = ON_SET.iter().find(|h| h.load(Ordering::Relaxed) == 0) else { panic!("timer: more than {} clock hooks", NR_SET) };
     h.store(f as usize, Ordering::Release);
-    drop(g);
-}
-
-/// f (hr_hook で置いたもの) を起動からの deadline ns に呼ぶ (もっと早い期限があればそのまま。0 は何もしない)。
-/// exact なら、いまの期限をこれにする (f の期限をみな見なおしたとき)。この CPU のタイマを鳴らす
-pub fn hr_at(f: fn() -> u64, deadline: u64, exact: bool) {
-    let Some((d, _)) = HRS.iter().find(|e| e.1.load(Ordering::Relaxed) == f as usize) else { return };
-    let cur = d.load(Ordering::Relaxed);
-    if exact || cur == 0 || (deadline != 0 && deadline < cur) {
-        d.store(deadline, Ordering::Relaxed);
-    }
-    if deadline != 0 {
-        hr_arm(deadline.saturating_sub(uptime_ns()));
-    }
-}
-
-/// タイマの割り込みから (どの CPU でも): 期限の来たものを呼び、次の期限でこの CPU のタイマを鳴らす
-pub fn hr_run(now: u64) {
-    // まだ来ていない期限のいちばん近いもの。この CPU のタイマ (HR) は期限を 1 つしか持たないので、ほかの期限 (眠り
-    // など) で鳴ったときは、そのぶんを忘れている。1 tick より近ければここで鳴らしなおす (遠いものは cpu0 の tick が
-    // posix_timers::tick などで鳴らしなおす。眠りは proc::wake_expired_ns が同じことをする)
-    let mut soon = u64::MAX;
-    for (d, h) in &HRS {
-        let f = h.load(Ordering::Acquire);
-        if f == 0 {
-            break;
-        }
-        let at = d.load(Ordering::Relaxed);
-        if at == 0 {
-            continue;
-        }
-        if at > now {
-            soon = soon.min(at);
-            continue;
-        }
-        d.store(0, Ordering::Relaxed);
-        // SAFETY: hr_hook が fn() -> u64 だけを置く
-        let f: fn() -> u64 = unsafe { core::mem::transmute::<usize, fn() -> u64>(f) };
-        let next = f();
-        let cur = d.load(Ordering::Relaxed);
-        if next != 0 && (cur == 0 || next < cur) {
-            d.store(next, Ordering::Relaxed);
-        }
-        let next = d.load(Ordering::Relaxed);
-        if next != 0 {
-            hr_arm(next.saturating_sub(now).max(HR_MIN_NS));
-        }
-    }
-    if soon != u64::MAX && soon - now < TICK_NS {
-        hr_arm(soon - now);
-    }
 }
 
 /// tick ごと (cpu0) に呼ぶもの (Linux では装置やプロトコルがそれぞれ回す timer_list: CPU の時計の itimer と POSIX タイマーと timerfd、割り込みの来なかった

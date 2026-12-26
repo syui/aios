@@ -8,7 +8,12 @@
 //   /proc/sys/kernel/random/entropy_avail    乱数のもとのビット (256 なら ready。rand.rs)。poolsize は 256
 //   /proc/sys/kernel/random/boot_id, uuid    この起動の UUID (はじめて読んだときに決める) と、読むたびに新しい UUID
 //   /proc/sys/fs/inotify/max_queued_events   inotify にためておくできごとの数
-//   /proc/sys/fs/inotify/max_user_watches    1 つの inotify の watch の数
+//   /proc/sys/fs/inotify/max_user_instances  1 人が作れる inotify の数
+//   /proc/sys/fs/inotify/max_user_watches    1 人が置ける inotify の見張りの数
+//   /proc/sys/fs/epoll/max_user_watches      1 人が epoll に入れられる fd の数
+//   /proc/sys/fs/pipe-max-size               ふつうの人が F_SETPIPE_SZ で広げられる大きさ
+//   /proc/sys/fs/pipe-user-pages-soft        1 人のパイプのページがこれをこえると、新しいパイプは 2 ページだけ
+//   /proc/sys/fs/pipe-user-pages-hard        こえると、新しいパイプは作れない
 //   /proc/sys/fs/fanotify/max_queued_events  fanotify にためておくできごとの数 (fanotify_init のときのもの)
 //   /proc/sys/fs/fanotify/max_user_groups    1 人が作れる fanotify の数
 //   /proc/sys/fs/fanotify/max_user_marks     1 人が置ける fanotify の印の数
@@ -35,7 +40,7 @@ use crate::spinlock::SpinLock;
 // 値そのものは持ち主のところに (Linux の sysctl の表と同じく、ここは名前とその値の置き場を結ぶだけ)
 use crate::aslr::RANDOMIZE;
 use crate::exec::SUID_DUMPABLE;
-use crate::inotify::{INOTIFY_MAX_QUEUED, INOTIFY_MAX_WATCHES};
+use crate::inotify::INOTIFY_MAX_QUEUED;
 use crate::proc::{SCHED_TIMESLICE_TICKS, SCHED_WAKEUP_PREEMPT};
 
 pub struct Entry {
@@ -226,21 +231,30 @@ fn drop_caches(s: &str) -> Result<(), i64> {
     Ok(())
 }
 
-/// user/max_*_namespaces (ns::KINDS の順): いまのユーザーの namespace の中で作れる数 (Linux の kernel/ucount.c)
-macro_rules! max_ns {
+/// user/max_* (ns::KINDS の順): いまのユーザーの namespace の中で作れる数 (Linux の kernel/ucount.c)
+macro_rules! user_max {
     ($name:literal, $kind:literal) => {
-        Entry { path: concat!("user/max_", $name, "_namespaces"), get: || format!("{}", crate::ns::max($kind)), set: Some(|s| Ok(crate::ns::set_max($kind, num(s, 0, i32::MAX as usize)? as u32))) }
+        Entry { path: concat!("user/max_", $name), get: || format!("{}", crate::ns::max($kind)), set: Some(|s| Ok(crate::ns::set_max($kind, num(s, 0, i32::MAX as usize)? as u32))) }
+    };
+}
+
+/// 人ごとの限り (ns.rs の数) のうち、はじめのユーザーの namespace のものだけを変えるもの
+macro_rules! init_max {
+    ($path:literal, $kind:ident) => {
+        Entry { path: $path, get: || format!("{}", crate::ns::init_max(crate::ns::$kind)), set: Some(|s| Ok(crate::ns::set_init_max(crate::ns::$kind, num(s, 0, i32::MAX as usize)? as u32))) }
     };
 }
 
 pub static TABLE: &[Entry] = &[
-    max_ns!("cgroup", 6),
-    max_ns!("ipc", 3),
-    max_ns!("mnt", 5),
-    max_ns!("net", 4),
-    max_ns!("pid", 1),
-    max_ns!("user", 0),
-    max_ns!("uts", 2),
+    user_max!("cgroup_namespaces", 6),
+    user_max!("inotify_instances", 7),
+    user_max!("inotify_watches", 8),
+    user_max!("ipc_namespaces", 3),
+    user_max!("mnt_namespaces", 5),
+    user_max!("net_namespaces", 4),
+    user_max!("pid_namespaces", 1),
+    user_max!("user_namespaces", 0),
+    user_max!("uts_namespaces", 2),
     Entry { path: "kernel/hostname", get: crate::syscall::hostname, set: Some(|s| crate::syscall::set_hostname(s.as_bytes())) },
     Entry { path: "kernel/domainname", get: crate::syscall::domainname, set: Some(|s| crate::syscall::set_domainname(s.as_bytes())) },
     Entry { path: "kernel/ostype", get: || crate::ns::sysname().to_string(), set: None },
@@ -334,9 +348,17 @@ pub static TABLE: &[Entry] = &[
     Entry { path: "fs/fanotify/max_queued_events", get: || format!("{}", crate::fanotify::MAX_QUEUED.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::fanotify::MAX_QUEUED.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
     Entry { path: "fs/fanotify/max_user_groups", get: || format!("{}", crate::fanotify::MAX_GROUPS.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::fanotify::MAX_GROUPS.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
     Entry { path: "fs/fanotify/max_user_marks", get: || format!("{}", crate::fanotify::MAX_MARKS.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::fanotify::MAX_MARKS.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
-    Entry { path: "fs/inotify/max_user_watches", get: || format!("{}", INOTIFY_MAX_WATCHES.load(Ordering::Relaxed)), set: Some(|s| Ok(INOTIFY_MAX_WATCHES.store(num(s, 1, 1 << 20)?, Ordering::Relaxed))) },
+    init_max!("fs/inotify/max_user_instances", INOTIFY),
+    init_max!("fs/inotify/max_user_watches", WATCHES),
+    init_max!("fs/epoll/max_user_watches", EPOLL),
+    init_max!("fs/pipe-user-pages-hard", PIPES),
+    Entry { path: "fs/pipe-user-pages-soft", get: || format!("{}", crate::file::PIPE_SOFT.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::file::PIPE_SOFT.store(num(s, 0, u32::MAX as usize)?, Ordering::Relaxed))) },
+    Entry { path: "fs/pipe-max-size", get: || format!("{}", crate::file::PIPE_MAX.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::file::PIPE_MAX.store(crate::file::round_pipe(num(s, 0, u32::MAX as usize)? as u32)?, Ordering::Relaxed))) },
     Entry { path: "fs/lease-break-time", get: || format!("{}", crate::locks::LEASE_BREAK_TIME.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::locks::LEASE_BREAK_TIME.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
     Entry { path: "fs/leases-enable", get: || format!("{}", crate::locks::LEASES_ENABLE.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::locks::LEASES_ENABLE.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
+    Entry { path: "fs/file-max", get: || format!("{}", crate::file::file_max()), set: Some(|s| Ok(crate::file::FILE_MAX.store(num(s, 0, i64::MAX as usize)?.max(1), Ordering::Relaxed))) },
+    Entry { path: "fs/file-nr", get: || format!("{}\t0\t{}", crate::file::opened(), crate::file::file_max()), set: None },
+    Entry { path: "fs/mount-max", get: || format!("{}", crate::vfs::MOUNT_MAX.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::vfs::MOUNT_MAX.store(num(s, 1, i32::MAX as usize)?, Ordering::Relaxed))) },
     Entry { path: "fs/nr_open", get: || format!("{}", crate::proc::NOFILE), set: None },
     Entry { path: "fs/protected_fifos", get: || format!("{}", crate::vfs::PROTECTED_FIFOS.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::vfs::PROTECTED_FIFOS.store(num(s, 0, 2)?, Ordering::Relaxed))) },
     Entry { path: "fs/protected_hardlinks", get: || format!("{}", crate::vfs::PROTECTED_HARDLINKS.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::vfs::PROTECTED_HARDLINKS.store(num(s, 0, 1)?, Ordering::Relaxed))) },
@@ -406,6 +428,8 @@ pub static TABLE: &[Entry] = &[
     Entry { path: "net/nf_conntrack_max", get: || format!("{}", crate::conntrack::max()), set: Some(|s| { crate::conntrack::KNOBS.get().max = num(s, 1, 1 << 30)?; Ok(()) }) },
     // ping ソケット (SOCK_DGRAM の ICMP と ICMPv6) を作れる group (既定の 1 0 はだれも。aios の IPv4 の ping はだれでも)
     Entry { path: "net/ipv4/ping_group_range", get: || "1\t0".to_string(), set: None },
+    // TIME_WAIT の数の上限 (inet.rs)
+    Entry { path: "net/ipv4/tcp_max_tw_buckets", get: || format!("{}", crate::inet::wait_max()), set: Some(|s| { crate::inet::set_wait_max(num(s, 1, i32::MAX as usize)?); Ok(()) }) },
     // SYN cookies (syncookie.rs): 0 使わない、1 つながりかけがいっぱいのとき、2 いつも
     Entry { path: "net/ipv4/tcp_syncookies", get: || format!("{}", crate::syncookie::mode()), set: Some(|s| { crate::syncookie::set_mode(num(s, 0, 2)? as u32); Ok(()) }) },
     // IPv6 の口ごとの値 (addrconf::CONF: all と default と lo と eth0)。addr_gen_mode、disable_ipv6、forwarding は読むだけ

@@ -38,6 +38,8 @@ aios tune、自分のファイルの場所、砂場 (aibox) と MCP のサーバ
 | `panic` | 1 日のうちにカーネルが落ちたか、固まって起きなおした (warn): いつ、なぜ。hint は、残した記録を見るコマンド |
 | `crash` | 1 日のうちに落ちたプログラム: サービスなら warn、ほかは info。hint は `aios crash N` |
 | `disk` | 9 割で warn、98% で crit |
+| `io` | 装置がしくじった読み書き (kmsg の `I/O error, dev`): 数と、さいごのもののディスクとセクタ。マウントしているディスクなら crit、ほかは warn |
+| `fs` | root の ext4 に、こわれているところが見つかった (crit): いま見つけたものと、前に見つけて e2fsck がまだのもの |
 | `mem` | 使えるものが 1 割を切る・3% を切る、スワップが半分をこえる |
 | `bkl` | 大きなロックなしでさわったところ (カーネルのまちがいなので crit) |
 | `heap` `oom` | カーネルのヒープ、取りそこね、oom で殺した数。kmsg の oom: killed |
@@ -392,6 +394,8 @@ Linux と同じ場所と形。書けるのは root。値の表は kernel/src/sys
 | `kernel.random.boot_id` `kernel.random.uuid` | 読むだけ。この起動の UUID と、読むたびに新しい UUID |
 | `fs.inotify.max_queued_events` `fs.inotify.max_user_watches` | inotify にためておくできごとの数 (こえたら IN_Q_OVERFLOW)、1 つの inotify の watch の数 |
 | `fs.nr_open` | 読むだけ (開けるファイルの数の上限) |
+| `fs.file-max` | みなで開けるものの数 (はじめは RAM の 10 KiB に 1 つ。こえると ENFILE、CAP_SYS_ADMIN は開ける)。`fs.file-nr` は、いまの数、0、上限 |
+| `fs.mount-max` | 1 つの namespace のマウントの数 (100000。こえると ENOSPC) |
 | `fs.protected_symlinks` `fs.protected_hardlinks` `fs.protected_fifos` `fs.protected_regular` | /tmp のような、だれでも書けて sticky なところで、ほかの人のリンクをたどらない、ほかの人のファイルにハードリンクを作らない、ほかの人の FIFO とファイルを O_CREAT で開かない (Linux の Documentation/admin-guide/sysctl/fs.rst)。既定はどれも 1 (Linux のカーネルは 0 で、systemd が 1 にする) |
 | `kernel.dmesg_restrict` | 1 (既定) なら、カーネルのメッセージを読めるのは root と wheel だけ |
 | `net.ipv4.tcp_syncookies` | 外からの TCP のつながりかけがいっぱいになったら、何も覚えずに答える (SYN cookies: doc/net.md)。1 (既定) はいっぱいのときだけ、2 はいつも、0 は使わない (SYN を捨てる) |

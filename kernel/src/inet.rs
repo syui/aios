@@ -436,6 +436,10 @@ pub struct Inet {
     minttl: u8,
     /// 外 (eth0 の向こう) とのもの: smoltcp のソケット (TCP のつながり、UDP の口) と、外からつないでくるものを待つ口
     ext: Option<SocketHandle>,
+    /// 分けた NET の中のものなら、そのための外のポート
+    out: Option<OutPort>,
+    /// TIME_WAIT なら、WAITS のところ
+    waiting: Option<Waiting>,
     /// 外との口の知らせ
     wake: Option<Rc<net::Wake>>,
     ext_listen: Option<Vec<SocketHandle>>,
@@ -502,12 +506,13 @@ static PSEQ: Bkl<u64> = Bkl::new(0);
 static LISTENERS: Bkl<BTreeMap<(u64, u16), BTreeMap<u64, W>>> = Bkl::new(BTreeMap::new());
 /// fd がなくなっても残っているもの (FIN_WAIT2、TIME_WAIT、LAST_ACK)
 static ORPHANS: Bkl<BTreeMap<usize, InetRef>> = Bkl::new(BTreeMap::new());
-/// すべて (/proc/net/tcp と udp)。消えたものは new_sock で掃く (数が SWEEP をこえたときだけ: 均せば 1 つに O(1))
+/// すべて (/proc/net/tcp と udp)
 static ALL: Bkl<Vec<W>> = Bkl::new(Vec::new());
+/// 前に掃いてから、消えたものの数 (sweep)
+static GONE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 /// deliver_now が、受けた相手のためていたもの (MSG_MORE) を送っているところ (その送りで届いたものからは、
 /// さらに送らない)
 static PEER_PUSH: Bkl<bool> = Bkl::new(false);
-static SWEEP: Bkl<usize> = Bkl::new(64);
 /// 時刻でやることがあるもの: (その時刻, key) の順 (SYN のやりなおし、FIN_WAIT2 / TIME_WAIT の終わり)。tick は
 /// 時刻の来たものだけを見る
 static TIMED: Bkl<BTreeMap<(u64, usize), W>> = Bkl::new(BTreeMap::new());
@@ -530,6 +535,16 @@ fn orphans() -> &'static mut BTreeMap<usize, InetRef> {
 #[track_caller]
 fn all() -> &'static mut Vec<W> {
     ALL.get()
+}
+
+impl Drop for Inet {
+    fn drop(&mut self) {
+        GONE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn sweep() {
+    crate::heap::sweep(all(), &GONE, |w| w.strong_count() > 0);
 }
 
 #[track_caller]
@@ -623,13 +638,8 @@ fn wait(chan: usize, timeo: u64, until: u64, end: &mut Option<u64>) -> Result<()
 /// 新しいソケット (持ち主と NET を決めて: タイマから作るもの (受ける口、TIME_WAIT) は、いまのプロセスのものでない)
 fn new_sock_as(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef {
     let u = new_inet(tcp, protocol, uid, gid, netns);
-    let a = all();
-    let sweep = SWEEP.get();
-    if a.len() >= *sweep {
-        a.retain(|w| w.strong_count() > 0);
-        *sweep = (a.len() * 2).max(64);
-    }
-    a.push(Rc::downgrade(&u));
+    sweep();
+    all().push(Rc::downgrade(&u));
     u
 }
 
@@ -818,6 +828,8 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         bind_no_port: false,
         minttl: 0,
         ext: None,
+        out: None,
+        waiting: None,
         wake: None,
         ext_listen: None,
         gate: None,
@@ -856,21 +868,22 @@ pub fn ll_kind(u: &InetRef) -> (Option<bool>, bool) {
     (kind, s.num != 0)
 }
 
-pub fn create(typ: u64, protocol: u64) -> InetRef {
+pub fn create(typ: u64, protocol: u64) -> Result<InetRef, i64> {
+    crate::heap::room_in(all(), 1)?;
     let tcp = typ == 1;
     let c = proc::current_cred_ref();
-    new_sock_as(tcp, if protocol != 0 { protocol as u8 } else if tcp { 6 } else { 17 }, c.fsuid, c.fsgid, crate::ns::net().unwrap_or(0))
+    Ok(new_sock_as(tcp, if protocol != 0 { protocol as u8 } else if tcp { 6 } else { 17 }, c.fsuid, c.fsgid, crate::ns::net().unwrap_or(0)))
 }
 
 /// socket(AF_INET6, ...): IPV6_V6ONLY ははじめ 0 (net.ipv6.bindv6only)。IPv4 の IP_MULTICAST_ALL ははじめ 0 (Linux の
 /// inet6_create は inet_create とちがって MC_ALL を立てない: 入っていない IPv4 の組あてのものは受けない)
-pub fn create6(typ: u64, protocol: u64) -> InetRef {
-    let u = create(typ, protocol);
+pub fn create6(typ: u64, protocol: u64) -> Result<InetRef, i64> {
+    let u = create(typ, protocol)?;
     let mut s = u.borrow_mut();
     s.family = AF_INET6;
     s.mc_all = false;
     drop(s);
-    u
+    Ok(u)
 }
 
 pub fn family(u: &InetRef) -> u16 {
@@ -1228,13 +1241,7 @@ fn port_free(netns: u64, tcp: bool, port: u16) -> bool {
 static OUT_PORTS: Bkl<BTreeMap<(bool, u16), W>> = Bkl::new(BTreeMap::new());
 
 fn out_busy(tcp: bool, port: u16) -> bool {
-    let m = OUT_PORTS.get();
-    let Some(w) = m.get(&(tcp, port)) else { return false };
-    if w.upgrade().is_some_and(|u| u.try_borrow().is_ok_and(|s| s.ext.is_some())) {
-        return true;
-    }
-    m.remove(&(tcp, port));
-    false
+    OUT_PORTS.get().contains_key(&(tcp, port))
 }
 
 /// 外のポート port で話している、分けた NET の中のソケット
@@ -1242,15 +1249,51 @@ fn out_sock(tcp: bool, port: u16) -> Option<InetRef> {
     OUT_PORTS.get().get(&(tcp, port))?.upgrade().filter(|u| u.try_borrow_mut().is_ok_and(|s| s.ext.is_some()))
 }
 
+/// 分けた NET の中のソケットが取っている外のポート (手放すと空く)
+struct OutPort {
+    net: u64,
+    tcp: bool,
+    port: u16,
+}
+
+/// (NET、TCP か) ごとの、取っている外のポートの数
+static OUT_COUNT: Bkl<BTreeMap<(u64, bool), usize>> = Bkl::new(BTreeMap::new());
+
+/// 外のポートは、この機械のものみなで分けて使う。1 つの NET は 4 分の 1 (7058) まで、分けた NET みなで 4 分の 3 まで (閉じて、
+/// 送り終わりを待っているものも数える): 1 つの箱が使いきって、この機械やほかの箱が外へつなげなくならないように
+const OUT_PART: usize = (PORT_HI - PORT_LO + 1) as usize / 4;
+
+impl Drop for OutPort {
+    fn drop(&mut self) {
+        OUT_PORTS.get().remove(&(self.tcp, self.port));
+        let m = OUT_COUNT.get();
+        let k = (self.net, self.tcp);
+        if let Some(n) = m.get_mut(&k) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&k);
+            }
+        }
+    }
+}
+
 /// u のために外のポートを 1 つ (なければ EADDRNOTAVAIL)。閉じたあと送り終わりを待っているもの (net::orphan) のポートも避ける
 fn out_port(u: &InetRef, tcp: bool) -> Result<u16, i64> {
-    let n = net::get().ok_or(-ENETUNREACH)?;
+    let net = u.borrow().net;
+    let m = OUT_COUNT.get();
+    let (left, all_left) = if tcp { net::orphans_of(net) } else { (0, 0) };
+    let mine = m.get(&(net, tcp)).copied().unwrap_or(0) + left;
+    let all = m.iter().filter(|(k, _)| k.1 == tcp).map(|(_, n)| *n).sum::<usize>() + all_left;
+    if mine >= OUT_PART || all >= OUT_PART * 3 {
+        return Err(-EADDRNOTAVAIL);
+    }
     let range = (PORT_HI - PORT_LO) as u32 + 1;
     let start = crate::rand::u32() % range;
-    let draining = |p: u16| n.sockets.iter().any(|(_, s)| matches!(s, smoltcp::socket::Socket::Tcp(t) if t.local_endpoint().is_some_and(|e| e.port == p)));
-    let p = (0..range).map(|i| PORT_LO + ((start + i) % range) as u16).find(|&p| port_free(0, tcp, p) && !(tcp && draining(p))).ok_or(-EADDRNOTAVAIL)?;
-    OUT_PORTS.get().insert((tcp, p), Rc::downgrade(u));
-    Ok(p)
+    let port = (0..range).map(|i| PORT_LO + ((start + i) % range) as u16).find(|&p| port_free(0, tcp, p) && !(tcp && net::closing(p, None, None))).ok_or(-EADDRNOTAVAIL)?;
+    OUT_PORTS.get().insert((tcp, port), Rc::downgrade(u));
+    *m.entry((net, tcp)).or_insert(0) += 1;
+    u.borrow_mut().out = Some(OutPort { net, tcp, port });
+    Ok(port)
 }
 
 /// 分けた NET にわたした外のソケット (GATE_PORT)
@@ -3113,9 +3156,58 @@ fn rx_fin(u: &InetRef) {
     wake_async(u, crate::fasync::POLL_IN);
 }
 
+/// TIME_WAIT の組: NET、自分のポートと相手のポート、自分の番地と相手の番地 (IPv4 は ::ffff:0:0/96 に)
+type Tuple = (u64, u16, u16, u128, u128);
+
+/// TIME_WAIT のもの。同じ組は 1 つ (Linux では、同じ組に新しい SYN が来たとき、前のものは消える: TCP_TW_SYN)
+static WAITS: Bkl<BTreeMap<Tuple, W>> = Bkl::new(BTreeMap::new());
+
+/// net.ipv4.tcp_max_tw_buckets (0 は、決めていない)
+static WAIT_MAX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// TIME_WAIT の数の上限。既定は Linux と同じく、つながりの表 (RAM の 128 KiB ごとに 1 つ、2 のべき) の半分
+pub fn wait_max() -> usize {
+    match WAIT_MAX.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => (crate::kalloc::npages() * crate::memlayout::PGSIZE >> 17).next_power_of_two() / 2,
+        n => n,
+    }
+}
+
+pub fn set_wait_max(n: usize) {
+    WAIT_MAX.store(n, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// WAITS の自分のところ (手放すと消える)
+struct Waiting(Tuple);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        WAITS.get().remove(&self.0);
+    }
+}
+
+/// TIME_WAIT で残ってよければ、その組の場所を (同じ組の前のものは消す)。いっぱいなら None: 残らずに終わる (Linux の inet_twsk_alloc)
+fn wait_slot(u: &InetRef) -> Option<Waiting> {
+    let t: Tuple = {
+        let s = u.borrow();
+        let v4 = |a: u32| 0xffff_0000_0000 | a as u128;
+        let (a, b) = if s.v6 { (s.rcv6, s.daddr6) } else { (v4(s.rcv_saddr), v4(s.daddr)) };
+        (s.net, s.num, s.dport, a, b)
+    };
+    let old = WAITS.get().get(&t).and_then(|w| w.upgrade());
+    if let Some(o) = old {
+        kill(&o);
+    }
+    (WAITS.get().len() < wait_max()).then(|| Waiting(t))
+}
+
 /// TIME_WAIT に (Linux の tcp_time_wait)。fd のないものはそのまま TIME_WAIT で残り、fd のあるものは CLOSE になって、
 /// 写しが TIME_WAIT で残る (ポートを持つ)
 fn time_wait(u: &InetRef) {
+    let Some(slot) = wait_slot(u) else {
+        tcp_done(u);
+        return;
+    };
     let dead = u.borrow().dead;
     let until = ticks() + FIN_TIMEOUT * HZ;
     if dead {
@@ -3126,6 +3218,8 @@ fn time_wait(u: &InetRef) {
             s.state = St::TimeWait;
             s.expires = until;
             s.peer = None;
+            WAITS.get().insert(slot.0, Rc::downgrade(u));
+            s.waiting = Some(slot);
         }
         keep_orphan(u);
         arm(u);
@@ -3153,6 +3247,8 @@ fn time_wait(u: &InetRef) {
             t.reuseport = s.reuseport;
             t.expires = until;
             t.gone = true;
+            WAITS.get().insert(slot.0, Rc::downgrade(&tw));
+            t.waiting = Some(slot);
         }
         tw
     };
@@ -3206,6 +3302,7 @@ fn destroy(u: &InetRef) {
         s.acceptq.clear();
         s.peer = None;
         s.state = St::Close;
+        s.waiting = None;
         s.fw_clear();
     }
     ext_close(u);
@@ -8043,6 +8140,7 @@ fn ip_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
 
 /// 最後の fd が閉じた (Linux の inet_release)
 pub fn release(u: &InetRef) {
+    sweep();
     {
         let mut s = u.borrow_mut();
         s.has_file = false;
@@ -8288,12 +8386,12 @@ pub fn debug(u: &InetRef) -> String {
 
 /// /proc/net/tcp と /proc/net/udp (Linux と同じ形。ss と netstat が読む)。inode は fstat のもの (fd のないもの、
 /// TIME_WAIT は 0)
-pub fn proc_net(want_tcp: bool) -> String {
+pub fn proc_net(want_tcp: bool) -> Result<String, i64> {
     proc_net_of(want_tcp, false)
 }
 
 /// /proc/net/tcp6 と udp6: AF_INET6 のもの (番地は 32 ビットずつ、Linux の s6_addr32 をホストの順で)
-pub fn proc_net6(want_tcp: bool) -> String {
+pub fn proc_net6(want_tcp: bool) -> Result<String, i64> {
     proc_net_of(want_tcp, true)
 }
 
@@ -8302,15 +8400,20 @@ fn shown_state(s: &Inet) -> St {
     if s.tcp && s.gate.is_some() { St::Listen } else { s.state }
 }
 
-fn proc_net_of(want_tcp: bool, v6: bool) -> String {
+fn proc_net_of(want_tcp: bool, v6: bool) -> Result<String, i64> {
     let hex4 = |a: u32| alloc::format!("{:08X}", a.swap_bytes());
     let hex6 = |a: u128| (0..4).map(|i| alloc::format!("{:08X}", ((a >> (96 - 32 * i)) as u32).swap_bytes())).collect::<String>();
-    let mut out = String::from(match (want_tcp, v6) {
+    let mut out = String::new();
+    // tcp4_seq_show と udp4_seq_show は 1 行を 149 (TMPSZ - 1) と 127 文字に空白でそろえる (seq_setwidth と seq_pad)。
+    // tcp6 と udp6 はそろえない
+    let width = if v6 { 0 } else if want_tcp { 149 } else { 127 };
+    let mut put = |l: &str| crate::heap::line(&mut out, format_args!("{:<width$}\n", l.trim_end_matches('\n'), width = width));
+    put(match (want_tcp, v6) {
         (true, false) => "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",
         (false, false) => "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n",
         (true, true) => "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",
         (false, true) => "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n",
-    });
+    })?;
     let netns = crate::ns::net().unwrap_or(0);
     let mut i = 0;
     for w in all().iter() {
@@ -8386,16 +8489,10 @@ fn proc_net_of(want_tcp: bool, v6: bool) -> String {
                 inode
             )
         };
-        out.push_str(&line);
+        put(&line)?;
         i += 1;
     }
-    if v6 {
-        return out;
-    }
-    // tcp4_seq_show と udp4_seq_show は 1 行を 149 (TMPSZ - 1) と 127 文字に空白でそろえる (seq_setwidth と seq_pad)。
-    // tcp6 と udp6 はそろえない
-    let width = if want_tcp { 149 } else { 127 };
-    out.lines().map(|l| alloc::format!("{:<width$}\n", l, width = width)).collect()
+    Ok(out)
 }
 
 /// TCP の受ける行列と送る行列のバイト (Linux の get_tcp4_sock と tcp_diag_get_info: まだ読んでいないもの (rcv_nxt -
@@ -8932,6 +9029,7 @@ fn ext_connect(u: &InetRef) -> Result<(), i64> {
     let ep = if v6 { IpEndpoint::new(ip6(daddr6), dport) } else { IpEndpoint::new(IpAddress::Ipv4(ipv4(daddr)), dport) };
     if n.sockets.get_mut::<tcp::Socket>(h).connect(n.iface.context(), ep, local).is_err() {
         n.sockets.remove(h);
+        u.borrow_mut().out = None;
         return Err(crate::why::inval());
     }
     net::belongs(h, Some(wake_of(u)));
@@ -9336,14 +9434,17 @@ pub fn ext_ts_poll() {
 
 /// smoltcp のものを手放す (TCP は FIN を送り終わるまで net.rs が持つ)
 fn ext_close(u: &InetRef) {
+    let net;
     let (h, l, tcp) = {
         let mut s = u.borrow_mut();
+        net = s.net;
+        s.out = None;
         (s.ext.take(), s.ext_listen.take(), s.tcp)
     };
     let Some(n) = net::get() else { return };
     if let Some(h) = h {
         if tcp {
-            net::orphan(h);
+            net::orphan(h, net);
         } else {
             n.sockets.remove(h);
         }
@@ -9367,6 +9468,9 @@ fn ext_rebind(u: &InetRef) {
     }
     let h = {
         let mut s = u.borrow_mut();
+        if !tcp {
+            s.out = None;
+        }
         if tcp { s.ext_listen.take().unwrap_or_default() } else { s.ext.take().into_iter().collect() }
     };
     if let Some(n) = net::get() {

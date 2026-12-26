@@ -315,6 +315,8 @@ impl<'a> SocketSet<'a> {
             }
             if item.meta.neighbor_pending() {
                 self.index.waiting.insert(i);
+            } else {
+                self.index.waiting.remove(&i);
             }
         }
     }

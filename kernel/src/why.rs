@@ -229,7 +229,7 @@ pub fn at(e: i64, path: &str, name: &str) -> i64 {
             *n = Note { code, errno: (-e) as u16, ..NONE };
         }
         if n.plen == 0 && n.nlen == 0 {
-            n.plen = copy(&mut n.path, path);
+            n.plen = copy(&mut n.path, crate::home::plain(path));
             n.nlen = copy(&mut n.name, name);
         }
     }
@@ -242,7 +242,7 @@ pub fn at(e: i64, path: &str, name: &str) -> i64 {
 pub fn landlock(access: u64, net: bool, what: &str) -> i64 {
     if let Some(n) = me() {
         *n = Note { code: Code::Landlock, errno: crate::cred::EACCES as u16, want: net as u8, num: access, ..NONE };
-        n.plen = copy(&mut n.path, what);
+        n.plen = copy(&mut n.path, crate::home::plain(what));
     }
     -crate::cred::EACCES
 }

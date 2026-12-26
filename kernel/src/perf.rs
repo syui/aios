@@ -54,7 +54,6 @@ const ENODEV: i64 = 19;
 const EINVAL: i64 = 22;
 const ENOTTY: i64 = 25;
 const ENOSPC: i64 = 28;
-const EMFILE: i64 = 24;
 const EOPNOTSUPP: i64 = 95;
 
 /// struct perf_event_attr の大きさ (PERF_ATTR_SIZE_VER10) と、いちばん小さいもの (VER0)
@@ -824,7 +823,8 @@ impl PerfFile {
             return Ok(crate::vm::Backing::Pages { pages: rb.pages.clone(), off: 0, ro: false, dev: 0, hold: Some(fr.clone()) });
         }
         let locked = Locked::take(n as u64)?;
-        let mut pages = Vec::with_capacity(n);
+        let mut pages = Vec::new();
+        crate::heap::room_in(&mut pages, n)?;
         for _ in 0..n {
             match crate::kalloc::alloc() {
                 Some(p) => pages.push(p),
@@ -1246,7 +1246,7 @@ fn open(uattr: usize, pid: i32, cpu: i32, group_fd: i32, flags: u64) -> R {
     }
     ev.apply_hw();
     let fl = file::O_RDWR;
-    let fd = proc::current().files().add(file::new(Kind::Ops(Rc::new(PerfFile(ev.clone()))), fl), flags & FLAG_FD_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+    let fd = proc::current().files().add(file::new(Kind::Ops(Rc::new(PerfFile(ev.clone()))), fl), flags & FLAG_FD_CLOEXEC != 0, 0)?;
     if let Some(l) = &leader {
         l.siblings.borrow_mut().push(Rc::downgrade(&ev));
     }

@@ -105,18 +105,24 @@ fanotify の FID も同じハンドル。test/fhandle.c は ext4 と tmpfs で L
   (file::fast_getcwd) は、ディレクトリが消えていなければ (vfs::dirs_gone) そのまま。aish の pwd も bash と同じく、消された
   ディレクトリでは -P がしくじり、-L (既定) は $PWD。test/getcwd.c は root で ext4 と tmpfs で Linux と 18 行同じ
 - 名前を変えたとき: Linux は cwd、開いたもの、写したもの、マウント先を dentry で持つので、上のディレクトリの名前が変わっても
-  ついていく。aios はパスの文字でも覚えているので、rename のあとで、その名前を覚えている人の文字をみな書きかえる
-  (vfs::renamed): プロセスの cwd と root、開いたファイル、maps の名前、動かしているプログラム (proc::rename_paths)、マウント先と
-  bind のもと。mount の namespace ごとに、そこから見える名前で。大きなロックなしの道が読んでいる途中で変わらないように、変わる
-  ものがあるときだけ、ほかの CPU を安全なところに止めてから (membarrier::stopped: Linux の stop_machine)。ディレクトリでないものは、
-  だれかが持っているときだけ見る (Inode::others)。写したものは、上のディレクトリのまとめ (PageTable の name_dirs) で、かかわりの
-  ない表を飛ばす。pivot_root と move_mount も同じ書きかえ。ソケットで送っている途中の fd (SCM_RIGHTS) の名前だけは前のまま
+  ついていく。aios は (マウントの番号、マウントの根からのパス) で覚えているので、rename のあとで、そのファイルシステムの同じところを
+  覚えている人のパスをみな書きかえる (vfs::renamed): プロセスの cwd と root、開いたファイル、ソケットで送っている途中の fd、maps の
+  名前、動かしているプログラム (proc::turn)、マウント先と bind のもと。どの namespace のものも、はなれたマウントのものも。大きな
+  ロックなしの道が読んでいる途中で変わらないように、変わるものがあるときだけ、ほかの CPU を安全なところに止めてから
+  (membarrier::stopped: Linux の stop_machine)。ディレクトリでないものは、だれかが持っているときだけ見る (Inode::others)。
+  写したものは、上のディレクトリのまとめ (PageTable の name_dirs) で、かかわりのない表を飛ばす。pivot_root と move_mount も
+  同じ書きかえ (マウントの番号は変わらないので、名前の覚えだけ)
 - cwd が消されたとき (rmdir、rename の上書き): 文字のままだと、同じ名前で作りなおしたほかのディレクトリの中を見て、そこに書く。
   そこを cwd にしている人がいれば (proc::cwd_named)、文字に " (deleted)" をつけ、inode を持たせる (vfs::removed)。相対のパスは
   その inode からたどる (vfs::dead_cwd): stat(".") と open(".") はでき、中に作るのは ENOENT、.. は上のディレクトリ。/proc/PID/cwd も
   " (deleted)" つき。大きなロックなしの道は、この印のある cwd では、ふつうの道へ
 - /proc の fd、cwd、root、exe、maps の名前は、読む人の根 (chroot) から (vfs::seen: Linux の d_path)。根の外のものは、はじめの根から
 - test/dirmove.c は ext4 と tmpfs で Linux と同じ
+- 深いところ (64 段か 1 KiB から。vfs::deep) では、根からのパスの覚えを使わず、持っている inode (cwd、開いたディレクトリ) から
+  1 つずつたどる。覚えは、通ったところをみな持ち、変わったかもみな見るので、段の数だけ重くなる。.. は、上のディレクトリを 1 度に
+  集めて (vfs::chain)、段ごとには名前の終わりだけを持つ。3 万段掘る (mkdir と chdir) のに 0.9 秒、底から .. を 1360 段の stat は 10 ms
+- 持つパスは根から 64 KiB まで、長いパスの合計にも上限がある (aios がえらんだちがい deep-path)。test/deeppath.c は、深く掘る、底で
+  たくさん開く、底にマウントする、底へ名前を変えるのを、特権のない人で 2 度くりかえす。Linux でも通る
 - aios は fs_struct を fd の表といっしょに持つので、「fs を分けている」は fd の表を分けているか (CLONE_FILES だけで分けた子も)
 
 ### chroot と fchroot
@@ -140,6 +146,9 @@ test/fchroot.c は root で Linux と 8 行同じ。
   書けるまで毎回エラー、書けたら 0 (aios がえらんだちがい fsync-error-sticky。doc/linux.md の「aios がえらんだちがい」)。
   sync_file_range (WRITE)、msync (MS_SYNC)、O_SYNC / O_DSYNC と RWF_SYNC / RWF_DSYNC の write も同じ (write は書いた数でなく
   エラー)。sync(2) は何も返さない。たしかめは /proc/ai/ctl の fail io (doc/debug.md) と test/chosen.c。
+  装置がしくじった要求は、Linux の blk_print_req_error と同じはじまりの行で dmesg に (block.rs の failed。virtio-blk、NVMe、SATA、
+  USB のどれも。5 秒に 10 こまで): `I/O error, dev vda, sector 200000 op 0x0:(READ)`。sector は区画でなくディスクの番号。
+  Linux がそのあとに書く flags、phys_seg、prio class は書かない。`aios health` の `io` がこの行を見る。test/diskerr.py
   ほかの書き出しのとちゅうに来た fsync は、それが終わったあとに始まる 1 回でみなすむ (extfs の flush_seq と flush_done。
   Linux の jbd2 の group commit)。test/fsyncmany.c
 - 時刻だけの変わったところ (読んだ時刻、大きさの変わらない書きの更新の時刻) は急がない (extfs の Times): 書き出しのスレッドが 5 秒
@@ -172,7 +181,10 @@ test/fchroot.c は root で Linux と 8 行同じ。
   - 使うとき: ブロックの番号は、ファイルシステムの中で、メタデータとジャーナルのところでないか (ExtFs::valid。Linux の
     block_validity)。inode の番号と中身 (check_inode)、extent の節の印と深さと親のキー (ext_head、ext_sorted)、
     ディレクトリの項目 (dirent) と索引、拡張属性。だめなら EUCLEAN (Linux の EFSCORRUPTED) で、dmesg に
-    `extfs: error: corrupted file system (場所)` (はじめの 10 こ)
+    `extfs: error: corrupted file system (場所)` (5 秒に 10 こまで)。次の書き出しで、スーパーブロックにも書きのこす
+    (note_broken。Linux の ext4_update_super と同じ s_state の EXT4_ERROR_FS、s_error_count、はじめとさいごの時刻と場所):
+    e2fsck は -f がなくても全部を調べて直し、直すまでは、マウントのたびに dmesg で言う。`aios health` の `fs`。
+    Linux の errors=remount-ro と panic (s_errors) は見ず、いつも errors=continue と同じ。test/diskerr.py
   - たしかめは test/badext.py (正しい像を、チェックサムを合わせなおしながらこわして、1 つずつ起こす。落ちない、止まらない、
     区画の外に書かない) と、逆の test/goodext.py (mke2fs の作りかたを変えた正しい像を、こわれていると言わない。使ったあとも
     e2fsck がきれい。手で書いたジャーナルの再生が e2fsck と同じ)
@@ -527,6 +539,61 @@ vfs.rs。Linux の fs/proc_namespace.c (show_mountinfo) と fs/stat.c と同じ�
 
 test/mountinfo.c (75 行: 行の形、親、st_dev、statx と fdinfo の番号、namespace の中の tmpfs・bind・ro・umount・空白の名前、
 ほかのプロセスの mountinfo) は Linux 7.4-rc1 と同じ (`test/ldiff.sh mountinfo @home /tmp`。番号はじかに出さず、そろい方を出す)。
+
+### マウントの木と、開いたもののマウント
+
+home.rs と vfs.rs の Mount、Spot。Linux の struct mount と struct path と同じで、マウントは (親のマウント、その中のパス) の上にあり、
+開いたもの (fd、cwd、根、map したファイル、実行ファイル) は (マウントの番号、マウントの根からのパス) を持つ。名前のパスは、そこから
+作る覚え。マウントの印 (読むだけ、nosuid、nodev、noexec、atime) は、いつも開いたもののマウントのものを見る。
+
+- 名前をたどるとき、マウント先は (いまのマウントの番号、そのディレクトリ) で引く。bind (MS_REC なし) の先には、もとの下のマウント
+  は見えず、上の階にかぶせると、下の深いマウントは見えない (印も)
+- 名前からマウントを引くのは、名前で見えるマウントのマウント先の表で (vfs::Table の deepest と Seen)。マウントの数にも、パスの深さにも
+  よらない。番号、(親、マウント先)、(親、inode) からは Index で。表を書きかえると索引は捨て、つぎに引くときに作る。ハッシュには
+  起動ごとの乱数を入れる (名前は、だれでも選べるので)
+- 数の上限は 1 つの namespace に 100000 (fs.mount-max)、特権のない人は合わせた数にも (aios がえらんだちがい mount-total)。ユーザーの
+  namespace で自分の中に自分を bind すると倍々になるが、17 回めに ENOSPC。65536 このマウントで、いちばん長い 1 回は 15 ms、
+  mountinfo を読むのは 29 ms。test/mountmax.c は Linux と同じ
+- 属性を変えるもの、link、mount は、パスを 1 度だけ読んで 1 度だけ引き (sysfile::target)、読むだけのマウントか、LSM の決まりか、
+  変えるものを、みなその答えで決める。2 度引くと、あいだにほかのスレッドが文字や fd を入れかえられる
+- いまの namespace で、名前のとおりに見えるものは、ふつうのパス。見えないもの (上にかぶせたあと、ほかの namespace の人の
+  fd、/proc/PID/root と cwd、はなれたマウント、外したあと) だけ、パスの頭に印 (`\0mnt:番号/マウントの根からのパス`) をつけて渡す。
+  `..` は Linux の follow_dotdot と同じく、マウントの根からは親のマウントへ
+- 外したマウント (umount -l、なくなった namespace) は、開いたものがあるあいだ、まとまりからはなれてのこる (vfs::LIMBO。Linux の
+  umount_tree)。だれも使わなくなれば片づけ、どこにもマウントしていないファイルシステムには知らせる (Inode::unmounted: FUSE は切る)
+- ユーザーの namespace といっしょに写したマウントは、中では外せない (Mount::fixed。Linux の MNT_LOCKED): umount、MS_MOVE、
+  pivot_root は EINVAL。その下にかくれたものを見せる bind (MS_REC なし) と open_tree も (has_locked_children)
+- いまの namespace のものでなければ、bind のもとにも、マウント先にもできない (Linux の check_mnt: EINVAL)。ほかの namespace の
+  ものは、setuid も効かない (mnt_may_suid)。landlock は、ファイルシステムの同じところかでくらべる (vfs::beneath_far)。AppArmor
+  では名前のないもの (disconnected path): attach_disconnected のプロファイルでなければ EACCES
+- たどるあいだに (ディスクや FUSE で待つ)、マウントの表が変わったら、はじめからたどりなおす (vfs::steady。Linux の mount_lock の版)
+- 人に見せる名前 (/proc、audit、aios health) には印をつけない (home::plain)
+
+test/mntparent.c、test/mntlocked.c、test/nsfd.c は root で Linux と同じ。
+
+### statfs の f_flags
+
+マウントの印 (ST_RDONLY、ST_NOSUID、ST_NODEV、ST_NOEXEC、ST_NOATIME、ST_NODIRATIME、ST_RELATIME、ST_NOSYMFOLLOW) と ST_VALID
+(Linux の calculate_f_flags。vfs::mount_st)。コンテナの道具 (runc) は、ここで見た印をつけて bind をマウントしなおす。パイプ、
+ソケット、名前のない inode、pidfd は、それぞれのファイルシステムの f_type で (file::OpenFile::own_fs)。test/nsfd.c。
+
+### /proc のオプションと、見せるプロセス
+
+procfs.rs の Sb (Linux の struct proc_fs_info)。マウントごとに 1 つ。
+
+- 見せるのは、マウントした人の PID の namespace のプロセスで、番号もそのもの (stat、status、children、self、fdinfo ...)。だれが読んでも
+  同じ (外から中の /proc を見ると中の番号。そこにいない人の self は ENOENT)。中身を作るあいだだけ、番号の読みかえ (ns.rs の to_local) の
+  向きをそのマウントのものにする (`ns::view`)。pidns=PATH (fsconfig なら口でも) で、自分の内の namespace のものも
+- hidepid=: ほかの人の /proc/PID を、1 (noaccess) は中に入れず (EPERM)、2 (invisible) はあることも見せず (ENOENT)、4 (ptraceable) は
+  ptrace で読める人だけに。1 と 2 は gid= のグループの人には見せる。mount -o remount で変えられる
+- subset=pid: プロセスと self、thread-self だけ (マウントするときだけ)
+- ユーザーの namespace の中で新しくマウントできる proc と sysfs は、いま同じものが、上に何もかぶさらずに見えているときだけ
+  (`vfs::not_revealing`。Linux の mount_too_revealing。だめなら EPERM)。コンテナが /proc/sys の上にかぶせたもの、読むだけにしたものを、
+  マウントしなおして見る・書くことができないように。subset=pid のものはいつでも。aibox の部屋がかくす /proc/ai なども同じ
+- proc、sysfs、cgroup2 をマウントできるのは、いまいる PID、NET、cgroup の namespace の持ち主に CAP_SYS_ADMIN を持つ人だけ
+  (`ns::may_mount`。Linux の mount_capable)。マウントの namespace だけを自分で作った人は EPERM
+
+test/procopts.c、test/revealing.c。
 
 ### 新しい mount の API (fsopen、fsmount、move_mount、open_tree)
 

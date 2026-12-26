@@ -8,6 +8,7 @@
 //   だれでも読めるが、wheel でない人には自分 (実 uid) のものだけ (ほかの人が開こうとしたパスは見せない)。
 //   aish はコマンドが 0 でなく終わったとき、その pid のものを出す
 // aiproc (/proc/ai) を切ったカーネルでは残さない
+use crate::aiproc::Who;
 use crate::cell::Bkl;
 use crate::spinlock::SpinLock;
 use crate::why::{copy, Code, Note, CODES, NONE, PATH};
@@ -32,8 +33,8 @@ struct Ent {
     ns: u64,
     tgid: u32,
     tid: u32,
-    /// 呼んだ人の実 uid (wheel でない人には自分のものだけ見せる)
-    uid: u32,
+    /// 呼んだ人 (wheel でない人には自分のものだけ見せる)
+    who: Who,
     nr: u16,
     errno: u16,
     comm: [u8; 16],
@@ -48,7 +49,7 @@ struct Ring {
     total: u64,
 }
 
-const EMPTY: Ent = Ent { ns: 0, tgid: 0, tid: 0, uid: 0, nr: 0, errno: 0, comm: [0; 16], note: NONE };
+const EMPTY: Ent = Ent { ns: 0, tgid: 0, tid: 0, who: Who::NONE, nr: 0, errno: 0, comm: [0; 16], note: NONE };
 static MAIN: SpinLock<Ring> = SpinLock::new(Ring { ev: [EMPTY; N], head: 0, len: 0, total: 0 });
 static PROBE: SpinLock<Ring> = SpinLock::new(Ring { ev: [EMPTY; N], head: 0, len: 0, total: 0 });
 
@@ -111,7 +112,7 @@ fn done(nr: u64, e: i64, a: &[u64]) {
             note.asked = true;
         }
     }
-    let ent = Ent { ns: crate::timer::uptime_ns(), tgid: p.tgid as u32, tid: p.pid as u32, uid: p.cred.uid, nr: nr as u16, errno: (-e) as u16, comm: p.comm, note };
+    let ent = Ent { ns: crate::timer::uptime_ns(), tgid: p.tgid as u32, tid: p.pid as u32, who: Who::of(p), nr: nr as u16, errno: (-e) as u16, comm: p.comm, note };
     push(probe(nr, e), ent);
 }
 
@@ -124,7 +125,7 @@ pub fn fast_missing(p: &crate::proc::Proc, nr: u64, path: &str) {
     }
     let mut note = Note { code: Code::MissingCached, errno: 2, ..NONE };
     note.plen = copy(&mut note.path, path);
-    let ent = Ent { ns: crate::timer::uptime_ns(), tgid: p.tgid as u32, tid: p.pid as u32, uid: p.cred.uid, nr: nr as u16, errno: 2, comm: p.comm, note };
+    let ent = Ent { ns: crate::timer::uptime_ns(), tgid: p.tgid as u32, tid: p.pid as u32, who: Who::of(p), nr: nr as u16, errno: 2, comm: p.comm, note };
     push(probe(nr, -2), ent);
 }
 
@@ -137,7 +138,7 @@ pub fn fast_missing_at(p: &crate::proc::Proc, nr: u64, dir: &str, name: &str) {
     let mut note = Note { code: Code::Missing, errno: 2, ..NONE };
     note.plen = copy(&mut note.path, dir);
     note.nlen = copy(&mut note.name, name);
-    let ent = Ent { ns: crate::timer::uptime_ns(), tgid: p.tgid as u32, tid: p.pid as u32, uid: p.cred.uid, nr: nr as u16, errno: 2, comm: p.comm, note };
+    let ent = Ent { ns: crate::timer::uptime_ns(), tgid: p.tgid as u32, tid: p.pid as u32, who: Who::of(p), nr: nr as u16, errno: 2, comm: p.comm, note };
     push(probe(nr, -2), ent);
 }
 
@@ -148,7 +149,7 @@ pub fn fast_not_link(p: &crate::proc::Proc, nr: u64, path: &str) {
     }
     let mut note = Note { code: Code::NotLink, errno: 22, asked: true, ..NONE };
     note.plen = copy(&mut note.path, path);
-    let ent = Ent { ns: crate::timer::uptime_ns(), tgid: p.tgid as u32, tid: p.pid as u32, uid: p.cred.uid, nr: nr as u16, errno: 22, comm: p.comm, note };
+    let ent = Ent { ns: crate::timer::uptime_ns(), tgid: p.tgid as u32, tid: p.pid as u32, who: Who::of(p), nr: nr as u16, errno: 22, comm: p.comm, note };
     push(probe(nr, -22), ent);
 }
 
@@ -262,13 +263,13 @@ fn sentence(n: &Note, syscall: &str) -> String {
 
 /// 読みはじめで作ったもの (だれ向けか、中身)。/proc/ai/why は大きく (512 行ほど) いくつかに分けて読まれるので、続きは
 /// これを切って返す (読むたびに作りなおすと、そのあいだに増えたものと ago_ms で行がずれる)
-static CACHE: Bkl<Option<(Option<u32>, String)>> = Bkl::new(None);
+static CACHE: Bkl<Option<(Option<Who>, String)>> = Bkl::new(None);
 
 /// /proc/ai/why の中身 (off から)。off が 0 なら作りなおす (大きなロックを持って呼ぶ)
-pub fn read_at(off: usize, buf: &mut [u8], uid: Option<u32>) -> usize {
-    let cache = CACHE.get();
-    if off == 0 || cache.as_ref().is_none_or(|c| c.0 != uid) {
-        *cache = Some((uid, text(uid)));
+pub fn read_at(off: usize, buf: &mut [u8]) -> usize {
+    let (cache, who) = (CACHE.get(), Who::reader());
+    if off == 0 || cache.as_ref().is_none_or(|c| c.0 != who) {
+        *cache = Some((who, text()));
     }
     let s = &cache.as_ref().unwrap().1;
     if off >= s.len() {
@@ -279,8 +280,9 @@ pub fn read_at(off: usize, buf: &mut [u8], uid: Option<u32>) -> usize {
     n
 }
 
-/// /proc/ai/why (uid があればその人のものだけ): 新しい順に 1 行 1 つの JSON。はじめの行は様子
-pub fn text(uid: Option<u32>) -> String {
+/// /proc/ai/why (いま読む人が見てよいものだけ): 新しい順に 1 行 1 つの JSON。はじめの行は様子
+pub fn text() -> String {
+    let who = Who::reader();
     let now = crate::timer::uptime_ns();
     let mut ents: Vec<(bool, Ent)> = Vec::new();
     let mut total = [0u64; 2];
@@ -288,7 +290,7 @@ pub fn text(uid: Option<u32>) -> String {
         let r = ring.lock();
         for i in 0..r.len {
             let e = r.ev[(r.head + N - 1 - i) % N];
-            if uid.is_none_or(|u| u == e.uid) {
+            if who.is_none_or(|r| e.who.seen_by(&r)) {
                 ents.push((k == 1, e));
             }
         }

@@ -2,11 +2,13 @@
 use crate::file::{self, FileRef, Kind, Pipe, Stat, EBADF, EINVAL};
 use crate::cred::{self, Cred, R as PR, W as PW, X as PX};
 use crate::fs;
+use crate::home::Spot;
 // ファイルの出来事の知らせ (Linux の fsnotify: inotify は vfs::notify の向こう)
 use crate::vfs::notify as inotify;
 use crate::proc;
 use crate::security::PathOp;
 use crate::vfs::{self, InodeRef, NewNode, S_IFMT};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -19,7 +21,6 @@ const EBUSY: i64 = 16;
 const EEXIST: i64 = 17;
 const ENOTDIR: i64 = 20;
 pub const EISDIR: i64 = 21;
-const EMFILE: i64 = 24;
 const ENOTTY: i64 = 25;
 const ERANGE: i64 = 34;
 const ENOTEMPTY: i64 = 39;
@@ -95,9 +96,11 @@ pub fn file_of(fd: u64) -> Result<FileRef, i64> {
 }
 
 fn inode_of(fd: u64) -> Result<InodeRef, i64> {
-    let f = file_of(fd)?;
-    let f = f.borrow();
-    f.node().map(|(i, _)| i.clone()).ok_or_else(crate::why::inval)
+    inode_in(&file_of(fd)?)
+}
+
+fn inode_in(f: &FileRef) -> Result<InodeRef, i64> {
+    f.borrow().node().map(|(i, _)| i.clone()).ok_or_else(crate::why::inval)
 }
 
 /// dirfd と path から、探索の基準にするディレクトリ (先頭 / なし)
@@ -109,18 +112,12 @@ pub fn base_ino(dirfd: i64, path: &str) -> Result<Option<(InodeRef, String)>, i6
     let f = file_of(dirfd as u64)?;
     let f = f.borrow();
     match &f.kind {
-        Kind::Inode(i, p) if i.meta().is_dir() => Ok(Some((i.clone(), p.clone()))),
+        Kind::Inode(i, p) if i.meta().is_dir() => Ok(Some((i.clone(), p.here().into_owned()))),
         _ => Err(-ENOTDIR),
     }
 }
 
-/// dirfd + path の inode。path が空で AT_EMPTY_PATH なら dirfd 自身
-pub fn at(dirfd: i64, pathp: usize, flags: u64) -> Result<InodeRef, i64> {
-    let path = user_str(pathp)?;
-    at_path(dirfd, &path, flags)
-}
-
-/// at と同じ (パスはもうユーザーから写したもの: newfstatat などが 2 度写さないように)
+/// dirfd + path (ユーザーから写したもの) の inode。path が空で AT_EMPTY_PATH なら dirfd 自身
 fn at_path(dirfd: i64, path: &str, flags: u64) -> Result<InodeRef, i64> {
     if path.is_empty() {
         if flags & AT_EMPTY_PATH == 0 {
@@ -128,7 +125,7 @@ fn at_path(dirfd: i64, path: &str, flags: u64) -> Result<InodeRef, i64> {
         }
         // AT_FDCWD なら、いまのディレクトリ
         if dirfd == AT_FDCWD {
-            return vfs::cwd_inode(&proc::current().files().cwd.clone());
+            return vfs::cwd_inode(&proc::current().files().cwd());
         }
         return inode_of(dirfd as u64);
     }
@@ -138,7 +135,7 @@ fn at_path(dirfd: i64, path: &str, flags: u64) -> Result<InodeRef, i64> {
     if !path.starts_with('/') && dirfd != AT_FDCWD {
         let f = file_of(dirfd as u64)?;
         let hit = match &f.borrow().kind {
-            Kind::Inode(i, p) if i.meta().is_dir() => vfs::cached_ino_at(i, p, path, follow),
+            Kind::Inode(i, p) if i.meta().is_dir() => vfs::cached_ino_at(i, &p.here(), path, follow),
             _ => return Err(-ENOTDIR),
         };
         if let Some(r) = hit {
@@ -148,7 +145,7 @@ fn at_path(dirfd: i64, path: &str, flags: u64) -> Result<InodeRef, i64> {
     match base_ino(dirfd, path)? {
         // 開いているディレクトリから (ルートからたどりなおさない)
         Some((dir, dir_path)) => vfs::lookup_at(&dir, &dir_path, path, follow).map(|(_, i)| i),
-        None => vfs::resolve(&proc::current().files().cwd.clone(), path, follow),
+        None => vfs::resolve(&proc::current().files().cwd(), path, follow),
     }
 }
 
@@ -157,30 +154,26 @@ pub fn at_full(dirfd: i64, path: &str, flags: u64) -> Result<(String, InodeRef),
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     match base_ino(dirfd, path)? {
         Some((dir, dir_path)) => vfs::lookup_at(&dir, &dir_path, path, follow),
-        None => vfs::lookup(&proc::current().files().cwd.clone(), path, follow),
+        None => vfs::lookup(&proc::current().files().cwd(), path, follow),
     }
 }
 
-/// at と同じものを探し、そのパス (先頭 / なし) を返す
-fn old_path(dirfd: i64, pathp: usize, flags: u64) -> Result<String, i64> {
-    let path = user_str(pathp)?;
+/// dirfd + path のもの: マウントとその中のパス (Spot) と、inode (Linux の struct path)。変えるものは、これで 1 度だけ引く:
+/// 見るもの (読むだけのマウントか、LSM の決まり) と変えるものをべつに引くと、あいだにほかのスレッドがパスの文字や fd を入れかえられる
+fn target(dirfd: i64, path: &str, flags: u64) -> Result<(Spot, InodeRef), i64> {
+    if !path.is_empty() {
+        return at_full(dirfd, path, flags).map(|(p, i)| (Spot::new(p), i));
+    }
     // 空のパスは、AT_EMPTY_PATH でなければ dirfd を見る前に ENOENT (Linux の getname)
-    if path.is_empty() && flags & AT_EMPTY_PATH == 0 {
+    if flags & AT_EMPTY_PATH == 0 {
         return Err(-ENOENT);
     }
-    if path.is_empty() {
-        if dirfd == AT_FDCWD {
-            return Ok(proc::current().files().cwd.trim_start_matches('/').into());
-        }
-        let f = file_of(dirfd as u64)?;
-        let f = f.borrow();
-        return f.node().map(|(_, p)| p.trim_start_matches('/').into()).ok_or_else(crate::why::inval);
+    if dirfd == AT_FDCWD {
+        let cwd = proc::current().files().cwd();
+        let ino = vfs::cwd_inode(&cwd)?;
+        return Ok((Spot::new(cwd), ino));
     }
-    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-    match base_ino(dirfd, &path)? {
-        Some((dir, dir_path)) => vfs::lookup_at(&dir, &dir_path, &path, follow).map(|(p, _)| p),
-        None => vfs::lookup(&proc::current().files().cwd.clone(), &path, follow).map(|(p, _)| p),
-    }
+    file_of(dirfd as u64)?.borrow().node().map(|(i, p)| (p.clone(), i.clone())).ok_or_else(crate::why::inval)
 }
 
 /// 作る・消す・名前を変えるところ (vfs::parent_last)。空のパスは dirfd を見る前に ENOENT (Linux の getname)
@@ -197,13 +190,13 @@ pub fn last_at_dead(dirfd: i64, path: &str) -> Result<vfs::Parent, i64> {
         return Err(-ENOENT);
     }
     let start = base_ino(dirfd, path)?;
-    vfs::parent_last(start, &proc::current().files().cwd.clone(), path)
+    vfs::parent_last(start, &proc::current().files().cwd(), path)
 }
 
 /// 作る・消すところの親のディレクトリを statc の表に覚えさせる: 次からは、大きなロックなしの作る・消す (fastdir.rs) が
 /// それで親を引く
 fn learn_parent(p: &vfs::Parent) {
-    crate::statc::learn_dir(&alloc::format!("/{}", dir_of(&p.full)), &p.dir, mgtime(&p.dir));
+    crate::statc::learn_dir(&alloc::format!("/{}", p.home()), &p.dir, mgtime(&p.dir));
 }
 
 /// 作るもの (mknod、symlink、link の新しい名前) の最後の名前: . と .. と / はもうあるもの (EEXIST)。name/ は
@@ -225,49 +218,32 @@ fn new_name(p: &vfs::Parent) -> Result<(), i64> {
     p.dir.no_new()
 }
 
-/// dirfd + path が読むだけのマウントの下なら EROFS (chmod、chown、utimensat、truncate)
-fn writable_at(dirfd: i64, pathp: usize, flags: u64) -> Result<(), i64> {
-    vfs::check_writable(&old_path(dirfd, pathp, flags)?)
-}
-
-/// fd の開いているファイルが読むだけのマウントの下なら EROFS
-fn writable_fd(fd: u64) -> Result<(), i64> {
-    match file_of(fd)?.borrow().node() {
-        Some((_, p)) => vfs::check_writable(p.trim_start_matches('/')),
+/// 開いているファイルが読むだけのマウントの下なら EROFS
+fn writable_file(f: &FileRef) -> Result<(), i64> {
+    match f.borrow().node() {
+        Some((_, p)) => vfs::check_writable(&p.here()),
         None => Ok(()),
     }
 }
 
-/// LSM (パスの名前で決めるもの: AppArmor): dirfd と pathp のものを、パスの決まりで (決まりのついたプロセスだけ、
-/// 名前を引く: security::path_mediated)
-fn lsm_at(op: PathOp, dirfd: i64, pathp: usize, flags: u64) -> Result<(), i64> {
+/// LSM (パスの名前で決めるもの: AppArmor): たどったもの (full, ino) を、パスの決まりで (決まりのついたプロセスだけ:
+/// security::path_mediated)
+fn lsm_on(op: PathOp, full: &str, ino: &InodeRef) -> Result<(), i64> {
     if !crate::security::path_mediated() {
         return Ok(());
     }
-    let full = old_path(dirfd, pathp, flags)?;
-    let m = at(dirfd, pathp, flags)?.meta();
-    crate::security::path_perm(op, &full, m.is_dir(), m.uid)
+    let m = ino.meta();
+    crate::security::path_perm(op, full, m.is_dir(), m.uid)
 }
 
-/// LSM: fd の開いているファイルを、そのパスの決まりで (パイプやソケットなど名前のないものは見ない: Linux も
-/// path_mediated_fs でないもの)
-pub fn lsm_fd(op: PathOp, fd: u64) -> Result<(), i64> {
-    if !crate::security::path_mediated() {
-        return Ok(());
-    }
-    lsm_file(op, &file_of(fd)?)
-}
-
-/// lsm_fd と同じ (開いたファイルから)
-fn lsm_file(op: PathOp, f: &FileRef) -> Result<(), i64> {
+/// LSM: 開いているファイルを、そのパスの決まりで (パイプやソケットなど名前のないものは見ない: Linux も path_mediated_fs で
+/// ないもの)
+pub fn lsm_file(op: PathOp, f: &FileRef) -> Result<(), i64> {
     if !crate::security::path_mediated() {
         return Ok(());
     }
     match f.borrow().node() {
-        Some((i, p)) => {
-            let m = i.meta();
-            crate::security::path_perm(op, p, m.is_dir(), m.uid)
-        }
+        Some((i, p)) => lsm_on(op, &p.here(), i),
         None => Ok(()),
     }
 }
@@ -655,7 +631,7 @@ fn read_flags(fd: u64, buf: usize, len: usize, flags: u32, dontwait: bool, ra: u
             // パイプは、いまある分をみな 1 回で (大きくしたパイプは 1 MiB まで: Linux の pipe_read)
             let pipe = pipe_packets(&f);
             if pipe.is_some() {
-                want = (len - done).min(have).min(file::PIPE_MAX);
+                want = (len - done).min(have).min(1 << 20);
             }
             let room = proc::current().pt().reachable(buf + done, want, true);
             if room < want {
@@ -870,7 +846,7 @@ fn positional(fd: u64, off: i64, write: bool) -> Result<FileRef, i64> {
 /// ふつうのファイルなら、その inode と開いたときのパス (inotify)
 pub fn inode_path(f: &FileRef) -> Option<(InodeRef, String)> {
     match &f.borrow().kind {
-        Kind::Inode(i, p) => Some((i.clone(), p.clone())),
+        Kind::Inode(i, p) => Some((i.clone(), p.here().into_owned())),
         _ => None,
     }
 }
@@ -1022,7 +998,7 @@ fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
         && !f.borrow().nonotify
         && let Kind::Inode(_, path) = &f.borrow().kind
     {
-        inotify::file_event(path, i, inotify::IN_MODIFY);
+        inotify::file_event(&path.here(), i, inotify::IN_MODIFY);
     }
     write_sync(&f, flags, done)?;
     Ok(done as i64)
@@ -1393,7 +1369,7 @@ fn gather(v: &[(usize, usize)], total: usize) -> Result<Vec<u8>, i64> {
 fn readv_pipe(f: &FileRef, v: &[(usize, usize)], total: usize, nowait: bool, packets: bool) -> R {
     let mut max = total.min(CHUNK);
     if let Some(have) = stream_has_data(f) {
-        max = total.min(have).min(file::PIPE_MAX);
+        max = total.min(have).min(1 << 20);
         let pt = proc::current().pt();
         let mut room = 0;
         for &(base, len) in v {
@@ -1503,7 +1479,7 @@ fn atomic_write(f: &FileRef, v: &[(usize, usize)], total: usize, pos: u64, flags
         if !f.borrow().nonotify
             && let Kind::Inode(_, path) = &f.borrow().kind
         {
-            inotify::file_event(path, &i, inotify::IN_MODIFY);
+            inotify::file_event(&path.here(), &i, inotify::IN_MODIFY);
         }
         return Ok(r);
     }
@@ -1647,13 +1623,14 @@ fn open_async(r: R) -> R {
 fn open_path(dirfd: i64, pathp: usize, flags: u64, mode: u64) -> R {
     let path = user_str(pathp)?;
     let flags = open_flags(flags)?;
+    proc::current().files().spare()?;
     if path.is_empty() {
         return Err(-ENOENT);
     }
     // 開いているディレクトリからはそこから (ルートからたどりなおさない: 上のディレクトリが通れなくなっても、
     // 名前が変わっても。Linux と同じ)
     let start = base_ino(dirfd, &path)?;
-    let cwd = proc::current().files().cwd.clone();
+    let cwd = proc::current().files().cwd();
     let lookup = |follow: bool| match &start {
         Some((dir, dir_path)) => vfs::lookup_at(dir, dir_path, &path, follow),
         None => vfs::lookup(&cwd, &path, follow),
@@ -1670,7 +1647,7 @@ fn open_path(dirfd: i64, pathp: usize, flags: u64, mode: u64) -> R {
                 _ => {}
             }
         }
-        let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+        let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0)?;
         return Ok(fd as i64);
     }
     // O_CREAT: 親までたどってから (そこまでのしくじりが先)、. .. / はもうあるディレクトリ (O_EXCL なら EEXIST、
@@ -1700,25 +1677,26 @@ fn open_path(dirfd: i64, pathp: usize, flags: u64, mode: u64) -> R {
     // その中のファイルを、はじめて開くときに大きなロックなしで引ける (statc::learn_lookup は親のディレクトリが表にいる。
     // rg や find はディレクトリを opendir して、その中を開く)
     let learn = flags & !(SIMPLE_OPEN | O_DIRECTORY) == 0 && (dirfd == AT_FDCWD || path.starts_with('/'));
-    let found = match lookup(follow) {
+    let (full, ino) = match lookup(follow) {
         Err(e) if e == -ENOENT && learn => {
             crate::statc::learn_missing(&path, true);
             return Err(e);
         }
         r => r?,
     };
+    let at = Spot::new(full);
     // 大きなロックなしの open が、いまの答えを表で確かめてから来たもの (棚になかった) は、覚えなおさない。新しく開くには
     // 親のディレクトリも表にいる (fastdir::fast_open) ので、なければそれを
-    if learn && found.1.fast_stat() {
+    if learn && ino.fast_stat() {
         if !crate::statc::seen_take(proc::current().pid, pathp) {
-            crate::statc::learn(&path, true, &found.1, mgtime(&found.1));
-        } else if crate::statc::dir_of(proc::current(), dir_of(&found.0).as_bytes()).is_none()
-            && let Ok((full, dir)) = vfs::lookup("", dir_of(&found.0), true)
+            crate::statc::learn(&path, true, &ino, mgtime(&ino));
+        } else if crate::statc::dir_of(proc::current(), dir_of(&at.here()).as_bytes()).is_none()
+            && let Ok((full, dir)) = vfs::lookup("", dir_of(&at.here()), true)
         {
             crate::statc::learn_dir(&alloc::format!("/{}", full), &dir, mgtime(&dir));
         }
     }
-    open_found(Ok(found), flags, mode)
+    open_found(Ok((at, ino)), flags, mode)
 }
 
 /// 大きなロックなしの open が開けるフラグ (O_RDONLY と、O_LARGEFILE、O_CLOEXEC、O_NOCTTY): file::fast_open
@@ -1729,7 +1707,7 @@ const SIMPLE_OPEN: u64 = crate::arch::abi::O_LARGEFILE as u64 | O_CLOEXEC | 0o40
 /// また同じことを (合わせて 40 まで)。中身の終わりが / なら引く前に EISDIR、. や .. ならディレクトリ (EISDIR)。
 /// 指す先のないリンクなら、その指す先に作る。O_EXCL なら最後の名前は覚えていても聞きなおす (Linux の LOOKUP_EXCL:
 /// Inode::lookup_fresh)
-type Found = Result<(String, InodeRef), (InodeRef, String, String)>;
+type Found = Result<(Spot, InodeRef), (InodeRef, String, String)>;
 
 fn create_target(mut p: vfs::Parent, follow: bool, excl: bool) -> Result<Found, i64> {
     for _ in 0..40 {
@@ -1745,27 +1723,29 @@ fn create_target(mut p: vfs::Parent, follow: bool, excl: bool) -> Result<Found, 
         p.name_ok()?;
         p.dir.ready(vfs::Soon::Create(&p.name, false));
         // あるものは、かぶせてあればその上のもの (ファイルの bind マウント: /etc/hosts などを O_CREAT で開いても下に書かない)
-        let link = match if excl { p.dir.lookup_fresh(&p.name) } else { p.dir.lookup(&p.name) }.map(vfs::cross) {
-            Ok(c) if follow && c.meta().mode & S_IFMT == vfs::S_IFLNK => {
+        let link = match if excl { p.dir.lookup_fresh(&p.name) } else { p.dir.lookup(&p.name) }.map(|i| vfs::cross_by(&p.home(), &p.name, i)) {
+            Ok((_, c)) if follow && c.meta().mode & S_IFMT == vfs::S_IFLNK => {
                 vfs::may_follow_link(&p.dir.meta(), &c.meta())?;
                 c.readlink()?
             }
-            Ok(c) => {
+            Ok((full, c)) => {
+                let at = Spot::new(full);
                 if !excl {
                     vfs::may_create_in_sticky(&p.dir.meta(), &c.meta())?;
                 }
-                return Ok(Ok((p.full, c)));
+                return Ok(Ok((at, c)));
             }
             Err(e) if e == -ENOENT => {
                 p.dir.no_new()?;
-                return Ok(Err((p.dir, p.name, p.full)));
+                let full = p.full();
+                return Ok(Err((p.dir, p.name, full)));
             }
             Err(e) => return Err(e),
         };
         if link.is_empty() {
             return Err(-ENOENT);
         }
-        p = vfs::parent_last(None, &alloc::format!("/{}", dir_of(&p.full)), &link)?;
+        p = vfs::parent_last(Some((p.dir.clone(), p.home())), "", &link)?;
         if p.slash {
             return Err(-EISDIR);
         }
@@ -1777,9 +1757,11 @@ fn create_target(mut p: vfs::Parent, follow: bool, excl: bool) -> Result<Found, 
 /// mode は umask をかけて (作ったばかりなので mode に関係なく開ける)。O_EXCL がなければ、あとで linkat
 /// (AT_EMPTY_PATH か /proc/self/fd/N) で名前をつけられる
 fn open_tmpfile(full: String, dir: InodeRef, flags: u64, mode: u64) -> R {
+    let at = Spot::new(full);
     if !dir.meta().is_dir() {
         return Err(-ENOTDIR);
     }
+    let full = at.here();
     vfs::check_writable(&full)?;
     let c = cred::current();
     parent_writable(&c, &dir)?;
@@ -1791,14 +1773,15 @@ fn open_tmpfile(full: String, dir: InodeRef, flags: u64, mode: u64) -> R {
     let lsm_deny = crate::security::file_open(&crate::security::FileOpen { path: &full, flags: flags as u32, dir: true, ouid: 0, how: crate::security::How::Tmpfile, dev: false })?;
     let ino = dir.tmpfile(mode as u32 & 0o7777 & !umask(), flags & O_EXCL == 0)?;
     own_new(&c, &dir, &ino)?;
-    let name = alloc::format!("{}/#{} (deleted)", full, ino.meta().ino);
+    let own = at.child(&alloc::format!("#{} (deleted)", ino.meta().ino));
+    let name = own.here().into_owned();
     // 開く許し (Linux の vfs_tmpfile → finish_open の do_dentry_open: fsnotify_open_perm。だめなら作ったものは捨てて、
     // 閉じる知らせもない)、開けたら OPEN (fsnotify_open: 名前は "#番号" で、入っているディレクトリの子として)
     inotify::perm(&name, &ino, inotify::FS_OPEN_PERM)?;
-    let f = file::new(Kind::Inode(ino.clone(), name.clone()), file_flags(flags));
+    let f = file::new(Kind::Inode(ino.clone(), own), file_flags(flags));
     f.borrow_mut().lsm_deny = lsm_deny;
     inotify::file_event(&name, &ino, inotify::IN_OPEN);
-    let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+    let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0)?;
     Ok(fd as i64)
 }
 
@@ -1855,6 +1838,7 @@ fn openat2_how(dirfd: i64, pathp: usize, howp: usize, size: usize) -> R {
         return open_path(dirfd, pathp, flags, mode);
     }
     let path = user_str(pathp)?;
+    proc::current().files().spare()?;
     if path.is_empty() {
         return Err(-ENOENT);
     }
@@ -1895,7 +1879,7 @@ fn openat2_how(dirfd: i64, pathp: usize, howp: usize, size: usize) -> R {
     }
     let creat = flags & O_CREAT != 0;
     let found = match vfs::lookup_resolve_excl(start, &path, follow, resolve, creat, creat && flags & O_EXCL != 0)? {
-        vfs::Resolved::Found(full, ino) => Ok((full, ino)),
+        vfs::Resolved::Found(full, ino) => Ok((Spot::new(full), ino)),
         vfs::Resolved::Missing(parent, dir, name) if flags & O_CREAT != 0 => {
             // name/ は作れない
             if path.ends_with('/') {
@@ -1922,20 +1906,20 @@ pub(crate) fn file_flags(flags: u64) -> u32 {
 /// dirfd のディレクトリ (inode, パス)。AT_FDCWD ならいまのディレクトリ
 fn start_dir(dirfd: i64) -> Result<(InodeRef, String), i64> {
     if dirfd == AT_FDCWD {
-        let cwd = proc::current().files().cwd.clone();
+        let cwd = proc::current().files().cwd();
         return Ok((vfs::cwd_inode(&cwd)?, cwd));
     }
     let f = file_of(dirfd as u64)?;
     let f = f.borrow();
     match &f.kind {
-        Kind::Inode(i, p) if i.meta().is_dir() => Ok((i.clone(), p.clone())),
+        Kind::Inode(i, p) if i.meta().is_dir() => Ok((i.clone(), p.here().into_owned())),
         _ => Err(-ENOTDIR),
     }
 }
 
 /// openat と openat2 の残り: あったもの (パス, inode) を開くか、なかったもの (親, 名前, パス) を O_CREAT で作って開く
 fn open_found(found: Found, flags: u64, mode: u64) -> R {
-    let (full, ino) = match found {
+    let (at, ino) = match found {
         Ok(found) => {
             if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
                 return Err(-EEXIST);
@@ -1951,6 +1935,7 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
             found
         }
         Err((parent, name, full)) => {
+            let at = Spot::new(full.clone());
             vfs::check_writable(&full)?;
             // Linux の may_o_create の順: LSM の作る (security_path_mknod: landlock の MAKE_REG、AppArmor の create)、それから
             // 親の許可 (DAC)
@@ -1985,11 +1970,11 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
                 },
             };
             inotify::file_event(&full, &ino, inotify::IN_OPEN);
-            let f = file::new(Kind::Inode(ino, full), file_flags(flags));
+            let f = file::new(Kind::Inode(ino, at), file_flags(flags));
             rw_hint_forget(&f.borrow());
             f.borrow_mut().lsm_deny = lsm_deny;
             f.borrow_mut().created = true;
-            let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+            let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0)?;
             return Ok(fd as i64);
         }
     };
@@ -1999,8 +1984,8 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
         if flags & O_DIRECTORY != 0 && !ino.meta().is_dir() {
             return Err(-ENOTDIR);
         }
-        let f = file::new(Kind::Inode(ino, full), file_flags(flags));
-        let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+        let f = file::new(Kind::Inode(ino, at), file_flags(flags));
+        let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0)?;
         return Ok(fd as i64);
     }
     let accmode = flags as u32 & file::O_ACCMODE;
@@ -2013,7 +1998,7 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
     // do_dentry_open の file_get_write_access)、それから LSM (security_file_open)。デバイスや FIFO はかまわない
     let reg_write = ino.meta().mode & S_IFMT == vfs::S_IFREG && (accmode != file::O_RDONLY || flags & O_TRUNC != 0);
     if reg_write && flags & O_TRUNC != 0 {
-        vfs::check_writable(&full)?;
+        vfs::check_writable(&at.here())?;
     }
     let want = match accmode {
         file::O_RDONLY => PR,
@@ -2034,11 +2019,12 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
         if proc::executing(ino.id()) {
             return Err(-ETXTBSY);
         }
-        vfs::check_writable(&full)?;
+        vfs::check_writable(&at.here())?;
     }
     // LSM (security_file_open): 開く口の許しをパスで (AppArmor、それから landlock: ディレクトリは READ_DIR、ほか (デバイスも)
     // は READ_FILE / WRITE_FILE、O_TRUNC は TRUNCATE)。あとで使う TRUNCATE と (デバイスなら) IOCTL_DEV の許しを、開いた
     // ファイルに覚える (lsm_deny: Linux の hook_file_open)
+    let full = at.here();
     // nodev のマウントと、特権のない人が作ったファイルシステムのデバイスは開けない (Linux の may_open の may_open_dev: EACCES)
     if matches!(ino.meta().mode & S_IFMT, vfs::S_IFCHR | vfs::S_IFBLK) && !vfs::may_open_dev(&full, &ino) {
         return Err(-cred::EACCES);
@@ -2084,7 +2070,7 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
             Some(file::open_blkdev(ma, mi, flags as u32)?)
         }
         vfs::S_IFIFO => {
-            let p = fifo_pipe(&ino);
+            let p = fifo_pipe(&ino)?;
             let (r, w) = match accmode {
                 file::O_RDONLY => (true, false),
                 file::O_WRONLY => (false, true),
@@ -2131,7 +2117,7 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
         None => ino,
     };
     // 名前つきのパイプ (FIFO): fstat や fchmod、/proc/PID/fd はそのファイルシステムの inode と開いたパス
-    let fifo = matches!(kind, Some(Kind::PipeRead(_) | Kind::PipeWrite(_) | Kind::PipeRw(_))).then(|| (ino.clone(), full.clone()));
+    let fifo = matches!(kind, Some(Kind::PipeRead(_) | Kind::PipeWrite(_) | Kind::PipeRw(_))).then(|| (ino.clone(), at.clone()));
     if fifo.is_some() {
         inotify::file_event(&full, &ino, inotify::IN_OPEN);
     }
@@ -2144,7 +2130,7 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
     }
     // 閉じたら棚にしまってよいもの (file::Shelf): ext4 のふつうのファイルを、読むだけの口でほかの印なしに
     let reuse = kind.is_none() && flags & !SIMPLE_OPEN == 0 && ino.meta().mode & S_IFMT == vfs::S_IFREG && ino.fast_stat() && lsm_deny == 0;
-    let kind = kind.unwrap_or(Kind::Inode(ino, full));
+    let kind = kind.unwrap_or_else(|| Kind::Inode(ino, at));
     let f = file::new(kind, file_flags(flags));
     f.borrow_mut().lsm_deny = lsm_deny;
     if let Some((i, _)) = &fifo {
@@ -2154,7 +2140,7 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
     if reuse {
         file::reuse_on(&f);
     }
-    let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+    let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0)?;
     Ok(fd as i64)
 }
 
@@ -2181,10 +2167,10 @@ pub fn flush_closed(f: Option<&FileRef>) -> Result<(), i64> {
     {
         ino.write_closed();
     }
-    let ino = match f.map(|f| f.borrow().kind.clone()) {
-        Some(Kind::Inode(i, _)) if i.sleeps() => Some(i),
+    let ino = f.and_then(|f| match &f.borrow().kind {
+        Kind::Inode(i, _) if i.sleeps() => Some(i.clone()),
         _ => None,
-    };
+    });
     ino.map_or(Ok(()), |i| i.flush())
 }
 
@@ -2213,10 +2199,10 @@ fn fd_link(dirfd: i64, path: &str) -> Option<file::FileRef> {
     }
     let files = proc::current().files();
     if dirfd == AT_FDCWD {
-        return if near(&files.cwd) { fd_link_at(&files.cwd.clone(), path) } else { None };
+        return if near(files.cwd_spot().text()) { fd_link_at(files.cwd_spot().text(), path) } else { None };
     }
     let dir = match &files.get(dirfd as u64)?.borrow().kind {
-        Kind::Inode(_, p) if near(p) => p.clone(),
+        Kind::Inode(_, p) if near(p.text()) => String::from(p.text()),
         _ => return None,
     };
     fd_link_at(&dir, path)
@@ -2239,7 +2225,7 @@ pub fn register_fd_link(f: fn(&str, &str) -> Option<file::FileRef>) {
 
 pub fn fstat(fd: u64, st: usize) -> R {
     let f = file_of(fd)?;
-    lsm_fd(PathOp::Getattr, fd)?;
+    lsm_file(PathOp::Getattr, &f)?;
     refresh(&f)?;
     let s = f.borrow().stat();
     out(st, &s.to_bytes())?;
@@ -2259,14 +2245,19 @@ pub fn newfstatat(dirfd: i64, pathp: usize, st: usize, flags: u64) -> R {
     // 大きなロックなしの stat の覚えに (statc.rs。開いているディレクトリからのものは覚えない。「ない」も)
     let learn = (dirfd == AT_FDCWD || path.starts_with('/')) && flags & !(AT_SYMLINK_NOFOLLOW | 0x800) == 0;
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-    let ino = match at_path(dirfd, &path, flags) {
+    // LSM の決まりがあるときだけ、名前もいる
+    let named = crate::security::path_mediated();
+    let found = if named { target(dirfd, &path, flags).map(|(at, i)| (Some(at), i)) } else { at_path(dirfd, &path, flags).map(|i| (None, i)) };
+    let (at, ino) = match found {
         Err(e) if e == -ENOENT && learn => {
             crate::statc::learn_missing(&path, follow);
             return Err(e);
         }
         r => r?,
     };
-    lsm_at(PathOp::Getattr, dirfd, pathp, flags)?;
+    if let Some(at) = at {
+        lsm_on(PathOp::Getattr, &at.here(), &ino)?;
+    }
     ino.getattr()?;
     let s = Stat::of_inode(&ino);
     out(st, &s.to_bytes())?;
@@ -2316,7 +2307,7 @@ pub fn statx(dirfd: i64, pathp: usize, flags: u64, mask: u32, buf: usize) -> R {
     };
     let (s, mg, mnt, ext4) = if path.is_empty() {
         if dirfd == AT_FDCWD {
-            let full = proc::current().files().cwd.clone();
+            let full = proc::current().files().cwd();
             let i = vfs::cwd_inode(&full)?;
             i.getattr()?;
             let ext4 = (fs_magic(&i) == EXT4_SUPER_MAGIC).then(|| i.clone());
@@ -2338,7 +2329,7 @@ pub fn statx(dirfd: i64, pathp: usize, flags: u64, mask: u32, buf: usize) -> R {
             }
             r => r?,
         };
-        lsm_at(PathOp::Getattr, dirfd, pathp, flags & AT_SYMLINK_NOFOLLOW)?;
+        lsm_on(PathOp::Getattr, &full, &i)?;
         i.getattr()?;
         let (s, mg) = (Stat::of_inode(&i), mgtime(&i));
         let mut b = s.to_statx(mask, mg, vfs::mount_of(&full));
@@ -2422,23 +2413,12 @@ pub fn faccessat(dirfd: i64, pathp: usize, mode: u64, flags: u64) -> R {
     }
     let want = (mode & 7) as u32;
     let flags_at = flags & (AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH);
+    let path = user_str(pathp)?;
     // 書けるか、実行できるかは、マウントの印も見る (パスがいる)
-    let (ino, full) = if want & (cred::W | cred::X) == 0 {
-        (at(dirfd, pathp, flags_at)?, String::new())
-    } else {
-        let path = user_str(pathp)?;
-        if path.is_empty() {
-            // fd そのもの (AT_EMPTY_PATH)。名前のないものは、マウントもない
-            let ino = at_path(dirfd, &path, flags_at)?;
-            (ino, old_path(dirfd, pathp, flags_at).unwrap_or_default())
-        } else {
-            let (full, ino) = at_full(dirfd, &path, flags_at)?;
-            (ino, full)
-        }
-    };
+    let (at, ino) = if want & (cred::W | cred::X) == 0 { (None, at_path(dirfd, &path, flags_at)?) } else { target(dirfd, &path, flags_at).map(|(at, i)| (Some(at), i))? };
     let m = ino.meta();
     let kind = m.mode & S_IFMT;
-    let (ro, attrs) = if full.is_empty() && want & (cred::W | cred::X) == 0 { (false, 0) } else { vfs::mount_says(&full, ino.id().0) };
+    let (ro, attrs) = at.map_or((false, 0), |at| vfs::mount_says(&at.here(), ino.id().0));
     // Linux の do_faccessat の順: noexec のマウントのふつうのファイルは実行できない
     if want & cred::X != 0 && kind == vfs::S_IFREG && attrs & vfs::ATTR_NOEXEC != 0 {
         return Err(-cred::EACCES);
@@ -2482,7 +2462,7 @@ pub fn readlinkat(dirfd: i64, pathp: usize, buf: usize, len: usize) -> R {
     // 空のパスは dirfd そのもの (O_PATH|O_NOFOLLOW で開いたリンク)。リンクでなければ ENOENT (Linux の do_readlinkat)
     let ino = if path.is_empty() {
         let i = if dirfd == AT_FDCWD {
-            vfs::cwd_inode(&proc::current().files().cwd.clone())?
+            vfs::cwd_inode(&proc::current().files().cwd())?
         } else {
             match inode_of(dirfd as u64) {
                 Err(e) if e == -EINVAL => return Err(-ENOENT),
@@ -2576,7 +2556,8 @@ pub fn mkdirat(dirfd: i64, pathp: usize, mode: u64) -> R {
         return Err(-EEXIST);
     }
     p.dir.no_new()?;
-    let (parent, name, full) = (p.dir, p.name, p.full);
+    let full = p.full();
+    let (parent, name) = (p.dir, p.name);
     vfs::check_writable(&full)?;
     crate::security::path_mkdir(&full)?;
     let c = cred::current();
@@ -2608,7 +2589,8 @@ pub fn mknodat(dirfd: i64, pathp: usize, mode: u64, dev: u64) -> R {
     let p = last_at(dirfd, &path)?;
     // あれば landlock より先に EEXIST (Linux と同じ)
     new_name(&p)?;
-    let (parent, name, full) = (p.dir, p.name, p.full);
+    let full = p.full();
+    let (parent, name) = (p.dir, p.name);
     vfs::check_writable(&full)?;
     crate::security::path_mknod(&full, mode, dev as u64)?;
     let c = cred::current();
@@ -2637,7 +2619,8 @@ pub fn bind_sock(path: &str, mode: u32) -> Result<(InodeRef, InodeRef, String, S
     const EADDRINUSE: i64 = 98;
     let p = last_at(AT_FDCWD, path)?;
     new_name(&p).map_err(|e| if e == -EEXIST { -EADDRINUSE } else { e })?;
-    let (parent, name, full) = (p.dir, p.name, p.full);
+    let full = p.full();
+    let (parent, name) = (p.dir, p.name);
     vfs::check_writable(&full)?;
     // LSM: AF_UNIX の bind は mknod (Linux の unix_bind も vfs_mknod)
     crate::security::path_mknod(&full, vfs::S_IFSOCK, 0)?;
@@ -2663,7 +2646,7 @@ pub fn unbind_sock(parent: &InodeRef, name: &str) {
 /// unix ソケットの connect / sendto の相手 (Linux の unix_find_bsd): パスをたどり (リンクも)、書ける (W) ものか。
 /// ソケットのファイルでなくても、ここでは inode を返す (ECONNREFUSED は呼ぶほうで)。たどったパスも (landlock の RESOLVE_UNIX)
 pub fn find_sock(path: &str) -> Result<(String, InodeRef), i64> {
-    let (full, i) = vfs::lookup(&proc::current().files().cwd.clone(), path, true)?;
+    let (full, i) = vfs::lookup(&proc::current().files().cwd(), path, true)?;
     proc::current_cred_ref().check(&i.meta(), PW)?;
     Ok((full, i))
 }
@@ -2686,7 +2669,7 @@ pub fn unlinkat(dirfd: i64, pathp: usize, flags: u64) -> R {
         (vfs::Last::Root, true) => return Err(-EBUSY),
         (_, false) => return Err(-EISDIR),
     }
-    vfs::check_writable(&p.full)?;
+    vfs::check_writable(&p.full())?;
     p.name_ok()?;
     p.dir.ready(vfs::Soon::Remove(&p.name));
     // unlink の name/: なければ ENOENT、ディレクトリなら EISDIR、ほか (リンクも) は ENOTDIR (Linux の slashes)
@@ -2697,7 +2680,8 @@ pub fn unlinkat(dirfd: i64, pathp: usize, flags: u64) -> R {
             Ok(_) => -ENOTDIR,
         });
     }
-    let (parent, name, full) = (p.dir, p.name, p.full);
+    let full = p.full();
+    let (parent, name) = (p.dir, p.name);
     // LSM: landlock の REMOVE_DIR か REMOVE_FILE、AppArmor は消すものの持ち主で (要る LSM だけが引く: common_perm_rm)
     crate::security::path_unlink(&full, &parent, &name, flags & AT_REMOVEDIR != 0)?;
     let c = cred::current();
@@ -2760,7 +2744,8 @@ pub fn symlinkat(targetp: usize, dirfd: i64, pathp: usize) -> R {
     let p = last_at(dirfd, &path)?;
     // Linux と同じく、あれば書けなくても (landlock でも) EEXIST
     new_name(&p)?;
-    let (parent, name, full) = (p.dir, p.name, p.full);
+    let full = p.full();
+    let (parent, name) = (p.dir, p.name);
     vfs::check_writable(&full)?;
     crate::security::path_symlink(&full)?;
     let c = cred::current();
@@ -2778,24 +2763,26 @@ pub fn linkat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) ->
     }
     let follow = if flags & AT_SYMLINK_FOLLOW != 0 { 0 } else { AT_SYMLINK_NOFOLLOW };
     // AT_EMPTY_PATH で fd が inode でないもの (パイプなど) は、Linux では別のマウント (pipefs) のもの: None
-    let other = flags & AT_EMPTY_PATH != 0 && olddir != AT_FDCWD && user_str(oldp)?.is_empty() && file_of(olddir as u64)?.borrow().node().is_none();
-    let ino = if other { None } else { Some(at(olddir, oldp, follow | (flags & AT_EMPTY_PATH))?) };
+    let old = user_str(oldp)?;
+    let other = flags & AT_EMPTY_PATH != 0 && olddir != AT_FDCWD && old.is_empty() && file_of(olddir as u64)?.borrow().node().is_none();
+    let from = if other { None } else { Some(target(olddir, &old, follow | (flags & AT_EMPTY_PATH))?) };
     // Linux の順: 元をたどり、新しい名前の親とその名前 (あれば EEXIST)、ファイルシステムがちがえば EXDEV、
     // ディレクトリは最後に EPERM (vfs_link)
     let path = user_str(newp)?;
     let p = last_at(newdir, &path)?;
     new_name(&p)?;
-    let Some(ino) = ino else { return Err(-vfs::EXDEV) };
+    let Some((from, ino)) = from else { return Err(-vfs::EXDEV) };
     // 同じファイルシステムでも、マウントがちがえば EXDEV (Linux の old_path.mnt != new_path.mnt)
-    let src = old_path(olddir, oldp, follow | (flags & AT_EMPTY_PATH))?;
-    if p.dir.id().0 != ino.id().0 || vfs::mount_of(&src).0 != vfs::mount_of(dir_of(&p.full)).0 {
+    let src = from.here();
+    if p.dir.id().0 != ino.id().0 || vfs::mount_of(&src).0 != vfs::mount_of(&p.home()).0 {
         return Err(-vfs::EXDEV);
     }
     may_linkat(&ino)?;
     if ino.meta().is_dir() {
         return Err(-vfs::EPERM);
     }
-    let (parent, name, full) = (p.dir, p.name, p.full);
+    let full = p.full();
+    let (parent, name) = (p.dir, p.name);
     vfs::check_writable(&full)?;
     // LSM (security_path_link): 作るところの MAKE_* と、ほかのディレクトリのものをつなぐなら両方に REFER (landlock)、
     // 新しい名前と、つなぐ元の組 (AppArmor の profile_path_link)
@@ -2822,7 +2809,7 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     let (opath, npath) = (user_str(oldp)?, user_str(newp)?);
     let o = last_at_dead(olddir, &opath)?;
     let n = last_at_dead(newdir, &npath)?;
-    if o.dir.id().0 != n.dir.id().0 || vfs::mount_of(dir_of(&o.full)).0 != vfs::mount_of(dir_of(&n.full)).0 {
+    if o.dir.id().0 != n.dir.id().0 || vfs::mount_of(&o.home()).0 != vfs::mount_of(&n.home()).0 {
         return Err(-vfs::EXDEV);
     }
     if o.last != vfs::Last::Norm {
@@ -2831,8 +2818,8 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     if n.last != vfs::Last::Norm {
         return Err(if flags & RENAME_NOREPLACE != 0 { -EEXIST } else { -EBUSY });
     }
-    vfs::check_writable(&o.full)?;
-    vfs::check_writable(&n.full)?;
+    vfs::check_writable(&o.full())?;
+    vfs::check_writable(&n.full())?;
     o.alive()?;
     o.name_ok()?;
     o.dir.ready(vfs::Soon::Look(&o.name));
@@ -2853,13 +2840,13 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     }
     // 自分の下へは動かせない (EINVAL)。動かすものの上にあるものへは、上書きできない (ENOTEMPTY。Linux の lock_rename の
     // trap)。Linux 7 からは、名前を引いたすぐあと (__start_renaming) で、下の name/ のしらべより先
-    let (odir, ndir) = (String::from(dir_of(&o.full)), String::from(dir_of(&n.full)));
+    let (odir, ndir, ofull, nfull) = (o.home(), n.home(), o.full(), n.full());
     let under = |a: &str, b: &str| b == a || b.starts_with(&alloc::format!("{}/", a));
     if odir != ndir {
-        if moving.meta().is_dir() && under(&o.full, &ndir) {
+        if moving.meta().is_dir() && under(&ofull, &ndir) {
             return Err(crate::why::inval());
         }
-        if target.is_some() && under(&n.full, &odir) {
+        if target.is_some() && under(&nfull, &odir) {
             return Err(if flags & RENAME_EXCHANGE != 0 { -EINVAL } else { -ENOTEMPTY });
         }
     }
@@ -2874,7 +2861,7 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     if target.as_ref().is_some_and(|t| t.id() == moving.id()) {
         return Ok(0);
     }
-    let (op, oname, ofull, np, nname, nfull) = (o.dir, o.name, o.full, n.dir, n.name, n.full);
+    let (op, oname, np, nname) = (&o.dir, &o.name, &n.dir, &n.name);
     // LSM (security_path_rename): landlock は元を消して、先に作る (先にあるものは消す。ディレクトリをまたぐなら両方に
     // REFER も)、AppArmor は入れかえなら先のものも、元のものも、「読んで消す」と「作って書く」。名前は引いたもの
     // (moving、target) を使う (Linux の do_renameat2 も 1 度引いた dentry で: 前はここと、下の上書きされたものを見る
@@ -2882,11 +2869,11 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     crate::security::path_rename(&crate::security::Rename { old: &ofull, new: &nfull, moving: &moving, target: target.as_ref(), exchange: flags & RENAME_EXCHANGE != 0 })?;
     // Linux の vfs_rename と同じ順: 元を消せるか (親に書けて sticky も)、先に作れるか (あれば消せるか、種類が合うか)
     let c = cred::current();
-    parent_writable(&c, &op)?;
-    sticky_ok(&c, &op, &oname)?;
-    parent_writable(&c, &np)?;
+    parent_writable(&c, op)?;
+    sticky_ok(&c, op, oname)?;
+    parent_writable(&c, np)?;
     if let Some(t) = &target {
-        sticky_ok(&c, &np, &nname)?;
+        sticky_ok(&c, np, nname)?;
         if flags & RENAME_EXCHANGE == 0 {
             match (moving.meta().is_dir(), t.meta().is_dir()) {
                 (true, false) => return Err(-ENOTDIR),
@@ -2908,13 +2895,13 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
         }
     }
     // delegation をこわす (Linux の vfs_rename の try_break_deleg の順)
-    break_deleg(&op)?;
+    break_deleg(op)?;
     if odir != ndir {
-        break_deleg(&np)?;
+        break_deleg(np)?;
     }
     // マウント先 (Linux の vfs_rename の is_local_mountpoint)
-    let above = vfs::mounts_on(&op, &oname, &ofull, None)?;
-    let mounts = if target.is_some() { vfs::mounts_on(&np, &nname, &nfull, None)? } else { Vec::new() };
+    let above = vfs::mounts_on(op, oname, &ofull, None)?;
+    let mounts = if target.is_some() { vfs::mounts_on(np, nname, &nfull, None)? } else { Vec::new() };
     if !moving.meta().is_dir() {
         break_deleg(&moving)?;
     }
@@ -2926,10 +2913,17 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     // 名前を変えたものを、文字のパスで覚えている人がいるかもしれないか (vfs::renamed): ディレクトリはいつも (中のものも)、ほかは
     // だれかが持っているか、ほかの namespace でのマウント先のときだけ
     let known = |i: &InodeRef, mounted: bool| mounted || i.meta().is_dir() || i.others(alloc::rc::Rc::strong_count(i));
+    if known(&moving, !above.is_empty()) {
+        vfs::may_move(&ofull, &nfull)?;
+    }
     if flags & RENAME_EXCHANGE != 0 {
-        op.exchange(&oname, &np, &nname)?;
+        if known(target.as_ref().unwrap(), !mounts.is_empty()) {
+            vfs::may_move(&nfull, &ofull)?;
+        }
+        op.exchange(oname, np, nname)?;
         // 2 つの名前の覚えも捨てる (ふつうの rename と同じ。残すと、入れかえる前の inode を持ったままになり、
         // あとで消しても片づかない: orphan のまま残った)
+        let (ofull, nfull) = (o.full(), n.full());
         vfs::forget(&ofull);
         vfs::forget(&nfull);
         let other = target.as_ref().unwrap();
@@ -2938,27 +2932,28 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
             vfs::renamed(&both);
         }
         // Linux と同じく 2 回 (それぞれの cookie で)
-        for (from_dir, from, to_dir, to, ino) in [(&op, &oname, &np, &nname, &moving), (&np, &nname, &op, &oname, target.as_ref().unwrap())] {
+        for (from_dir, from, to_dir, to, ino) in [(op, oname, np, nname, &moving), (np, nname, op, oname, target.as_ref().unwrap())] {
             inotify::rename(from_dir, from, to_dir, to, ino, None);
         }
         return Ok(0);
     }
     // 上書きされるもの (同じもののときは上で返している)
     let replaced = target;
-    op.rename(&oname, &np, &nname)?;
+    op.rename(oname, np, nname)?;
+    let (ofull, nfull) = (o.full(), n.full());
     vfs::forget(&ofull);
     vfs::forget(&nfull);
     vfs::detach_mounts(&mounts);
     if let Some(r) = &replaced
         && r.meta().is_dir()
-        && proc::cwd_named(&nname)
+        && proc::cwd_named(nname)
     {
         vfs::removed(&nfull, r);
     }
     if known(&moving, !above.is_empty()) {
         vfs::renamed(&[vfs::Moved { from: &ofull, to: &nfull, ino: &moving }]);
     }
-    inotify::rename(&op, &oname, &np, &nname, &moving, replaced.as_ref());
+    inotify::rename(op, oname, np, nname, &moving, replaced.as_ref());
     if let Some(r) = replaced
         && (r.meta().is_dir() || r.meta().nlink == 0)
     {
@@ -2995,8 +2990,8 @@ pub fn memfd_create(name: usize, flags: u64) -> R {
     // だれでも読み書き実行できる名前のないファイル (Linux の __shmem_file_setup の 0777。MFD_NOEXEC_SEAL なら実行はなし)
     let mode = if flags & MFD_NOEXEC_SEAL != 0 { 0o666 } else { 0o777 };
     let ino = crate::tmpfs::anon_file(c.fsuid, c.fsgid, mode, seals);
-    let f = file::new(Kind::Inode(ino, alloc::format!("memfd:{} (deleted)", name)), file::O_RDWR);
-    let fd = proc::current().files().add(f, flags & MFD_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+    let f = file::new(Kind::Inode(ino, crate::home::Spot::nowhere(alloc::format!("memfd:{} (deleted)", name))), file::O_RDWR);
+    let fd = proc::current().files().add(f, flags & MFD_CLOEXEC != 0, 0)?;
     Ok(fd as i64)
 }
 
@@ -3023,13 +3018,13 @@ pub fn ftruncate(fd: u64, len: i64) -> R {
     if guard & 0x20 != 0 {
         return Err(-vfs::EPERM);
     }
-    writable_fd(fd)?;
+    writable_file(&f)?;
     // 中身の前の許し (fanotify の FAN_PRE_ACCESS: Linux の do_ftruncate の fsnotify_truncate_perm。口ではなくパスで)
     let p = inode_path(&f).map(|(_, p)| p).unwrap_or_default();
     vfs::notify::pre(&p, &ino, len as u64, 0)?;
     // LSM (security_file_truncate): 開いたときに覚えた許しで (landlock の TRUNCATE)
     crate::security::file_truncate(&f)?;
-    lsm_fd(PathOp::Truncate, fd)?;
+    lsm_file(PathOp::Truncate, &f)?;
     // 変えられないもの (chattr +i) は、前に開いた口からも切りつめられない (Linux の ext4_setattr)
     if guard & 0x10 != 0 {
         return Err(-vfs::EPERM);
@@ -3046,7 +3041,7 @@ pub fn ftruncate(fd: u64, len: i64) -> R {
         ino.set_times(None, Some(crate::timer::stamp_ns()))?;
     }
     if let Kind::Inode(_, p) = &f.borrow().kind {
-        inotify::change_event(p, &ino, inotify::IN_MODIFY);
+        inotify::change_event(&p.here(), &ino, inotify::IN_MODIFY);
     }
     Ok(0)
 }
@@ -3107,11 +3102,11 @@ pub fn fallocate(fd: u64, mode: u64, off: i64, len: i64) -> R {
         _ => return Err(-ENODEV),
     }
     let end = off.checked_add(len).ok_or(-EFBIG)?;
-    let ino = inode_of(fd)?;
+    let ino = inode_in(&f)?;
     if end as u64 > ino.max_bytes() {
         return Err(-EFBIG);
     }
-    writable_fd(fd)?;
+    writable_file(&f)?;
     // 伸ばすなら RLIMIT_FSIZE の中で (Linux の ext4_fallocate と shmem_fallocate の inode_newsize_ok)
     if mode & KEEP_SIZE == 0 {
         vfs::fsize_grow(&ino, end as u64)?;
@@ -3138,7 +3133,8 @@ pub fn truncate(pathp: usize, len: i64) -> R {
         return Err(crate::why::inval());
     }
     let path = user_str(pathp)?;
-    let (full, ino) = vfs::lookup(&proc::current().files().cwd.clone(), &path, true)?;
+    let (full, ino) = vfs::lookup(&proc::current().files().cwd(), &path, true)?;
+    let at = Spot::new(full);
     // Linux の vfs_truncate の順: ディレクトリは EISDIR、ほかのふつうのファイルでないものは EINVAL、読むだけの
     // マウントなら EROFS、書けなければ EACCES、それから砂場
     match ino.meta().mode & S_IFMT {
@@ -3146,6 +3142,7 @@ pub fn truncate(pathp: usize, len: i64) -> R {
         vfs::S_IFREG => {}
         _ => return Err(crate::why::inval()),
     }
+    let full = at.here();
     vfs::check_writable(&full)?;
     ino.ready(vfs::Soon::Truncate(len as usize));
     // 変えられないもの (chattr +i) は許可を見る前に、足すだけのもの (+a) は許可のあとで EPERM (Linux の vfs_truncate)
@@ -3211,8 +3208,13 @@ pub fn fchmod(fd: u64, mode: u64) -> R {
     if f.borrow().flags & file::O_PATH != 0 {
         return Err(-EBADF);
     }
+    chmod_file(&f, mode)
+}
+
+/// 開いているもの (fchmodat2 の AT_EMPTY_PATH なら、O_PATH の口でも) の許可
+fn chmod_file(f: &FileRef, mode: u64) -> R {
     // ソケット: 持ち主か root (Linux の sockfs の inode。bind で作るファイルの許可にもなる)
-    if let Some(r) = ops_of(&f).and_then(|o| o.chmod(mode as u32)) {
+    if let Some(r) = ops_of(f).and_then(|o| o.chmod(mode as u32)) {
         return r;
     }
     // パイプ: 持ち主か root が、fstat に見える許可を変えられる (Linux の pipefs の inode)。名前つきのパイプ (FIFO) は
@@ -3232,20 +3234,15 @@ pub fn fchmod(fd: u64, mode: u64) -> R {
     if f.borrow().anon() {
         return Err(-vfs::EOPNOTSUPP);
     }
-    writable_fd(fd)?;
-    lsm_fd(PathOp::Chmod, fd)?;
-    chmod(&inode_of(fd)?, mode)?;
-    attrib_fd(fd);
+    writable_file(f)?;
+    lsm_file(PathOp::Chmod, f)?;
+    chmod(&inode_in(f)?, mode)?;
+    attrib_file(f);
     Ok(0)
 }
 
 pub fn fchmodat(dirfd: i64, pathp: usize, mode: u64) -> R {
-    writable_at(dirfd, pathp, 0)?;
-    lsm_at(PathOp::Chmod, dirfd, pathp, 0)?;
-    let (ino, full) = at_attrib(dirfd, &user_str(pathp)?, 0)?;
-    chmod(&ino, mode)?;
-    attrib(full.as_deref(), &ino);
-    Ok(0)
+    fchmodat2(dirfd, pathp, mode, 0)
 }
 
 /// fchmodat2 (Linux 6.6): fchmodat にフラグ。AT_SYMLINK_NOFOLLOW でリンクそのものは変えられない (EOPNOTSUPP。
@@ -3255,27 +3252,19 @@ pub fn fchmodat2(dirfd: i64, pathp: usize, mode: u64, flags: u64) -> R {
         return Err(crate::why::inval());
     }
     let path = user_str(pathp)?;
-    if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
-        return fchmod(dirfd as u64, mode);
+    if path.is_empty() && flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD {
+        return chmod_file(&file_of(dirfd as u64)?, mode);
     }
-    let (ino, full) = at_attrib(dirfd, &path, flags & AT_SYMLINK_NOFOLLOW)?;
+    // Linux の chmod_common の順: 読むだけのマウント、LSM、それからリンク (notify_change)
+    let (at, ino) = target(dirfd, &path, flags)?;
+    vfs::check_writable(&at.here())?;
+    lsm_on(PathOp::Chmod, &at.here(), &ino)?;
     if ino.meta().mode & S_IFMT == vfs::S_IFLNK {
-        return Err(-95); // EOPNOTSUPP
+        return Err(-vfs::EOPNOTSUPP);
     }
-    writable_at(dirfd, pathp, flags & AT_SYMLINK_NOFOLLOW)?;
-    lsm_at(PathOp::Chmod, dirfd, pathp, flags & AT_SYMLINK_NOFOLLOW)?;
     chmod(&ino, mode)?;
-    attrib(full.as_deref(), &ino);
+    attrib(Some(&at.here()), &ino);
     Ok(0)
-}
-
-/// 属性を変えるもの (at_path と同じ) と、見張る人がいればそのパス (先頭 / なし): 知らせ (inotify の IN_ATTRIB)
-/// は、変える前にたどったものに (Linux の dentry: "." の x を落として、もうたどりなおせなくても。リンクの先も)
-fn at_attrib(dirfd: i64, path: &str, flags: u64) -> Result<(InodeRef, Option<String>), i64> {
-    if inotify::active() && !path.is_empty() {
-        return at_full(dirfd, path, flags).map(|(p, i)| (i, Some(p)));
-    }
-    at_path(dirfd, path, flags).map(|i| (i, None))
 }
 
 /// 属性が変わった (inotify の IN_ATTRIB): Linux と同じく、入っているディレクトリ (名前つき)、それからそのもの。full は
@@ -3300,15 +3289,14 @@ fn notify_parent(full: &str) -> Option<(InodeRef, String)> {
     if !inotify::active() {
         return None;
     }
-    vfs::parent_of("", &alloc::format!("/{}", full.trim_start_matches('/'))).ok().filter(|(_, n)| !n.is_empty())
+    vfs::parent_of("", full.trim_start_matches('/')).ok().filter(|(_, n)| !n.is_empty())
 }
 
-fn attrib_fd(fd: u64) {
+fn attrib_file(f: &FileRef) {
     if inotify::active()
-        && let Ok(f) = file_of(fd)
         && let Some((ino, p)) = f.borrow().node()
     {
-        attrib(Some(p), ino);
+        attrib(Some(&p.here()), ino);
     }
 }
 
@@ -3374,22 +3362,17 @@ fn chown(ino: &InodeRef, uid: u64, gid: u64) -> Result<bool, i64> {
     Ok(uid.is_some() || gid.is_some() || mode != m.mode)
 }
 
-/// fd のもの (ファイルとパイプ。パイプは pipefs の inode の持ち主を変える)。O_PATH の fd は、fchown では EBADF、
-/// fchownat の AT_EMPTY_PATH (パスでたどる) ではよい
-fn chown_fd(fd: u64, uid: u64, gid: u64, opath_ok: bool) -> R {
+/// 開いているもの (ファイルとパイプ。パイプは pipefs の inode の持ち主を変える)
+fn chown_file(f: &FileRef, uid: u64, gid: u64) -> R {
     use core::sync::atomic::Ordering::Relaxed;
-    let f = file_of(fd)?;
-    if f.borrow().flags & file::O_PATH != 0 && !opath_ok {
-        return Err(-EBADF);
-    }
-    if let Some(u) = SockFs::of(&f) {
+    if let Some(u) = SockFs::of(f) {
         let (uid, gid) = chown_ids(uid, gid)?;
         let (cu, cg, cm) = u.owner_mode();
         let mode = chown_mode(&cred::current(), (cu, cg, vfs::S_IFSOCK | cm), uid, gid)?;
         u.set_owner_mode(uid, gid, mode);
         return Ok(0);
     }
-    if let Some(p) = pipe_of(fd).filter(|_| f.borrow().fifo.is_none()) {
+    if let Some(p) = pipe_in(f).filter(|_| f.borrow().fifo.is_none()) {
         let (uid, gid) = chown_ids(uid, gid)?;
         let cur = (p.uid.load(Relaxed), p.gid.load(Relaxed), vfs::S_IFIFO | p.perm.load(Relaxed));
         let mode = chown_mode(&cred::current(), cur, uid, gid)?;
@@ -3408,17 +3391,21 @@ fn chown_fd(fd: u64, uid: u64, gid: u64, opath_ok: bool) -> R {
         chown_ids(uid, gid)?;
         return Err(-vfs::EOPNOTSUPP);
     }
-    writable_fd(fd)?;
-    lsm_fd(PathOp::Chown, fd)?;
-    let ino = inode_of(fd)?;
-    if chown(&ino, uid, gid)? {
-        attrib_fd(fd);
+    writable_file(f)?;
+    lsm_file(PathOp::Chown, f)?;
+    if chown(&inode_in(f)?, uid, gid)? {
+        attrib_file(f);
     }
     Ok(0)
 }
 
+/// O_PATH の fd は EBADF (fchownat の AT_EMPTY_PATH ならよい: パスでたどる)
 pub fn fchown(fd: u64, uid: u64, gid: u64) -> R {
-    chown_fd(fd, uid, gid, false)
+    let f = file_of(fd)?;
+    if f.borrow().flags & file::O_PATH != 0 {
+        return Err(-EBADF);
+    }
+    chown_file(&f, uid, gid)
 }
 
 pub fn fchownat(dirfd: i64, pathp: usize, uid: u64, gid: u64, flags: u64) -> R {
@@ -3426,23 +3413,14 @@ pub fn fchownat(dirfd: i64, pathp: usize, uid: u64, gid: u64, flags: u64) -> R {
         return Err(crate::why::inval());
     }
     let path = user_str(pathp)?;
-    if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
-        if dirfd != AT_FDCWD {
-            return chown_fd(dirfd as u64, uid, gid, true);
-        }
-        let cwd = proc::current().files().cwd.clone();
-        vfs::check_writable(cwd.trim_start_matches('/'))?;
-        let ino = vfs::cwd_inode(&cwd)?;
-        if chown(&ino, uid, gid)? {
-            attrib(Some(&cwd), &ino);
-        }
-        return Ok(0);
+    if path.is_empty() && flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD {
+        return chown_file(&file_of(dirfd as u64)?, uid, gid);
     }
-    writable_at(dirfd, pathp, flags)?;
-    lsm_at(PathOp::Chown, dirfd, pathp, flags)?;
-    let (ino, full) = at_attrib(dirfd, &path, flags)?;
+    let (at, ino) = target(dirfd, &path, flags)?;
+    vfs::check_writable(&at.here())?;
+    lsm_on(PathOp::Chown, &at.here(), &ino)?;
     if chown(&ino, uid, gid)? {
-        attrib(full.as_deref(), &ino);
+        attrib(Some(&at.here()), &ino);
     }
     Ok(0)
 }
@@ -3479,7 +3457,7 @@ pub fn utimens(dirfd: i64, pathp: usize, t: Option<[(i64, i64); 2]>, flags: u64)
     let path = if null_fd { String::new() } else { user_str(pathp)? };
     // 空のパスで AT_EMPTY_PATH なら、パスでたどる fd (O_PATH でもよい)
     let by_fd = null_fd || (path.is_empty() && flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD);
-    let (ino, full) = if by_fd {
+    let (at, ino) = if by_fd {
         let f = file_of(dirfd as u64)?;
         if null_fd && f.borrow().flags & file::O_PATH != 0 {
             return Err(-EBADF);
@@ -3489,7 +3467,7 @@ pub fn utimens(dirfd: i64, pathp: usize, t: Option<[(i64, i64); 2]>, flags: u64)
         }
         // パイプとソケット (pipefs と sockfs の inode): 持ち主と許可は fstat に見せるもの。名前つきのパイプ (FIFO) は
         // そのファイルシステムの inode
-        let pipe = pipe_of(dirfd as u64).filter(|_| f.borrow().fifo.is_none());
+        let pipe = pipe_in(&f).filter(|_| f.borrow().fifo.is_none());
         let sock = SockFs::of(&f);
         let owner = if let Some(p) = &pipe {
             use core::sync::atomic::Ordering::Relaxed;
@@ -3552,22 +3530,21 @@ pub fn utimens(dirfd: i64, pathp: usize, t: Option<[(i64, i64); 2]>, flags: u64)
         }
         let b = f.borrow();
         match b.node() {
-            Some((i, p)) => (i.clone(), String::from(p.trim_start_matches('/'))),
+            Some((i, p)) => (p.clone(), i.clone()),
             None => return Ok(0),
         }
     } else {
-        let full = old_path(dirfd, pathp, flags)?;
-        let ino = at_path(dirfd, &path, flags)?;
+        let found = target(dirfd, &path, flags)?;
         if omit {
             return Ok(0);
         }
-        (ino, full)
+        found
     };
     let ns_ok = |ns: i64| ns == UTIME_NOW || ns == UTIME_OMIT || (0..1_000_000_000).contains(&ns);
     if t.is_some_and(|t| !ns_ok(t[0].1) || !ns_ok(t[1].1)) {
         return Err(crate::why::inval());
     }
-    vfs::check_writable(&full)?;
+    vfs::check_writable(&at.here())?;
     ino.ready(vfs::Soon::Attr);
     // 変えられないもの (chattr +i) は何も、足すだけのもの (+a) は時刻を決めて変えるのが EPERM (Linux の notify_change)
     let set = t.is_some_and(|t| t.iter().any(|x| x.1 != UTIME_NOW && x.1 != UTIME_OMIT));
@@ -3604,30 +3581,49 @@ pub fn utimens(dirfd: i64, pathp: usize, t: Option<[(i64, i64); 2]>, flags: u64)
         Some((false, true)) => inotify::IN_MODIFY,
         _ => inotify::IN_ATTRIB,
     };
-    changed(Some(&full), &ino, mask);
+    changed(Some(&at.here()), &ino, mask);
     Ok(0)
 }
 
 pub fn statfs(pathp: usize, buf: usize) -> R {
-    let ino = at(AT_FDCWD, pathp, 0)?;
-    out(buf, &vfs::statfs(&ino)?)?;
-    Ok(0)
+    let path = user_str(pathp)?;
+    if let Some(f) = fd_link(AT_FDCWD, &path) {
+        return statfs_of(&f, buf);
+    }
+    let (full, ino) = at_full(AT_FDCWD, &path, 0)?;
+    statfs_out(vfs::statfs(&ino)?, vfs::mount_st(&full), buf)
 }
 
 pub fn fstatfs(fd: u64, buf: usize) -> R {
-    let f = file_of(fd)?;
-    let ino = f.borrow().node().map(|(i, _)| i.clone());
-    let b = match ino {
-        Some(i) => vfs::statfs(&i)?,
-        None => vfs::statfs(&vfs::root())?,
+    statfs_of(&file_of(fd)?, buf)
+}
+
+fn statfs_of(f: &FileRef, buf: usize) -> R {
+    // マウントの表にいないもの (パイプ、ソケット、memfd など) は、マウントの印なし
+    let (own, dev, node) = {
+        let f = f.borrow();
+        let node = f.node().map(|(i, p)| (i.clone(), if p.mnt() != 0 { vfs::mount_st(&p.here()) } else { vfs::ST_VALID }));
+        (f.own_fs(), if node.is_none() { f.stat().dev } else { 0 }, node)
     };
+    if let Some(magic) = own {
+        let mut b = crate::tmpfs::statfs_bytes(magic, 4096, 0, 0, 0, 0);
+        b[56..64].copy_from_slice(&dev.to_le_bytes());
+        return statfs_out(b, vfs::ST_VALID, buf);
+    }
+    let (ino, st) = node.unwrap_or_else(|| (vfs::root(), vfs::ST_VALID));
+    statfs_out(vfs::statfs(&ino)?, st, buf)
+}
+
+/// st は f_flags (vfs::mount_st)
+fn statfs_out(mut b: [u8; 120], st: u64, buf: usize) -> R {
+    b[80..88].copy_from_slice(&st.to_le_bytes());
     out(buf, &b)?;
     Ok(0)
 }
 
 pub fn dup(fd: u64) -> R {
     let f = file_of(fd)?;
-    let n = proc::current().files().add(f, false, 0).ok_or(-EMFILE)?;
+    let n = proc::current().files().add(f, false, 0)?;
     Ok(n as i64)
 }
 
@@ -3660,7 +3656,7 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
     match cmd {
         F_DUPFD | F_DUPFD_CLOEXEC => {
             let f = file.clone();
-            let n = p.add(f, cmd == F_DUPFD_CLOEXEC, arg as usize).ok_or(-EMFILE)?;
+            let n = p.add(f, cmd == F_DUPFD_CLOEXEC, arg as usize)?;
             Ok(n as i64)
         }
         F_GETFD => Ok(if entry.cloexec { FD_CLOEXEC as i64 } else { 0 }),
@@ -3689,7 +3685,7 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
             }
             let (owner, odirect) = match &f.kind {
                 // memfd は、開いたのでないので (Linux の __shmem_file_setup) だめ。/proc/self/fd から開きなおせば、よい
-                Kind::Inode(i, p) => (Some(i.meta().uid), i.holds_data() && i.meta().mode & S_IFMT == vfs::S_IFREG && !p.starts_with("memfd:")),
+                Kind::Inode(i, p) => (Some(i.meta().uid), i.holds_data() && i.meta().mode & S_IFMT == vfs::S_IFREG && !p.text().starts_with("memfd:")),
                 Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => (Some(p.uid.load(core::sync::atomic::Ordering::Relaxed)), true),
                 // ソケット (FileOps::owner)
                 Kind::Ops(o) if o.owner().is_some() => (o.owner(), false),
@@ -3844,22 +3840,7 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
         F_GETPIPE_SZ | F_SETPIPE_SZ => match &file.borrow().kind {
             Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => {
                 let mut p = p.borrow_mut();
-                if cmd == F_SETPIPE_SZ {
-                    // 下の 32 ビットだけを見て、2 GiB をこえれば EINVAL (Linux の round_pipe_size)
-                    if arg as u32 > 1 << 31 {
-                        return Err(crate::why::inval());
-                    }
-                    let want = (arg as u32 as usize).max(4096).next_power_of_two();
-                    if want > file::PIPE_MAX {
-                        return Err(-1); // EPERM
-                    }
-                    // 使っている箱が入らなければ EBUSY (Linux の pipe_resize_ring)
-                    if want / 4096 < p.used_slots() {
-                        return Err(-16); // EBUSY
-                    }
-                    p.cap = want;
-                }
-                Ok(p.cap as i64)
+                if cmd == F_SETPIPE_SZ { p.set_size(arg as u32) } else { Ok(p.cap as i64) }
             }
             _ => Err(-EBADF),
         },
@@ -3896,7 +3877,7 @@ pub fn pipe2(fds: usize, flags: u64) -> R {
     if flags & O_EXCL != 0 {
         return Err(-ENOPKG);
     }
-    let (r, w) = Pipe::new();
+    let (r, w) = Pipe::new()?;
     let cloexec = flags & O_CLOEXEC != 0;
     let nb = flags as u32 & O_NONBLOCK;
     let direct = flags as u32 & O_DIRECT;
@@ -3906,11 +3887,8 @@ pub fn pipe2(fds: usize, flags: u64) -> R {
         p.borrow_mut().packets = true;
     }
     let p = proc::current().files();
-    let rfd = p.add(file::new(r, file::O_RDONLY | nb), cloexec, 0).ok_or(-EMFILE)?;
-    let Some(wfd) = p.add(file::new(w, file::O_WRONLY | nb | direct), cloexec, 0) else {
-        p.set(rfd, None);
-        return Err(-EMFILE);
-    };
+    let rfd = p.add(file::new(r, file::O_RDONLY | nb), cloexec, 0)?;
+    let wfd = p.add(file::new(w, file::O_WRONLY | nb | direct), cloexec, 0).inspect_err(|_| drop(p.set(rfd, None)))?;
     let mut b = [0u8; 8];
     b[..4].copy_from_slice(&(rfd as i32).to_le_bytes());
     b[4..].copy_from_slice(&(wfd as i32).to_le_bytes());
@@ -4020,8 +3998,8 @@ fn fileattr_set(ino: &InodeRef, mut fa: FileAttr) -> Result<(), i64> {
 
 /// file_getattr / file_setattr (Linux 6.17) の、ファイル: フラグ (AT_SYMLINK_NOFOLLOW と AT_EMPTY_PATH のほかは EINVAL) と
 /// 大きさ (4096 より大きければ E2BIG、24 より小さければ EINVAL) を見たあとで。空のパスで AT_EMPTY_PATH なら dfd そのもの
-/// (O_PATH の口は EBADF: Linux の fdget)、ほかはたどる。(inode, パス)
-fn file_attr_target(dfd: i64, pathp: usize, at_flags: u64) -> Result<(Option<InodeRef>, String), i64> {
+/// (O_PATH の口は EBADF: Linux の fdget)、ほかはたどる。None はパイプやソケット (inode に印がない)
+fn file_attr_target(dfd: i64, pathp: usize, at_flags: u64) -> Result<Option<(Spot, InodeRef)>, i64> {
     let path = if pathp == 0 && at_flags & AT_EMPTY_PATH != 0 { String::new() } else { user_str(pathp)? };
     if path.is_empty() && at_flags & AT_EMPTY_PATH != 0 && dfd >= 0 {
         let f = file_of(dfd as u64)?;
@@ -4030,17 +4008,14 @@ fn file_attr_target(dfd: i64, pathp: usize, at_flags: u64) -> Result<(Option<Ino
             return Err(-EBADF);
         }
         return Ok(match &f.kind {
-            Kind::Inode(i, p) => (Some(i.clone()), String::from(p.trim_start_matches('/'))),
-            // パイプやソケットの inode には印がない
-            _ => (None, String::new()),
+            Kind::Inode(i, p) => Some((p.clone(), i.clone())),
+            _ => None,
         });
     }
     if path.is_empty() {
         return Err(-ENOENT);
     }
-    let fl = at_flags & AT_SYMLINK_NOFOLLOW;
-    let ino = at_path(dfd, &path, fl)?;
-    Ok((Some(ino), old_path(dfd, pathp, fl)?))
+    target(dfd, &path, at_flags & AT_SYMLINK_NOFOLLOW).map(Some)
 }
 
 fn file_attr_checks(usize_: usize, at_flags: u64) -> Result<(), i64> {
@@ -4060,8 +4035,7 @@ fn file_attr_checks(usize_: usize, at_flags: u64) -> Result<(), i64> {
 /// cowextsize。24 バイト。大きい入れものの残りは 0) に。印を持たないものは EOPNOTSUPP
 pub fn file_getattr(dfd: i64, pathp: usize, ufattr: usize, usize_: usize, at_flags: u64) -> R {
     file_attr_checks(usize_, at_flags)?;
-    let (ino, _) = file_attr_target(dfd, pathp, at_flags)?;
-    let flags = match ino.map(|i| i.fs_flags()) {
+    let flags = match file_attr_target(dfd, pathp, at_flags)?.map(|(_, i)| i.fs_flags()) {
         Some(Ok(f)) => f,
         Some(Err(e)) if e != -ENOTTY => return Err(e),
         _ => return Err(-vfs::EOPNOTSUPP),
@@ -4088,9 +4062,8 @@ pub fn file_setattr(dfd: i64, pathp: usize, ufattr: usize, usize_: usize, at_fla
         return Err(crate::why::inval());
     }
     let fa = FileAttr::xflags(x as u32, w(8), w(16), w(20));
-    let (ino, full) = file_attr_target(dfd, pathp, at_flags)?;
-    let Some(ino) = ino else { return Err(-vfs::EOPNOTSUPP) };
-    vfs::check_writable(&full)?;
+    let (at, ino) = file_attr_target(dfd, pathp, at_flags)?.ok_or(-vfs::EOPNOTSUPP)?;
+    vfs::check_writable(&at.here())?;
     match fileattr_set(&ino, fa) {
         Err(e) if e == -ENOTTY => Err(-vfs::EOPNOTSUPP),
         r => r.map(|_| 0),
@@ -4237,7 +4210,7 @@ pub fn ioctl(fd: u64, req: u64, arg: usize) -> R {
             FS_IOC_SETFLAGS => {
                 let mut v = [0u8; 4];
                 proc::current().pt().copy_in(&mut v, arg).ok_or(-EFAULT)?;
-                writable_fd(fd)?;
+                writable_file(&f)?;
                 return fileattr_set(&ino, FileAttr::flags(u32::from_le_bytes(v))).map(|_| 0);
             }
             _ => {
@@ -4247,7 +4220,7 @@ pub fn ioctl(fd: u64, req: u64, arg: usize) -> R {
                 if w(0) & !XFLAGS_MASK != 0 {
                     return Err(-vfs::EOPNOTSUPP);
                 }
-                writable_fd(fd)?;
+                writable_file(&f)?;
                 return fileattr_set(&ino, FileAttr::xflags(w(0), w(1), w(3), w(4))).map(|_| 0);
             }
         }
@@ -4297,7 +4270,7 @@ pub fn getcwd(buf: usize, len: usize) -> R {
     let gone = vfs::dirs_gone();
     if files.cwd_seen.get() != gone {
         if files.cwd_ino.is_none() {
-            files.cwd_ino = vfs::cwd_inode(&files.cwd.clone()).ok().filter(|i| i.meta().is_dir());
+            files.cwd_ino = vfs::cwd_inode(&files.cwd()).ok().filter(|i| i.meta().is_dir());
         }
         if !files.cwd_ino.as_ref().is_some_and(|i| i.meta().nlink != 0) {
             return Err(-ENOENT);
@@ -4307,12 +4280,8 @@ pub fn getcwd(buf: usize, len: usize) -> R {
     // chroot の中ではルートからのパス。根の外 (chroot の前の cwd、failfs の根) は ENOENT。
     // aios がえらんだちがい (getcwd-unreachable): Linux は本当のルートからのパスの前に "(unreachable)" をつけて返す (/ では
     // じまらない)。glibc と musl はそれを ENOENT にするが、システムコールをじかに呼ぶものはパスと思って使ってしまう
-    // (CVE-2018-1000001)
-    let cwd = match files.cwd.strip_prefix(files.root.as_str()) {
-        _ if files.root.is_empty() => files.cwd.clone(),
-        Some(c) if c.is_empty() || c.starts_with('/') => String::from(c.trim_start_matches('/')),
-        _ => return Err(-ENOENT),
-    };
+    // (CVE-2018-1000001)。ほかのマウントの namespace と、はなれたマウント (印つき: home.rs) も、根の外
+    let cwd = vfs::seen_under(&files.cwd(), &files.root_spot()).ok_or(-ENOENT)?;
     let mut s = Vec::with_capacity(cwd.len() + 2);
     s.push(b'/');
     s.extend_from_slice(cwd.as_bytes());
@@ -4328,7 +4297,7 @@ pub fn chdir(pathp: usize) -> R {
     let path = user_str(pathp)?;
     let files = proc::current().files();
     // 引くあいだに眠ると、ほかのスレッドの chdir や、ほかの人の rename (vfs::renamed) が cwd の文字を入れかえる
-    let (full, ino) = vfs::lookup(&files.cwd.clone(), &path, true)?;
+    let (full, ino) = vfs::lookup(&files.cwd(), &path, true)?;
     if !ino.meta().is_dir() {
         return Err(-ENOTDIR);
     }
@@ -4337,6 +4306,7 @@ pub fn chdir(pathp: usize) -> R {
         Some(r) => r?,
         None => cred::current().check(&ino.meta(), PX)?,
     }
+    crate::home::may_hold(&full, 1)?;
     files.set_cwd_at(full, Some(ino));
     Ok(0)
 }
@@ -4348,7 +4318,7 @@ pub fn chroot(pathp: usize) -> R {
     let path = user_str(pathp)?;
     let files = proc::current().files();
     // Linux と同じ順: 引く、ディレクトリか、通れるか (MAY_EXEC)、CAP_SYS_CHROOT
-    let (full, ino) = vfs::lookup(&files.cwd.clone(), &path, true)?;
+    let (full, ino) = vfs::lookup(&files.cwd(), &path, true)?;
     if !ino.meta().is_dir() {
         return Err(-ENOTDIR);
     }
@@ -4358,7 +4328,8 @@ pub fn chroot(pathp: usize) -> R {
     if !may_chroot(cred::current()) {
         return Err(-cred::EPERM);
     }
-    files.set_root(full);
+    crate::home::may_hold(&full, 1)?;
+    files.set_root(full, Some(ino));
     Ok(0)
 }
 
@@ -4390,20 +4361,20 @@ pub fn fchroot(fd: i64, flags: u64) -> R {
                 return Err(-cred::EPERM);
             }
         }
-        String::from(vfs::FAILFS)
+        (String::from(vfs::FAILFS), None)
     } else {
         let f = file_of(fd as u64)?;
         let (ino, path) = match &f.borrow().kind {
-            Kind::Inode(i, p) if i.meta().is_dir() => (i.clone(), String::from(p.trim_matches('/'))),
+            Kind::Inode(i, p) if i.meta().is_dir() => (i.clone(), String::from(p.here().trim_matches('/'))),
             _ => return Err(-ENOTDIR),
         };
         cred::current().check(&ino.meta(), PX)?;
         if !may_chroot(cred::current()) {
             return Err(-cred::EPERM);
         }
-        path
+        (path, Some(ino))
     };
-    p.files().set_root(root);
+    p.files().set_root(root.0, root.1);
     Ok(0)
 }
 
@@ -4418,12 +4389,20 @@ pub fn may_mount() -> Result<(), i64> {
 }
 
 /// path と inode の O_PATH の口 (open_tree、fsmount: Linux の dentry_open(path, O_PATH))
-pub fn path_fd(ino: InodeRef, path: String, cloexec: bool) -> Result<(i64, FileRef), i64> {
-    let f = file::new(Kind::Inode(ino, path), file_flags(O_PATH));
-    let fd = proc::current().files().add(f.clone(), cloexec, 0).ok_or(-EMFILE)?;
+pub fn path_fd(ino: InodeRef, at: Spot, cloexec: bool) -> Result<(i64, FileRef), i64> {
+    let f = file::new(Kind::Inode(ino, at), file_flags(O_PATH));
+    let fd = proc::current().files().add(f.clone(), cloexec, 0)?;
     Ok((fd as i64, f))
 }
 
+const MS_RDONLY: u64 = 1;
+const MS_REMOUNT: u64 = 32;
+const MS_BIND: u64 = 1 << 12;
+const MS_MOVE: u64 = 1 << 13;
+const MS_REC: u64 = 1 << 14;
+const MS_SILENT: u64 = 1 << 15;
+const MS_PROPAGATION: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
+const MS_NOUSER: u64 = 1 << 31;
 const MS_NOATIME: u64 = 1024;
 const MS_NODIRATIME: u64 = 2048;
 const MS_RELATIME: u64 = 1 << 21;
@@ -4452,80 +4431,67 @@ fn ms_attrs(flags: u64) -> u32 {
 /// mount(source, target, fstype, flags, data): tmpfs、proc、sysfs、bind (MS_BIND、ディレクトリとファイル。MS_REC なら下の
 /// マウントも)、移す (MS_MOVE)。伝わり方 (MS_PRIVATE など) は、aios ではいつも private なので何もしない。MS_RDONLY で読むだけ
 /// (MS_REMOUNT で付けなおせる)。MS_NOSUID、MS_NODEV、MS_NOEXEC、atime のものはマウントの印に (vfs::ATTR_*)
+/// 見るものも使うものも、写したもの、1 度だけたどったもの
 pub fn mount(srcp: usize, targetp: usize, typep: usize, flags: u64, datap: usize) -> R {
-    const MS_RDONLY: u64 = 1;
-    const MS_REMOUNT: u64 = 32;
-    const MS_BIND: u64 = 4096;
-    const MS_MOVE: u64 = 8192;
-    const MS_REC: u64 = 1 << 14;
-    const MS_PROPAGATION: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
-    let cwd = proc::current().files().cwd.clone();
-    let target = user_str(targetp)?;
-    // Linux の do_mount と path_mount の順: マウント先をたどり (ENOENT)、LSM (security_sb_mount)、それから may_mount (EPERM)
-    let (tfull, tdir) = vfs::lookup(&cwd, &target, true)?;
-    lsm_mount(srcp, typep, datap, flags, &tfull, tdir.meta().is_dir())?;
+    // Linux の ksys_mount: 引数をみな写してから (使わないものも。さわれなければ EFAULT)
+    let name = |p: usize| if p == 0 { Ok(None) } else { user_str(p).map(Some).map_err(|e| if e == -vfs::ENAMETOOLONG { crate::why::inval() } else { e }) };
+    let (fstype, src, data) = (name(typep)?, name(srcp)?, mount_data(datap)?);
+    // 古い印 (MS_MGC_VAL) は落とす
+    let flags = if flags & 0xffff_0000 == 0xc0ed_0000 { flags & !0xffff_0000 } else { flags };
+    let cwd = proc::current().files().cwd();
+    // do_mount と path_mount の順: マウント先をたどり (ENOENT)、LSM (security_sb_mount)、それから may_mount (EPERM)
+    let (full, dir) = vfs::lookup(&cwd, &user_str(targetp)?, true)?;
+    let to = Spot::new(full);
+    if flags & MS_NOUSER != 0 {
+        return Err(crate::why::inval());
+    }
+    // bind と、移すもののもと: たどるのは 1 度 (LSM が見たものを使う)。だめなら、そのわけは許しのあとで
+    let old = flags & MS_REMOUNT == 0 && (flags & MS_BIND != 0 || flags & (MS_MOVE | MS_PROPAGATION) == MS_MOVE);
+    let from = old.then(|| match src.as_deref() {
+        None | Some("") => Err(crate::why::inval()),
+        Some(s) => vfs::lookup(&cwd, s, true).map(|(p, i)| (Spot::new(p), i)),
+    });
+    lsm_mount(flags, &to.here(), dir.meta().is_dir(), from.as_ref(), src.as_deref(), fstype.as_deref(), data.as_deref())?;
     may_mount()?;
-    if flags & MS_PROPAGATION != 0 {
-        return Ok(0);
-    }
-    // 移す (Linux の do_move_mount_old: もとのパスがなければ EINVAL)
-    if flags & MS_MOVE != 0 {
-        if srcp == 0 {
-            return Err(crate::why::inval());
-        }
-        let src = user_str(srcp)?;
-        if src.is_empty() {
-            return Err(crate::why::inval());
-        }
-        let (sfull, _) = vfs::lookup(&cwd, &src, true)?;
-        let (full, _) = vfs::lookup(&cwd, &target, true)?;
-        vfs::move_mount(&sfull, &full)?;
-        return Ok(0);
-    }
+    let ro = flags & MS_RDONLY != 0;
     // 付けなおし (mount -o remount,ro): いちばん上のマウントを読むだけに / 書けるように。MS_BIND があればマウントだけ
     // (Linux の do_reconfigure_mnt)、なければファイルシステムも (do_remount: SB_RDONLY も)
     if flags & MS_REMOUNT != 0 {
-        let (full, _) = vfs::lookup(&cwd, &target, true)?;
-        let ro = if flags & MS_RDONLY != 0 { vfs::ATTR_RDONLY } else { 0 };
         // atime のしかたを言わなければ、前のまま (Linux の path_mount)
         let keep_atime = flags & (MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME) == 0;
-        let data = if flags & MS_BIND == 0 && datap != 0 { user_str(datap)? } else { String::new() };
-        vfs::remount(&full, ms_attrs(flags) | ro, keep_atime, flags & MS_BIND == 0, &data)?;
+        let (bind, data) = (flags & MS_BIND != 0, data.unwrap_or_default());
+        vfs::remount(&to.here(), ms_attrs(flags) | if ro { vfs::ATTR_RDONLY } else { 0 }, keep_atime, !bind, if bind { "" } else { &data })?;
         return Ok(0);
     }
-    let (full, dir) = vfs::lookup(&cwd, &target, true)?;
-    if flags & MS_BIND != 0 {
-        let src = user_str(srcp)?;
-        let (sfull, s) = vfs::lookup(&cwd, &src, true)?;
+    if flags & MS_BIND == 0 && flags & MS_PROPAGATION != 0 {
+        // 伝わり方 (Linux の do_change_type): マウントの根に、1 つだけ
+        let kind = flags & !(MS_REC | MS_SILENT);
+        return if vfs::mounted(&to.here()) && kind & !MS_PROPAGATION == 0 && kind.is_power_of_two() { Ok(0) } else { Err(crate::why::inval()) };
+    }
+    if let Some(from) = from {
+        let (from, s) = from?;
+        if flags & MS_BIND == 0 {
+            vfs::move_mount(&from.here(), &to.here())?;
+            return Ok(0);
+        }
         // ディレクトリにはディレクトリを、ファイル (デバイスなども) にはファイルを (Linux の graft_tree: ちがえば ENOTDIR)。
         // ファイルの bind は、そのファイルの inode にかぶせる (ハードリンクのほかの名前からも同じに見える)
         if s.meta().is_dir() != dir.meta().is_dir() {
             return Err(-ENOTDIR);
         }
-        vfs::mount_bind(&full, s, &sfull, flags & MS_RDONLY != 0, ms_attrs(flags), flags & MS_REC != 0)?;
+        vfs::mount_bind(&to.here(), s, &from.here(), ro, ms_attrs(flags), flags & MS_REC != 0)?;
         return Ok(0);
     }
-    let (root, source, fstype) = {
-        let fstype = user_str(typep)?;
-        let root = match fstype.as_str() {
-            // data のオプション (mode、uid、gid、size、nr_inodes ...: 知らないものは EINVAL)。わたされなければ /tmp と同じく、
-            // だれでも作れて他人のものは消せない (Linux の tmpfs の既定 1777)。持ち主はマウントした人 (Linux の
-            // shmem_init_fs_context: current_fsuid / fsgid。ユーザーの namespace の中では中の自分に見える)
-            "tmpfs" => {
-                let data = if datap != 0 { user_str(datap)? } else { String::new() };
-                crate::tmpfs::parse_data(&data)?.new_root()?
-            }
-            // 装置のないもの (proc、sysfs、securityfs、efivarfs、cgroup2: vfs::register_filesystem で置いたもの。知らなければ
-            // ENODEV)。data は、見るもの (cgroup2 の nsdelegate) にわたす。ブロック装置の上のもの (fuseblk) には、もとと
-            // 読むだけかも
-            t => {
-                let data = if datap != 0 { user_str(datap)? } else { String::new() };
-                let src = if srcp != 0 { Some(user_str(srcp)?) } else { None };
-                vfs::mount_fs(t, src.as_deref(), &data, flags & MS_RDONLY != 0)?
-            }
-        };
-        let source = if srcp != 0 { user_str(srcp)? } else { fstype.clone() };
-        (root, source, fstype)
+    let (fstype, data) = (fstype.ok_or_else(crate::why::inval)?, data.unwrap_or_default());
+    let root = match fstype.as_str() {
+        // data のオプション (mode、uid、gid、size、nr_inodes ...: 知らないものは EINVAL)。わたされなければ /tmp と同じく、
+        // だれでも作れて他人のものは消せない (Linux の tmpfs の既定 1777)。持ち主はマウントした人 (Linux の
+        // shmem_init_fs_context: current_fsuid / fsgid。ユーザーの namespace の中では中の自分に見える)
+        "tmpfs" => crate::tmpfs::parse_data(&data)?.new_root()?,
+        // 装置のないもの (proc、sysfs、securityfs、efivarfs、cgroup2: vfs::register_filesystem で置いたもの。知らなければ
+        // ENODEV)。data は、見るもの (cgroup2 の nsdelegate) にわたす。ブロック装置の上のもの (fuseblk) には、もとと
+        // 読むだけかも
+        t => vfs::mount_fs(t, src.as_deref(), &data, ro)?,
     };
     // 根がファイルのもの (FUSE の rootmode) はファイルに、ディレクトリのものはディレクトリに (Linux の graft_tree。作ったあと)
     if root.meta().is_dir() != dir.meta().is_dir() {
@@ -4533,11 +4499,26 @@ pub fn mount(srcp: usize, targetp: usize, typep: usize, flags: u64, datap: usize
     }
     // MS_RDONLY の新しい tmpfs と FUSE は、マウントもファイルシステムも読むだけ (Linux の SB_RDONLY と MNT_READONLY)。
     // proc などの分けあうファイルシステムは、マウントだけ
-    if flags & MS_RDONLY != 0 && (fstype == "tmpfs" || matches!(fstype.split('.').next(), Some("fuse" | "fuseblk"))) {
+    if ro && (fstype == "tmpfs" || matches!(fstype.split('.').next(), Some("fuse" | "fuseblk"))) {
         vfs::set_sb_ro(root.id().0, true);
     }
-    vfs::mount_ro(&full, root, &source, &fstype, flags & MS_RDONLY != 0, ms_attrs(flags))?;
+    vfs::mount_ro(&to.here(), root, src.as_deref().unwrap_or("none"), &fstype, ro, ms_attrs(flags))?;
     Ok(0)
+}
+
+/// mount(2) の data (Linux の copy_mount_options): 1 ページまで、さわれるところまで。はじめからさわれなければ EFAULT
+fn mount_data(p: usize) -> Result<Option<String>, i64> {
+    const PAGE: usize = 4096;
+    if p == 0 {
+        return Ok(None);
+    }
+    let pt = proc::current().pt();
+    let b = pt.copy_in_str(p, PAGE - 1).or_else(|| {
+        let mut c = [0u8];
+        pt.copy_in(&mut c, p)?;
+        Some((0..PAGE - 1).map_while(|i| pt.copy_in(&mut c, p + i).filter(|_| c[0] != 0).map(|_| c[0])).collect())
+    });
+    b.map(|b| Some(String::from_utf8_lossy(&b).into_owned())).ok_or(-EFAULT)
 }
 
 /// マウントのもとのブロック装置 (Linux の lookup_bdev): 空のパスは EINVAL、たどれなければそのエラー、開けないところ
@@ -4547,7 +4528,7 @@ pub fn lookup_bdev(path: &str) -> Result<(u32, u32), i64> {
     if path.is_empty() {
         return Err(crate::why::inval());
     }
-    let cwd = proc::current().files().cwd.clone();
+    let cwd = proc::current().files().cwd();
     let (full, ino) = vfs::lookup(&cwd, path, true)?;
     if ino.meta().mode & S_IFMT != vfs::S_IFBLK {
         return Err(-ENOTBLK);
@@ -4569,8 +4550,8 @@ pub fn umount2(targetp: usize, flags: u64) -> R {
         return Err(crate::why::inval());
     }
     may_mount()?;
-    let cwd = proc::current().files().cwd.clone();
-    let (full, _) = vfs::lookup(&cwd, &user_str(targetp)?, flags & UMOUNT_NOFOLLOW == 0)?;
+    let cwd = proc::current().files().cwd();
+    let full = vfs::topmost(vfs::lookup(&cwd, &user_str(targetp)?, flags & UMOUNT_NOFOLLOW == 0)?.0);
     // LSM (security_sb_umount。AppArmor): マウントの根でなければ (EINVAL) のあと、外す前に
     if crate::security::path_mediated() {
         if !vfs::mounted(&full) {
@@ -4587,7 +4568,7 @@ pub fn umount2(targetp: usize, flags: u64) -> R {
 pub fn pivot_root(newp: usize, oldp: usize) -> R {
     may_mount()?;
     let files = proc::current().files();
-    let cwd = files.cwd.clone();
+    let cwd = files.cwd();
     let (new, ni) = vfs::lookup(&cwd, &user_str(newp)?, true)?;
     if !ni.meta().is_dir() {
         return Err(-ENOTDIR);
@@ -4596,7 +4577,7 @@ pub fn pivot_root(newp: usize, oldp: usize) -> R {
     if !oi.meta().is_dir() {
         return Err(-ENOTDIR);
     }
-    let root = files.root.clone();
+    let root = files.root();
     vfs::pivot_root(&root, &new, &old, &oi)?;
     Ok(0)
 }
@@ -4634,14 +4615,14 @@ pub fn name_to_handle_at(dirfd: i64, pathp: usize, handlep: usize, midp: usize, 
             return Err(-ENOENT);
         }
         if dirfd == AT_FDCWD {
-            let cwd = proc::current().files().cwd.clone();
+            let cwd = proc::current().files().cwd();
             let i = vfs::cwd_inode(&cwd)?;
             (cwd, i)
         } else {
             let f = file_of(dirfd as u64)?;
             let b = f.borrow();
             match b.node() {
-                Some((i, p)) => (p.trim_start_matches('/').into(), i.clone()),
+                Some((i, p)) => (p.here().trim_start_matches('/').into(), i.clone()),
                 None => return Err(-EOPNOTSUPP),
             }
         }
@@ -4703,12 +4684,12 @@ pub fn open_by_handle_at(mountfd: i64, handlep: usize, flags: u64) -> R {
         return Err(crate::why::inval());
     }
     let anchor = if mountfd == AT_FDCWD {
-        Some(proc::current().files().cwd.clone())
+        Some(proc::current().files().cwd())
     } else {
         let f = file_of(mountfd as u64)?;
         let b = f.borrow();
         match &b.kind {
-            Kind::Inode(_, p) => Some(String::from(p.trim_start_matches('/'))),
+            Kind::Inode(_, p) => Some(String::from(p.here().trim_start_matches('/'))),
             _ => None,
         }
     };
@@ -4718,44 +4699,41 @@ pub fn open_by_handle_at(mountfd: i64, handlep: usize, flags: u64) -> R {
     let mut fh = vec![0u8; bytes as usize];
     proc::current().pt().copy_in(&mut fh, handlep + 8).ok_or(-EFAULT)?;
     let anchor = anchor.ok_or(-ESTALE)?;
-    let (target, root) = vfs::mount_root_of(&anchor);
+    let (mnt, root) = vfs::mount_root_of(&anchor).ok_or(-ESTALE)?;
     let (ino, rel) = root.decode_fh(&root, ty & 0xffff, &fh)?;
     let dir = ino.meta().is_dir();
     if ty & FILEID_IS_DIR != 0 && !dir {
         return Err(-ESTALE);
     }
-    let join = |r: &str| if target.is_empty() { String::from(r) } else if r.is_empty() { target.clone() } else { alloc::format!("{}/{}", target, r) };
     let full = match rel {
-        Some(r) => join(&r),
-        None => handle_path(&target, &root, &ino, dir).ok_or(-ESTALE)?,
+        Some(r) => vfs::name_of(mnt, &r),
+        None => handle_path(mnt, &root, &ino, dir).ok_or(-ESTALE)?,
     };
     let flags = open_flags(flags)?;
     if ino.meta().mode & S_IFMT == vfs::S_IFLNK && flags & O_PATH == 0 {
         return Err(-vfs::ELOOP);
     }
-    open_found(Ok((full, ino)), flags & !(O_CREAT | O_EXCL | O_TMPFILE), 0)
+    open_found(Ok((Spot::new(full), ino)), flags & !(O_CREAT | O_EXCL | O_TMPFILE), 0)
 }
 
 /// open_by_handle_at で開いたものにつけるパス (先頭 / なし): パスの覚えにあって、いまもそこをさすもの。でなければ
 /// ディレクトリは .. をたどってマウントの根まで (親の中の名前は番号でさがす)。ふつうのファイルはマウントの根
-fn handle_path(target: &str, root: &InodeRef, ino: &InodeRef, dir: bool) -> Option<String> {
-    let under = |p: &str| target.is_empty() || p == target || p.starts_with(&alloc::format!("{}/", target));
+fn handle_path(mnt: u32, root: &InodeRef, ino: &InodeRef, dir: bool) -> Option<String> {
     if let Some(p) = vfs::path_of_id(ino.id()) {
         let p = String::from(p.trim_start_matches('/'));
-        if under(&p) && vfs::resolve("", &p, false).is_ok_and(|i| i.id() == ino.id()) {
+        if vfs::mount_of(&p).0 == mnt as u64 && vfs::resolve("", &p, false).is_ok_and(|i| i.id() == ino.id()) {
             return Some(p);
         }
     }
     if !dir {
-        return Some(target.into());
+        return Some(vfs::name_of(mnt, ""));
     }
     let mut names: Vec<String> = Vec::new();
     let mut cur = ino.clone();
     for _ in 0..256 {
         if cur.id() == root.id() {
             names.reverse();
-            let rel = names.join("/");
-            return Some(if target.is_empty() { rel } else if rel.is_empty() { target.into() } else { alloc::format!("{}/{}", target, rel) });
+            return Some(vfs::name_of(mnt, &names.join("/")));
         }
         let parent = cur.lookup("..").ok()?;
         let name = parent.readdir().ok()?.into_iter().find(|e| e.ino == cur.id().1 && e.name != "." && e.name != "..")?.name;
@@ -4767,65 +4745,53 @@ fn handle_path(target: &str, root: &InodeRef, ino: &InodeRef, dir: bool) -> Opti
 
 /// LSM の mount (security_sb_mount。AppArmor の apparmor_sb_mount: 決まりのあるプロセスだけ)。remount、bind、伝わり方、
 /// move、新しいマウントのどれかで、見るものとフラグを分ける (aa_remount、aa_bind_mount、aa_mount_change_type、
-/// aa_move_mount_old、aa_new_mount)
-fn lsm_mount(srcp: usize, typep: usize, datap: usize, flags: u64, full: &str, dir: bool) -> Result<(), i64> {
+/// aa_move_mount_old、aa_new_mount)。from は bind と move のもと (たどったもの)
+fn lsm_mount(flags: u64, full: &str, dir: bool, from: Option<&Result<(Spot, InodeRef), i64>>, src: Option<&str>, fstype: Option<&str>, data: Option<&str>) -> Result<(), i64> {
     use crate::security as lsm;
-    const MS_REMOUNT: u64 = 32;
-    const MS_BIND: u64 = 1 << 12;
-    const MS_MOVE: u64 = 1 << 13;
-    const MS_REC: u64 = 1 << 14;
-    const MS_SILENT: u64 = 1 << 15;
-    const MS_PROPAGATION: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
     if !lsm::path_mediated() {
         return Ok(());
     }
-    let mut flags = flags;
-    if flags & 0xffff_0000 == 0xc0ed_0000 {
-        flags &= !0xffff_0000;
-    }
     // AA_MS_IGNORE_MASK (MS_KERNMOUNT MS_NOSEC MS_BORN MS_ACTIVE)
-    flags &= !((1 << 22) | (1 << 28) | (1 << 29) | (1 << 30));
+    let flags = flags & !((1 << 22) | (1 << 28) | (1 << 29) | (1 << 30));
     let name = lsm::path_name(full, dir);
-    let opt = |p: usize| if p != 0 { user_str(p).map(Some) } else { Ok(None) };
-    let cwd = proc::current().files().cwd.clone();
+    let named = |(at, i): &(Spot, InodeRef)| lsm::path_name(&at.here(), i.meta().is_dir());
     if flags & MS_REMOUNT != 0 {
-        let data = opt(datap)?;
-        lsm::sb_mount(&name, None, None, flags, data.as_deref())
+        lsm::sb_mount(&name, None, None, flags, data)
     } else if flags & MS_BIND != 0 {
-        let src = opt(srcp)?.filter(|s| !s.is_empty()).ok_or_else(|| crate::why::inval())?;
         let flags = flags & (MS_REC | MS_BIND);
-        match vfs::lookup(&cwd, &src, true) {
-            Ok((sfull, s)) => lsm::sb_mount(&name, Some(&lsm::path_name(&sfull, s.meta().is_dir())), None, flags, None),
-            Err(e) => Err(lsm::sb_mount_error(flags, e)),
+        match from {
+            Some(Ok(s)) => lsm::sb_mount(&name, Some(&named(s)), None, flags, None),
+            Some(Err(e)) if src.is_some_and(|s| !s.is_empty()) => Err(lsm::sb_mount_error(flags, *e)),
+            _ => Err(crate::why::inval()),
         }
     } else if flags & MS_PROPAGATION != 0 {
         lsm::sb_mount(&name, None, None, flags & (MS_REC | MS_SILENT | MS_PROPAGATION), None)
     } else if flags & MS_MOVE != 0 {
-        let src = opt(srcp)?.filter(|s| !s.is_empty()).ok_or_else(|| crate::why::inval())?;
-        let (sfull, s) = vfs::lookup(&cwd, &src, true)?;
-        lsm::sb_mount(&name, Some(&lsm::path_name(&sfull, s.meta().is_dir())), None, MS_MOVE, None)
+        match from {
+            Some(Ok(s)) => lsm::sb_mount(&name, Some(&named(s)), None, MS_MOVE, None),
+            Some(Err(e)) => Err(*e),
+            None => Err(crate::why::inval()),
+        }
     } else {
         // 知らない fs の種類は ENODEV (get_fs_type)。aios の fs にデバイスの要るもの (FS_REQUIRES_DEV) やバイナリの
         // データのものはない
-        let fstype = opt(typep)?;
-        if fstype.as_deref().is_some_and(|t| !vfs::has_filesystem(t)) {
+        if fstype.is_some_and(|t| !vfs::has_filesystem(t)) {
             return Err(-19);
         }
-        let dev = opt(srcp)?;
-        let data = opt(datap)?;
-        lsm::sb_mount(&name, dev.as_deref(), fstype.as_deref(), flags, data.as_deref())
+        lsm::sb_mount(&name, src, fstype, flags, data)
     }
 }
 
 pub fn fchdir(fd: u64) -> R {
     let f = file_of(fd)?;
     let (path, ino) = match &f.borrow().kind {
-        Kind::Inode(i, p) if i.meta().is_dir() => (p.clone(), i.clone()),
+        Kind::Inode(i, p) if i.meta().is_dir() => (p.here().into_owned(), i.clone()),
         _ => return Err(-ENOTDIR),
     };
     if let Some(r) = ino.access(PX) {
         r?;
     }
+    crate::home::may_hold(&path, 1)?;
     proc::current().files().set_cwd_at(vfs::cwd_name(path, &ino), Some(ino));
     Ok(0)
 }
@@ -4852,36 +4818,17 @@ pub fn poll_until(fds: usize, nfds: usize, deadline: Option<u64>) -> R {
     if nfds > proc::NOFILE {
         return Err(crate::why::inval());
     }
-    let mut raw = vec![0u8; nfds * 8];
+    let mut raw = crate::heap::try_vec(nfds * 8, true)?;
     proc::current().pt().copy_in(&mut raw, fds).ok_or(-EFAULT)?;
-    // 見張るものの印 (どれかわからないものがあれば、何でも起こしてもらう)
-    let mut keys = Some(alloc::vec::Vec::new());
-    for i in 0..nfds {
-        let fd = i32::from_le_bytes(raw[i * 8..i * 8 + 4].try_into().unwrap());
-        if fd >= 0 {
-            match proc::current().files().get(fd as u64).map(|f| f.borrow().poll_keys()) {
-                Some(Some(k)) => keys.as_mut().map_or((), |v: &mut alloc::vec::Vec<usize>| v.extend(k)),
-                Some(None) => keys = None,
-                None => {}
-            }
-        }
-    }
-    // 待つかもしれないなら、見ているパイプに印 (タイムアウト 0 のぞき見はつけない)
     let peek = deadline.is_some_and(|d| d <= crate::timer::uptime_ns());
-    let _watch = (!peek).then(|| {
-        let files = proc::current().files();
-        let fs: alloc::vec::Vec<FileRef> = (0..nfds)
-            .filter_map(|i| {
-                let fd = i32::from_le_bytes(raw[i * 8..i * 8 + 4].try_into().unwrap());
-                if fd >= 0 { files.get(fd as u64).cloned() } else { None }
-            })
-            .collect();
-        file::PollWatch::new(fs.iter())
-    });
+    let (_watch, poller) = poll_watch(peek, (0..nfds).map(|i| i32::from_le_bytes(raw[i * 8..i * 8 + 4].try_into().unwrap())));
     let mut fsp = FsPoll::new(peek);
     loop {
         let mut count = 0;
         for i in 0..nfds {
+            if i % POLL_BATCH == POLL_BATCH - 1 {
+                poller.give_way();
+            }
             let e = &mut raw[i * 8..i * 8 + 8];
             let fd = i32::from_le_bytes(e[0..4].try_into().unwrap());
             let events = i16::from_le_bytes(e[4..6].try_into().unwrap());
@@ -4938,8 +4885,29 @@ pub fn poll_until(fds: usize, nfds: usize, deadline: Option<u64>) -> R {
         if fsp.next_pass() {
             continue;
         }
-        proc::poll_sleep_ns(keys.clone(), deadline.unwrap_or(0))?;
+        poller.sleep(deadline.unwrap_or(0))?;
     }
+}
+
+/// poll と select で、これだけ見るたびに、大きなロックをゆずるか見る (proc::give_way)
+const POLL_BATCH: usize = 256;
+
+/// poll と select で待つ用意: 見る前に、fds みなに印をつけて (file::PollWatch)、起こす印を集める (どれかわからないものがあれば、
+/// 何でも起こしてもらう)。peek (タイムアウト 0 ののぞき見) は待たないので、何もしない
+fn poll_watch(peek: bool, fds: impl Iterator<Item = i32>) -> (file::PollWatch, proc::Poller) {
+    let (mut watch, mut keys) = (file::PollWatch::new(), Some(alloc::vec::Vec::new()));
+    for (i, fd) in fds.enumerate().take_while(|_| !peek) {
+        if i % POLL_BATCH == POLL_BATCH - 1 {
+            proc::give_way();
+        }
+        let Some(f) = proc::current().files().get(fd as i64 as u64).filter(|_| fd >= 0) else { continue };
+        watch.add(f);
+        keys = keys.zip(f.borrow().poll_keys()).map(|(mut v, k)| {
+            v.extend(k);
+            v
+        });
+    }
+    (watch, proc::Poller::new(keys))
 }
 
 /// poll と select で、ファイルシステムに聞くもの (FUSE: Inode::polls) を聞く。1 回目の見回りで、何か見つかる前に
@@ -5008,27 +4976,17 @@ pub fn select_until(nfds: usize, rd: usize, wr: usize, ex: usize, deadline: Opti
     };
     let (want_r, want_w, want_e) = (load(rd)?, load(wr)?, load(ex)?);
     let bit = |b: &[u8], i: usize| b[i / 8] & (1 << (i % 8)) != 0;
-    let mut keys = Some(alloc::vec::Vec::new());
-    for i in 0..nfds {
-        if bit(&want_r, i) || bit(&want_w, i) || bit(&want_e, i) {
-            match proc::current().files().get(i as u64).map(|f| f.borrow().poll_keys()) {
-                Some(Some(k)) => keys.as_mut().map_or((), |v: &mut alloc::vec::Vec<usize>| v.extend(k)),
-                Some(None) => keys = None,
-                None => {}
-            }
-        }
-    }
+    let wanted = |i: &usize| bit(&want_r, *i) || bit(&want_w, *i) || bit(&want_e, *i);
     let peek = deadline.is_some_and(|d| d <= crate::timer::uptime_ns());
-    let _watch = (!peek).then(|| {
-        let files = proc::current().files();
-        let fs: alloc::vec::Vec<FileRef> = (0..nfds).filter(|&i| bit(&want_r, i) || bit(&want_w, i) || bit(&want_e, i)).filter_map(|i| files.get(i as u64).cloned()).collect();
-        file::PollWatch::new(fs.iter())
-    });
+    let (_watch, poller) = poll_watch(peek, (0..nfds).filter(wanted).map(|i| i as i32));
     let mut fsp = FsPoll::new(peek);
     loop {
         let (mut got_r, mut got_w, mut got_e) = (vec![0u8; bytes], vec![0u8; bytes], vec![0u8; bytes]);
         let mut count = 0;
         for i in 0..nfds {
+            if i % POLL_BATCH == POLL_BATCH - 1 {
+                poller.give_way();
+            }
             let (r_, w_, e_) = (bit(&want_r, i), bit(&want_w, i), bit(&want_e, i));
             if !r_ && !w_ && !e_ {
                 continue;
@@ -5086,28 +5044,30 @@ pub fn select_until(nfds: usize, rd: usize, wr: usize, ex: usize, deadline: Opti
         if fsp.next_pass() {
             continue;
         }
-        proc::poll_sleep_ns(keys.clone(), deadline.unwrap_or(0))?;
+        poller.sleep(deadline.unwrap_or(0))?;
     }
 }
 
-/// FIFO の inode ごとのパイプ (誰かが開いている間だけ生きている)
-static FIFOS: crate::cell::Bkl<alloc::vec::Vec<((usize, u64), alloc::rc::Weak<crate::file::PipeCell>)>> = crate::cell::Bkl::new(alloc::vec::Vec::new());
+/// FIFO の inode ごとのパイプ (誰かが開いている間だけ生きている) と、つぎに掃く数 (均せば 1 つに O(1))
+#[allow(clippy::type_complexity)]
+static FIFOS: crate::cell::Bkl<(BTreeMap<(usize, u64), alloc::rc::Weak<crate::file::PipeCell>>, usize)> = crate::cell::Bkl::new((BTreeMap::new(), 64));
 
-fn fifo_pipe(ino: &InodeRef) -> alloc::rc::Rc<crate::file::PipeCell> {
-    let fifos = FIFOS.get();
-    fifos.retain(|(_, w)| w.strong_count() > 0);
-    if let Some(p) = fifos.iter().find(|(id, _)| *id == ino.id()).and_then(|(_, w)| w.upgrade()) {
-        return p;
+fn fifo_pipe(ino: &InodeRef) -> Result<alloc::rc::Rc<crate::file::PipeCell>, i64> {
+    let (fifos, sweep) = FIFOS.get();
+    if let Some(p) = fifos.get(&ino.id()).and_then(|w| w.upgrade()) {
+        return Ok(p);
     }
-    let p = Pipe::empty();
-    fifos.push((ino.id(), alloc::rc::Rc::downgrade(&p)));
-    p
+    let p = Pipe::empty()?;
+    if fifos.len() >= *sweep {
+        fifos.retain(|_, w| w.strong_count() > 0);
+        *sweep = (fifos.len() * 2).max(64);
+    }
+    fifos.insert(ino.id(), alloc::rc::Rc::downgrade(&p));
+    Ok(p)
 }
 
-pub fn pipe_of(fd: u64) -> Option<alloc::rc::Rc<crate::file::PipeCell>> {
-    let f = file_of(fd).ok()?;
-    let f = f.borrow();
-    match &f.kind {
+pub fn pipe_in(f: &FileRef) -> Option<alloc::rc::Rc<crate::file::PipeCell>> {
+    match &f.borrow().kind {
         Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => Some(p.clone()),
         _ => None,
     }
@@ -5147,7 +5107,7 @@ pub fn close_range(first: u64, last: u64, flags: u64) -> R {
     }
     let p = proc::current();
     if flags & UNSHARE != 0 && p.files.as_ref().is_some_and(|f| !f.private()) {
-        let mine = p.files().clone();
+        let mine = p.files().copy()?;
         p.files = Some(proc::Shared::new(mine));
     }
     let files = p.files();
@@ -5179,20 +5139,20 @@ pub fn exec_open(dirfd: i64, path: &str, follow: bool) -> Result<(String, InodeR
     const EACCES: i64 = 13;
     let (p, i) = if path.is_empty() {
         if dirfd == AT_FDCWD {
-            let cwd = proc::current().files().cwd.clone();
+            let cwd = proc::current().files().cwd();
             (cwd.clone(), vfs::cwd_inode(&cwd)?)
         } else {
             let f = file_of(dirfd as u64)?;
             let b = f.borrow();
             match &b.kind {
-                Kind::Inode(i, p) => (p.clone(), i.clone()),
+                Kind::Inode(i, p) => (p.here().into_owned(), i.clone()),
                 _ => return Err(-EACCES),
             }
         }
     } else {
         match base_ino(dirfd, path)? {
             Some((dir, dir_path)) => vfs::lookup_at(&dir, &dir_path, path, follow)?,
-            None => vfs::lookup(&proc::current().files().cwd.clone(), path, follow)?,
+            None => vfs::lookup(&proc::current().files().cwd(), path, follow)?,
         }
     };
     if !follow && i.meta().mode & vfs::S_IFMT == vfs::S_IFLNK {
@@ -5410,7 +5370,7 @@ fn xattr_file(f: &FileRef) -> Result<Xt, i64> {
 
 /// xattr のシステムコールの相手: fd があればそれ (開いていないものと、f*xattr の O_PATH は EBADF。パイプとソケットと名前のない
 /// inode のほかの、inode のないものは EINVAL)、なければ dirfd と path (flags の AT_SYMLINK_NOFOLLOW と
-/// AT_EMPTY_PATH。/proc/self/fd/N が inode のないものなら、その fd と同じ)。write なら読むだけのマウントは EROFS。書くなら、パスでたどったもののパス (先頭 / なし: 変わった
+/// AT_EMPTY_PATH。/proc/self/fd/N が inode のないものなら、その fd と同じ)。write なら読むだけのマウントは EROFS。書くなら、そのもののパス (先頭 / なし: 変わった
 /// ことの知らせ。xattr_changed) も
 fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bool) -> Result<(Xt, Option<String>), i64> {
     match fd {
@@ -5420,27 +5380,24 @@ fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bo
             if f.borrow().flags & file::O_PATH != 0 && flags & AT_EMPTY_PATH == 0 {
                 return Err(-EBADF);
             }
-            if write {
-                writable_fd(fd)?;
+            if !write {
+                return xattr_file(&f).map(|x| (x, None));
             }
-            xattr_file(&f).map(|x| (x, None))
+            writable_file(&f)?;
+            let full = f.borrow().node().map(|(_, p)| p.here().into_owned());
+            xattr_file(&f).map(|x| (x, full))
         }
         // 書くなら、たどるのは 1 度 (Linux の filename_setxattr: たどってから mnt_want_write。2 度たどると FUSE の許しを
         // 2 度たずねる)
         None if write => {
             let path = user_str(pathp)?;
-            if path.is_empty() {
-                let ino = at_path(dirfd, &path, flags)?;
-                writable_at(dirfd, pathp, flags)?;
-                let cwd = (dirfd == AT_FDCWD).then(|| proc::current().files().cwd.trim_start_matches('/').into());
-                return Ok((Xt::Ino(ino), cwd));
-            }
-            if flags & AT_SYMLINK_NOFOLLOW == 0 && let Some(Ok(x)) = fd_link(dirfd, &path).map(|f| xattr_file(&f)) {
+            if flags & AT_SYMLINK_NOFOLLOW == 0 && !path.is_empty() && let Some(Ok(x)) = fd_link(dirfd, &path).map(|f| xattr_file(&f)) {
                 return Ok((x, None));
             }
-            let (p, ino) = at_full(dirfd, &path, flags)?;
-            vfs::check_writable(&p)?;
-            Ok((Xt::Ino(ino), Some(p)))
+            let (at, ino) = target(dirfd, &path, flags)?;
+            let full = at.here();
+            vfs::check_writable(&full)?;
+            Ok((Xt::Ino(ino), Some(full.into_owned())))
         }
         None => {
             let path = user_str(pathp)?;
@@ -5452,12 +5409,10 @@ fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bo
     }
 }
 
-/// 拡張属性が変わった (inotify の IN_ATTRIB): fd か、変える前にたどったパス (xattr_target)
-fn xattr_changed(fd: Option<u64>, full: Option<&str>, ino: &Xt) {
-    match (fd, ino) {
-        (Some(fd), _) => attrib_fd(fd),
-        (None, Xt::Ino(i)) => attrib(full, i),
-        _ => {}
+/// 拡張属性が変わった (inotify の IN_ATTRIB)。full は変える前にたどったパス (xattr_target)
+fn xattr_changed(full: Option<&str>, ino: &Xt) {
+    if let Xt::Ino(i) = ino {
+        attrib(full, i);
     }
 }
 
@@ -5478,7 +5433,7 @@ pub fn setxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep:
     let (ino, full) = xattr_target(fd, dirfd, pathp, at_flags, true)?;
     ino.ready(true);
     if let Some(k) = vfs::acl::kind(&name) {
-        return set_acl(fd, full.as_deref(), &ino, k, (size != 0).then_some(&v[..]));
+        return set_acl(full.as_deref(), &ino, k, (size != 0).then_some(&v[..]));
     }
     if name == crate::cred::FCAPS && size != 0 {
         // vfs_caps の形 (Linux の validheader: 版 2 は 20 バイト、版 3 は 24。版 1 はつけられない)、CAP_SETFCAP、書く形
@@ -5499,7 +5454,7 @@ pub fn setxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep:
     }
     ino.break_deleg()?;
     ino.setxattr(&name, Some(&v), flags as u32)?;
-    xattr_changed(fd, full.as_deref(), &ino);
+    xattr_changed(full.as_deref(), &ino);
     Ok(0)
 }
 
@@ -5508,7 +5463,7 @@ pub fn setxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep:
 /// ファイルは EPERM、delegation をこわし、ACL を持たなければ EOPNOTSUPP、ディレクトリでないものの default は EACCES (消す
 /// のは何もせずに 0)、持ち主か CAP_FOWNER でなければ EPERM、posix_acl_valid (EINVAL)、それからファイルシステム。
 /// XATTR_CREATE と XATTR_REPLACE は見ない
-fn set_acl(fd: Option<u64>, full: Option<&str>, ino: &Xt, kind: usize, v: Option<&[u8]>) -> R {
+fn set_acl(full: Option<&str>, ino: &Xt, kind: usize, v: Option<&[u8]>) -> R {
     let acl = match v {
         Some(v) => vfs::acl::from_xattr(v, &|u, id| if u { crate::ns::take_uid(id).ok() } else { crate::ns::take_gid(id).ok() })?,
         None => None,
@@ -5534,7 +5489,7 @@ fn set_acl(fd: Option<u64>, full: Option<&str>, ino: &Xt, kind: usize, v: Option
         }
         ino.set_acl(kind, acl.as_ref())?;
     }
-    xattr_changed(fd, full, ino);
+    xattr_changed(full, ino);
     Ok(0)
 }
 
@@ -5625,13 +5580,13 @@ pub fn removexattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, nam
     let (ino, full) = xattr_target(fd, dirfd, pathp, at_flags, true)?;
     ino.ready(true);
     if let Some(k) = vfs::acl::kind(&name) {
-        return set_acl(fd, full.as_deref(), &ino, k, None);
+        return set_acl(full.as_deref(), &ino, k, None);
     }
     xattr_permission(&ino, &name, true)?;
     xattr_security(&name, &ino)?;
     ino.break_deleg()?;
     ino.setxattr(&name, None, 2)?;
-    xattr_changed(fd, full.as_deref(), &ino);
+    xattr_changed(full.as_deref(), &ino);
     Ok(0)
 }
 

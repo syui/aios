@@ -130,7 +130,8 @@ int main(void) {
   shared = s;
   pthread_t t[3];
   for (int i = 0; i < 3; i++) pthread_create(&t[i], 0, asker, 0);
-  for (int i = 0; i < 2000; i++) {
+  // (スレッドがまだ動きはじめていなければ、動くまで)
+  for (int i = 0; i < 2000 || (i < 2000000 && !__atomic_load_n(&answers[0], __ATOMIC_RELAXED)); i++) {
     void *r = mmap(s + P, P, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (r != MAP_FAILED) munmap(r, P);
   }

@@ -231,7 +231,9 @@ static void published(void) {
     kill(k, SIGKILL);
     waitpid(k, &st, 0);
     close(sa), close(sb), close(sc);
-    check("after the inside ended", ask(0, INADDR_LOOPBACK, a, "?", w), ECONNREFUSED);
+    // 53 に答える人 (echoer) は、親が終わった知らせで終わるので、すこしのこっていることがある
+    for (int i = 0; i < 20 && (e = ask(0, INADDR_LOOPBACK, a, "?", w)) == EAGAIN; i++);
+    check("after the inside ended", e, ECONNREFUSED);
 }
 
 // 2 つのサービスの束 (aibox compose up のように): 番地 me で、door を戸口に、相手 peer の戸口は theirs

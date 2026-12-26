@@ -33,6 +33,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+const ENOBUFS: i64 = 105;
 const EPERM: i64 = 1;
 const ESRCH: i64 = 3;
 const EAGAIN: i64 = 11;
@@ -383,9 +384,20 @@ static CYCLIC: Bkl<bool> = Bkl::new(false);
 static GC_AFTER: Bkl<u64> = Bkl::new(0);
 /// ソケットの fd が閉じた・ソケットを閉じた (システムコールの終わりに gc を見る)
 static GC_WANTED: Bkl<bool> = Bkl::new(false);
-/// すべてのソケット (gc がメッセージの中の fd をたどる)。消えたものは gc と new_sock で掃く
+/// すべてのソケット (gc がメッセージの中の fd をたどる)
 static ALL: Bkl<Vec<Weak<UnixCell>>> = Bkl::new(Vec::new());
-static ALL_LIVE: Bkl<usize> = Bkl::new(0);
+/// 前に掃いてから、消えたものの数 (sweep。大きなロックの外で消えるものもある)
+static GONE: AtomicUsize = AtomicUsize::new(0);
+
+impl Drop for UnixCell {
+    fn drop(&mut self) {
+        GONE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn sweep() {
+    crate::heap::sweep(ALL.get(), &GONE, |w| w.strong_count() > 0);
+}
 
 /// いま生きている AF_UNIX のソケットの数 (/proc/net/sockstat の sockets: used)
 pub fn live() -> usize {
@@ -543,12 +555,8 @@ fn new_sock(typ: u8) -> UnixRef {
         protocol: 0,
         fs_path: None,
     }));
-    let all = ALL.get();
-    if all.len() >= 64 && all.len() >= 2 * *ALL_LIVE.get() {
-        all.retain(|w| w.strong_count() > 0);
-        *ALL_LIVE.get() = all.len();
-    }
-    all.push(Arc::downgrade(&u));
+    sweep();
+    ALL.get().push(Arc::downgrade(&u));
     u
 }
 
@@ -779,6 +787,7 @@ pub fn create(typ: u64, protocol: u64) -> Result<UnixRef, i64> {
         5 => SOCK_SEQPACKET,
         _ => return Err(-ESOCKTNOSUPPORT),
     };
+    crate::heap::room_in(ALL.get(), 1)?;
     let u = new_sock(t);
     u.borrow_mut().protocol = protocol as u8;
     Ok(u)
@@ -1002,7 +1011,7 @@ fn dgram_connect(u: &UnixRef, a: &[u8]) -> R {
 /// dgram の相手が変わった・いなくなった (Linux の unix_dgram_disconnected): 行列を捨て、前の相手がこちらにつないで
 /// いれば ECONNRESET を知らせる
 fn disconnected(u: &UnixRef, old: &UnixRef) {
-    let msgs: Vec<Msg> = u.borrow_mut().q.drain(..).collect();
+    let msgs = core::mem::take(&mut u.borrow_mut().q);
     if msgs.is_empty() {
         return;
     }
@@ -1341,6 +1350,17 @@ fn stream_send(u: &UnixRef, it: &mut Iter, len: usize, to: Option<&[u8]>, scm: S
     }
 }
 
+/// 列にあと 1 つ入れる所を取る (小さいメッセージを何万もためた列は、のばすときのひとかたまりが大きい)。取れなければ ENOBUFS (Linux の
+/// sock_alloc_send_pskb と同じ)
+// [lockless]
+fn room_for(q: &mut VecDeque<Msg>) -> Result<(), i64> {
+    if q.len() < q.capacity() {
+        return Ok(());
+    }
+    let _f = crate::heap::fallible();
+    q.try_reserve(1).map_err(|_| -ENOBUFS)
+}
+
 /// 相手 (other) の行列にメッセージを入れる (stream)。相手が閉じたか読むのをやめていれば EPIPE、fd を受けないなら EPERM
 fn deliver(u: &UnixRef, other: &UnixRef, data: Vec<u8>, fds: Vec<FileRef>, cred: Option<Cred>, truesize: usize, oob: bool) -> Result<(), i64> {
     let _p = crate::debug::span("unix:deliver");
@@ -1358,6 +1378,7 @@ fn deliver(u: &UnixRef, other: &UnixRef, data: Vec<u8>, fds: Vec<FileRef>, cred:
         drop(fds);
         return Err(e);
     }
+    room_for(&mut other.borrow_mut().q)?;
     let n = data.len();
     let m = Msg::new(data, fds, cred, u, other, truesize);
     let id = m.id;
@@ -1467,6 +1488,7 @@ fn dgram_send(u: &UnixRef, it: &mut Iter, len: usize, to: Option<&[u8]>, scm: Sc
         }
         break;
     }
+    room_for(&mut other.borrow_mut().q)?;
     let ts = dgram_truesize(len);
     let mut m = Msg::new(data, fds, cred, u, &other, ts);
     {
@@ -2035,7 +2057,7 @@ fn fast_send(me: &proc::Proc, u: &UnixRef, buf: usize, len: usize) -> Option<i64
     // 相手: 受けられるか (deliver と add_creds の見るもの)。こちらにつないでいる相手だけ (行列のものの送り手は相手の peer)
     let wake = {
         let mut o = peer.borrow_mut();
-        if o.dead || o.shutdown & RCV != 0 || o.passcred || !o.has_file || !same(&o.peer, u) || peer.fasync.load(core::sync::atomic::Ordering::Relaxed) {
+        if o.dead || o.shutdown & RCV != 0 || o.passcred || !o.has_file || !same(&o.peer, u) || peer.fasync.load(core::sync::atomic::Ordering::Relaxed) || room_for(&mut o.q).is_err() {
             None
         } else {
             o.q.push_back(Msg::plain(data, u, ts));
@@ -2186,6 +2208,7 @@ pub fn shutdown(u: &UnixRef, how: u64) -> R {
 
 /// 最後の fd が閉じた: Linux の unix_release_sock
 pub fn release(u: &UnixRef) {
+    sweep();
     release_sock(u, false);
     *GC_WANTED.get() = true;
 }
@@ -2280,6 +2303,17 @@ fn held(s: &UnixRef, mut f: impl FnMut(&FileRef, &UnixRef)) {
     }
 }
 
+/// どのソケットの行列にあるファイルも f に (file::each_sent)
+pub fn each_sent(f: &mut dyn FnMut(&FileRef)) {
+    for s in ALL.get().iter().filter_map(|w| w.upgrade()) {
+        let b = s.borrow();
+        b.q.iter().for_each(|m| m.fds.iter().for_each(&mut *f));
+        for e in &b.embryos {
+            e.borrow().q.iter().for_each(|m| m.fds.iter().for_each(&mut *f));
+        }
+    }
+}
+
 /// メッセージの中のソケットに、輪がのこっているか: だれの行列にもないものから順に外していって、外れないものがあるか
 fn cyclic() -> bool {
     let socks: BTreeMap<usize, UnixRef> = ALL.get().iter().filter_map(|w| w.upgrade()).filter(|s| s.flying.load(Ordering::Relaxed) > 0).map(|s| (key(&s), s)).collect();
@@ -2311,8 +2345,6 @@ fn cyclic() -> bool {
 /// 候補でないソケットの行列からも、そこからたどれる候補の行列からも持たれていないものの行列を捨てる。見たソケットの数を返す
 fn gc() -> usize {
     let all = ALL.get();
-    all.retain(|w| w.strong_count() > 0);
-    *ALL_LIVE.get() = all.len();
     let socks: Vec<UnixRef> = all.iter().filter_map(|w| w.upgrade()).collect();
     // fd (OpenFile の場所) ごとの、メッセージの中の数と、ぜんぶの参照の数
     let mut refs: BTreeMap<usize, (usize, usize, UnixRef)> = BTreeMap::new();
@@ -2343,24 +2375,24 @@ fn gc() -> usize {
         });
     }
     // のこりの候補の行列を捨てる (fd が落ち、そのソケットが閉じる)
-    let mut drop_msgs: Vec<Msg> = Vec::new();
+    let mut drop_msgs: Vec<VecDeque<Msg>> = Vec::new();
     for (k, t) in &cand {
         if seen.contains(k) {
             continue;
         }
         let mut b = t.borrow_mut();
-        drop_msgs.extend(b.q.drain(..));
+        drop_msgs.push(core::mem::take(&mut b.q));
         b.inq = 0;
         b.oob = None;
         let es: Vec<UnixRef> = b.embryos.iter().cloned().collect();
         drop(b);
         for e in es {
-            drop_msgs.extend(e.borrow_mut().q.drain(..));
+            drop_msgs.push(core::mem::take(&mut e.borrow_mut().q));
         }
     }
     let n = socks.len();
     drop(socks);
-    free(drop_msgs);
+    free(drop_msgs.into_iter().flatten());
     n
 }
 
@@ -2399,8 +2431,8 @@ fn release_sock(u: &UnixRef, embryo: bool) {
             Some(m) if m.len() == 0 => s.q.len() > 1,
             Some(_) => true,
         };
-        let msgs: Vec<Msg> = s.q.drain(..).collect();
-        let embryos: Vec<UnixRef> = s.embryos.drain(..).collect();
+        let msgs = core::mem::take(&mut s.q);
+        let embryos = core::mem::take(&mut s.embryos);
         s.inq = 0;
         (peer.map(|p| (p, unread)), msgs, embryos, was, s.typ)
     };
@@ -2616,7 +2648,7 @@ pub fn debug(u: &UnixRef) -> String {
 /// ふつうの人には 0 (kptr_restrict)。Flags の 00010000 は listen しているもの、St は 01 がつながっていない、03 が
 /// つながっている。抽象名前空間の名前は @ から (NUL は @)。accept されていない口も出す (名前は listen しているもの)。
 /// 出すのは、読む人の NET の namespace のものだけ
-pub fn proc_net() -> String {
+pub fn proc_net() -> Result<String, i64> {
     let net = crate::ns::net().unwrap_or(0);
     let mut out = String::from("Num       RefCount Protocol Flags    Type St Inode Path\n");
     let all = ALL.get();
@@ -2633,9 +2665,9 @@ pub fn proc_net() -> String {
             Some(a) if a.len() > 2 => alloc::format!(" {}", String::from_utf8_lossy(&a[2..a.len() - 1])),
             _ => String::new(),
         };
-        out.push_str(&alloc::format!("{:016x}: {:08X} {:08X} {:08X} {:04X} {:02X} {:5}{}\n", 0, w.strong_count() + 1, 0, flags, s.typ, st, s.ino, path));
+        crate::heap::line(&mut out, format_args!("{:016x}: {:08X} {:08X} {:08X} {:04X} {:02X} {:5}{}\n", 0, w.strong_count() + 1, 0, flags, s.typ, st, s.ino, path))?;
     }
-    out
+    Ok(out)
 }
 
 // ---- getsockopt / setsockopt ----
@@ -3002,8 +3034,8 @@ pub fn scm_out(r: &mut Recv, opts: ScmOpts, space: Option<usize>, cloexec: bool)
         let files = proc::current().files();
         for f in fds.iter().take(fdmax) {
             match files.add(f.clone(), cloexec, 0) {
-                Some(fd) => b.extend_from_slice(&(fd as i32).to_le_bytes()),
-                None => break,
+                Ok(fd) => b.extend_from_slice(&(fd as i32).to_le_bytes()),
+                Err(_) => break,
             }
         }
         let n = (b.len() - 16) / 4;
@@ -3134,8 +3166,8 @@ impl file::FileOps for UnixFile {
     fn mount(&self) -> (u64, bool) {
         (crate::vfs::SOCK_MNT, false)
     }
-    fn fdinfo(&self) -> alloc::string::String {
-        alloc::format!("scm_fds: {}\n", scm_fds(&self.0))
+    fn fdinfo(&self) -> Result<alloc::string::String, i64> {
+        Ok(alloc::format!("scm_fds: {}\n", scm_fds(&self.0)))
     }
     fn event_gen(&self) -> u64 {
         self.0.borrow().generation

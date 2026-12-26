@@ -27,13 +27,19 @@ use smoltcp::wire::{EthernetAddress, IpAddress, IpCidr, Ipv4Address};
 use smoltcp::socket::dhcpv4;
 use smoltcp::wire::Ipv4Cidr;
 
+struct Orphan {
+    /// 相手の FIN を待つのをやめる時刻 (uptime_ns。0 はまだ FIN_WAIT2 でない)
+    until: u64,
+    /// 閉じた人の NET の番号
+    net: u64,
+}
+
 pub struct Net {
     pub iface: Interface,
     pub sockets: SocketSet<'static>,
     dev: NetDev,
-    /// close されたが、まだ FIN のやりとりが残っている TCP と、相手の FIN を待つのをやめる時刻 (uptime_ns。0 はまだ
-    /// FIN_WAIT2 でない)
-    orphans: BTreeMap<SocketHandle, u64>,
+    /// close されたが、まだ FIN のやりとりが残っている TCP
+    orphans: BTreeMap<SocketHandle, Orphan>,
     /// DHCP のソケット (アドレスを手で決めたら None)
     dhcp: Option<SocketHandle>,
     /// DHCP でもらったもの、または手で決めたもの (dns は DHCP でもらっていたもの)
@@ -1640,8 +1646,8 @@ pub fn poll() {
     // 変わったソケットを待つ人だけを起こす。終わった孤児は片づける
     for h in n.sockets.take_touched() {
         use smoltcp::socket::tcp::State;
-        if let Some(until) = n.orphans.get_mut(&h) {
-            if orphan_done(&n.sockets, h, until) {
+        if let Some(o) = n.orphans.get_mut(&h) {
+            if orphan_done(&n.sockets, h, &mut o.until) {
                 n.orphans.remove(&h);
                 n.sockets.remove(h);
             }
@@ -1676,8 +1682,8 @@ fn orphan_done(sockets: &SocketSet<'_>, h: SocketHandle, until: &mut u64) -> boo
 pub fn reap() {
     let Some(n) = get() else { return };
     let sockets = &mut n.sockets;
-    n.orphans.retain(|&h, until| {
-        let done = orphan_done(sockets, h, until);
+    n.orphans.retain(|&h, o| {
+        let done = orphan_done(sockets, h, &mut o.until);
         if done {
             sockets.remove(h);
         }
@@ -1736,6 +1742,13 @@ pub fn orphan_counts() -> (usize, usize) {
     (n.orphans.len() - tw, tw)
 }
 
+/// 分けた NET の中のものが閉じて、送り終わりを待っているものの数: net のものと、分けた NET みなのもの
+pub fn orphans_of(net: u64) -> (usize, usize) {
+    get().map_or((0, 0), |n| {
+        n.orphans.values().filter(|o| o.net != 0).fold((0, 0), |(mine, all), o| (mine + (o.net == net) as usize, all + 1))
+    })
+}
+
 /// 閉じたあとの外とのつながりが、まだ自分のポート port と相手 (addr と dport) の組を使っているか: 同じ組でつなぎなおすと、
 /// 相手の答えがのこりのほうに届く (addr と dport は None ならどれでも)
 pub fn closing(port: u16, addr: Option<smoltcp::wire::IpAddress>, dport: Option<u16>) -> bool {
@@ -1751,8 +1764,9 @@ pub fn closing(port: u16, addr: Option<smoltcp::wire::IpAddress>, dport: Option<
 
 /// TCP を閉じる。FIN が終わるまで持っておく (相手が答えなければ、Linux の tcp_orphan_retries の 8 回ぶんか、TCP_USER_TIMEOUT であきらめる)。
 /// つなぐ途中 (SYN_SENT) なら、なにも送らずにやめる (close のままだと、相手が決まっているので RST を送る)。孤児が多すぎれば
-/// (1 つ 96 KiB から。RAM の 16 分の 1 まで)、待たずに RST を (Linux の tcp_max_orphans と tcp_out_of_resources)
-pub fn orphan(h: SocketHandle) {
+/// (1 つ 96 KiB から。RAM の 16 分の 1 まで)、待たずに RST を (Linux の tcp_max_orphans と tcp_out_of_resources)。分けた NET (net) は、
+/// その 4 分の 1 まで (みなで 4 分の 3 まで): 1 つの箱がいっぱいにして、ほかの人が閉じたつながりの、送り残しを捨てさせないように
+pub fn orphan(h: SocketHandle, net: u64) {
     if let Some(n) = get() {
         let t = n.sockets.get_mut::<smoltcp::socket::tcp::Socket>(h);
         if t.state() == smoltcp::socket::tcp::State::SynSent {
@@ -1761,12 +1775,14 @@ pub fn orphan(h: SocketHandle) {
         }
         let (user_timeout, keepalive) = t.give_up().map_or((None, None), |g| (g.user_timeout, g.keepalive));
         t.set_give_up(Some(smoltcp::socket::tcp::AiosGiveUp { syn_retries: 0, retries: 8, orphan: true, user_timeout, keepalive }));
-        if n.orphans.len() >= (crate::kalloc::npages() * crate::memlayout::PGSIZE / 16 / (96 << 10)).max(64) {
+        let most = (crate::kalloc::npages() * crate::memlayout::PGSIZE / 16 / (96 << 10)).max(64);
+        let (mine, boxes) = orphans_of(net);
+        if n.orphans.len() >= most || net != 0 && (mine >= most / 4 || boxes >= most / 4 * 3) {
             t.abort();
         } else {
             t.close();
         }
         belongs(h, None);
-        n.orphans.insert(h, 0);
+        n.orphans.insert(h, Orphan { until: 0, net });
     }
 }
