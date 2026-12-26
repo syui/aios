@@ -396,6 +396,8 @@ aios の開いたファイル (OpenFile) は inode を Rc で持つので、作�
   イルを外し、OpenFile は CLOSED に移す。同じ表を大きなロックの中で読む人とは smp::FILES_WRITING と bkl_files で、ロッ
   クなしで読む人とは門で、ほかのプロセスの表を読む procfs と pidfd_getfd とは棚のロックで、すれちがわない。書く口のも
   の (IN_CLOSE_WRITE が要る) はふつうの道
+- その場で落とすとき (Drop for OpenFile) は、リースと見張りの印を見なおさない: 確かめたあとで置かれたものは、このファイルの
+  ものではなく、見なおすと大きなロックなしでその表をさわる (test/closewatch.c)
 
 test/openfast.c、test/openrace.c (4 つの CPU で開くのと消す・置きかえる)、test/opencache.c (棚)、test/cwdrace.c、
 test/gaterace.c、test/closeshared.c、test/bigtree.c (木をたどるスレッド)。どれも Linux でも通る。
