@@ -51,6 +51,8 @@ pub enum Ask {
     Open(bool),
     /// 震えの強いほうと弱いほう (Linux の ff_rumble_effect の 2 つ)
     Rumble(u16, u16),
+    /// LED (evdev の番号のビット) をこのように (Linux の input_dev の event の EV_LED)
+    Leds(u16),
 }
 
 /// 種類ごとのビット (EVIOCGBIT): 0 はどの種類があるか。装置は値で渡すので、ヒープに (カーネルのスタックは 16 KiB)
@@ -518,6 +520,10 @@ fn repeat_tick(_: usize) {
 fn wake(n: usize) {
     proc::wakeup(chan(n));
     proc::poll_wake(chan(n));
+    // 画面のコンソールの CapsLock が変わっていたら、どのキーボードの明かりも
+    if crate::kbd::caps_changed() {
+        (0..devs().len()).for_each(caps_led);
+    }
 }
 
 fn bit(b: &[u8], i: usize) -> bool {
@@ -608,7 +614,36 @@ fn event(n: usize, t: u16, c: u16, v: i32) -> bool {
         ff_event(d, c, v);
         return false;
     }
-    disposition(d, t, c, v) && dispose(d, t, c, v)
+    if !disposition(d, t, c, v) {
+        return false;
+    }
+    if t == 0x11 {
+        ask_leds(d);
+    }
+    dispose(d, t, c, v)
+}
+
+/// LED のいまの様子を、持ち主に (止めてある装置は、みな消す: Linux の input_dev_toggle)
+fn ask_leds(d: &Input) {
+    if let Src::Usb(Caps { hook: Some((h, k)), .. }) = &d.src {
+        h(*k, Ask::Leds(shown(d)));
+    }
+}
+
+fn shown(d: &Input) -> u16 {
+    if d.inhibited { 0 } else { d.led as u16 }
+}
+
+/// 装置 n の LED のようす (usb.rs がつないだときと、リセットのあとに)
+pub fn leds(n: usize) -> u16 {
+    live(n).map_or(0, |d| shown(d))
+}
+
+/// 画面のコンソールの CapsLock の明かり (kbd.rs) を、装置 n に (Linux の kbd_update_leds_helper)
+fn caps_led(n: usize) {
+    if live(n).is_ok_and(|d| bit(&d.cbits[0], 0x11) && bit(&d.cbits[0x11], 1)) {
+        inject(n, &[(0x11, 1, crate::kbd::caps() as i32)]);
+    }
 }
 
 /// 装置 n のイベントを、変わらないものは捨てて入れ、SYN_REPORT で閉じる (Linux の input_event と input_sync)
@@ -656,6 +691,10 @@ fn register(mut d: Input) -> Option<usize> {
         devs()[n] = d;
     } else {
         devs().push(d);
+    }
+    // あとからつないだキーボードの明かりも (Linux の kbd_start)
+    if crate::kbd::caps() {
+        caps_led(n);
     }
     Some(n)
 }
@@ -923,7 +962,11 @@ pub fn inhibit(n: usize, on: bool) {
     if on && !d.inhibited {
         release_keys(n);
     }
-    devs()[n].inhibited = on;
+    let d = &mut devs()[n];
+    d.inhibited = on;
+    if d.led != 0 {
+        ask_leds(d);
+    }
 }
 
 pub fn init() {

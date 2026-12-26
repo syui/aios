@@ -230,6 +230,11 @@ pub trait Hcd {
 
 /// HID の口
 struct Hid {
+    /// 通し番号 (UsbHid の num) と、口の番号
+    num: u32,
+    iface: u8,
+    /// boot protocol のキーボードか (Linux の usbhid_start: LED を 1 度つけるか消すかするまで、動かないものがある)
+    boot: bool,
     /// 割り込みの IN の端点の番地
     ep: u8,
     /// input.rs の番号
@@ -514,6 +519,17 @@ impl Host {
         ssp_rate(&u.bos, u32::from_le_bytes([b[4], b[5], b[6], b[7]]))
     }
 
+    /// HID の口 num の LED を on のように: 出力の report を SET_REPORT で (Linux の hidinput_led_worker と hid_submit_ctrl。
+    /// しくじってもよい)
+    fn light(&mut self, num: u32, on: u16) {
+        let Some((d, k)) = self.devs.iter().enumerate().find_map(|(d, x)| Some((d, x.hids.iter().position(|h| h.num == num)?))) else { return };
+        let x = &self.devs[d].hids[k];
+        let Some((id, b)) = x.report.led_report(on).filter(|(_, b)| b.len() <= PAGE) else { return };
+        let iface = x.iface as u16;
+        unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), self.hc.buf(), b.len()) };
+        let _ = self.control(d, 0x21, 9, 0x0200 | id as u16, iface, b.len() as u16);
+    }
+
     fn give(&mut self, d: usize, ep: u8) {
         self.devs[d].urbs.fetch_add(1, Ordering::Relaxed);
         self.hc.give(self.devs[d].id, ep);
@@ -533,6 +549,7 @@ impl Host {
         self.halted.retain(|x| x.0 != dev.id);
         self.hubchg.retain(|&x| x != dev.id);
         self.hubq.retain(|&x| x != dev.id);
+        LEDS.get().retain(|l| dev.hids.iter().all(|x| x.num != l.0));
         self.hc.remove(dev.id);
     }
 }
@@ -850,9 +867,9 @@ fn enumerate_dev(host: &mut Host, at: At) -> Result<(), &'static str> {
         o += cd[o] as usize;
     }
     // 設定の中の HID の口 (alternate 0) と、その割り込みの IN の端点: (口, report descriptor の長さ, HID の版, 国, 端点の
-    // 番地, 最大のパケット, 間隔)
-    let mut hids: Vec<(u8, u16, u16, u8, u8, u32, u8)> = Vec::new();
-    let (mut iface, mut is_hid, mut rlen, mut bcd, mut country) = (None, false, 0u16, 0u16, 0u8);
+    // 番地, 最大のパケット, 間隔, boot protocol のキーボードか)
+    let mut hids: Vec<(u8, u16, u16, u8, u8, u32, u8, bool)> = Vec::new();
+    let (mut iface, mut is_hid, mut boot, mut rlen, mut bcd, mut country) = (None, false, false, 0u16, 0u16, 0u8);
     let mut o = 0;
     while o + 2 <= cd.len() {
         let (len, kind) = (cd[o] as usize, cd[o + 1]);
@@ -864,13 +881,14 @@ fn enumerate_dev(host: &mut Host, at: At) -> Result<(), &'static str> {
             4 if len >= 9 => {
                 iface = (b[3] == 0).then_some(b[2]);
                 is_hid = b[5] == 3;
+                boot = b[5..8] == [3, 1, 1];
                 rlen = 0;
             }
             // HID の descriptor: 版 (bcdHID。evdev の id の version: Linux の usbhid_parse)、国と report descriptor の長さ
             0x21 if len >= 9 && is_hid => (bcd, country, rlen) = (u16at(b, 2), b[4], u16at(b, 7)),
             5 if len >= 7 && is_hid && b[2] & 0x80 != 0 && b[3] & 3 == 3 => {
                 if let Some(i) = iface.filter(|_| rlen > 0) {
-                    hids.push((i, rlen, bcd, country, b[2], (u16at(b, 4) & 0x7ff) as u32, b[6]));
+                    hids.push((i, rlen, bcd, country, b[2], (u16at(b, 4) & 0x7ff) as u32, b[6], boot));
                     iface = None;
                 }
             }
@@ -879,7 +897,7 @@ fn enumerate_dev(host: &mut Host, at: At) -> Result<(), &'static str> {
         o += len;
     }
     let mut sys_hids = Vec::new();
-    for (iface, rlen, bcd, country, ep, mps, interval) in hids {
+    for (iface, rlen, bcd, country, ep, mps, interval, boot) in hids {
         // SET_IDLE (0): 変わったときだけ送らせる (しくじっても使う: Linux の usbhid_set_idle)
         let _ = host.control(d, 0x21, 0x0a, 0, iface as u16, 0);
         let Ok(rd) = host.descriptor(d, 0x81, 0x22, 0, iface as u16, rlen.min(PAGE as u16)) else { continue };
@@ -888,10 +906,15 @@ fn enumerate_dev(host: &mut Host, at: At) -> Result<(), &'static str> {
             println!("{}: port {}: {}", host.hc.name(), port, e);
             continue;
         }
-        let caps = crate::input::Caps { id: [3, vendor, product, bcd], bits: report.bits.clone(), abs: report.abs.clone(), ..Default::default() };
-        let Some(input) = crate::input::add(name.clone(), caps) else { break };
-        host.devs[d].hids.push(Hid { ep, input, report, retry: Retry::default() });
         let num = HID_NUM.fetch_add(1, Ordering::Relaxed) + 1;
+        let hook = Some((asked as fn(usize, crate::input::Ask), num as usize));
+        let caps = crate::input::Caps { id: [3, vendor, product, bcd], bits: report.bits.clone(), abs: report.abs.clone(), hook, ..Default::default() };
+        let Some(input) = crate::input::add(name.clone(), caps) else { break };
+        host.devs[d].hids.push(Hid { num, iface, boot, ep, input, report, retry: Retry::default() });
+        let on = crate::input::leds(input);
+        if boot || on != 0 {
+            host.light(num, on);
+        }
         sys_hids.push(UsbHid { iface, country, version: bcd, rd, input, num });
     }
     if dd[4] == 9 {
@@ -1020,6 +1043,23 @@ fn retries(h: usize) {
     }
 }
 
+/// 明かりを変えるのを待つ LED (Hid の num と、LED のようす): ハブの thread がつける
+static LEDS: Bkl<Vec<(u32, u16)>> = Bkl::new(Vec::new());
+
+/// input.rs から: HID の口 num の LED を変える。割り込みからも来るので、ハブの thread に頼む (Linux の led_work)
+fn asked(num: usize, what: crate::input::Ask) {
+    let crate::input::Ask::Leds(on) = what else { return };
+    let q = LEDS.get();
+    q.retain(|l| l.0 != num as u32);
+    q.push((num as u32, on));
+    crate::proc::wakeup(&HUB_CHAN as *const u8 as usize);
+}
+
+/// コントローラ h の下の、明かりを変えるのを待つ LED (LEDS の何番目)
+fn unlit(h: usize) -> Option<usize> {
+    LEDS.get().iter().position(|l| hosts()[h].devs.iter().any(|d| d.hids.iter().any(|x| x.num == l.0)))
+}
+
 /// 数えおわって、まだドライバ (usbstor) に見せていない装置 (バスと番号)
 static ADDED: Bkl<Vec<(u8, u8)>> = Bkl::new(Vec::new());
 /// ハブの thread が眠る印と、待つときの印 (だれも起こさない)
@@ -1051,7 +1091,7 @@ pub fn hub_work() -> bool {
     let mut work = false;
     for h in 0..hosts().len() {
         let host = &hosts()[h];
-        if host.changed.is_empty() && host.hubchg.is_empty() && host.halted.is_empty() && host.lost.is_empty() && host.sick.is_empty() {
+        if host.changed.is_empty() && host.hubchg.is_empty() && host.halted.is_empty() && host.lost.is_empty() && host.sick.is_empty() && unlit(h).is_none() {
             continue;
         }
         work = true;
@@ -1086,6 +1126,12 @@ pub fn hub_work() -> bool {
             {
                 d.hids.iter_mut().for_each(|x| _ = x.retry.failed());
             }
+        }
+        // (書きつづける人がいても、1 度に、いまあるだけ)
+        for _ in 0..LEDS.get().len() {
+            let Some(k) = unlit(h) else { break };
+            let (num, on) = LEDS.get().remove(k);
+            hosts()[h].light(num, on);
         }
         hosts()[h].busy = false;
         // 待つあいだにためた知らせ (report と、ポートの変化)
@@ -1701,6 +1747,11 @@ fn reset_step(host: &mut Host, x: usize, r: &mut Reset) -> Step<()> {
             for x in &mut host.devs[x].hids {
                 x.retry.at = 0;
                 crate::input::release_keys(x.input);
+                // LED も忘れている
+                let on = crate::input::leds(x.input);
+                if x.boot || on != 0 {
+                    asked(x.num as usize, crate::input::Ask::Leds(on));
+                }
             }
             let cd = BUSES.get()[r.b as usize].devs[r.d as usize].as_ref().and_then(|u| u.cds.first());
             for (ep, len) in host.devs[x].hids.iter().map(|h| (h.ep, h.report.len)).collect::<Vec<_>>() {

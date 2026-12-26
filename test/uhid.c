@@ -1,6 +1,6 @@
 // /dev/uhid (kernel/src/uhid.rs、Linux の drivers/hid/uhid.c) と DualSense のドライバ (playstation.rs、Linux の
 // hid-playstation.c): マウスとキーボードとコントローラーを作って、書いた report が /dev/input/eventN から Linux と同じ
-// イベントになって出るか、震えの出力、/sys、消したあと
+// イベントになって出るか、震えと LED の出力、/sys、消したあと
 //   aios の中で: sudo ./uhid      aarch64-linux-gnu-gcc -O2 -static -o uhid test/uhid.c
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -362,8 +362,58 @@ static void dualsense(void) {
     close(fd);
 }
 
+// キーボードの LED (Linux の hidinput_led_worker): evdev に EV_LED を書くと、装置へ出力の report が出る。変わらないものと、ない LED は出ない
+static void leds(int id) {
+    // キー 6 つと、出力に LED 5 つ (NumLock、CapsLock、ScrollLock、Compose、Kana)、その前に 3 ビットの空き。0x85 と 0x07 は Report ID
+    static const uint8_t KB[] = {
+        0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x07, 0x05, 0x07, 0x15, 0x00, 0x26, 0xff, 0x00, 0x19, 0x00, 0x2a, 0xff, 0x00, 0x75, 0x08, 0x95, 0x06, 0x81, 0x00,
+        0x95, 0x03, 0x75, 0x01, 0x91, 0x01, 0x05, 0x08, 0x25, 0x01, 0x19, 0x01, 0x29, 0x05, 0x95, 0x05, 0x91, 0x02, 0xc0,
+    };
+    uint8_t rd[sizeof KB];
+    int n = 0;
+    for (unsigned i = 0; i < sizeof KB; i++)
+        if (id || (i != 6 && i != 7))
+            rd[n++] = KB[i];
+    int u = open("/dev/uhid", O_RDWR);
+    OK(create(u, "Test LEDs", 0x46d, 0xb03b, 1, rd, n) == 0, "create: %s", strerror(errno));
+    struct uhid_event *g = get(u);
+    OK(g->type == UHID_START && g->u.start.dev_flags == (id ? UHID_DEV_NUMBERED_INPUT_REPORTS | UHID_DEV_NUMBERED_OUTPUT_REPORTS : 0), "START: type %d flags %llx", g->type, (long long)g->u.start.dev_flags);
+    int fd = find("Test LEDs");
+    OK(fd >= 0, "no evdev");
+    uint16_t has = 0;
+    OK(ioctl(fd, EVIOCGBIT(EV_LED, sizeof has), &has) > 0 && has == 0x1f, "EV_LED bits %x", has);
+    // (キーボードは、コンソールが開くので OPEN が先に来る。コンソールが LED を消すこともある)
+    while (poll(&(struct pollfd){u, POLLIN, 0}, 1, 200) > 0)
+        get(u);
+    // CapsLock、それに NumLock も、CapsLock だけ消す、NumLock も消す
+    static const struct { int code, on, want; } T[] = {{LED_CAPSL, 1, 2}, {LED_NUML, 1, 3}, {LED_CAPSL, 0, 1}, {LED_KANA, 1, 0x11}, {LED_KANA, 0, 1}, {LED_NUML, 0, 0}};
+    for (unsigned i = 0; i < sizeof T / sizeof *T; i++) {
+        struct input_event e[2] = {{.type = EV_LED, .code = T[i].code, .value = T[i].on}, {.type = EV_SYN}};
+        events(fd);
+        OK(write(fd, e, sizeof e) == sizeof e, "write: %s", strerror(errno));
+        g = get(u);
+        uint8_t *d = g->u.output.data;
+        OK(g->type == UHID_OUTPUT && g->u.output.size == 1 + !!id && g->u.output.rtype == UHID_OUTPUT_REPORT, "led %d: type %d size %d", i, g->type, g->u.output.size);
+        OK((!id || d[0] == 7) && d[!!id] == T[i].want << 3, "led %d: %x %x", i, d[0], d[1]);
+        char want[32];
+        sprintf(want, "11:%x:%d |", T[i].code, T[i].on);
+        SAME(fd, want);
+        // もう 1 度おなじものと、ない LED (Suspend)
+        OK(write(fd, e, sizeof e) == sizeof e, "write again: %s", strerror(errno));
+        e[0].code = LED_SUSPEND;
+        e[0].value = 1;
+        OK(write(fd, e, sizeof e) == sizeof e, "write a LED it has not: %s", strerror(errno));
+        SAME(fd, "");
+        OK(poll(&(struct pollfd){u, POLLIN, 0}, 1, 50) == 0, "led %d: something for no change", i);
+    }
+    close(fd);
+    close(u);
+}
+
 int main(void) {
     mouse();
+    leds(0);
+    leds(1);
     dualsense();
     printf("uhid: %d failed\n", bad);
     return bad != 0;
