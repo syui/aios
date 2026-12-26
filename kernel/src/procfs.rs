@@ -2238,9 +2238,9 @@ impl Inode for ProcInode {
             crate::aiproc::ctl(b)?;
             return Ok(b.len());
         }
-        // /proc/bkl: 書くと (root) 大きなロックの統計を 0 から数えなおす
+        // /proc/bkl: 書くと (root) 大きなロックの統計を 0 から数えなおす。all なら、くじでなくみな測る
         if self.node == Node::Bkl && crate::cred::current().euid == 0 {
-            crate::lockstat::reset();
+            crate::lockstat::reset(b.trim_ascii() == b"all");
             return Ok(b.len());
         }
         Err(-EACCES)

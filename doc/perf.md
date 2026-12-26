@@ -60,6 +60,8 @@ ctl に `prof on` から `prof off` まで、区間 (`part:what`。part は kern
 - 長く持ったシステムコール。1 つめの引数が fd のもの (syscall::FD_SYS) は、開いたものの種類 (file::CLASSES: file、
   pipe、unix、inet、tty …) ごとに `read pipe` のように分ける。`(kernel thread)` は書き出しのスレッドが 1 回まわるあい
   だ持っていた時間
+- 放さずに持ちつづけた、いちばん長い時間 (原因ごとに、長いものから 8 つ、0.5 ms から)。ほかの人の待ちの上限はこれで決まる。くじで
+  えらんだ回だけを見るので、1 度も逃さないなら `echo all > /proc/bkl` (ctl の `bkl all`) でみな測る
 - 大きなロックなしの道ごとの、答えた数と、ふつうの道へ行ったわけごとの数 (stat、open / close、作る・消す、pwrite、書き
   たし、getdents64、read、パイプと AF_UNIX)
 - `unlocked FILE:LINE`: 大きなロックのものに、持たずにさわったところ (doc/kernel.md の「だれが守るか
@@ -216,6 +218,9 @@ vm::UNMAPPED から drop_unmapped が。Linux の delayed_fput の考え)。
 - fd や領域の数だけ見て回るところも: poll と select は 256 fd ごと、epoll は 256 こ知らせるごと、maps と smaps は 32 KiB と 4096 ページ
   ごと。ゆずっているあいだに起こされたら (proc::Polling の hit)、poll は眠らずにもう 1 度見る。2 つのプロセスが fd 2 万の poll、epoll、領域 6 万の
   smaps を全力でくりかえすあいだの、ほかの人の 200 µs の眠りののび (いちばん長いもの) は 9 → 2 ms、24 → 3 ms、238 → 4 ms
+- ロックは短く放していても、割り込みは止めたままなので、give_way とスケジューラは、この CPU のタイマの時刻が過ぎていれば
+  (timer::late)、すぐ割り込みを受ける。前は、この CPU で期限を決めて眠っているものが、ほかの CPU の tick まで待った。mprotect、select、
+  epoll のとなりで、200 µs の眠りののびの 99% めが 1.6 → 0.8 ms、2.7 → 0.9 ms、2.6 → 1.1 ms
 - だから、ユーザーのメモリを写す (copy_in、copy_out、get_user、put_user、user_str) と、そこで眠ることがある (はじめからそう:
   FUSE のページは、サーバーの答えを待つ)。写すあいだ、RefCell の借りも、表 (Bkl) の中への参照も持たない: 先に写してから借りる、
   借りを放してから写す、写したあとに引きなおす。守られているかは `AIOS_YIELD=1` のカーネルで見る (doc/debug.md)
@@ -770,6 +775,21 @@ Linux のように並びを持つ: chan のハッシュごとの眠っている�
 し方がいくつもあるので、起こす側は出さない。残った起こされたものは state でとばす)。Runnable にするのは make_runnable
 だけ。起こしたものにゆずらせる相手は CPU ごとのいま走らせているもの (ON_CPU) から。のこりの重さは、ほかの CPU を起こす
 IPI (TCG で重い)。
+
+眠っている CPU を起こす割り込みは、1 度の眠りに 1 つだけ: 送る人が、眠りの印 (smp::IDLE) をその場で外す (Linux は
+TIF_NEED_RESCHED)。カーネルが割り込みを受けるところ (proc::open_air) では、1 つ受けたら、のこりがあっても先へ進む
+(TrapFrame::mask_irqs)。前は、起きてくるまで何度でも送ったので、ソケットで起こしあう 2 組が、番号の若い CPU (cpu0: タイマもネットも
+ここ) を割り込みの中に閉じこめた: cpu0 でしか走れないスレッドは、99% の時間走れない (いちばん長くて 0.6 秒)。直して 0%。となりの人の
+200 µs の眠りののびは 9.9 → 0.4 ms。test/wakestorm.c
+
+順番を使いきって列にもどる人がいて、その人の行ける CPU が眠っていれば、それも起こす (proc::yield_now。Linux は tick の
+nohz_balancer_kick)。前は、1 つの CPU に固定した 3 人とならんだ、どこでも走れる 1 人が、となりの CPU が眠っているのに、だれかがそこを
+起こすまでならびつづけることがあった (取り分 26%)。test/fair.c
+
+走っている CPU にゆずらせる印 (proc::resched) も、もうついていれば割り込みを送らない (Linux の resched_curr)。印は、ユーザーへ戻る
+どの道でも見る。大きなロックなしの速い write などで起こしたもの (smp::defer_wake) は、ロックを放すときに起こし、ユーザーへ戻るときの
+見なおしのあとなので、自分に割り込みを送って見る。前は、同じ CPU で眠っている人をパイプで起こして計算をつづけると、起こされた人は
+つぎの tick まで待った (まんなかで 4 ms、いまは 25 us)。test/wakehere.c
 
 ディスクを待つ眠り (ps の `D`): キャッシュにない ext4 のファイルを読むときは、大きなロックを放してディスクの終わりを
 眠って待つ。その眠りはシグナルで起きない (proc::sleep_nointr。Linux の TASK_UNINTERRUPTIBLE): シグナルで起きると、大

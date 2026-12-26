@@ -592,7 +592,8 @@ home.rs と vfs.rs の Mount、Spot。Linux の struct mount と struct path と
   fd、/proc/PID/root と cwd、はなれたマウント、外したあと) だけ、パスの頭に印 (`\0mnt:番号/マウントの根からのパス`) をつけて渡す。
   `..` は Linux の follow_dotdot と同じく、マウントの根からは親のマウントへ
 - 外したマウント (umount -l、なくなった namespace) は、開いたものがあるあいだ、まとまりからはなれてのこる (vfs::LIMBO。Linux の
-  umount_tree)。だれも使わなくなれば片づけ、どこにもマウントしていないファイルシステムには知らせる (Inode::unmounted: FUSE は切る)
+  umount_tree)。外した木と、なくなった namespace の表は、だれも使っていなければ (ふつうは) つなぎかえずに、少しずつすてる (vfs::DEAD、sweep)。写す (bind、unshare)、/proc の mounts と mountinfo を書くのも、並び (Rc) だけを先に写して、256 こごとに大きなロックをゆずる
+  だれも使わなくなれば片づけ、どこにもマウントしていないファイルシステムには知らせる (Inode::unmounted: FUSE は切る)
 - ユーザーの namespace といっしょに写したマウントは、中では外せない (Mount::fixed。Linux の MNT_LOCKED): umount、MS_MOVE、
   pivot_root は EINVAL。その下にかくれたものを見せる bind (MS_REC なし) と open_tree も (has_locked_children)
 - いまの namespace のものでなければ、bind のもとにも、マウント先にもできない (Linux の check_mnt: EINVAL)。ほかの namespace の

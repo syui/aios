@@ -2785,8 +2785,9 @@ pub fn scheduler() -> ! {
     use core::sync::atomic::Ordering::Relaxed;
     loop {
         let mut ran = false;
-        // 長くカーネルにいたもの (give_way) のあと: ロックを放し、来ている割り込みを受けてから選ぶ
-        if STAY[crate::smp::id()].air.swap(false, Relaxed) {
+        // 長くカーネルにいたもの (give_way) のあとや、カーネルの中で眠っては交代するもの (パイプの大きな読み書き) のあいだに
+        // タイマが鳴っていたら: ロックを放し、来ている割り込みを受けてから選ぶ
+        if STAY[crate::smp::id()].air.swap(false, Relaxed) || crate::timer::late() {
             open_air(false);
         }
         let t0 = crate::timer::uptime_ns();
@@ -2980,10 +2981,12 @@ fn sched() {
 pub fn yield_now() {
     let p = current();
     make_runnable(p);
-    // この CPU で走ってはいけなくなった (sched_setaffinity): 走ってよい CPU を起こす。割りこまれた FIFO / RR は、もっと低いものを
-    // 走らせている CPU へ (Linux の push_rt_task)
-    if rt::prio(p) != 0 || p.affinity >> crate::smp::id() & 1 == 0 {
-        rt::place(p, &mut (1 << crate::smp::id()));
+    // この CPU でほかの人を待つか、もうここでは走れない (sched_setaffinity) なら、走ってよい CPU が眠っていれば起こす (Linux は
+    // tick の nohz_balancer_kick)。前は、こみあった CPU の列にならんだまま、となりの CPU が眠りつづけた。割りこまれた FIFO / RR は、
+    // もっと低いものを走らせている CPU へ (Linux の push_rt_task)
+    let me = crate::smp::id();
+    if rt::prio(p) != 0 || p.affinity >> me & 1 == 0 || rt::waiting(me) {
+        rt::place(p, &mut (1 << me));
     }
     sched();
 }
@@ -3313,10 +3316,17 @@ pub static SCHED_WAKEUP_PREEMPT: core::sync::atomic::AtomicUsize = core::sync::a
 /// CPU ごとの「EL0 へ戻るときにゆずる」印 (起こされたものを、タイムスライスの終わりまで待たせない)
 static RESCHED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// cpu で走っているものに、EL0 へ戻るときにゆずらせる
+/// cpu で走っているものに、EL0 へ戻るときにゆずらせる。もう印がついていれば、頼んだ割り込みがまだ着いていないだけなので、送らない
+/// (Linux の resched_curr)
 pub fn resched(cpu: usize) {
-    RESCHED.fetch_or(1 << cpu, core::sync::atomic::Ordering::AcqRel);
-    crate::smp::kick(cpu);
+    if RESCHED.fetch_or(1 << cpu, core::sync::atomic::Ordering::AcqRel) >> cpu & 1 == 0 {
+        crate::smp::kick(cpu);
+    }
+}
+
+/// この CPU にゆずる印がついているか (消さない)
+pub fn resched_due() -> bool {
+    RESCHED.load(core::sync::atomic::Ordering::Relaxed) >> crate::smp::id() & 1 != 0
 }
 
 /// cpu で走っているもの
@@ -4862,6 +4872,8 @@ pub fn copied_page() {
 /// 長いくりかえしの中から: 大きなロックを STAY_NS より長く持っていれば、放して、来ている割り込みを受け、ゆずる (Linux の
 /// cond_resched)。カーネルは割り込みを止めて動くので、こうしないと、大きな長さの 1 回の呼び出し (getrandom、mincore) のあいだ、
 /// ほかの CPU はカーネルに入れず、cpu0 ならタイマも止まる: ふつうの人が機械を止められ、20 秒で softlockup の panic になった。
+/// ロックは短く放しながらでも、割り込みは止めたままなので、この CPU のタイマの時刻が過ぎていれば、すぐ (この CPU で期限を決めて
+/// 眠っているものが、ほかの CPU の tick まで 10 ms 待っていた)。起こされたものにゆずる印がついていても、すぐ。
 /// 使った時間は順番と cpu.max にもつける (割り込みが来ないので、tick では数えられない)
 #[cold]
 pub fn give_way() {
@@ -4870,6 +4882,11 @@ pub fn give_way() {
         return;
     }
     let s = &STAY[crate::smp::id()];
+    if crate::timer::late() || take_resched() {
+        account(current());
+        s.air.store(true, Relaxed);
+        return yield_now();
+    }
     let (turn, now) = (crate::smp::turn(), crate::timer::uptime_ns());
     if s.turn.swap(turn, Relaxed) != turn {
         s.since.store(now, Relaxed);

@@ -90,6 +90,11 @@ impl TrapFrame {
         (self.rip, self.rsp) = (entry, sp);
     }
 
+    /// もどったら、割り込みを止めたままにする (RFLAGS の IF)
+    pub fn mask_irqs(&mut self) {
+        self.rflags &= !(1 << 9);
+    }
+
     /// システムコールの番号 (入ったときの rax)
     #[inline(always)]
     // [lockless]

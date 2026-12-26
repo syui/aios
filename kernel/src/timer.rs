@@ -26,6 +26,16 @@ fn program(cpu: usize) {
     timer_arm(at);
 }
 
+/// この CPU のタイマの時刻が、もう過ぎているか (割り込みを止めて動くカーネルの中で: 鳴ったのに、まだ受けていない)
+pub fn late() -> bool {
+    let cpu = crate::smp::id();
+    let now = counter();
+    [&HR[cpu], &NEXT_TICK[cpu]].iter().any(|t| {
+        let t = t.load(Ordering::Relaxed);
+        t != 0 && now >= t
+    })
+}
+
 fn rearm() {
     rearm_from(counter());
 }

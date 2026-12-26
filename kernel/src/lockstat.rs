@@ -7,35 +7,26 @@ use core::sync::atomic::Ordering;
 /// 持っていた時間の長いもの (名前, 回数, 時間) の多い順。fd のシステムコールは「read pipe」のように種類ごと
 /// (途中で眠ったものは、眠るまでと起きてからの分)
 fn hold_rows() -> alloc::vec::Vec<(alloc::string::String, u64, u64)> {
-    use alloc::format;
-    let mut rows = alloc::vec::Vec::new();
-    let sys_name = |i: u64| crate::syscall::name(i).map_or(format!("sys{}", i), |x| x.to_ascii_lowercase());
-    for (i, (n, t)) in smp::STATS.sys.iter().enumerate() {
+    let row = |i: usize| {
+        let (n, t) = smp::slot_of(i as u64)?;
         let n = n.load(Ordering::Relaxed);
-        if n > 0 {
-            rows.push((sys_name(i as u64), n, t.load(Ordering::Relaxed)));
-        }
-    }
-    for (j, by) in smp::STATS.fd.iter().enumerate() {
-        for (k, (n, t)) in by.iter().enumerate() {
-            let n = n.load(Ordering::Relaxed);
-            if n > 0 {
-                rows.push((format!("{} {}", sys_name(crate::syscall::FD_SYS[j]), crate::file::CLASSES[k]), n, t.load(Ordering::Relaxed)));
-            }
-        }
-    }
-    for (name, slot) in [("(page fault)", &smp::STATS.fault), ("(irq)", &smp::STATS.irq), ("(kernel thread)", &smp::STATS.kthread)] {
-        let n = slot.0.load(Ordering::Relaxed);
-        if n > 0 {
-            rows.push((name.into(), n, slot.1.load(Ordering::Relaxed)));
-        }
-    }
+        (n > 0).then(|| (smp::cause_name(i), n, t.load(Ordering::Relaxed)))
+    };
+    let mut rows: alloc::vec::Vec<_> = (0..smp::NCAUSE).filter_map(row).collect();
     rows.sort_by_key(|r| core::cmp::Reverse(r.2));
     rows
 }
 
+/// 放さずに持ちつづけた時間の長いもの (名前, ns) を、長い順に 8 つ (0.5 ms から)
+fn longest_rows() -> alloc::vec::Vec<(alloc::string::String, u64)> {
+    let mut rows: alloc::vec::Vec<_> = smp::LONGEST.iter().enumerate().map(|(i, t)| (i, t.load(Ordering::Relaxed))).filter(|r| r.1 >= 500_000).collect();
+    rows.sort_by_key(|r| core::cmp::Reverse(r.1));
+    rows.into_iter().take(8).map(|(i, t)| (smp::cause_name(i), t)).collect()
+}
+
 /// 数えなおす (/proc/bkl に書く、/proc/ai/ctl の bkl reset)
-pub fn reset() {
+pub fn reset(all: bool) {
+    smp::WEIGH_ALL.store(all, Ordering::Relaxed);
     for (n, t) in smp::DEV_WAIT.iter().chain(crate::vm::FAULT_KIND.iter()) {
         n.store(0, Ordering::Relaxed);
         t.store(0, Ordering::Relaxed);
@@ -49,6 +40,7 @@ pub fn reset() {
         n.store(0, Ordering::Relaxed);
         t.store(0, Ordering::Relaxed);
     }
+    smp::LONGEST.iter().for_each(|t| t.store(0, Ordering::Relaxed));
     smp::STATS.slept.store(0, Ordering::Relaxed);
     smp::FAST_FAULTS.store(0, Ordering::Relaxed);
     smp::PREEMPTS.store(0, Ordering::Relaxed);
@@ -76,17 +68,19 @@ pub fn json() -> alloc::string::String {
     }
     let rows = hold_rows();
     let top: Vec<String> = rows.iter().take(25).map(|(name, n, t)| format!("{{\"name\":\"{}\",\"n\":{},\"ms\":{:.1},\"avg_us\":{:.1}}}", name, n, ms(*t), *t as f64 / 1e3 / *n as f64)).collect();
+    let long: Vec<String> = longest_rows().iter().map(|(name, t)| format!("{{\"name\":\"{}\",\"ms\":{:.1}}}", name, ms(*t))).collect();
     let dev: Vec<String> = ["disk", "gpu", "sched", "wake_to_run"].iter().enumerate().map(|(i, name)| format!("\"{}\":{{\"n\":{},\"ms\":{:.1}}}", name, smp::DEV_WAIT[i].0.load(Ordering::Relaxed), ms(smp::DEV_WAIT[i].1.load(Ordering::Relaxed)))).collect();
     let kinds = ["", "perm", "shared_file", "kernel_page", "swap", "page_cache", "anon_new", "file_new", "cow_copy", "page_cache_miss", "around", "reloc"];
     let faults: Vec<String> = crate::vm::FAULT_KIND.iter().enumerate().skip(1).map(|(i, (n, t))| format!("\"{}\":{{\"n\":{},\"ms\":{:.1}}}", kinds[i], n.load(Ordering::Relaxed), ms(t.load(Ordering::Relaxed)))).collect();
     let fr: Vec<u64> = crate::file::FAST_RW.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     format!(
-        "{{\"span_s\":{:.2},\"wait_pct\":{:.1},\"hold_pct\":{:.1},\"cpus\":[{}],\"top\":[{}],\"dev\":{{{}}},\"faults\":{{{}}},\"fast_pipe\":{{\"ok\":{},\"table_busy\":{}}},\"fast_faults\":{},\"slept\":{},\"hold_sample\":{}}}\n",
+        "{{\"span_s\":{:.2},\"wait_pct\":{:.1},\"hold_pct\":{:.1},\"cpus\":[{}],\"top\":[{}],\"longest\":[{}],\"dev\":{{{}}},\"faults\":{{{}}},\"fast_pipe\":{{\"ok\":{},\"table_busy\":{}}},\"fast_faults\":{},\"slept\":{},\"hold_sample\":{}}}\n",
         span as f64 / 1e9,
         pct(tw),
         pct(th),
         cpus.join(","),
         top.join(","),
+        long.join(","),
         dev.join(","),
         faults.join(","),
         fr[0],
@@ -106,8 +100,8 @@ pub fn text() -> alloc::string::String {
     let span = crate::timer::uptime_ns().saturating_sub(smp::STATS.start.load(Ordering::Relaxed)).max(1);
     let pct = |ns: u64| ns as f64 * 100.0 / span as f64;
     let mut s = String::new();
-    s.push_str(&format!("# 大きなロック (BKL)。{:.1} 秒のあいだ (echo > /proc/bkl で数えなおす)。hold は {} 回に 1 回ほど測って {} 倍した見つもり (待ったものはいつも)
-", span as f64 / 1e9, smp::SAMPLE, smp::SAMPLE));
+    s.push_str(&format!("# 大きなロック (BKL)。{:.1} 秒のあいだ (echo > /proc/bkl で数えなおす)。{}
+", span as f64 / 1e9, if smp::WEIGH_ALL.load(Ordering::Relaxed) { "みな測った".into() } else { format!("{} 回に 1 回ほど測って {} 倍した見つもり (みな測るには echo all > /proc/bkl)", smp::SAMPLE, smp::SAMPLE) }));
     s.push_str("cpu      wait (待った)          hold (持っていた)        locks
 ");
     let (mut tw, mut th) = (0, 0);
@@ -128,6 +122,8 @@ pub fn text() -> alloc::string::String {
         s.push_str(&format!("{:<20} {:>10} {:>9.1} ms {:>8.1} us
 ", name, n, ms(*t), *t as f64 / 1e3 / *n as f64));
     }
+    let long: Vec<String> = longest_rows().iter().map(|(name, t)| format!("{} {:.1} ms", name, ms(*t))).collect();
+    s.push_str(&format!("放さずに持ちつづけた長いもの: {}\n", if long.is_empty() { "なし (0.5 ms より下)".into() } else { long.join("、") }));
     for (i, name) in ["ディスク", "画面", "スケジューラ", "起こされてから走るまで"].iter().enumerate() {
         let (n, t) = (smp::DEV_WAIT[i].0.load(Ordering::Relaxed), smp::DEV_WAIT[i].1.load(Ordering::Relaxed));
         s.push_str(&format!("デバイスを待った ({}): {} 回 {:.1} ms\n", name, n, ms(t)));

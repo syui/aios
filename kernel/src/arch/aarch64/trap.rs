@@ -22,6 +22,11 @@ impl TrapFrame {
         self.sp_el0 = sp;
     }
 
+    /// もどったら、割り込みを止めたままにする
+    pub fn mask_irqs(&mut self) {
+        self.spsr |= 1 << 7;
+    }
+
     /// システムコールの番号 (x8)
     #[inline(always)]
     // [lockless]
