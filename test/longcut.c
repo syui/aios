@@ -2,6 +2,7 @@
 // 前は 1 回の呼び出しがカーネルを 20 〜 50 ms (extent の数だけ) ひとりで持ち、ふつうの人がほかの人を待たせられた
 //   どれも、ほかの人の待ちは、その呼び出しの長さよりずっと短い
 //   のこるところの中身と大きさは正しく、終わりの先は 0。終わりの先にとってあった場所も返る
+//   切りつめのとちゅうに見える大きさは、前か後の 2 つだけ。そのあいだに終わりの先へ書いたものは、消えない
 //   unlink、close、exit、ftruncate が返ったときには、場所は空いている
 //   ブロックの表のファイルも、穴あけはできる
 // longcut [DIR (既定 .)] [extent の数]: DIR は ext4。1 行に ok、おしまいに N failed
@@ -10,6 +11,7 @@
 #include <fcntl.h>
 #include <linux/falloc.h>
 #include <linux/fs.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,7 +30,7 @@ static int bad, fd;
 static long n = 30000;
 static const char *dir = ".";
 static char name[300], page[BLK], zero[BLK];
-static struct shared { double worst; long grew; } *sh;
+static struct shared { double worst; long from, to, between; } *sh;
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 static void check(int ok, const char *what, double got) { printf("%s %s (%.1f)\n", ok ? "ok  " : "FAIL", what, got), bad += !ok; }
@@ -72,19 +74,18 @@ static pid_t mapper(void) {
   check(!r && tries < 3, s, w); \
 } while (0)
 
-// ほかの人: いちばん長い待ちと、look なら fd の大きさがふえた回数を見つづける
+// ほかの人: いちばん長い待ちと、look なら fd の大きさが from でも to でもなかった回数を見つづける
 static pid_t watch(int look) {
   pid_t p = fork();
   if (p) return p;
   if (!look) close(fd);
   struct stat s = {0};
-  for (off_t last = 1L << 60;;) {
+  for (;;) {
     double t = now();
     usleep(300), kill(getppid(), 0);
     if (look) fstat(fd, &s);
     if (now() - t > sh->worst) sh->worst = now() - t;
-    if (s.st_size > last) sh->grew++;
-    last = s.st_size;
+    if (sh->to && s.st_size != sh->from && s.st_size != sh->to) sh->between++;
   }
 }
 
@@ -107,16 +108,32 @@ int main(int argc, char **argv) {
 
   // 切りつめ: まん中のページの、まん中まで
   long half = n / 2 * 2, len = half * BLK + 1234;
-  TIMED("ftruncate to the middle", (holes(), sh->grew = 0), ftruncate(fd, len));
+  TIMED("ftruncate to the middle", (sh->to = 0, holes(), sh->from = end - BLK, sh->to = len), ftruncate(fd, len));
   struct stat s;
   fstat(fd, &s);
   check(s.st_size == len && s.st_blocks / 8 >= n / 2 + 1 && s.st_blocks / 8 < n / 2 + n / 100 + 20, "the rest is given back, the start is kept (blocks)", s.st_blocks / 8);
-  check(sh->grew == 0, "seen from outside, it only shrank", sh->grew);
+  check(sh->between == 0, "seen from outside, it has the old size or the new one", sh->between);
+  sh->to = 0;
   ftruncate(fd, end);
   check(differs(0, half + 1, len, end) < 0, "what stays is right", differs(0, half + 1, len, end));
   int ok = 1;
   for (long p = half + 1; p < n * 2; p += 7) ok &= pread(fd, page, BLK, p * BLK) == BLK && !memcmp(page, zero, BLK);
   check(ok, "past it there is nothing", 0);
+
+  // 切りつめが見えたらすぐ、前の終わりの手前に書く: 切りつめに消されず、あいだは 0
+  holes();
+  pid_t w = fork();
+  if (!w) {
+    while (fstat(fd, &s), s.st_size != len) sched_yield();
+    _exit(pwrite(fd, "new", 3, end - 3 * BLK) != 3);
+  }
+  usleep(20000);
+  int st, cut = ftruncate(fd, len);
+  waitpid(w, &st, 0), fstat(fd, &s);
+  char got[4] = "";
+  check(!cut && !st && s.st_size == end - 3 * BLK + 3 && pread(fd, got, 3, end - 3 * BLK) == 3 && !strcmp(got, "new"), "what another one writes meanwhile stays (size)", s.st_size);
+  check(s.st_blocks / 8 < n / 2 + n / 100 + 20 && differs(0, n * 2 - 3, len, end) < 0, "and nothing of the old is before it (blocks)", s.st_blocks / 8);
+  ftruncate(fd, 0), ftruncate(fd, end);
 
   // 穴: どちらのはしも、ページのまん中
   long a = n / 8 * 2 * BLK + 100, b = n / 8 * 14 * BLK + 3000;
@@ -158,7 +175,6 @@ int main(int argc, char **argv) {
   left = room(), check(left > was - 8, "it is free when close returns (MiB)", was - left);
   TIMED("unlink", (again(), close(fd)), unlink(name));
   left = room(), check(left > was - 8, "it is free when unlink returns (MiB)", was - left);
-  int st;
   TIMED("exit of the last one who maps it", (again(), unlink(name), p = mapper(), close(fd)), kill(p, 9) || waitpid(p, &st, 0) != p);
   left = room(), check(left > was - 8, "it is free when the process is gone (MiB)", was - left);
   kill(other, 9), waitpid(other, 0, 0);

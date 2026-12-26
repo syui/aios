@@ -4,6 +4,7 @@
 //   everycut DIR PEOPLE ROUNDS
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -59,6 +60,24 @@ static int person(const char *dir, int who, int rounds) {
                 if (i % 550 == 549) sync();
             }
             for (int i = 0; i < 1100; i++) snprintf(b, sizeof b, "m%d", i), rmdir(b);
+        }
+        // 1 人は、ときどきすきまだらけの大きなファイルを切りつめる (すこしずつ外すあいだ、大きさを変えたまま orphan の並びに)
+        if (who == 1 && r % 30 == 29) {
+            int fd = open("cut", O_RDWR | O_CREAT, 0644);
+            for (int i = 0; i < 3000; i++) if (pwrite(fd, data, 1024, i * 8192L) != 1024) e = errno;
+            // キャッシュを捨てて、木の葉をディスクから読みながら切りつめさせ、見えたらすぐコミットさせる: とちゅうの形がディスクに出る
+            int dc = open("/proc/sys/vm/drop_caches", O_WRONLY);
+            fsync(fd), write(dc, "3", 1), close(dc);
+            pid_t p = fork();
+            if (!p) {
+                struct stat s;
+                while (!fstat(fd, &s) && s.st_size != 5000) sched_yield();
+                _exit(fsync(fd) != 0);
+            }
+            if (ftruncate(fd, 5000)) e = errno;
+            int st;
+            if (waitpid(p, &st, 0) != p || st) e = EIO;
+            close(fd);
         }
         // 相手のいないもの (ENOENT、EEXIST) はふつう
         if (e && e != ENOENT && e != EEXIST) printf("everycut: %d: %s: %s\n", who, a, strerror(e)), bad = 1;

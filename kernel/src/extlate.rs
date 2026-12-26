@@ -460,6 +460,11 @@ impl ExtFs {
         for &(lb, pb, len) in v.iter().take_while(|x| x.0 < last) {
             fresh.remove_range(pb, pb + len.min(last - lb), |s, e| fixed.extra.insert_range(s, e));
         }
+        // 木が 3 段から (extent が 1360 こほどから) なら、ほんとうの大きさで: 大きさより先に中の節があると、e2fsck がまちがいと見て、
+        // そこから先を消す。中身のまだのところは未初期化なので、0 に見えるだけ
+        if u16_at(&r.0, 46) > 1 {
+            return None;
+        }
         let head = v.iter().find_map(|&(lb, pb, len)| fresh.within(pb, pb + len).next().map(|(s, _)| lb + (s - pb)))?;
         Some((head * bs).max(floor)).filter(|&s| s < r.size())
     }

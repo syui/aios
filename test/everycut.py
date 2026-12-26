@@ -11,6 +11,8 @@
 #   end    reboot(2) で止めたあとは、回復の印がなく、直すところもない
 #   aios   切れめのいくつかを、e2fsck でなく aios が起こして片づける (ジャーナルの再生)。remount,ro のあとに切って e2fsck -fn
 # e2fsck -fy が直してよいのは、ジャーナルの再生と orphan の片づけだけ。しくじった数を終了コードで
+# 根に枝が 2 つある 3 段の木の、切りつめのとちゅうで切れたものは、e2fsck 1.47 が片づけをまちがえる (Linux の書いた木でも
+# "Already cleared indirect block"): それは aios が起こして片づけたあとを見る
 import collections
 import glob
 import importlib.util
@@ -36,6 +38,7 @@ SHAPES = {
     "plain": ["-b", "4096", "-J", "size=4", "-O", "^metadata_csum"],
     "small": ["-b", "1024", "-J", "size=1", "-O", "^metadata_csum"],
 }
+ODD = "Already cleared indirect block"
 MAGIC, FLUSH, FUA, DISCARD = 0x6A736677736872, 1, 2, 4
 INIT = """#!/bin/sh
 export PATH=/bin
@@ -111,19 +114,21 @@ def clean(img):
     return lc.fsck(img, "-fn")[:6] + (["needs_recovery is still there"] if "needs_recovery" in h else []) + ([] if re.search(r"^Journal start: +0$", h, re.M) else ["the journal is not empty"])
 
 
-def recover(cut):
-    """切れめ cut の像を aios で起こして、読むだけにして、切る"""
-    img = os.path.join(out, "aios-%d.img" % cut)
-    image(cut, img)
+def recover(job):
+    """切れめ cut の像 (img がなければ、書いた順のもの) を aios で起こして、読むだけにして、切る"""
+    cut, img = job
+    if not img:
+        img = os.path.join(out, "aios-%d.img" % cut)
+        image(cut, img)
     text = lc.boot(os.environ["EVERYCUT_KERNEL"], img, lambda d: ["-drive", "if=none,id=d,format=raw,file=" + d, "-device", "virtio-blk-pci,drive=d"], lambda b: b"everycut: done" in b or b"panic" in b, 120)
     why = clean(img) if "everycut: read-only" in text else ["the boot: " + " / ".join(text.strip().split("\n")[-4:])]
     os.unlink(img)
-    m = re.search(r"journal replayed \d+ blocks", text)
-    return cut, why, m.group(0) if m else "nothing to replay"
+    m = re.findall(r"journal replayed \d+ blocks|finished \d+ truncate", text)
+    return cut, why, ", ".join(m) or "nothing to replay"
 
 
 def check(job):
-    """how の切れめ cuts (増える順) を 1 つずつ。答えは (切れめ, e2fsck の言ったこと) の、しくじったもの"""
+    """how の切れめ cuts (増える順) を 1 つずつ。答えは (切れめ, e2fsck の言ったこと, 像) の、しくじったもの (像は ODD のものだけ)"""
     how, cuts, seed = job
     bad, rnd = [], random.Random(seed)
     log = os.path.join(out, "log")
@@ -156,14 +161,22 @@ def check(job):
                         put(f, e)
             done = cut
             lc.copy(img, look)
-            if held:
+            kept = [x for x in held if rnd.random() < 0.5]
+            if kept:
                 with open(look, "r+b") as f:
-                    for x in held:
-                        if rnd.random() < 0.5:
-                            put(f, x)
+                    for x in kept:
+                        put(f, x)
             why = lc.fsck(look, "-fy")
-            if why:
-                bad.append((cut, why[:6]))
+            if any(ODD in x for x in why):
+                keep = os.path.join(out, "odd-%s-%d.img" % (how, cut))
+                lc.copy(img, keep)
+                if kept:
+                    with open(keep, "r+b") as f:
+                        for x in kept:
+                            put(f, x)
+                bad.append((cut, why[:6], keep))
+            elif why:
+                bad.append((cut, why[:6], None))
                 if len(bad) == 1:
                     shutil.copy(look, os.path.join(out, "fail-%s-%d.img" % (how, cut)))
     return bad
@@ -172,7 +185,7 @@ def check(job):
 def main():
     want = int(sys.argv[1]) if len(sys.argv) > 1 else 1000
     os.makedirs(out, exist_ok=True)
-    for f in glob.glob(os.path.join(out, "fail-*")):
+    for f in glob.glob(os.path.join(out, "fail-*")) + glob.glob(os.path.join(out, "odd-*")):
         os.unlink(f)
     os.environ["EVERYCUT_KERNEL"] = kernel = vm.kernel()
     failed = 0
@@ -200,11 +213,13 @@ def one(shape, kernel, want):
     cuts = sorted(random.Random(1).sample(range(1, n + 1), min(want, n)))
     jobs = min(8, os.cpu_count() or 1)
     size = -(-len(cuts) // jobs)
-    failed = 0
+    failed, odd = 0, []
     print("== %s: %d writes, %d flushes, %d cuts" % (shape, n, flushes, len(cuts)), flush=True)
     with ProcessPoolExecutor(jobs) as pool:
         for how in ("order", "lost"):
             bad = sum(pool.map(check, [(how, cuts[i:i + size], i) for i in range(0, len(cuts), size)]), [])
+            odd += [(cut, img) for cut, _, img in bad if img]
+            bad = [(cut, why) for cut, why, img in bad if not img]
             says = collections.Counter(w for _, why in bad for w in {re.sub(r"\d+", "N", x) for x in why})
             print("%s %s: %d of %d cuts" % ("FAIL" if bad else "ok", how, len(bad), len(cuts)), flush=True)
             for w, c in says.most_common(6):
@@ -217,7 +232,8 @@ def one(shape, kernel, want):
     print("%s end%s" % ("FAIL" if why else "ok", "".join("\n  " + w for w in why)))
     failed += bool(why)
     with ProcessPoolExecutor(2) as pool:
-        for cut, why, how in pool.map(recover, random.Random(2).sample(cuts[len(cuts) // 4:], min(4, len(cuts) // 2))):
+        some = [(cut, None) for cut in random.Random(2).sample(cuts[len(cuts) // 4:], min(4, len(cuts) // 2))]
+        for cut, why, how in pool.map(recover, some + odd):
             print("%s aios from cut %d: %s%s" % ("FAIL" if why else "ok", cut, how, "".join("\n  " + w for w in why)), flush=True)
             failed += bool(why)
     return failed
