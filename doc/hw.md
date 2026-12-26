@@ -265,6 +265,11 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   コントローラを起こすのも、はじめからつながっているものを数えるのも usb-hub で、制御転送の答えは眠って待つ (大きなロックを
   放すので、答えない装置があってもほかの仕事は止まらない)。modprobe は数えおわるまで待つ (長くても 3 秒。のこりはあとから)。
   数えそこねたポートは閉じて (hub_port_disable)、つながりが変わるまで見ない。root を USB から探す起動のときだけ、その場で回って待つ。
+  おかしくなったポート (Linux の port_event と hub_event): 雑音で止まったポートの装置は、外さずにリセットしてもどす (Linux は外して
+  数えなおす。開いている /dev/input/eventN がそのまま使える)。電気の流しすぎ (over-current) で切れたポートは、100 ms (ハブぜんたいなら
+  500 ms) 冷ましてから、電気を入れなおす。ルートのポートも、ハブのポートも。割り込みの転送が 1 秒しくじりつづける HID の装置は
+  リセットし (Linux の hid_io_error と hid_reset。もどらないあいだは、1、2、4... 秒と間をあける。押していたキーは離したことに)、
+  ハブは、下の装置ごと数えなおす (hub_irq の nerrors)。test/deadusb.py の ports
   まだ: USB 3 のハブの下の装置、ジョイスティックとペン、LED をつける出力、
   キーのくり返し、HID とストレージと LAN のほかの USB の装置、usbfs の isochronous の転送とほかの alternate、
   ほかの設定、RESET、ドライバを外す DISCONNECT (EOPNOTSUPP)、ルートハブのポートを変える要求 (SetPortFeature、
@@ -312,6 +317,10 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   なる)。USB 3 のポートの、つながりだけが切れたとき (SS.Inactive。ゆれたケーブルや雑音で。ふつうのリセットではもどらない) は、
   ハブの thread が warm reset で、装置を外さずにもどす (usb.rs の reset_here: Linux の port_event)。つながりが 1 度切れていたら、
   通し番号も同じなら同じディスクのまま、ちがえば外して数えなおす。だから、開いているファイルも root もそのまま使える。
+  ただし、つながりが 1 度切れたら、電気も切れたかもしれない: ディスクの中のキャッシュに flush していない書きがあれば、それは消えて
+  いるので、次の flush (fsync) は EIO (power_lost)。root なら、起こしなおすまでずっと: ジャーナルのコミットは終わらないので、
+  ディスクの上は、さいごのコミットの正しい形のまま。言わなければ、fsync できたと言ったファイルがこわれる (test/deadusb.py の
+  power)。
   ディスクを見る (大きさ、区画表) のは別の thread で、つないだとたんに答えないものがあっても、ほかの装置をつないだり
   外したりは待たない。止まっている HDD は START STOP UNIT で回し、用意ができるまで 1 秒ごとに見る (長くても 30 秒。Linux の
   sd_spinup_disk)。LUN 0 のディスクを /dev/sdX (8:N、ディスクごとに 16。

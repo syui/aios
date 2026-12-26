@@ -1407,8 +1407,8 @@ fn sys_sysinfo(buf: usize) -> R {
     b[40..48].copy_from_slice(&((crate::kalloc::nfree() * PGSIZE) as u64).to_le_bytes());
     b[48..56].copy_from_slice(&((crate::tmpfs::shmem_pages() * PGSIZE) as u64).to_le_bytes());
     let (st, sf) = crate::vm::swap_totals();
-    b[56..64].copy_from_slice(&((st * PGSIZE) as u64).to_le_bytes());
-    b[64..72].copy_from_slice(&((sf * PGSIZE) as u64).to_le_bytes());
+    b[64..72].copy_from_slice(&((st * PGSIZE) as u64).to_le_bytes());
+    b[72..80].copy_from_slice(&((sf * PGSIZE) as u64).to_le_bytes());
     b[80..82].copy_from_slice(&(proc::nprocs() as u16).to_le_bytes());
     b[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit
     out(buf, &b)?;

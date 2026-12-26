@@ -280,6 +280,8 @@ pub struct Gendisk {
     /// 0)。開いている数 (BlockFile とマウントの DiskRef) が 0 になったら放し、ドライバの release (key) を呼ぶ (Linux
     /// の sd_free_disk: sd とホストの番号はそこまで空かない)
     pub dead: bool,
+    /// ディスクの中のキャッシュにあった書きが、電気といっしょに消えた (writes_lost)
+    pub lost: bool,
     pub opens: usize,
     pub release: fn(usize),
 }
@@ -308,6 +310,15 @@ pub fn del_disk(disk: u8) {
     if g.opens == 0 {
         free_disk(disk);
     }
+}
+
+/// ディスクの中のキャッシュにあった書きが消えた (つながりが切れて、もどったとき: usbstor.rs の power_lost)
+pub fn writes_lost(disk: u8) {
+    let Some(g) = gendisk(disk) else { return };
+    if disk == root().disk && !g.lost {
+        println!("block: {}: the root file system stays as its last commit from now on (fsync says EIO): please reboot", g.name);
+    }
+    g.lost = true;
 }
 
 fn free_disk(disk: u8) {
@@ -747,7 +758,28 @@ fn set_read_only(p: &Part, on: bool) {
     }
 }
 
-/// 区画 p の中の sector から読む。virtio、NVMe、SD は回って待つ (呼ぶ人が、眠れないところかもしれない)
+/// 眠らない (大きなロックを放さない) 読み書き: とちゅうでほかの人に見せられないもののため (swap.rs)
+pub fn read_now(p: &Part, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
+    if p.disk != 0 {
+        return if sector + (buf.len() / SECTOR) as u64 > p.len { Err(-5) } else { gd_read(p, sector, buf, false) };
+    }
+    part_read(p, sector, buf, false)
+}
+
+pub fn write_now(p: &Part, sector: u64, buf: &[u8]) -> Result<(), i64> {
+    if p.disk != 0 {
+        return if sector + (buf.len() / SECTOR) as u64 > p.len || crate::debug::should_fail_io() { Err(-5) } else { gd_write(p, sector, buf, false) };
+    }
+    part_write(p, sector, buf, false)
+}
+
+/// 眠って待つ読み
+pub fn read_sleep(p: &Part, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
+    part_read(p, sector, buf, true)
+}
+
+/// 区画 p の中の sector から読む。virtio、NVMe、SD は回って待つ (呼ぶ人が、眠れないところかもしれない)。足したディスク (USB、
+/// SATA) は、いつも眠って待つ (大きなロックを放す)。それでは困るなら read_now
 pub fn read_part(p: &Part, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
     part_read(p, sector, buf, false)
 }
@@ -958,26 +990,30 @@ pub fn write(sector: u64, buf: &[u8]) -> Result<(), i64> {
 pub fn read_pages(sector: u64, pages: &[*mut u8], each: usize, sleep: bool) -> Result<(), i64> {
     let _p = crate::prof::span("block:read");
     crate::proc::io_add(crate::proc::IO_READ_BYTES, (pages.len() * each) as u64);
-    rw_pages(sector, pages, each, false, sleep)
+    rw_pages(&root(), sector, pages, each, false, sleep)
 }
 
 /// root の区画の sector から、pages (each バイトずつ) をつづけて、眠って待って書く (extfs の眠って書く書き出しの、
 /// ファイルの中身: キャッシュのページそのものから)
 pub fn write_pages_wait(sector: u64, pages: &[*mut u8], each: usize) -> Result<(), i64> {
+    write_pages_part(&root(), sector, pages, each)
+}
+
+/// write_pages_wait の、区画 p に書くもの (swap.rs)
+pub fn write_pages_part(p: &Part, sector: u64, pages: &[*mut u8], each: usize) -> Result<(), i64> {
     let _p = crate::prof::span("block:write");
     if crate::debug::should_fail_io() {
         return Err(-5);
     }
-    if read_only(&root()) {
+    if read_only(p) {
         return Err(-30);
     }
-    rw_pages(sector, pages, each, true, true)
+    rw_pages(p, sector, pages, each, true, true)
 }
 
-/// root の区画の sector から、pages をつづけて読み書きする。virtio と NVMe は写さずに 1 つの要求で (入るだけずつ)、SD は 1 つの
+/// 区画 p の sector から、pages をつづけて読み書きする。virtio と NVMe は写さずに 1 つの要求で (入るだけずつ)、SD は 1 つの
 /// バッファに写して
-fn rw_pages(sector: u64, pages: &[*mut u8], each: usize, write: bool, sleep: bool) -> Result<(), i64> {
-    let p = root();
+fn rw_pages(p: &Part, sector: u64, pages: &[*mut u8], each: usize, write: bool, sleep: bool) -> Result<(), i64> {
     let all = (pages.len() * each / SECTOR) as u64;
     if sector + all > p.len {
         return Err(-5);
@@ -988,7 +1024,7 @@ fn rw_pages(sector: u64, pages: &[*mut u8], each: usize, write: bool, sleep: boo
         }
         let t0 = crate::timer::uptime_ns();
         let r = (g.pages)(g.key, p.start + sector, pages, each, write, sleep);
-        gd_count(&p, write, p.start + sector, all, t0, &r);
+        gd_count(p, write, p.start + sector, all, t0, &r);
         return r;
     }
     let d = dev()?;
@@ -1012,7 +1048,7 @@ fn rw_pages(sector: u64, pages: &[*mut u8], each: usize, write: bool, sleep: boo
             _ => bounced(d, p.start + at, chunk, each, write, sleep),
         };
         crate::trace::blk_done(t0);
-        count(&p, write, p.start + at, n, t0, &r);
+        count(p, write, p.start + at, n, t0, &r);
         r?;
         at += n;
     }
@@ -1079,7 +1115,9 @@ pub fn flush_part(p: &Part, sleep: bool) -> Result<(), i64> {
     let t0 = crate::timer::uptime_ns();
     let issued = if let Some(g) = gendisk(p.disk) {
         let _p = crate::prof::span("block:flush");
-        if g.dead {
+        // 書きの消えた root は、起こしなおすまで flush できない: 1 度だけしくじると、次のコミットが、消えた書きのあるままジャーナルの
+        // 頭を進めてしまう
+        if g.dead || g.lost && p.disk == root().disk {
             return Err(-5);
         }
         (g.flush)(g.key, sleep).inspect_err(|&e| failed(p, 2, 0, e))?;

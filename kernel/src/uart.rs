@@ -171,9 +171,15 @@ impl fmt::Write for Uart {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         crate::kmsg::push(s);
         crate::fbcon::write(s.as_bytes(), true);
-        // 先に輪のぶんを出してから (順番を守る)
-        if let Some(mut r) = TX.try_lock() {
-            r.flush();
+        // 先に輪のぶんを出してから (順番を守る)。ほかの CPU の割り込みが出しているところなら、終わるのを待つ (32 文字: 300 µs ほど。
+        // 待たずに進むと、行のとちゅうに割りこみ、電源を切るときなら、のこりは出ないままになった)。いつまでもは待たない: 持って
+        // いるのが、止められた CPU や、割りこまれた自分 (NMI) かもしれない
+        for _ in 0..200_000 {
+            if let Some(mut r) = TX.try_lock() {
+                r.flush();
+                break;
+            }
+            core::hint::spin_loop();
         }
         for b in s.bytes() {
             if b == b'\n' {

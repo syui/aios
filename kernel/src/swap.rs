@@ -11,18 +11,41 @@
 // 回収 (reclaim: ページキャッシュ、写しているファイルのページ、そしてここへ追い出す) は vm.rs (Linux の vmscan.c と同じく
 // core)。ここはスワップの区画とスロットだけ (Linux の swapfile.c、page_io.c)。vm.rs の入り口 (vm::Swap) から呼ばれる
 // (main.rs の vm::register_swap)。どのページを追い出すかは各ページ表の clock (vm.rs)。
-// ディスクへの書き込みは大きなロックを持ったまま待つので、書いている間にほかの CPU が同じページに触れても、
-// フォールトしてロックを待つだけ (書き終わってからスワップから読み戻す)。
+//
+// ディスクを待つあいだ、大きなロックは持たない。PTE から外したページは、書き終わるまで、スロットごとの置き場 (CACHE: Linux の
+// swap cache) が持つ:
+//   書く      vm.rs の swap_out が置き (put)、カーネルのスレッド kswapd0 が、つづいたスロットをまとめて (RUN ページまで)、
+//             眠って待って書き、終わったら放す。そのあいだに触れた人は、置き場のページをそのまま写す (find)
+//   読む      フォルトの前に (entry.rs の fault_wait)、まわりのスロット (CLUSTER。Linux の page_cluster) といっしょに、眠って
+//             待って読み、置き場に置く (load)。写されないまま READY_MAX をこえたものと、足りないとき (shrink) は、捨てる
+//   待つ      空くのを待つ人は wait_out (眠る)。眠れないところ (フォルトの中、カーネルがユーザーのメモリに触れるとき) で取れ
+//             なければ、書いていないものを、その場で書く (push_now)。読むのも (read)
+// 置き場は、スロットの参照を 1 つ持つ: 書いているスロットを、ほかの人が使わない。PTE の参照がなくなったら (free) 置き場からも消す。
+// 前は、大きなロックを持ったまま 1 ページずつ待った: 足りないあいだ、どの CPU もカーネルに入れず、何秒も止まった。root が足した
+// ディスク (USB、SATA) なら、とちゅうで大きなロックを放した: まだ書いていないスロットを、ほかの CPU が読み、中身が 0 になった
 use crate::cell::Bkl;
 use crate::block::{self, Part, SECTOR};
 use crate::memlayout::PGSIZE;
+use crate::kalloc;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 pub const MAX_AREAS: usize = 4;
 
+/// いちどに書くページの数
+const RUN: usize = 256;
+/// 書き終わるのを待つページの上限 (4 MiB)
+const ROOM: usize = 1024;
+/// いちどに読むページの数 (Linux の page_cluster の 3)
+const CLUSTER: u64 = 8;
+/// 読んだまま、まだ写していないページの上限
+const READY_MAX: usize = 512;
+
 const EPERM: i64 = 1;
+const EINTR: i64 = 4;
 const ENOMEM: i64 = 12;
 const EBUSY: i64 = 16;
 
@@ -56,6 +79,45 @@ struct Area {
     next: usize,
     /// swapoff の途中: もう新しく追い出さない
     draining: bool,
+    /// 足りないので、その swapoff はやめる
+    give_up: bool,
+    /// 書けなかった: もう新しく追い出さない (読めるものは読む)
+    broken: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    /// kswapd0 が書くのを待っている、書いているところ、書けなかった (このページだけが中身)
+    Queued,
+    Writing,
+    Failed,
+    /// 読んでいるところ、読んだ (ディスクにもある)
+    Reading,
+    Ready,
+}
+
+/// 置き場の 1 つ。ページの参照を 1 つ持つ
+struct Held {
+    page: *mut u8,
+    state: State,
+}
+
+static CACHE: Bkl<BTreeMap<Slot, Held>> = Bkl::new(BTreeMap::new());
+/// Ready になった順 (もう置き場にないものも)
+static READY: Bkl<VecDeque<Slot>> = Bkl::new(VecDeque::new());
+/// kswapd0 が次に見るところ
+static HAND: Bkl<Slot> = Bkl::new(0);
+/// Queued と Writing の数
+static OUT: AtomicUsize = AtomicUsize::new(0);
+static KSWAPD: AtomicU32 = AtomicU32::new(0);
+
+/// kswapd0 の眠るところと、書き終わりや読み終わりを待つところ
+fn work_chan() -> usize {
+    &raw const HAND as usize
+}
+
+fn done_chan() -> usize {
+    &raw const CACHE as usize
 }
 
 static AREAS: Bkl<[Option<Area>; MAX_AREAS]> = Bkl::new([const { None }; MAX_AREAS]);
@@ -96,7 +158,18 @@ pub fn on(src: Source, name: String) -> Result<(), i64> {
         Source::Part(p) => (p, Vec::new(), None, p.len as usize * SECTOR / PGSIZE),
         Source::File(ino) => {
             let ext = ino.as_any().downcast_ref::<crate::extfs::ExtInode>().ok_or_else(|| crate::why::inval())?;
-            let map = ext.swap_map()?;
+            // ファイルの書きかけを出してから (Linux の iomap_swapfile_activate の vfs_fsync)。ほかの人の書き出しの途中なら、また
+            crate::vfs::sync_all_wait();
+            let mut tries = 0;
+            let map = loop {
+                match ext.swap_map() {
+                    Err(e) if e == -EBUSY && tries < 500 => {
+                        tries += 1;
+                        crate::proc::sleep_killable_until(0, crate::timer::ticks_after(10_000_000))?;
+                    }
+                    r => break r?,
+                }
+            };
             let max = map.last().map_or(0, |&(p, _, n)| (p + n) as usize);
             // ファイルのページは、はじめから穴なくつづいている
             if map.first().is_none_or(|&(p, _, _)| p != 0) {
@@ -105,7 +178,7 @@ pub fn on(src: Source, name: String) -> Result<(), i64> {
             (block::root(), map, Some(ino), max)
         }
     };
-    let mut a = Area { part, map, file, name, key: k, refs: Vec::new(), owner: Vec::new(), size: 0, used: 0, next: 1, draining: false };
+    let mut a = Area { part, map, file, name, key: k, refs: Vec::new(), owner: Vec::new(), size: 0, used: 0, next: 1, draining: false, give_up: false, broken: false };
     let mut h = vec![0u8; PGSIZE];
     block::read_part(&a.part, sector_of_page(&a, 0), &mut h)?;
     if &h[PGSIZE - 10..] != b"SWAPSPACE2" || u32_at(&h, 1024) != 1 {
@@ -127,6 +200,13 @@ pub fn on(src: Source, name: String) -> Result<(), i64> {
     a.size = refs.iter().filter(|&&r| r == 0).count();
     a.owner = vec![0u16; refs.len()];
     a.refs = refs;
+    if areas()[i].is_some() || areas().iter().flatten().any(|b| b.key == a.key) {
+        // 見出しを読んでいるあいだに、ほかの人が
+        return Err(-EBUSY);
+    }
+    if KSWAPD.load(Relaxed) == 0 {
+        KSWAPD.store(crate::proc::kthread(b"kswapd0", kswapd).ok_or(-ENOMEM)?, Relaxed);
+    }
     if let Some(f) = swap_file(&a) {
         f.set_swapfile(true);
     }
@@ -135,20 +215,93 @@ pub fn on(src: Source, name: String) -> Result<(), i64> {
     Ok(())
 }
 
+/// 区画 i に追い出したページを、ぜんぶ読み戻す (Linux の try_to_unuse)。1 つのアドレス空間の、すこしずつ: 眠って読んでから写す
+fn unuse(i: usize) -> Result<(), i64> {
+    const BATCH: usize = 256;
+    let used = || areas()[i].as_ref().map_or(0, |a| a.used);
+    let (mut last, mut same) = (usize::MAX, 0);
+    // 足りなくなって、だれかを殺すところまで来た (give_up) か、読み戻すところがない
+    let room = || {
+        let short = || (kalloc::wmark_high() + 2 * BATCH).saturating_sub(kalloc::nfree());
+        if short() > 0 {
+            crate::vm::reclaim(short(), 0);
+        }
+        short() == 0 && areas()[i].as_ref().is_some_and(|a| !a.give_up)
+    };
+    while used() != 0 {
+        // 追い出している途中のものは、終わってから
+        while CACHE.get().range((i as u64) << 32..(i as u64 + 1) << 32).any(|(_, h)| matches!(h.state, State::Queued | State::Writing)) {
+            wait_out();
+            if crate::proc::current().killed {
+                return Err(-EINTR);
+            }
+        }
+        let mut ids = Vec::new();
+        crate::proc::each_pagetable(|pt| ids.push(pt.id()));
+        for id in ids {
+            let mut va = 0;
+            loop {
+                let (mut slots, mut next) = (Vec::new(), None);
+                crate::proc::each_pagetable(|pt| {
+                    if pt.id() == id {
+                        next = pt.swapped_in_area(i, va, BATCH, &mut slots);
+                    }
+                });
+                if slots.is_empty() {
+                    break;
+                }
+                if !room() {
+                    return Err(-ENOMEM);
+                }
+                slots.sort_unstable();
+                while let Some(&lo) = slots.first() {
+                    let n = (1..slots.len().min(RUN / 4)).find(|&k| slots[k] != lo + k as u64 || !follows(slots[k])).unwrap_or(slots.len().min(RUN / 4));
+                    if slots[..n].iter().all(|&s| on_disk(s)) {
+                        fetch(lo, lo + n as u64);
+                    } else {
+                        slots[..n].iter().for_each(|&s| load(s));
+                    }
+                    slots.drain(..n);
+                }
+                let mut ok = true;
+                crate::proc::each_pagetable(|pt| {
+                    if pt.id() == id {
+                        ok = pt.swap_in_area(i, va, next.unwrap_or(usize::MAX)).is_ok();
+                    }
+                });
+                if !ok {
+                    return Err(-ENOMEM);
+                }
+                if crate::signal::deliverable(crate::proc::current()) {
+                    return Err(-EINTR);
+                }
+                let Some(n) = next else { break };
+                va = n;
+            }
+        }
+        // 1 周するあいだに fork したものは、もう 1 周。減らなくなったら (終わりかけのプロセスのもの)、すこし待って
+        same = if used() == last { same + 1 } else { 0 };
+        last = used();
+        if same > 100 {
+            return Err(-ENOMEM);
+        }
+        if same > 0 {
+            crate::proc::sleep_killable_until(0, crate::timer::ticks_after(10_000_000))?;
+        }
+    }
+    Ok(())
+}
+
 /// swapoff: 追い出したページをぜんぶ読み戻してから外す
 pub fn off(src: &Source) -> Result<(), i64> {
-    let i = areas().iter().position(|a| a.as_ref().is_some_and(|a| a.key == key(src))).ok_or_else(|| crate::why::inval())?;
-    areas()[i].as_mut().unwrap().draining = true;
-    let mut ok = true;
-    crate::proc::each_pagetable(|pt| {
-        if ok && pt.swap_in_area(i).is_err() {
-            ok = false;
-        }
-    });
+    let i = areas().iter().position(|a| a.as_ref().is_some_and(|a| a.key == key(src) && !a.draining)).ok_or_else(|| crate::why::inval())?;
     let a = areas()[i].as_mut().unwrap();
-    if !ok || a.used != 0 {
+    (a.draining, a.give_up) = (true, false);
+    let r = unuse(i);
+    let a = areas()[i].as_mut().unwrap();
+    if r.is_err() {
         a.draining = false;
-        return Err(-ENOMEM);
+        return r;
     }
     if let Some(f) = swap_file(a) {
         f.set_swapfile(false);
@@ -161,7 +314,7 @@ pub fn off(src: &Source) -> Result<(), i64> {
 pub fn alloc() -> Option<Slot> {
     for (i, a) in areas().iter_mut().enumerate() {
         let Some(a) = a else { continue };
-        if a.draining || a.used >= a.size {
+        if a.draining || a.broken || a.used >= a.size {
             continue;
         }
         let n = a.refs.len();
@@ -195,6 +348,14 @@ pub fn free(slot: Slot) {
         return;
     }
     *r -= 1;
+    // のこりが置き場だけなら、もうだれも読まない (ディスクが触っているあいだは、それが終わってから: done)
+    if *r == 1
+        && !CACHE.get().is_empty()
+        && let Some(h) = CACHE.get().get(&slot)
+        && !matches!(h.state, State::Writing | State::Reading)
+    {
+        return forget(slot);
+    }
     if *r == 0 {
         a.used -= 1;
         // だれも使わなくなった: 入れものの memory.swap.current から外す (Linux の mem_cgroup_uncharge_swap)
@@ -235,28 +396,248 @@ fn sector_of(a: &Area, slot: Slot) -> u64 {
 }
 
 /// スワップから読んだページと書いたページの数 (/proc/vmstat の pswpin、pswpout)
-pub static PSWPIN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-pub static PSWPOUT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static PSWPIN: AtomicU64 = AtomicU64::new(0);
+pub static PSWPOUT: AtomicU64 = AtomicU64::new(0);
 
-/// スロットからページ (カーネルの仮想アドレス) へ読む
+/// スロットからページ (カーネルの仮想アドレス) へ、眠らずに読む (置き場にないもの: find)
 pub fn read(slot: Slot, page: *mut u8) -> Result<(), i64> {
-    PSWPIN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    PSWPIN.fetch_add(1, Relaxed);
     let a = area(slot).ok_or_else(|| crate::why::inval())?;
     let buf = unsafe { core::slice::from_raw_parts_mut(page, PGSIZE) };
-    block::read_part(&a.part, sector_of(a, slot), buf)
-}
-
-/// ページをスロットへ書く
-pub fn write(slot: Slot, page: *const u8) -> Result<(), i64> {
-    PSWPOUT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let a = area(slot).ok_or_else(|| crate::why::inval())?;
-    let buf = unsafe { core::slice::from_raw_parts(page, PGSIZE) };
-    block::write_part(&a.part, sector_of(a, slot), buf)
+    block::read_now(&a.part, sector_of(a, slot), buf)
 }
 
 /// 追い出す余地があるか (swapoff の途中でない区画に空きがある)
 pub fn has_room() -> bool {
-    areas().iter().flatten().any(|a| !a.draining && a.used < a.size)
+    areas().iter().flatten().any(|a| !a.draining && !a.broken && a.used < a.size)
+}
+
+// ---- 置き場 (Linux の swap cache) ----
+
+/// 置き場に 1 つ。スロットの参照を 1 つふやし、ページの参照は渡してもらう
+fn hold(slot: Slot, page: *mut u8, state: State) {
+    dup(slot);
+    if let Some(h) = CACHE.get().insert(slot, Held { page, state }) {
+        println!("swap: slot {:#x} was held already", slot);
+        kalloc::put(h.page);
+        free(slot);
+    }
+}
+
+/// 置き場から消す (ディスクが触っていないもの)
+fn forget(slot: Slot) {
+    let Some(h) = CACHE.get().remove(&slot) else { return };
+    if matches!(h.state, State::Queued | State::Writing) && OUT.fetch_sub(1, Relaxed) == 1 {
+        crate::proc::wakeup(done_chan());
+    }
+    kalloc::put(h.page);
+    free(slot);
+}
+
+/// ディスクが slot を触りおわった
+fn done(slot: Slot, next: Option<State>) {
+    let alone = area(slot).and_then(|a| a.refs.get(slot as u32 as usize)).is_none_or(|&r| r <= 1);
+    let Some(h) = CACHE.get().get_mut(&slot) else { return };
+    let Some(next) = next.filter(|_| !alone) else { return forget(slot) };
+    if h.state == State::Writing {
+        OUT.fetch_sub(1, Relaxed);
+    }
+    h.state = next;
+    if next == State::Ready {
+        READY.get().push_back(slot);
+        if READY.get().len() > READY_MAX {
+            shrink(1);
+        }
+    }
+}
+
+/// いま追い出してよい数
+pub fn room() -> usize {
+    ROOM.saturating_sub(OUT.load(Relaxed))
+}
+
+/// もうすぐ空く (書き終わるのを待っている) ページの数
+pub fn leaving() -> usize {
+    OUT.load(Relaxed)
+}
+
+/// 追い出すページ (もうだれも写していない) を渡す。あとで kick を
+pub fn put(slot: Slot, page: *mut u8) {
+    // 入れものからは、もう外す (スロットのほうに charge してある)
+    crate::memcg::freed(kalloc::page_index(page));
+    OUT.fetch_add(1, Relaxed);
+    hold(slot, page, State::Queued);
+}
+
+/// kswapd0 を起こす
+pub fn kick() {
+    crate::proc::wakeup(work_chan());
+}
+
+/// 追い出しているものが書き終わるのを、すこし待つ (何も借りていないところから。眠る)。待つものがないか、殺されたなら false
+pub fn wait_out() -> bool {
+    if OUT.load(Relaxed) == 0 {
+        return false;
+    }
+    kick();
+    crate::proc::sleep_killable_until(done_chan(), crate::timer::ticks() + crate::timer::HZ / 10).is_ok()
+}
+
+/// だれかを殺す前に: swapoff の途中なら、やめてもらう (Linux の oom_origin は、swapoff をしている人を先に殺す)。やめる途中なら true
+pub fn give_up() -> bool {
+    let mut any = false;
+    for a in areas().iter_mut().flatten().filter(|a| a.draining) {
+        (a.give_up, any) = (true, true);
+    }
+    any
+}
+
+/// 眠れないところで足りないとき: 書くのを待っているものを want 枚くらいまで、その場で書いて空ける。空けた数
+pub fn push_now(want: usize) -> usize {
+    let mut n = 0;
+    while n < want {
+        let Some((&slot, h)) = CACHE.get().iter().find(|(_, h)| h.state == State::Queued) else { break };
+        let Some(a) = area(slot) else { break };
+        // SAFETY: ページは置き場のもの。大きなロックを放さないので、とちゅうで消えない
+        let r = block::write_now(&a.part, sector_of(a, slot), unsafe { core::slice::from_raw_parts(h.page, PGSIZE) });
+        PSWPOUT.fetch_add(1, Relaxed);
+        wrote(slot, r);
+        n += r.is_ok() as usize;
+    }
+    n
+}
+
+/// 書き終わった slot の始末
+fn wrote(slot: Slot, r: Result<(), i64>) {
+    let Err(e) = r else { return done(slot, None) };
+    if let Some(a) = area(slot).filter(|a| !a.broken) {
+        println!("swap: {}: write error {} at page {}: no more pages go there", a.name, e, slot as u32);
+        a.broken = true;
+    }
+    if let Some(h) = CACHE.get().get_mut(&slot).filter(|h| h.state == State::Queued) {
+        h.state = State::Writing;
+    }
+    done(slot, Some(State::Failed));
+}
+
+/// 次に書く、つづいたスロット (場所もつづいているもの) を Writing にして
+fn next_run() -> Option<(Part, u64, Vec<(Slot, *mut u8)>)> {
+    let (c, hand) = (CACHE.get(), *HAND.get());
+    let first = c.range(hand..).chain(c.range(..hand)).find(|(_, h)| h.state == State::Queued).map(|(&s, _)| s)?;
+    let a = area(first)?;
+    let sector = sector_of(a, first);
+    let mut run = Vec::new();
+    for (k, (&s, h)) in (0..RUN as u64).zip(c.range_mut(first..)) {
+        if s != first + k || h.state != State::Queued || sector_of(a, s) != sector + k * SECTORS {
+            break;
+        }
+        h.state = State::Writing;
+        run.push((s, h.page));
+    }
+    *HAND.get() = first + run.len() as u64;
+    Some((a.part, sector, run))
+}
+
+extern "C" fn kswapd() -> ! {
+    loop {
+        let Some((part, sector, run)) = next_run() else {
+            crate::proc::sleep_nointr(work_chan());
+            continue;
+        };
+        let pages: Vec<*mut u8> = run.iter().map(|r| r.1).collect();
+        let r = block::write_pages_part(&part, sector, &pages, PGSIZE);
+        PSWPOUT.fetch_add(run.len() as u64, Relaxed);
+        for &(slot, _) in &run {
+            wrote(slot, r);
+        }
+        crate::proc::wakeup(done_chan());
+    }
+}
+
+/// 置き場にある slot のページと、それをそのまま自分のものにしてよいか (ほかに slot を使う人がいない)
+pub fn find(slot: Slot) -> Option<(*mut u8, bool)> {
+    let h = CACHE.get().get(&slot).filter(|h| h.state != State::Reading)?;
+    Some((h.page, area(slot)?.refs.get(slot as u32 as usize)? == &2))
+}
+
+/// 読んだまま写していないページを、古いものから n 枚まで捨てる。捨てた数
+pub fn shrink(n: usize) -> usize {
+    let mut gone = 0;
+    while gone < n {
+        let Some(slot) = READY.get().pop_front() else { break };
+        if CACHE.get().get(&slot).is_some_and(|h| h.state == State::Ready) {
+            forget(slot);
+            gone += 1;
+        }
+    }
+    gone
+}
+
+/// 置き場のページの数 (/proc/meminfo の SwapCached)
+pub fn cached() -> usize {
+    CACHE.get().len()
+}
+
+/// 使っているスロットで、置き場にない (中身はディスクだけ) か
+fn on_disk(s: Slot) -> bool {
+    area(s).and_then(|a| a.refs.get(s as u32 as usize)).is_some_and(|&r| r != 0 && r != BAD) && !CACHE.get().contains_key(&s)
+}
+
+/// ディスクの上で、1 つ前のスロットのすぐうしろか
+fn follows(s: Slot) -> bool {
+    s as u32 > 0 && area(s).is_some_and(|a| sector_of(a, s) == sector_of(a, s - 1) + SECTORS)
+}
+
+/// slot を、眠って待って置き場に読む (何も借りていないところから。フォルトの前に)。足りていれば、まわりのスロットも
+/// (Linux の swap_cluster_readahead)。読めなければ何もしない: フォルトがまた読んで、しくじりを知る
+pub fn load(slot: Slot) {
+    while let Some(h) = CACHE.get().get(&slot) {
+        if h.state != State::Reading || crate::proc::sleep_killable_until(done_chan(), crate::timer::ticks() + crate::timer::HZ).is_err() {
+            return;
+        }
+    }
+    if !on_disk(slot) {
+        return;
+    }
+    let (mut lo, mut hi) = (slot, slot + 1);
+    if kalloc::nfree() > kalloc::wmark_high() + CLUSTER as usize {
+        while lo % CLUSTER != 0 && on_disk(lo - 1) && follows(lo) {
+            lo -= 1;
+        }
+        while hi % CLUSTER != 0 && on_disk(hi) && follows(hi) {
+            hi += 1;
+        }
+    }
+    fetch(lo, hi);
+}
+
+/// [lo, hi) のスロット (どれも on_disk で、ディスクの上でつづいている) を、眠って待って置き場に読む
+fn fetch(lo: Slot, hi: Slot) {
+    let Some(a) = area(lo) else { return };
+    let mut buf: Vec<u8> = Vec::new();
+    if buf.try_reserve_exact((hi - lo) as usize * PGSIZE).is_err() {
+        return;
+    }
+    buf.resize((hi - lo) as usize * PGSIZE, 0);
+    for s in lo..hi {
+        let Some(page) = kalloc::alloc() else {
+            // 足りなければ、読む前に、置いたものを消す
+            (lo..s).for_each(forget);
+            return;
+        };
+        hold(s, page, State::Reading);
+    }
+    let (part, sector) = (a.part, sector_of(a, lo));
+    let r = block::read_sleep(&part, sector, &mut buf);
+    PSWPIN.fetch_add(hi - lo, Relaxed);
+    for (s, b) in (lo..hi).zip(buf.chunks(PGSIZE)) {
+        if let Some(h) = CACHE.get().get(&s) {
+            // SAFETY: ページは置き場のもので、b は 1 ページ
+            unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), h.page, PGSIZE) };
+        }
+        done(s, r.is_ok().then_some(State::Ready));
+    }
+    crate::proc::wakeup(done_chan());
 }
 
 /// core の入り口 (vm::Swap) につなぐもの (main.rs)
@@ -316,8 +697,35 @@ impl crate::vm::Swap for Ops {
     fn read(&self, slot: Slot, page: *mut u8) -> Result<(), i64> {
         read(slot, page)
     }
-    fn write(&self, slot: Slot, page: *const u8) -> Result<(), i64> {
-        write(slot, page)
+    fn put(&self, slot: Slot, page: *mut u8) {
+        put(slot, page);
+    }
+    fn kick(&self) {
+        kick();
+    }
+    fn room(&self) -> usize {
+        room()
+    }
+    fn leaving(&self) -> usize {
+        leaving()
+    }
+    fn wait_out(&self) -> bool {
+        wait_out()
+    }
+    fn give_up(&self) -> bool {
+        give_up()
+    }
+    fn push_now(&self, want: usize) -> usize {
+        push_now(want)
+    }
+    fn find(&self, slot: Slot) -> Option<(*mut u8, bool)> {
+        find(slot)
+    }
+    fn shrink(&self, n: usize) -> usize {
+        shrink(n)
+    }
+    fn load(&self, slot: Slot) {
+        load(slot);
     }
     fn has_room(&self) -> bool {
         has_room()

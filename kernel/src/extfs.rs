@@ -7319,7 +7319,7 @@ impl ExtInode {
         }
         // 眠って書いている書き出しのとちゅうなら、flush は書かずに戻る (まだディスクにないものがある)。ここでは待てない
         // (このあと r を使う): EBUSY
-        if fs.flushing.get() != 0 {
+        if fs.flushing.get() != 0 || fs.late_writing() {
             return Err(-16);
         }
         fs.flush()?;

@@ -857,7 +857,7 @@ impl ProcInode {
                     0,
                     // Cached は Shmem も入れて数える (Linux の NR_FILE_PAGES。捨てられないので MemAvailable には入れない)
                     (crate::vm::cached_pages() + crate::tmpfs::shmem_pages()) * PGSIZE / 1024,
-                    0,
+                    crate::swap::cached() * PGSIZE / 1024,
                     total - free,
                     0,
                     crate::tmpfs::shmem_pages() * PGSIZE / 1024,
@@ -1039,7 +1039,7 @@ impl ProcInode {
                     crate::swap::PSWPIN.load(Relaxed),
                     crate::swap::PSWPOUT.load(Relaxed),
                     crate::smp::FAULTS.load(Relaxed),
-                    crate::swap::PSWPIN.load(Relaxed)
+                    crate::smp::MAJFAULTS.load(Relaxed)
                 )
             }
             Node::Loadavg => {

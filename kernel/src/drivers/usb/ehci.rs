@@ -986,7 +986,7 @@ impl Hc {
 
 /// PORTSC が v のポートのいま
 fn now(v: u32) -> PortNow {
-    PortNow { connected: v & PORT_CCS != 0, enabled: v & PORT_PE != 0, any: v & PORT_RWC != 0, changed: v & PORT_CSC != 0, broken: false }
+    PortNow { connected: v & PORT_CCS != 0, enabled: v & PORT_PE != 0, any: v & PORT_RWC != 0, changed: v & PORT_CSC != 0, broken: false, over: v & PORT_OCC != 0, hot: v & PORT_OCA != 0 }
 }
 
 impl Hcd for Hc {
@@ -1021,6 +1021,13 @@ impl Hcd for Hc {
 
     fn port_now(&self, port: u32) -> PortNow {
         now(r32(self.portsc(port)))
+    }
+
+    fn port_power(&mut self, port: u32) {
+        if self.ppc {
+            let sc = self.portsc(port);
+            w32(sc, r32(sc) & !PORT_RWC | PORT_PP);
+        }
     }
 
     /// Linux の ehci_hub_control の SetPortFeature PORT_RESET と check_reset_complete
