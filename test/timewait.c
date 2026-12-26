@@ -1,5 +1,7 @@
 // 閉じたつながりの TIME_WAIT がたまらないか (inet.rs の WAITS): 同じ組 (番地とポート) のものは 1 つで、全部は
-// net.ipv4.tcp_max_tw_buckets まで (こえた分は、残らずに終わる)。Linux と同じ。root で (sysctl を変えて、もどす)
+// net.ipv4.tcp_max_tw_buckets まで (こえた分は、残らずに終わる)。Linux と同じ。root で (sysctl を変えて、もどす)。
+// 同じ相手へ続けてつなぐと、つぎつぎに先のポートから (Linux の table_perturb): でたらめに選ぶと、閉じたばかりのポートをまた引いて、
+// 同じ組になる
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <net/if.h>
@@ -14,6 +16,9 @@
 
 static int fails, srv;
 static struct sockaddr_in at;
+// once(0) が使ったポートと、その数
+static unsigned char seen[65536];
+static int ports;
 
 static void ck(int ok, const char *what, long got) {
   fails += !ok;
@@ -52,6 +57,10 @@ static int once(int from) {
     if (bind(s, (void *)&a, sizeof a)) { perror("bind"); close(s); return 0; }
   }
   if (connect(s, (void *)&at, sizeof at)) { perror("connect"); close(s); return 0; }
+  struct sockaddr_in me = {0};
+  socklen_t n = sizeof me;
+  getsockname(s, (void *)&me, &n);
+  ports += !seen[ntohs(me.sin_port)]++;
   int c = accept(srv, 0, 0);
   char x;
   close(c);
@@ -60,14 +69,23 @@ static int once(int from) {
   return c >= 0 && r == 0;
 }
 
-int main(void) {
-  setvbuf(stdout, 0, _IOLBF, 0);
+// 受ける口を作る
+static int door(void) {
   srv = socket(AF_INET, SOCK_STREAM, 0);
   struct ifreq q = {.ifr_name = "lo", .ifr_flags = IFF_UP | IFF_RUNNING};
   ioctl(srv, SIOCSIFFLAGS, &q); // 小さな VM では、まだ上がっていない
   at = (struct sockaddr_in){.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   socklen_t n = sizeof at;
-  if (bind(srv, (void *)&at, n) || listen(srv, 100) || getsockname(srv, (void *)&at, &n)) return 2;
+  return bind(srv, (void *)&at, n) || listen(srv, 100) || getsockname(srv, (void *)&at, &n);
+}
+
+int main(void) {
+  setvbuf(stdout, 0, _IOLBF, 0);
+  // ほかの口の TIME_WAIT で、下の 50 の枠をうめておく (前に動いたテストのものがあってもなくても、同じになるように)
+  if (door()) return 2;
+  for (int i = 0; i < 80; i++) once(0);
+  close(srv);
+  if (door()) return 2;
   long was = knob(0);
   ck(was >= 1024, "tcp_max_tw_buckets", was);
   int port = 21000 + getpid() % 5000, ok = 0;
@@ -85,10 +103,12 @@ int main(void) {
   ck(ok == 300, "a limit of 50: every connection", ok);
   ck(w >= 1 && w <= 51, "  and no more than 50 TIME_WAIT", w);
   ck(knob(0) == was, "the limit is back", knob(0));
+  memset(seen, 0, sizeof seen);
+  ports = 0;
   for (int i = ok = 0; i < 300; i++) ok += once(0);
   w = waits(0);
-  // 選ばれるポートは 14116 こからのでたらめなので、300 回で 3 つほどは重なる (同じ組は 1 つに数える)
-  ck(ok == 300 && w >= 270, "with the old limit: they stay", w);
+  ck(ports == 300, "every one from another port", ports);
+  ck(ok == 300 && w >= 300, "with the old limit: they stay", w);
   printf("timewait: %d failed\n", fails);
   return fails != 0;
 }
