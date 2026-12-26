@@ -11,8 +11,8 @@ optdepends=('aiwm: demo の光るわくと字幕'
             'aivoice: demo の声'
             'ainotify: demo の質問のカード'
             'aivideo: demo の章を、録画に'
-            'cargo: 台本 planet'
-            'base-devel: 台本 planet')
+            'cargo: 台本 (planet と apple)'
+            'base-devel: 台本 (planet と apple)')
 makedepends=('rustup')
 backup=(etc/aishrc.d/aish-vim.rc)
 _plugins=(vim)

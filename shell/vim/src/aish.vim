@@ -326,7 +326,7 @@ function! AishVimLive(r)
     throw 'live: this vim has no +terminal'
   endif
   let me = win_getid()
-  for w in win_findbuf(bufnr('aish://run')) | call win_execute(w, 'silent! close') | endfor
+  call AishVimRunClose()
   execute 'silent' &columns >= 80 ? 'botright vertical ' . (&columns / 2) : 'botright ' . (&lines / 2) 'split'
   let a:r.buf = term_start(['/bin/sh', '-c', a:r.cmd], {'curwin': 1, 'norestore': 1, 'term_name': 'aish://live', 'term_kill': 'kill',
         \ 'close_cb': {_ -> AishVimEnd(a:r, 'closed', 1)}, 'exit_cb': {_, s -> AishVimEnd(a:r, 'status', s)}})
@@ -334,6 +334,9 @@ function! AishVimLive(r)
   setlocal nobuflisted bufhidden=wipe nonumber norelativenumber nocursorline nolist signcolumn=no
   let &l:statusline = '%{AishVimState()}'
   call win_gotoid(me)
+endfunction
+function! AishVimRunClose()
+  for w in win_findbuf(bufnr('aish://run')) | call win_execute(w, 'silent! close') | endfor
 endfunction
 function! AishVimLiveClose()
   for b in filter(range(1, bufnr('$')), {_, b -> bufname(b) =~# '^aish://live'}) | execute 'silent! bwipeout!' b | endfor
