@@ -607,6 +607,13 @@ pub fn sysfs_tables() -> alloc::vec::Vec<(alloc::string::String, &'static [u8])>
     out
 }
 
+/// 名前の表 (1 つめ)。和が 0 でないものは、こわれている
+pub fn by_name(name: &[u8; 4]) -> Option<&'static [u8]> {
+    let i = INFO.get();
+    let &(_, pa, len) = i.tables[..i.ntables].iter().find(|t| &t.0 == name)?;
+    phys(pa, len as usize).filter(|t| sum(t) == 0)
+}
+
 pub fn pm_profile() -> u8 {
     INFO.get().pm_profile
 }

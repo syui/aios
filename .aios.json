@@ -56,7 +56,7 @@
       "rng": { "bcm2835_rng": "qemu", "virtio_rng": "qemu" },
       "sound": { "hda": "real", "virtio_snd": "qemu" },
       "usb": { "ehci": "real", "usbstor": "real", "xhci": "real" },
-      "watchdog": { "itco": "qemu" }
+      "watchdog": { "itco": "qemu", "sp5100": "qemu", "wdat": "qemu" }
     },
     "quirk": ["tty-root-fdlink", "sound-min-period", "qemu-uart-burst"]
   },

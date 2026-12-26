@@ -304,6 +304,11 @@ pub fn memory() -> Option<(u64, u64)> {
     (m.hi > m.lo).then_some((m.lo, m.hi - m.lo))
 }
 
+/// pa が使える RAM の中か (4 GiB の下の、装置のための穴は RAM の範囲の中にある。メモリマップを見ていなければ false)
+pub fn in_ram(pa: u64) -> bool {
+    (mem().lo..mem().hi).contains(&pa) && !holes().iter().any(|h| (h[0]..h[1]).contains(&pa))
+}
+
 /// kalloc::init の前に (DTB なしのときだけ): 使えないところを kalloc によける
 pub fn reserve_firmware() {
     let m = mem();

@@ -42,11 +42,12 @@ FINE = r"^$|^e2fsck |^Pass |could be narrower|Optimize|FILE SYSTEM WAS MODIFIED|
 
 
 def build(name="latecut", junk=1700, mkfs=()):
-    """test/NAME.c と busybox の入った ext4 の像 (junk MiB のごみ /junk も。mkfs は mke2fs に足すひきすう)"""
-    prog = os.path.join(out, name)
+    """test/NAME.c (あれば) と busybox の入った ext4 の像 (junk MiB のごみ /junk も。mkfs は mke2fs に足すひきすう)"""
+    prog, src = os.path.join(out, name), os.path.join(here, name + ".c")
     zig = glob.glob(os.path.join(vm.top, "build", "zig", "*", "zig"))
     cc = [zig[0], "cc", "-target", "x86_64-linux-musl"] if zig else ["gcc"]
-    subprocess.run(cc + ["-O2", "-static", "-Wall", "-o", prog, os.path.join(here, name + ".c")], check=True)
+    if os.path.isfile(src):
+        subprocess.run(cc + ["-O2", "-static", "-Wall", "-o", prog, src], check=True)
     r = os.path.join(out, "root")
     shutil.rmtree(r, ignore_errors=True)
     for d in ("bin", "dev", "etc", "proc", "sys", "t", "tmp"):
@@ -57,7 +58,8 @@ def build(name="latecut", junk=1700, mkfs=()):
     shutil.copy(b, os.path.join(r, "bin", "busybox"))
     for n in set(open(os.path.join(vm.out, "applets")).read().split()) - {"busybox"}:
         os.symlink("busybox", os.path.join(r, "bin", n))
-    shutil.copy(prog, os.path.join(r, "t"))
+    if os.path.isfile(src):
+        shutil.copy(prog, os.path.join(r, "t"))
     with open(os.path.join(r, "init"), "w") as f:
         f.write(INIT)
     os.chmod(os.path.join(r, "init"), 0o755)

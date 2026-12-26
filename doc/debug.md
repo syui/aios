@@ -103,7 +103,10 @@ aish-sys の `stack` の `file` でたどれる)。Claude は aish-sys の `watc
 | `netconsole=@こちらの番地/eth0,@むこうの番地/むこうのMAC` | 落ちたときに、記録 (dmesg) の終わりの 24 KB を UDP の 6666 番に送る (Linux の oops_only。ポートは `@` の前に書ける。MAC を書かなければ、みなに)。ふだんは何も送らない |
 | `softlockup_panic=0` | 止まった CPU を見つけても、`watchdog: BUG: soft lockup` と記録に出すだけ。書かなければ、落ちたことにする |
 | `nmi_watchdog=0` | 計数器の NMI (下) を使わない |
-| `iTCO_wdt.heartbeat=N` | 装置の番犬 (下) の秒数。書かなければ 30、0 なら使わない |
+| `iTCO_wdt.heartbeat=N` | Intel のチップセットの番犬 (下) の秒数。書かなければ 30、0 なら使わない |
+| `sp5100_tco.heartbeat=N` | AMD のチップセットの番犬の秒数。書かなければ 60、0 なら使わない |
+| `wdat_wdt.timeout=N` | ACPI の表 (WDAT) の番犬の秒数。書かなければ 30、0 なら使わない |
+| `acpi_no_watchdog` | ACPI の表の番犬を使わず、チップセットのものを使う |
 
 どの落ちかたでも、起こしなおす前に、記録の終わりの 64 KB を RAM の決まった場所 (頭から 256 MB のところ。RAM が 512 MB より小さければ
 まん中) に書いておく。起こしなおしても RAM は消えないので、次のカーネルが `/proc/ai/crash/kernel` (root だけ。1 行目は `time エポック秒`) に
@@ -118,11 +121,19 @@ Intel の x86_64 では、CPU ごとの計数器も見ている (kernel/src/arch
 いると、その CPU 自身に NMI が来て、`Watchdog detected hard LOCKUP` で落ちる。どの CPU もみな割り込みを止めて回っていても見つかる。計数器は tick の
 たびに巻きもどすので、ふだんは鳴らない。CPU に計数器がないところ (QEMU の TCG) と AMD では使わない。
 
-どの CPU も hlt で止まるか、機械そのものが固まると、これらの見張りも動かない。Intel の ICH6 から 9 シリーズまでのチップセットなら、その中の番犬 (iTCO:
-kernel/src/drivers/watchdog/itco.rs) が、CPU の外で数えて起こしなおす。cpu0 が 1 秒ごとになでていて、とぎれると 30 秒の 2 回ぶん (60 秒ほど) で。
-Linux は、だれかが `/dev/watchdog` を開くまで使わないが、aios はカーネルが起動のときから自分でなでる (`panic=0` のあいだは止める)。番犬が起こしなおし
-たときは、次の起動の記録に `iTCO_wdt: the last restart was by the watchdog` が出る。ファームウェアや基板がこの番犬を閉じている機械もあり、そこでは
-`unable to reset NO_REBOOT flag` と出して使わない (Linux と同じ)。
+どの CPU も hlt で止まるか、機械そのものが固まると、これらの見張りも動かない。PC のチップセットの中の番犬 (kernel/src/drivers/watchdog/) が、CPU の外で
+数えて起こしなおす。cpu0 が 1 秒ごとになでていて、とぎれると鳴る。Linux は、だれかが `/dev/watchdog` を開くまで使わないが、aios はカーネルが起動の
+ときから自分でなでる (`panic=0` のあいだは止める)。はじめの 1 秒に、数えるのが速すぎないかも見る (速すぎれば、使わない)。
+
+| ドライバ | 機械 | とぎれてから起こしなおすまで |
+|---|---|---|
+| wdat_wdt (wdat.rs) | さわりかたを ACPI の表 (WDAT) に書いてあるもの。あれば、ほかより先に使う (Linux と同じ) | 30 秒 (中身が iTCO なら 60 秒ほど) |
+| iTCO_wdt (itco.rs) | Intel の ICH6 から 9 シリーズ、100 シリーズから (SMBus の装置の中) | 30 秒の 2 回ぶん (60 秒ほど) |
+| sp5100-tco (sp5100.rs) | AMD (SB600 から Ryzen まで) | 60 秒 |
+
+番犬が起こしなおしたときは、次の起動の記録に `the last restart was by the watchdog` が出る。ファームウェアや基板がこの番犬を閉じている機械もあり、
+そこでは `unable to reset NO_REBOOT flag` や `Watchdog hardware is disabled` や `turned off by the firmware` と出して使わない。ACPI の表のほう
+だけが閉じているなら、`acpi_no_watchdog` でチップセットのものを試せる。自分の機械でどうかは `dmesg | grep -i 'wdt\|sp5100'` で見られる。
 
 `panic` と `softlockup_panic` は、動いているあいだも `sysctl kernel.panic=10` のように変えられる。
 

@@ -144,6 +144,7 @@ mod cputopo;
 mod crash;
 mod commit;
 mod membarrier;
+mod hwdog;
 mod hwmon;
 mod systty;
 mod sysmisc;
@@ -335,7 +336,7 @@ pub extern "C" fn kmain() -> ! {
     if !parts::off(parts::Part::Pci) {
         pci::init();
         // 装置の番犬: ここから先で固まっても、起こしなおせるように
-        drivers::watchdog::itco::init();
+        drivers::watchdog::init();
     }
     // 乱数: 起動のときのもと (UEFI がくれたもの、DTB の rng-seed、CPU の RNDR) と、乱数の装置 (virtio-rng かラズパイのもの)。
     // 使う人 (ネット、exec) より前に

@@ -324,6 +324,11 @@ pub fn arg(key: &str) -> Option<&'static str> {
     bootargs()?.split_whitespace().find_map(|w| w.strip_prefix(key)?.strip_prefix('='))
 }
 
+/// コマンドラインに、値のない語があるか
+pub fn flag(key: &str) -> bool {
+    bootargs().is_some_and(|b| b.split_whitespace().any(|w| w == key))
+}
+
 /// CPU ごとに f(MPIDR の値, 起こし方 ("psci" / "spin-table"), spin-table の cpu-release-addr)
 pub fn each_cpu(mut f: impl FnMut(u64, Option<&'static str>, Option<u64>)) {
     if !present() {

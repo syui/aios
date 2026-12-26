@@ -104,6 +104,29 @@ pub fn root_bus() -> Option<u8> {
     ROOT.get().copied()
 }
 
+/// どれかの装置の BAR (か ROM) と重なるか
+pub fn in_bar(pa: u64, len: u64) -> bool {
+    devs().iter().flat_map(|d| &d.res[..=ROM]).any(|r| r.flags & IORESOURCE_MEM != 0 && r.size() != 0 && r.start < pa + len && pa <= r.end)
+}
+
+/// ルートのバスの、見つからないように隠されている装置の設定空間 (Intel の P2SB: watchdog/itco.rs)
+pub struct Hidden(usize);
+
+pub fn hidden(slot: u8, func: u8) -> Option<Hidden> {
+    let d = devs().iter().find(|d| d.bus == 0)?;
+    Some(Hidden(d.cfg - ((d.slot as usize) << 15 | (d.func as usize) << 12) + ((slot as usize) << 15 | (func as usize) << 12)))
+}
+
+impl Hidden {
+    pub fn read(&self, off: usize) -> u32 {
+        rd32(self.0, off)
+    }
+
+    pub fn write(&self, off: usize, v: u32) {
+        wr32(self.0, off, v)
+    }
+}
+
 // 設定空間と BAR の読み書きは mmio.rs の 1 命令のもので (read_volatile だとコンパイラが番地を進める形の ldr を選ぶ
 // ことがあり、Mac の HVF は真似できずに QEMU が止まる: hvf_handle_exception の isv)
 fn rd32(va: usize, off: usize) -> u32 {

@@ -128,6 +128,10 @@ jobs:
         # USB のキーボードの Alt + SysRq: s、u、b で起こしなおし、ext4 はきれいで、記録が残る
         run: AIOS_ACCEL=kvm AIOS_KERNEL=build/x86-boot/target/x86_64-unknown-none/release/aios python3 test/sysrq.py
 
+      - name: Hardware watchdog test
+        # どの CPU も止まった機械を、チップセットの番犬が起こしなおす (iTCO と、ACPI の WDAT から)
+        run: AIOS_ACCEL=kvm AIOS_KERNEL=build/x86-boot/target/x86_64-unknown-none/release/aios python3 test/hwdog.py
+
       - name: Silent USB disk test
         # 答えなくなった USB のディスク: リセットしてもどす、出しなおす、抜けばすぐやめる、ほかのプロセスと装置を待たせない
         run: AIOS_ACCEL=kvm python3 test/deadusb.py build/x86-boot/target/x86_64-unknown-none/release/aios
