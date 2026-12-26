@@ -438,6 +438,7 @@ io.latency (systemd の IODeviceLatencyTargetSec)、blk-ioprio.c の io.prio.cla
   (pagelist.rs。Linux の lruvec) を古いものからすこしだけ見る: 機械ぜんぶのキャッシュはめぐらない)、
   足りなければ入れものの中のプロセスの表から、しばらく触れていないファイルのページの写しを外し、もうだれも写していなければ、
   そのページをその場で捨てる (vm.rs の drop_unmapped_pages。穴の 0 のページも。フォルトの中なら、自分の表からも: test/boxmap.c)。
+  外すのも、その入れものにつけたページだけ (よその入れものにつけた、自分のプログラムのページは残す: test/sharedfd.c)。
   空かなければ、列をだんだん深く、おわりはみな見る。まだディスクにないページは書き出してから。
   スワップがあって memory.swap.max に空きがあれば、入れものの中のプロセスの無名のページもスワップへ出す。くりかえすあいまに、
   大きなロックをゆずる (proc::give_way。Linux の cond_resched): 上限に当たりつづける入れものが、ほかを止めない (test/memcgpeer.c)

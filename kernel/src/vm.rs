@@ -2642,7 +2642,7 @@ pub fn reclaim_memcg(s: u16, want: usize, anon: bool) -> usize {
             // SAFETY: 大きなロックを持って (each_pagetable_of が集めた、生きているプロセスの表)
             let pt = unsafe { &mut *p };
             let had = crate::memcg::usage(s);
-            pt.reclaim_file_all((want - freed).min(RECLAIM_BATCH));
+            pt.reclaim_file_all((want - freed).min(RECLAIM_BATCH), s);
             freed += had.saturating_sub(crate::memcg::usage(s)) as usize;
             if freed >= want {
                 return freed;
@@ -2807,9 +2807,9 @@ fn reclaim_file(want: usize, exclude: usize, hard: bool) -> usize {
             let pt = unsafe { &mut *p };
             // 外したページは、だれも写していなければ、その場で捨てる (drop_unmapped_pages)
             if hard {
-                pt.reclaim_file_all(want.min(RECLAIM_BATCH));
+                pt.reclaim_file_all(want.min(RECLAIM_BATCH), 0);
             } else {
-                pt.reclaim_file(want.min(4 * RECLAIM_BATCH));
+                pt.reclaim_file(want.min(4 * RECLAIM_BATCH), 0);
             }
             if got() >= want {
                 return got();
@@ -5019,7 +5019,7 @@ impl PageTable {
                 break;
             }
             let had = crate::memcg::usage(over);
-            self.reclaim_file_all(WANT - got);
+            self.reclaim_file_all(WANT - got, over);
             got += had.saturating_sub(crate::memcg::usage(over)) as usize;
             got += shrink_unmapped_memcg(over, WANT.saturating_sub(got), look);
         }
@@ -6804,8 +6804,10 @@ impl PageTable {
     /// ファイルシステムのキャッシュは drop_unmapped_pages)。次に触れればフォルトで読みなおす。前は写しているあいだ捨てなかったので、3.4 GB の
     /// モデルを写した llama-server が RAM を使いきり、init のスタックのページも取れずにカーネルが止まった。
     /// 1 回に見る PTE は want の 64 倍まで (大きな写しの AF を落とすだけで長くかからないように。続きは針から)。1 枚も
-    /// 外さずにそこで止まった (まだ見るところがある) なら true
-    pub fn reclaim_file(&mut self, want: usize) -> bool {
+    /// 外さずにそこで止まった (まだ見るところがある) なら true。only が 0 でなければ、その memory の入れものと子孫が charge したページだけ
+    /// (Linux の入れものの LRU)。前は、よその入れものにつけた、自分のプログラムのページまで捨てて、memory.high をこえているあいだ、
+    /// 読みなおすたびに 2 秒待った
+    pub fn reclaim_file(&mut self, want: usize, only: u16) -> bool {
         let _m = self.mutating();
         let hand = self.fclock;
         let file = |v: &Vma| matches!(v.back, Backing::File { .. }) && !v.locked && !v.shmem;
@@ -6837,6 +6839,9 @@ impl PageTable {
                 next = va + PGSIZE;
                 let ent = *pte;
                 if ent & PTE_VALID == 0 || writable(ent) {
+                    return;
+                }
+                if only != 0 && !crate::memcg::descends(crate::memcg::owner(page_of(ent)), only) {
                     return;
                 }
                 // 使われているページは、どの表のものかを見なくてよい (みな使われていれば、ほとんどがこれ)
@@ -6885,11 +6890,11 @@ impl PageTable {
 
     /// reclaim_file を、1 枚でも外すか、みな 2 周見るまで (はじめの周は、AF を落とすだけのことが多い)。前は、写したページが
     /// 1 回に見る数より多くてみな使われていると、空けられるものはないとみて、いちばん大きいものを殺すことがあった。
-    fn reclaim_file_all(&mut self, want: usize) {
+    fn reclaim_file_all(&mut self, want: usize, only: u16) {
         let mut ends = 0;
         while ends < 3 {
             let from = self.fclock;
-            if !self.reclaim_file(want) {
+            if !self.reclaim_file(want, only) {
                 return;
             }
             ends += (self.fclock <= from) as u32;
