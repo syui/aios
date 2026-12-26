@@ -1317,6 +1317,24 @@ pub fn fast_close(me: &proc::Proc, fd: u64) -> Option<i64> {
     Some(0)
 }
 
+/// 大きなロックなしの unlink (fastdir::fast_unlink) の前に: 消すファイル (畳んだパス dir の中の name) を、自分の棚が持っていれば手放す。
+/// 持っているあいだは「使っている人がいる」ので、作って、書いて、読んで、すぐ消すもの (コンパイラや git の一時ファイル) は、いつも
+/// ふつうの道で消していた
+pub fn shelf_let_go(me: &proc::Proc, dir: &[u8], name: &str) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let Some(files) = me.files.as_ref().filter(|_| SHELVED.load(Relaxed) != 0) else { return };
+    let mut shelf = files.get().shelf.0.lock();
+    let it = shelf.iter().position(|s| {
+        let of = unsafe { &*s.file.as_ptr() };
+        matches!(&of.kind, Kind::Inode(_, path) if path.text().as_bytes().strip_prefix(dir).is_some_and(|p| p.strip_prefix(b"/").unwrap_or(p) == name.as_bytes()))
+    });
+    let Some(i) = it else { return };
+    let file = shelf.swap_remove(i).file;
+    drop(shelf);
+    SHELVED.fetch_sub(1, Relaxed);
+    put_away(file);
+}
+
 /// 表から大きなロックなしで外した OpenFile を、ここで落とす (fast_drop)。できなければ CLOSED に (次に大きなロックを取った人が
 /// 落とす)
 // [lockless]

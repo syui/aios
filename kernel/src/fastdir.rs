@@ -337,7 +337,7 @@ pub fn fast_unlink(me: &Proc, dirfd: i64, pathp: usize, flags: u64) -> Option<i6
     };
     let mut norm = [0u8; crate::statc::PATH];
     let epoch = crate::statc::epoch();
-    let Some((dir, _, mnt)) = crate::statc::dir_lookup(me, dirfd, &buf[..dlen], &mut norm) else {
+    let Some((dir, klen, mnt)) = crate::statc::dir_lookup(me, dirfd, &buf[..dlen], &mut norm) else {
         note(3);
         return None;
     };
@@ -345,6 +345,7 @@ pub fn fast_unlink(me: &Proc, dirfd: i64, pathp: usize, flags: u64) -> Option<i6
         note(2);
         return None;
     }
+    file::shelf_let_go(me, &norm[..klen], name);
     let unlink = |e: crate::smp::FsGuard| if still(epoch) { find(&e, dir.0).map_or(FastUnlink::No, |fs| fs.fast_unlink(dir.1 as u32, name, &me.cred)) } else { FastUnlink::No };
     let mut done = unlink(crate::smp::fs_lock_shared());
     // リンクがいくつもあるか、中身のブロックがあるもの: ext4 のロックをひとりで持って
