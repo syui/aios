@@ -88,7 +88,7 @@ impl Dev {
     }
 
     fn bare(disk: u8) -> Option<Dev> {
-        crate::block::gendisk(disk).filter(|g| g.major != crate::block::SD_MAJOR && !g.hidden)?;
+        crate::block::gendisk(disk).filter(|g| g.major != crate::block::SD_MAJOR && g.hidden.is_none())?;
         Some(Dev { host: 0, inquiry: &[0; 36], sdev: false, disk, wce: false, fua: false, max_sectors: 0, cnt: [0; 4], at: At::Bare })
     }
 

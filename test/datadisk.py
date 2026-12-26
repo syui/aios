@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ルートのほかのディスク (USB か、--bus なら 2 台めの NVMe か virtio-blk。ext4) を、ふつうに使えるか、黙っても引きぬいても電源を切っても、ルートと中身が無事か (test/datadisk.c)
-#   python3 test/datadisk.py KERNEL [--bus=nvme|virtio] [use] [silent] [pull] [off] [cut[:回数]]     KERNEL は Image (aarch64) か ELF (x86_64)。なければみな (pull は USB だけ)
+#   python3 test/datadisk.py KERNEL [--bus=nvme|virtio] [use] [silent] [pull] [limit] [off] [cut[:回数]]     KERNEL は Image (aarch64) か ELF (x86_64)。なければみな (pull は USB だけ)
 #     AIOS_SHOW=1 で、カーネルの言ったことも。AIOS_SEED で、黙るところと切るときが変わる
 # しくじった数を終了コードで
 import os
@@ -29,6 +29,14 @@ def make(name):
     img = os.path.join(d.out, name + ".img")
     subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-E", "root_owner=0:0", img, "512M"], check=True, env=d.ENV, stderr=subprocess.DEVNULL)
     return img
+
+
+def inside(img):
+    """像の中に、べつの ext4 の像 inner.img を"""
+    inner = img + ".in"
+    subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-E", "root_owner=0:0", inner, "32M"], check=True, env=d.ENV, stderr=subprocess.DEVNULL)
+    subprocess.run(["debugfs", "-w", "-R", "write %s inner.img" % inner, img], check=True, env=d.ENV, capture_output=True)
+    return inner
 
 
 def dump(img, name, to):
@@ -75,9 +83,7 @@ def one(kernel, what):
             os.unlink(img), make(name)
         says = ["%d cuts (synced files + lost writes: %s)" % (len(says), " ".join(says))]
     elif name == "off":
-        inner = img + ".in"
-        subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-E", "root_owner=0:0", inner, "32M"], check=True, env=d.ENV, stderr=subprocess.DEVNULL)
-        subprocess.run(["debugfs", "-w", "-R", "write %s inner.img" % inner, img], check=True, env=d.ENV, capture_output=True)
+        inner = inside(img)
         for step in ("off", "off2"):
             disk, sock, m = start(kernel, name, img, " dd." + step)
             text = m.wait(60)
@@ -93,6 +99,9 @@ def one(kernel, what):
         os.unlink(inner)
         says = ["two mounted disks, one on the other, stopped cleanly by reboot(2)"]
     else:
+        if name == "limit":
+            os.unlink(inside(img))
+
         def rule(disk, typ, mb, nth):
             if name == "silent" and typ in (d.WRITE, d.READ, d.FLUSH) and len(silent) < 4 and len(disk.log) > 300 * (len(silent) + 1):
                 silent.append(typ)
@@ -129,7 +138,7 @@ def main():
     global BUS
     kernel, names = sys.argv[1], [a for a in sys.argv[2:] if not a.startswith("--bus=")]
     BUS = next((a[6:] for a in sys.argv[2:] if a.startswith("--bus=")), "usb")
-    names = names or ["use", "silent", *["pull"] * (BUS == "usb"), "off", "cut"]
+    names = names or ["use", "silent", *["pull"] * (BUS == "usb"), "limit", "off", "cut"]
     d.ROOT = "192M"
     d.prog, d.out = "datadisk", os.path.join(d.top, "build", "datadisk-%d" % os.getpid())
     os.makedirs(d.out)

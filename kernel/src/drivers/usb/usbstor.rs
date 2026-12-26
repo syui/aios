@@ -1149,7 +1149,7 @@ fn probe(k: usize) -> Result<(), i64> {
         hw,
         seq: 0,
         dead: false,
-        hidden: false,
+        hidden: None,
         lost: 0,
         opens: 0,
         release,

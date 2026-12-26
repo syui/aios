@@ -1044,7 +1044,7 @@ impl Cache {
                 self.times.remove(&b);
                 // きれいなブロックを書いて dirty にした: 書いた人の数に
                 if self.data.insert(b) {
-                    crate::blkcg::dirtied(b, self.bsize);
+                    crate::blkcg::dirtied(self.disk, b, self.bsize);
                 }
             }
             Mark::Lazy(b, ino, generation) => {
@@ -1162,6 +1162,8 @@ impl Times {
 struct Cache {
     /// ブロックの大きさ (/proc/PID/io の write_bytes と cancelled_write_bytes に足す数)
     bsize: u64,
+    /// cgroup の io に数えるディスク (block::io_disk)
+    disk: u8,
     map: BTreeMap<u64, *mut u8>,
     /// 入った順 (evict_one) に、(ブロック、入ったときのページ)。先読みで入ったものには AHEAD。ページは、表を引かずに参照の数を見る
     /// ためだけ (外したあとは、もうほかのもののページかもしれない)
@@ -1905,6 +1907,7 @@ impl ExtFs {
             adirty: Shared::with(AllocDirty { sb: false, gd: BTreeSet::new(), bb: BTreeSet::new(), ib: BTreeSet::new() }, &ALLOC),
             cache: Shared::new(Cache {
                 bsize: bsize as u64,
+                disk: crate::block::io_disk(&disk),
                 map: BTreeMap::new(),
                 order: VecDeque::new(),
                 tidying: None,
@@ -4692,7 +4695,7 @@ impl ExtFs {
             if b != 0 {
                 let mut c = self.cache.borrow_mut();
                 if c.map.get(&b) == Some(&page) && !c.dirty.contains(&b) && c.data.insert(b) {
-                    crate::blkcg::dirtied_by(by, &mut last, b, self.bsize as u64);
+                    crate::blkcg::dirtied_by(by, c.disk, &mut last, b, self.bsize as u64);
                 }
             }
             kalloc::put(page);
@@ -8500,7 +8503,7 @@ impl ExtInode {
         crate::vm::free_room(0);
         if what.changes() {
             if matches!(what, Soon::Write(..)) {
-                crate::blkcg::pace();
+                crate::blkcg::pace(self.fs.cache.borrow().disk);
             }
             self.fs.make_room(3);
         }
@@ -8964,7 +8967,7 @@ impl Inode for ExtInode {
         if self.fs.bsize != PGSIZE {
             // 写しは読んだ写し (page_frame は ENODEV): ブロックを汚すのは書き出すとき (write_page) だが、書いたのはいまの人
             if touch {
-                crate::blkcg::dirtied(b, PGSIZE as u64);
+                crate::blkcg::dirtied(self.fs.cache.borrow().disk, b, PGSIZE as u64);
             }
         } else if b != 0 {
             let mut c = self.fs.cache.borrow_mut();
@@ -8973,7 +8976,7 @@ impl Inode for ExtInode {
                 c.times.remove(&b);
                 // きれいなページに、写しではじめて書いた (touch): 書いた人の数に
                 if c.data.insert(b) && touch {
-                    crate::blkcg::dirtied(b, c.bsize);
+                    crate::blkcg::dirtied(c.disk, b, c.bsize);
                 }
             }
         }

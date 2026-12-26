@@ -643,6 +643,14 @@ impl FileOps for LoopFile {
         let d = self.dev.borrow();
         Some((d.flags & LO_FLAGS_READ_ONLY != 0, d.bsize))
     }
+    fn under(&self) -> Option<(u32, u32)> {
+        let f = self.dev.borrow().file.clone()?;
+        match &f.borrow().kind {
+            Kind::Inode(i, _) => Some(crate::vfs::fs_dev(i.id().0)),
+            Kind::Ops(o) => Some(crate::vfs::decode_dev(o.stat().rdev)),
+            _ => None,
+        }
+    }
     fn stat(&self) -> file::Stat {
         file::Stat::dev(crate::vfs::S_IFBLK | 0o660, crate::vfs::encode_dev((MAJOR, self.dev.borrow().num)))
     }

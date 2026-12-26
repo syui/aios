@@ -303,6 +303,10 @@ pub trait FileOps: core::any::Any {
     fn bdev(&self) -> Option<(bool, u32)> {
         None
     }
+    /// loop なら、もとのファイルのあるブロック装置の番号 (つないだものがブロック装置なら、それ)
+    fn under(&self) -> Option<(u32, u32)> {
+        None
+    }
     /// ちぎれずに書ける口なら (unit_min, unit_max) (Linux の FMODE_CAN_ATOMIC_WRITE: ディスクが atomic write を
     /// うけつけ、そろって始まる区画のブロック装置。pwritev2 の RWF_ATOMIC と statx の STATX_WRITE_ATOMIC)
     fn atomic_unit(&self) -> Option<(u32, u32)> {

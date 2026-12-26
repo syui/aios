@@ -4,6 +4,8 @@
 //   silent  ディスクがときどき 6 秒黙る: そのあいだ、ルートの ext4 とほかのことをする人が、いちばん長く待った時間
 //   pull    同期したあとで引きぬかれる: 書きは EIO になり、外せて、ルートは動きつづける。さし直せば、同期したものがある
 //   off     同期も umount もしないで、reboot(2) で電源を切る。その上の loop の ext4 も。off2 で、みなあることを確かめる
+//   limit   箱 (cgroup) の io.max と io.stat が、このディスクにも効く: 速さはこのディスクだけ遅く、数はディスクごと。その上の loop の ext4 に
+//           書いたものは、このディスクに 1 度だけ
 //   cut     とちゅうで電源が切れる (外から)。cut2 で、もう 1 度マウントして、同期したと言ったものを確かめる
 #define _GNU_SOURCE
 #include <errno.h>
@@ -23,6 +25,7 @@
 #include <sys/statfs.h>
 #include <sys/swap.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -234,6 +237,70 @@ static void off(int again) {
     NEED(statfs("/in", &s) == 0);
 }
 
+#define BOX "/cg/box/"
+static int word(const char *p, const char *v) {
+    int f = open(p, O_WRONLY | O_CLOEXEC), bad = f < 0 || write(f, v, strlen(v)) < 0;
+    close(f);
+    return bad;
+}
+/* 箱の io.stat の、ディスク d の行の key (MiB) */
+static double told(dev_t d, const char *key) {
+    char t[4096] = "", w[32], *l, *k;
+    int f = open(BOX "io.stat", O_RDONLY | O_CLOEXEC);
+    read(f, t, sizeof t - 1), close(f);
+    sprintf(w, "%u:%u ", major(d), minor(d));
+    for (l = t; l && strncmp(l, w, strlen(w)); l = strchr(l, '\n'), l += l != NULL)
+        ;
+    char *e = l ? strchr(l, '\n') : NULL;
+    k = l ? strstr(l, key) : NULL;
+    return k && k < e ? atof(k + strlen(key)) / (1 << 20) : -1;
+}
+/* 箱の中 (in) か外で、ファイルを書く (n MiB)、読む。かかった ms */
+static long timed(int in, const char *p, int n, int rd) {
+    long t = ms();
+    int st;
+    if (fork() == 0) {
+        if (in && word(BOX "cgroup.procs", "0"))
+            _exit(1);
+        _exit(rd ? !same(p, (size_t)n << 20, 5) : put(p, (size_t)n << 20, 5, 0) != 0);
+    }
+    wait(&st);
+    NEED(st == 0);
+    return ms() - t;
+}
+static void limit(void) {
+    struct stat data, root;
+    char t[256], g[256] = "", p[64];
+    mkdir("/cg", 0755), mkdir("/in", 0755);
+    NEED(mount("c", "/cg", "cgroup2", 0, 0) == 0), NEED(!word("/cg/cgroup.subtree_control", "+io +memory"));
+    NEED(mkdir("/cg/box", 0755) == 0);
+    NEED(stat(dev(), &data) == 0), NEED(stat("/", &root) == 0);
+    NEED(mount(dev(), "/mnt", "ext4", 0, "") == 0);
+    /* 道からディスクの番号をさがす道具 (aibox の --device-write-bps) は、/sys/dev/block を見る */
+    sprintf(p, "/sys/dev/block/%u:%u/dev", major(data.st_rdev), minor(data.st_rdev)), NEED(access(p, R_OK) == 0);
+    sprintf(t, "%u:%u rbps=33554432 wbps=16777216 riops=max wiops=max\n", major(data.st_rdev), minor(data.st_rdev));
+    NEED(!word(BOX "io.max", t));
+    int f = open(BOX "io.max", O_RDONLY | O_CLOEXEC);
+    read(f, g, sizeof g - 1), close(f);
+    if (strcmp(g, t))
+        SAY("WRONG io.max is %s", g);
+    long a = timed(1, "/mnt/a", 32, 0), o = timed(1, "/a", 32, 0), out = timed(0, "/mnt/b", 32, 0);
+    sync(), drop();
+    long rd = timed(1, "/mnt/a", 32, 1), rr = timed(1, "/a", 32, 1);
+    SAY("32 MiB at 16 MiB/s took %ld ms (to root %ld, outside the box %ld), at 32 MiB/s to read %ld ms (from root %ld)", a, o, out, rd, rr);
+    NEED(a > 1600 && a < 4000), NEED(o < 1000), NEED(out < 1000), NEED(rd > 800 && rd < 3000), NEED(rr < 700);
+    double w = told(data.st_rdev, "wbytes="), r0 = told(root.st_dev, "wbytes=");
+    SAY("told: %.1f MiB written, %.1f read; root %.1f, %.1f", w, told(data.st_rdev, "rbytes="), r0, told(root.st_dev, "rbytes="));
+    NEED(w > 31.9 && w < 36), NEED(r0 > 31.9 && r0 < 36);
+    NEED(told(data.st_rdev, "rbytes=") > 31.9 && told(root.st_dev, "rbytes=") > 31.9);
+    NEED(mount(loop("/mnt/inner.img"), "/in", "ext4", 0, "") == 0), close(keep);
+    a = timed(1, "/in/a", 16, 0), sync();
+    w = told(data.st_rdev, "wbytes=") - w, r0 = told(root.st_dev, "wbytes=") - r0;
+    SAY("16 MiB to the loop on it took %ld ms, told %.1f (root %.1f)", a, w, r0);
+    NEED(a > 700 && a < 3000), NEED(w > 15.9 && w < 20), NEED(r0 < 1);
+    NEED(umount("/in") == 0), NEED(umount("/mnt") == 0), NEED(rmdir("/cg/box") == 0);
+}
+
 static void cut(void) {
     char p[64];
     NEED(mount(dev(), "/mnt", "ext4", 0, "") == 0);
@@ -265,7 +332,7 @@ int main(void) {
     mkdir("/mnt", 0755);
     /* ルートが USB でなければ、だれかが modprobe するまで USB は動かない (いつもは aiosd) */
     syscall(SYS_init_module, "aios-module usb_storage", 23, "");
-    has("dd.use") ? use() : has("dd.silent") ? silent() : has("dd.pull") ? pull() : has("dd.off") ? off(has("dd.off2")) : has("dd.cut2") ? cut2() : cut();
+    has("dd.use") ? use() : has("dd.silent") ? silent() : has("dd.pull") ? pull() : has("dd.limit") ? limit() : has("dd.off") ? off(has("dd.off2")) : has("dd.cut2") ? cut2() : cut();
     SAY("done");
     reboot(RB_POWER_OFF);
     pause();

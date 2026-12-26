@@ -1336,24 +1336,27 @@ fn io_destroy(id: u64) {
 /// 子の io.stat (Linux の blkcg_print_one_stat): 読み書きした (か io.max などを書いた) ディスクの "MAJ:MIN " と、数が
 /// あればその数 (子孫のものもふくむ。捨てたものも)。iocost が enable なら cost.usage も (Linux の ioc_pd_stat)
 fn io_stat_text(s: u16) -> String {
-    let (Some((ma, mi)), Some(c)) = (crate::block::disk_dev(), crate::blkcg::stat(s)) else { return String::new() };
-    let mut t = format!("{}:{} ", ma, mi);
-    if c.iter().any(|&v| v != 0) {
-        t += &format!("rbytes={} wbytes={} rios={} wios={} dbytes={} dios={}", c[0], c[1], c[2], c[3], c[4], c[5]);
+    let mut t = String::new();
+    for (k, (ma, mi)) in crate::block::io_disks() {
+        let Some(c) = crate::blkcg::stat(s, k) else { continue };
+        t += &format!("{}:{} ", ma, mi);
+        if c.iter().any(|&v| v != 0) {
+            t += &format!("rbytes={} wbytes={} rios={} wios={} dbytes={} dios={}", c[0], c[1], c[2], c[3], c[4], c[5]);
+        }
+        if k == 0 && IOC.get().is_some_and(|i| i.enabled) {
+            t += &format!(" cost.usage={}", crate::blkcg::cost_us(s));
+        }
+        t.push('\n');
     }
-    if IOC.get().is_some_and(|i| i.enabled) {
-        t += &format!(" cost.usage={}", crate::blkcg::cost_us(s));
-    }
-    t.push('\n');
     t
 }
 
 /// 根の io.stat: ディスクの数と、iocost が enable なら cost.vrate (いつも 100%) と cost.usage (子孫の和)
 fn io_root_stat_text() -> String {
     let mut t = crate::block::cgroup_io_stat();
-    if IOC.get().is_some_and(|i| i.enabled) && t.ends_with('\n') {
-        t.pop();
-        t += &format!(" cost.vrate=100.00 cost.usage={}\n", crate::blkcg::cost_us(0));
+    // root のあるディスクが、はじめの行
+    if let Some(at) = t.find('\n').filter(|_| IOC.get().is_some_and(|i| i.enabled)) {
+        t.insert_str(at, &format!(" cost.vrate=100.00 cost.usage={}", crate::blkcg::cost_us(0)));
     }
     t
 }
@@ -1361,10 +1364,15 @@ fn io_root_stat_text() -> String {
 /// io.max (Linux の tg_prfill_limit): どれかを決めたディスクだけ、"MAJ:MIN rbps=.. wbps=.. riops=.. wiops=.."
 fn io_max_text(s: u16) -> String {
     use crate::blkcg::{BPS_MAX, IOPS_MAX};
-    let l = crate::blkcg::limits(s);
-    let Some((ma, mi)) = crate::block::disk_dev().filter(|_| l != [BPS_MAX, BPS_MAX, IOPS_MAX, IOPS_MAX]) else { return String::new() };
     let v = |x: u64, max: u64| if x >= max { String::from("max") } else { format!("{}", x) };
-    format!("{}:{} rbps={} wbps={} riops={} wiops={}\n", ma, mi, v(l[0], BPS_MAX), v(l[1], BPS_MAX), v(l[2], IOPS_MAX), v(l[3], IOPS_MAX))
+    let mut t = String::new();
+    for (k, (ma, mi)) in crate::block::io_disks() {
+        let l = crate::blkcg::limits(s, k);
+        if l != [BPS_MAX, BPS_MAX, IOPS_MAX, IOPS_MAX] {
+            t += &format!("{}:{} rbps={} wbps={} riops={} wiops={}\n", ma, mi, v(l[0], BPS_MAX), v(l[1], BPS_MAX), v(l[2], IOPS_MAX), v(l[3], IOPS_MAX));
+        }
+    }
+    t
 }
 
 /// sscanf の %u / %llu: 前の空白を飛ばし、数字がつづくところまで (あふれは回る)。数字がなければ None
@@ -1381,24 +1389,28 @@ fn is_space(c: char) -> bool {
 }
 
 /// 書くディスク (Linux の blkg_conf_open_bdev: sscanf "%u:%u%n" のあとは空白。ディスクでない番号 (区画もふくむ) は
-/// ENODEV)。空白を飛ばしたのこりを返す
-fn io_bdev(text: &str) -> Result<&str, i64> {
+/// ENODEV)。io_disks の番号と、空白を飛ばしたのこりを返す
+fn io_bdev(text: &str) -> Result<(u8, &str), i64> {
     let (ma, rest) = scan_unsigned(text).ok_or(-EINVAL)?;
     let (mi, rest) = scan_unsigned(rest.strip_prefix(':').ok_or(-EINVAL)?).ok_or(-EINVAL)?;
     if !rest.starts_with(is_space) {
         return Err(-EINVAL);
     }
-    if crate::block::disk_dev() != Some((ma as u32, mi as u32)) || ma > u32::MAX as u64 || mi > u32::MAX as u64 {
-        return Err(-ENODEV);
-    }
-    Ok(rest.trim_start_matches(is_space))
+    let disk = crate::block::io_disks().into_iter().find(|&(_, (a, b))| (a as u64, b as u64) == (ma, mi)).ok_or(-ENODEV)?.0;
+    Ok((disk, rest.trim_start_matches(is_space)))
+}
+
+/// io_bdev で、root のあるディスクだけ (iocost と io.latency は、そのディスクのものしか持たない)
+fn io_root_bdev(text: &str) -> Result<&str, i64> {
+    let (disk, rest) = io_bdev(text)?;
+    if disk == 0 { Ok(rest) } else { Err(-EOPNOTSUPP) }
 }
 
 /// 上限を書くディスク (io_bdev)。合えば上限を決めはじめる (Linux の blk_throtl_init)
-fn io_dev(text: &str) -> Result<&str, i64> {
-    let rest = io_bdev(text)?;
+fn io_dev(text: &str) -> Result<(u8, &str), i64> {
+    let r = io_bdev(text)?;
     crate::blkcg::activate();
-    Ok(rest)
+    Ok(r)
 }
 
 /// io.max に書く (Linux の tg_set_limit): "MAJ:MIN" と空白のあとに key=val (rbps、wbps、riops、wiops。val は数か max)。
@@ -1407,9 +1419,9 @@ fn io_dev(text: &str) -> Result<&str, i64> {
 fn io_max_write(id: u64, text: &str) -> Result<(), i64> {
     use crate::blkcg::{RBPS, RIOPS, WBPS, WIOPS};
     let s = get(id).filter(|g| !g.dead && g.io != 0).ok_or(-ENODEV)?.io;
-    let rest = io_dev(text)?;
-    crate::blkcg::configure(s, None);
-    let mut v = crate::blkcg::limits(s);
+    let (disk, rest) = io_dev(text)?;
+    crate::blkcg::configure(s, disk, None);
+    let mut v = crate::blkcg::limits(s, disk);
     for tok in rest.split_ascii_whitespace() {
         let (key, val) = tok.split_once('=').ok_or(-EINVAL)?;
         let n = match scan_unsigned(val) {
@@ -1428,7 +1440,7 @@ fn io_max_write(id: u64, text: &str) -> Result<(), i64> {
             _ => return Err(-EINVAL),
         }
     }
-    crate::blkcg::configure(s, Some(v));
+    crate::blkcg::configure(s, disk, Some(v));
     Ok(())
 }
 
@@ -1462,11 +1474,11 @@ fn io_weight_write(id: u64, text: &str) -> Result<(), i64> {
         c.dfl = weight(t)?;
         return Ok(());
     }
-    let body = io_bdev(text)?;
+    let body = io_root_bdev(text)?;
     if IOC.get().is_none() {
         return Err(-EOPNOTSUPP);
     }
-    crate::blkcg::configure(s, None);
+    crate::blkcg::configure(s, 0, None);
     c.weight = if body.starts_with("default") { 0 } else { weight(body)? };
     Ok(())
 }
@@ -1483,8 +1495,8 @@ fn io_latency_text(c: &IoConf) -> String {
 /// target=µs か target=max (0 も max も消す)。ほかは EINVAL。ディスクが合えば、まちがっていても入れものに行ができる
 fn io_latency_write(id: u64, text: &str) -> Result<(), i64> {
     let (s, c) = io_conf_of(id)?;
-    let body = io_bdev(text)?;
-    crate::blkcg::configure(s, None);
+    let body = io_root_bdev(text)?;
+    crate::blkcg::configure(s, 0, None);
     let mut ns = 0;
     for tok in body.split(' ') {
         let (key, val) = tok.split_once('=').ok_or(-EINVAL)?;
@@ -1626,7 +1638,7 @@ fn io_cost_qos_text() -> String {
 /// 寄せる)。どれか値を書けば ctrl=user (書いた順に)。auto は autop にもどす。まちがいと min > max は EINVAL (何も
 /// 変えない)
 fn io_cost_qos_write(text: &str) -> Result<(), i64> {
-    let body = io_bdev(text)?;
+    let body = io_root_bdev(text)?;
     let i = ioc();
     let (mut qos, mut enable, mut user) = (i.qos, i.enabled, i.user_qos);
     for p in body.split([' ', '\t', '\n']).filter(|p| !p.is_empty()) {
@@ -1696,7 +1708,7 @@ fn io_cost_model_text() -> String {
 /// ctrl=auto|user、model=linear、rbps= rseqiops= rrandiops= wbps= wseqiops= wrandiops= flushiops= (数)。数を書けば
 /// ctrl=user。まちがいは EINVAL (何も変えない)
 fn io_cost_model_write(text: &str) -> Result<(), i64> {
-    let body = io_bdev(text)?;
+    let body = io_root_bdev(text)?;
     let i = ioc();
     let (mut u, mut user) = (i.lcoefs, i.user_model);
     for p in body.split([' ', '\t', '\n']).filter(|p| !p.is_empty()) {
@@ -2910,17 +2922,24 @@ pub fn v1_read(id: u64, name: &str) -> Result<String, i64> {
 /// __blkg_prfill_rwstat。aios の読み書きはみな同期: Linux も読みと fsync の書き出しは REQ_SYNC)
 fn blkio_read(s: u16, root: bool, name: &str) -> Result<String, i64> {
     use crate::blkcg::{BPS_MAX, IOPS_MAX, RBPS, RBYTES, RIOPS, RIOS, WBPS, WBYTES, WIOPS, WIOS};
-    let dev = crate::block::disk_dev().map(|(ma, mi)| format!("{}:{}", ma, mi));
-    let conf = |k: usize, max: u64| match (crate::blkcg::stat_v1(s, false, root), &dev) {
-        (Some(_), Some(d)) if crate::blkcg::limits(s)[k] < max => format!("{} {}\n", d, crate::blkcg::limits(s)[k]),
-        _ => String::new(),
+    let devs = crate::block::io_disks();
+    let conf = |k: usize, max: u64| {
+        let one = |&(n, (ma, mi)): &(u8, (u32, u32))| {
+            let l = crate::blkcg::limits(s, n)[k];
+            (l < max && crate::blkcg::stat_v1(s, n, false, root).is_some()).then(|| format!("{ma}:{mi} {l}\n"))
+        };
+        devs.iter().filter_map(one).collect()
     };
-    let rw = |recursive: bool, (r, w): (usize, usize)| match (crate::blkcg::stat_v1(s, recursive, root), &dev) {
-        (Some(v), Some(d)) => {
-            let (r, w) = (v[r], v[w]);
-            format!("{d} Read {r}\n{d} Write {w}\n{d} Sync {}\n{d} Async 0\n{d} Discard 0\n{d} Total {}\nTotal {}\n", r + w, r + w, r + w)
+    let rw = |recursive: bool, (r, w): (usize, usize)| {
+        let (mut t, mut all) = (String::new(), 0);
+        for &(n, (ma, mi)) in &devs {
+            if let Some(v) = crate::blkcg::stat_v1(s, n, recursive, root) {
+                let (d, r, w) = (format!("{ma}:{mi}"), v[r], v[w]);
+                t += &format!("{d} Read {r}\n{d} Write {w}\n{d} Sync {}\n{d} Async 0\n{d} Discard 0\n{d} Total {}\n", r + w, r + w);
+                all += r + w;
+            }
         }
-        _ => String::from("Total 0\n"),
+        t + &format!("Total {all}\n")
     };
     Ok(match name {
         "blkio.throttle.read_bps_device" => conf(RBPS, BPS_MAX),
@@ -2951,12 +2970,12 @@ fn blkio_write(s: u16, name: &str, text: &str) -> Result<(), i64> {
         }
         _ => return Err(crate::why::inval()),
     };
-    let rest = io_dev(text)?;
-    crate::blkcg::configure(s, None);
+    let (disk, rest) = io_dev(text)?;
+    crate::blkcg::configure(s, disk, None);
     let (v, _) = scan_unsigned(rest).ok_or(-EINVAL)?;
-    let mut l = crate::blkcg::limits(s);
+    let mut l = crate::blkcg::limits(s, disk);
     l[k] = if v == 0 { max } else { v.min(max) };
-    crate::blkcg::configure(s, Some(l));
+    crate::blkcg::configure(s, disk, Some(l));
     Ok(())
 }
 

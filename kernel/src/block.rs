@@ -303,8 +303,8 @@ pub struct Gendisk {
     /// 0)。開いている数 (BlockFile とマウントの DiskRef) が 0 になったら放し、ドライバの release (key) を呼ぶ (Linux
     /// の sd_free_disk: sd とホストの番号はそこまで空かない)
     pub dead: bool,
-    /// ファイルシステムが使うあいだだけのもの (FsDisk::node): /dev にも表にも出さない
-    pub hidden: bool,
+    /// ファイルシステムが使うあいだだけのもの (FsDisk::node): /dev にも表にも出さない。中は、書いたものを数えるディスク (io_disk)
+    pub hidden: Option<u8>,
     /// ディスクの中のキャッシュにあった書きが、電気といっしょに消えた回数 (writes_lost)
     pub lost: u32,
     pub opens: usize,
@@ -346,6 +346,7 @@ pub fn writes_lost(disk: u8) {
 fn free_disk(disk: u8) {
     let Some(g) = DISKS.get().get_mut(disk as usize - 1).and_then(Option::take) else { return };
     crate::blkqueue::forget(g.seq);
+    crate::blkcg::forget(io_number(disk));
     (g.release)(g.key);
 }
 
@@ -420,6 +421,7 @@ impl FsDisk {
         let flags = crate::file::O_EXCL | if ro { crate::file::O_RDONLY } else { crate::file::O_RDWR };
         let crate::file::Kind::Ops(o) = crate::file::open_blkdev(bd.0, bd.1, flags)? else { return Err(-6) };
         let Some(((dev_ro, logical), size)) = o.bdev().zip(o.size()) else { return Err(-6) };
+        let under = o.under().map_or(crate::blkcg::NO_DISK, io_disk_of);
         let k = DISKS.get().iter().position(Option::is_none).unwrap_or(DISKS.get().len());
         let disk = u8::try_from(k + 1).map_err(|_| -EBUSY)?;
         let hw = crate::blkqueue::Hw {
@@ -466,7 +468,7 @@ impl FsDisk {
             hw,
             seq: DISKSEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             dead: false,
-            hidden: true,
+            hidden: Some(under),
             lost: 0,
             opens: 0,
             // SAFETY: key は上で Box::into_raw したもので、release は 1 度だけ
@@ -524,7 +526,7 @@ impl Drop for DiskRef {
         }
         let Some(g) = gendisk(self.0) else { return };
         g.opens = g.opens.saturating_sub(1);
-        if (g.dead || g.hidden) && g.opens == 0 {
+        if (g.dead || g.hidden.is_some()) && g.opens == 0 {
             free_disk(self.0);
         }
     }
@@ -808,11 +810,39 @@ fn count(p: &Part, write: bool, sector: u64, sectors: u64, t0: u64, r: &Result<(
     stat_add(p, if write { ST_WRITE } else { ST_READ }, 1, sectors, t0);
 }
 
-/// cgroup の io.stat と io.max に (読み書きしたタスクの入れものに。1 つの要求で 1 回)。root のディスクのものだけ: io.stat の行も、
-/// io.max で決められるのも、そのディスク (disk_dev)。root が足したディスク (SATA や USB) でも
+/// cgroup の io の、ディスクの番号 (blkcg.rs): root のあるディスクがいつも 0 (Part の disk の番号と、0 番を入れかえる。2 度でもとに)
+fn io_number(disk: u8) -> u8 {
+    match root().disk {
+        r if disk == r => 0,
+        r if disk == 0 => r,
+        _ => disk,
+    }
+}
+
+/// 区画 p のファイルに書いたものを数えるディスク (loop の上のものは、もとのファイルのあるディスク。どれでもなければ NO_DISK)
+pub fn io_disk(p: &Part) -> u8 {
+    gendisk(p.disk).and_then(|g| g.hidden).unwrap_or(io_number(p.disk))
+}
+
+/// ブロック装置 (か、それに載っているファイルシステム) の番号から、io_disk
+fn io_disk_of(dev: (u32, u32)) -> u8 {
+    let under = DISKS.get().iter().flatten().find_map(|g| g.hidden.filter(|_| (g.major, g.first_minor) == dev));
+    under.or_else(|| part_of_dev(dev.0, dev.1).map(|p| io_disk(&p))).unwrap_or(crate::blkcg::NO_DISK)
+}
+
+/// cgroup の io で見えるディスク: 番号と (major, minor) (区画でなくディスクそのもの)。root のあるものから
+pub fn io_disks() -> alloc::vec::Vec<(u8, (u32, u32))> {
+    let first = DEV.val().map(|d| (0, (major(d), 0)));
+    let all = first.into_iter().chain(gendisks().map(|(k, g)| (k, (g.major, g.first_minor))));
+    let mut v: alloc::vec::Vec<_> = all.map(|(k, dev)| (io_number(k), dev)).collect();
+    v.sort_unstable();
+    v
+}
+
+/// cgroup の io.stat と io.max に (読み書きしたタスクの入れものに。1 つの要求で 1 回)。loop の上のものは、もとのファイルの読み書きのところで
 fn charge(p: &Part, write: bool, sector: u64, sectors: u64, ios: u64) {
-    if p.disk == root().disk {
-        crate::blkcg::account(write, sector, sectors * SECTOR as u64, ios);
+    if p.disk == root().disk || !on_file(p) {
+        crate::blkcg::account(io_number(p.disk), write, sector, sectors * SECTOR as u64, ios);
     }
 }
 
@@ -862,8 +892,8 @@ fn count_hw(p: &Part, zero: bool, sector: u64, sectors: u64, ios: u64, t0: u64) 
     }
     if zero {
         charge(p, true, sector, sectors, ios);
-    } else if p.disk == root().disk {
-        crate::blkcg::account_discard(sectors * SECTOR as u64, ios);
+    } else if !on_file(p) {
+        crate::blkcg::account_discard(io_number(p.disk), sectors * SECTOR as u64, ios);
     }
     stat_add(p, if zero { ST_WRITE } else { ST_DISCARD }, ios, sectors, t0);
 }
@@ -1128,7 +1158,7 @@ fn drv_hw(d: Option<Dev>, k: usize, l: &Limits) -> crate::blkqueue::Hw {
     }
 }
 
-/// ディスクの番号 (cgroup の io.stat と io.max の "MAJ:MIN"。区画でなくディスクそのもの)
+/// root のあるディスクの番号 (cgroup の io.cost と io.latency の "MAJ:MIN"。区画でなくディスクそのもの)
 pub fn disk_dev() -> Option<(u32, u32)> {
     if let Some(g) = gendisk(root().disk) {
         return Some((g.major, g.first_minor));
@@ -1137,16 +1167,18 @@ pub fn disk_dev() -> Option<(u32, u32)> {
 }
 
 /// cgroup の根の io.stat (Linux の blkcg_print_stat と blkcg_fill_root_iostats: ディスクごとに "MAJ:MIN" と、読み書きが
-/// あればディスク全体の数。捨てたものも。ディスクは 1 つ)
+/// あればディスク全体の数。捨てたものも)。root のあるディスクから
 pub fn cgroup_io_stat() -> String {
-    let Some((ma, mi)) = disk_dev() else { return String::new() };
-    let c = part_io(&Part { num: 0, ..root() });
-    let mut s = format!("{}:{} ", ma, mi);
-    if c[0] + c[3] > 0 {
-        let b = SECTOR as u64;
-        s += &format!("rbytes={} wbytes={} rios={} wios={} dbytes={} dios={}", c[1] * b, c[4] * b, c[0], c[3], c[7] * b, c[6]);
+    let mut s = String::new();
+    for (k, (ma, mi)) in io_disks() {
+        let c = part_io(&Part { num: 0, disk: io_number(k), ..root() });
+        s += &format!("{}:{} ", ma, mi);
+        if c[0] + c[3] > 0 {
+            let b = SECTOR as u64;
+            s += &format!("rbytes={} wbytes={} rios={} wios={} dbytes={} dios={}", c[1] * b, c[4] * b, c[0], c[3], c[7] * b, c[6]);
+        }
+        s.push('\n');
     }
-    s.push('\n');
     s
 }
 
@@ -1542,7 +1574,7 @@ fn getgeo(p: &Part) -> (u32, u32, u32) {
 
 /// ファイルの上のもの (loop) か: ページを空けるための書きこみが、またページを取るので、スワップにはしない
 pub fn on_file(p: &Part) -> bool {
-    p.disk != 0 && gendisk(p.disk).is_some_and(|g| g.hidden)
+    p.disk != 0 && gendisk(p.disk).is_some_and(|g| g.hidden.is_some())
 }
 
 /// 区画をだれかがひとりじめしているか (Linux の bd_holder: 根のファイルシステム、マウント、O_EXCL で開いたもの、スワップ)
@@ -1888,7 +1920,7 @@ fn add_more(d: Dev, k: usize) {
         hw,
         seq: 0,
         dead: false,
-        hidden: false,
+        hidden: None,
         lost: 0,
         opens: 0,
         release: |_| {},
