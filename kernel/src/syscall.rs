@@ -2367,6 +2367,7 @@ fn unmap_dst(m: &mut proc::Mm, to: usize, len: usize) -> Result<(), i64> {
 /// keep でなければ古いところは外す
 fn remap_to(m: &mut proc::Mm, old: usize, old_len: usize, dst: usize, new_len: usize, keep: bool) -> Result<(), i64> {
     const EFAULT: i64 = 14;
+    m.pt.settled()?;
     // 行き先を空けるあいだに眠ると (FUSE に書き出す、閉じる)、ほかのスレッドが変えているかもしれない
     if m.pt.overlaps(dst, dst + new_len) {
         return Err(-ENOMEM);
@@ -2432,7 +2433,12 @@ fn sys_mprotect(addr: usize, len: usize, prot: u64) -> R {
     const EACCES: i64 = 13;
     let end = nowrite.unwrap_or(addr + pg_up(len));
     if end > addr {
-        proc::current().pt().protect(addr, end, prot_bits(prot)).map_err(|_| -ENOMEM)?;
+        let pt = || proc::current().pt();
+        let mut r = pt().protect(addr, end, prot_bits(prot)).map_err(|_| -ENOMEM)?;
+        while pt().resync(&mut r) {
+            proc::give_way();
+        }
+        pt().resynced();
     }
     if nowrite.is_some() {
         return Err(-EACCES);

@@ -726,6 +726,14 @@ fast_mremap_fail。表を変える人がいないときだけ): 古い場所に�
 れば ENOMEM。ほかはふつうの道へ。sys_mremap の順は Linux 6.18 と同じ (大きさ 0 の古い場所は共有でなければ EINVAL、同じ
 大きさと縮めるのは古い場所が領域をこえていても答える)。test/mremap.c (Linux とも同じ)。動かすときは、もうあるページを
 写さずに PTE を移す (vm.rs の move_area。doc/syscall.md の「写す場所と mremap」)。
+動かす元と先が 2 MiB の中の同じ位置なら、まるごと入る 2 MiB は L3 の表ごと入れかえる (Linux の move_normal_pmd): 256 MiB で
+となりの人の待ちが 7.3 ms → 0.2 ms。
+
+### mprotect
+
+領域 (Vma) の許しを先にみな変え (protect)、ページのほうは 4096 ページずつ、そのときの領域の許しにそろえる (resync)。あいだに
+大きなロックをゆずる: 512 MiB でとなりの人の待ちが 7.7 ms → 1.9 ms。とちゅうで PTE をそのまま写す・動かすもの (fork、mremap) は、
+終わるまで眠って待つ (settled)。test/bigprot.c
 
 ### メモリが足りないとき (写したファイルのページ)
 

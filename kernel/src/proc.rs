@@ -4128,6 +4128,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     let mm = if flags & CLONE_VM != 0 {
         parent.mm.clone().unwrap()
     } else {
+        parent.mm().pt.settled()?;
         let _p = crate::debug::span("proc:fork_pt");
         let pre = parent.prefork.take();
         let m = parent.mm();

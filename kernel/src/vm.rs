@@ -1941,6 +1941,9 @@ pub struct PageTable {
     /// 大きなロックを持ってこの表 (領域か PTE) を変えている途中の数。0 でないあいだ fast_fault は
     /// ふつうの道 (大きなロック) へ回る。変える側は増やしてから quiesce する (Mutating)
     mutators: AtomicUsize,
+    /// 領域の許しは変えて、ページのほうを少しずつそろえているとちゅうの mprotect の数 (resync)。そのあいだ、PTE をそのまま写す・
+    /// 動かすもの (fork、mremap) は待つ (settled)
+    uneven: AtomicUsize,
     /// スレッドで分けた表を、大きなロックなしで変えている途中 (1。write_enter): そのあいだ、ほかのロックなしで読む人
     /// (read_enter) は入らずに待ち、この表のスレッドが大きなロックを取ったとき (smp::own_user_pt) も待つ
     fwriter: AtomicUsize,
@@ -2658,6 +2661,13 @@ fn ro(prot: u8) -> u8 {
     (if prot & PROT_WRITE != 0 { prot | PROT_READ } else { prot }) & !PROT_WRITE
 }
 
+/// mprotect で、まだページの許しをそろえていないところ (resync)
+#[must_use]
+pub struct Resync {
+    at: usize,
+    end: usize,
+}
+
 /// 共有のぐあいを見て PTE を作りなおす (private で他と共有していれば COW)
 // [lockless]
 fn remake_pte(e: u64, prot: u8, shared_vma: bool) -> u64 {
@@ -2884,7 +2894,7 @@ impl PageTable {
         let root = kalloc::alloc()? as *mut u64;
         init_root(root);
         TABLES.fetch_add(1, Ordering::Relaxed);
-        Some(Self { root, vmas: BTreeMap::new(), named: 0, name_dirs: (0, [0; 4]), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0), commit: 0 })
+        Some(Self { root, vmas: BTreeMap::new(), named: 0, name_dirs: (0, [0; 4]), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), uneven: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0), commit: 0 })
     }
 
     /// exit で (大きなロックを持って、自分だけの表に。このあとすぐ捨てること): ページとテーブルを返すのは、この CPU が
@@ -2920,11 +2930,18 @@ impl PageTable {
     /// L3 の PTE へのポインタ。alloc なら途中のテーブルを作る
     // [lockless]
     fn walk(&self, va: usize, alloc: bool) -> Option<*mut u64> {
+        self.walk_to(va, 3, alloc)
+    }
+
+    /// 段 last (3 がページ、2 が 2 MiB ぶんのテーブルをさすところ) の項目へのポインタ
+    // [lockless]
+    #[inline]
+    fn walk_to(&self, va: usize, last: usize, alloc: bool) -> Option<*mut u64> {
         if va >= MAXVA {
             return None;
         }
         let mut table = self.root;
-        for level in ROOT_LEVEL..3 {
+        for level in ROOT_LEVEL..last {
             let pte = unsafe { table.add(index(va, level)) };
             let e = unsafe { *pte };
             if e & PTE_VALID != 0 {
@@ -2943,7 +2960,7 @@ impl PageTable {
                 table = next;
             }
         }
-        Some(unsafe { table.add(index(va, 3)) })
+        Some(unsafe { table.add(index(va, last)) })
     }
 
     /// walk (alloc) の、大きなロックなしのもの (fast_fault): 途中のテーブルがなければ作って compare-exchange でつなぐ
@@ -3464,8 +3481,9 @@ impl PageTable {
         g.flush(self);
     }
 
-    /// mprotect。領域でないところが混じっていれば ENOMEM (Err)
-    pub fn protect(&mut self, start: usize, end: usize, prot: u8) -> Result<(), ()> {
+    /// mprotect の前半: 領域の許しを変える。ページのほうは、返したもので resync が少しずつ (終わったら resynced)。領域でないところが
+    /// 混じっていれば ENOMEM (Err)
+    pub fn protect(&mut self, start: usize, end: usize, prot: u8) -> Result<Resync, ()> {
         let _m = self.mutating();
         let (start, end) = (pg_down(start), pg_up(end));
         self.note(b'p', start, end, prot);
@@ -3487,54 +3505,113 @@ impl PageTable {
         self.split(start);
         self.split(end);
         self.charge(grow as isize);
-        // 領域を 1 つずつ (ならべると、何十万もある)
-        let mut at = start;
-        while let Some((&s, v)) = self.vmas.range_mut(at..end).next() {
-            // ファイルを写したところが実行できるようになる: 写っているページの命令キャッシュをあわせる (ページキャッシュの
-            // ページは、実行できるように写すときにだけあわせている: file_page)
-            let exec_now = prot & PROT_EXEC != 0 && v.prot & PROT_EXEC == 0 && matches!(v.back, Backing::File { .. });
+        for (_, v) in self.vmas.range_mut(start..end) {
             v.acct |= fresh(v);
             v.prot = prot;
-            let (e, shared, acct) = (v.end, v.shared, v.acct && matches!(v.back, Backing::Anon));
+        }
+        self.uneven.fetch_add(1, Ordering::SeqCst);
+        Ok(Resync { at: start, end })
+    }
+
+    /// mprotect の後半: ページの許しを、いまの領域の許しにそろえる。4096 ページか 512 の領域までで、まだあれば true (あいだに大きな
+    /// ロックをゆずってよい: ほかのスレッドが領域を変えても、そのときの領域に合わせるだけ)
+    pub fn resync(&mut self, r: &mut Resync) -> bool {
+        const TABLES: usize = 8;
+        const AREAS: usize = 512;
+        let _m = self.mutating();
+        let (mut tables, mut areas) = (0, 0);
+        let (mut vas, mut n) = ([0usize; GATHER], 0);
+        while tables < TABLES && areas < AREAS {
+            let Some((&s, v)) = self.vmas_in(r.at, r.end).next() else {
+                r.at = r.end;
+                break;
+            };
+            areas += 1;
+            let (from, e) = (s.max(r.at), v.end.min(r.end));
+            let (prot, shared, acct) = (v.prot, v.shared, v.acct && matches!(v.back, Backing::Anon));
+            // ファイルを写したところが実行できるようになる: 写っているページの命令キャッシュをあわせる (ページキャッシュの
+            // ページは、実行できるように写すときにだけあわせている: file_page)
+            let exec = prot & PROT_EXEC != 0 && matches!(v.back, Backing::File { .. });
             let file = match &v.back {
                 Backing::File { ino, off, .. } if prot & PROT_WRITE != 0 && shared && !v.shmem => Some((ino.clone(), *off)),
                 _ => None,
             };
-            at = e;
             let mut any = false;
-            self.each_pte(s, e, |_, pte| unsafe {
-                any = true;
-                if exec_now {
-                    sync_icache(page_of(*pte) as usize, PGSIZE);
+            let mut va = from;
+            while tables < TABLES
+                && let Some(t) = self.next_table(&mut va, e)
+            {
+                tables += 1;
+                let stop = e.min((va & !0x1f_ffff) + 0x20_0000);
+                while va < stop {
+                    // SAFETY: t は va の L3 のテーブル (mutating のあいだ、なくならない)
+                    let pte = unsafe { &mut *t.add(index(va, 3)) };
+                    if has_page(*pte) {
+                        any = true;
+                        let mut new = remake_pte(*pte, prot, shared);
+                        // 共有のファイルのページが書けるようになった: 写っているものはもう書いたものとして扱う (書き出す印と更新時刻)。
+                        // 穴の 0 のページは書けないままに (書いたときにブロックをとる: fault_page)
+                        if let Some((ino, off)) = &file
+                            && let foff = off + (va - s)
+                            && let Some(c) = shared_file().get_mut(&file_key(ino, foff))
+                        {
+                            if c.hole {
+                                new = make_pte(pte_pa(*pte), ro(prot), false) | *pte & PTE_KIND;
+                            } else if !c.dirty {
+                                c.dirty = true;
+                                c.dirtied = crate::timer::ticks();
+                                let _ = ino.page_written(foff, true);
+                            }
+                        }
+                        if new != *pte {
+                            if exec {
+                                sync_icache(page_of(*pte) as usize, PGSIZE);
+                            }
+                            *pte = new;
+                            if n < GATHER {
+                                vas[n] = va;
+                            }
+                            n += 1;
+                        }
+                    }
+                    va += PGSIZE;
                 }
-                *pte = remake_pte(*pte, prot, shared)
-            });
+            }
+            r.at = va.min(e);
             // 書けなくした無名のところに、ページがまだ 1 つもなければ、約束を返す (Linux は anon_vma がまだないもの)
-            if prot & PROT_WRITE == 0 && acct && !any {
+            if r.at == e && prot & PROT_WRITE == 0 && acct && !any {
                 self.each_entry(s, e, |_, _| any = true);
-                if !any && let Some(v) = self.vmas.get_mut(&s) {
+                if !any
+                    && let Some(v) = self.vmas.get_mut(&s)
+                    && v.end == e
+                {
                     v.acct = false;
                     self.charge(-(((e - s) / PGSIZE) as isize));
                 }
             }
-            // 共有のファイルのページが書けるようになった: 写っているものはもう書いたものとして扱う (書き出す印と更新時刻)。
-            // 穴の 0 のページは書けないままに (書いたときにブロックをとる: fault_page)
-            let Some((ino, off)) = file else { continue };
-            self.each_pte(s, e, |va, pte| {
-                let foff = off + (va - s);
-                if let Some(c) = shared_file().get_mut(&file_key(&ino, foff)) {
-                    if c.hole {
-                        unsafe { *pte = make_pte(pte_pa(*pte), ro(prot), false) | *pte & PTE_KIND };
-                    } else if !c.dirty {
-                        c.dirty = true;
-                        c.dirtied = crate::timer::ticks();
-                        let _ = ino.page_written(foff, true);
-                    }
-                }
-            });
         }
-        flush_all_in(self.root_pa());
-        self.quiesce();
+        if n > GATHER {
+            flush_all_in(self.root_pa());
+        } else {
+            flush_pages_in(self.root_pa(), &vas[..n]);
+        }
+        if n != 0 {
+            self.quiesce();
+        }
+        r.at < r.end
+    }
+
+    /// resync が終わった
+    pub fn resynced(&self) {
+        self.uneven.fetch_sub(1, Ordering::SeqCst);
+        crate::proc::wakeup(&raw const self.uneven as usize);
+    }
+
+    /// ほかのスレッドの mprotect のとちゅうでなくなるまで待つ (PTE をそのまま写す・動かす前に)
+    pub fn settled(&self) -> Result<(), i64> {
+        while self.uneven.load(Ordering::SeqCst) != 0 {
+            crate::proc::sleep_killable(&raw const self.uneven as usize)?;
+        }
         Ok(())
     }
 
@@ -3893,15 +3970,41 @@ impl PageTable {
         if new.acct && !self.commit_ok(if keep || dup { pages } else { pages - old_len / PGSIZE }) {
             return None;
         }
+        // 2 MiB の中の位置が同じなら、まん中はテーブルごと動かせる (Linux の move_normal_pmd)
+        const BIG: usize = 0x20_0000;
+        let end = old + span;
+        let (a, b) = if dup || (old ^ dst) % BIG != 0 { (end, end) } else { (old.next_multiple_of(BIG).min(end), end & !(BIG - 1)) };
+        let whole = a..b.max(a);
         // 途中で足りなくならないように、行き先の表を先に
         let mut room = true;
-        self.each_entry(old, old + span, |va, _| room = room && self.walk(dst + (va - old), true).is_some());
+        for (from, to) in [(old, whole.start), (whole.end, end)] {
+            self.each_entry(from, to, |va, _| room = room && self.walk(dst + (va - old), true).is_some());
+        }
+        let mut va = whole.start;
+        while room && self.next_table(&mut va, whole.end).is_some() {
+            room = self.walk_to(dst + (va - old), 2, true).is_some();
+            va += BIG;
+        }
         if !room {
             return None;
         }
+        // (行き先にあるテーブルは空: 古いところへ)
+        let mut va = whole.start;
+        let mut moved = false;
+        while self.next_table(&mut va, whole.end).is_some() {
+            if let (Some(x), Some(y)) = (self.walk_to(va, 2, false), self.walk_to(dst + (va - old), 2, false)) {
+                // SAFETY: どちらもこの表の L2 の項目で、mutating のあいだ、ほかはだれも変えない
+                unsafe { core::ptr::swap(x, y) };
+                moved = true;
+            }
+            va += BIG;
+        }
+        if moved {
+            flush_all_in(self.root_pa());
+        }
         let mut vas = [0usize; GATHER];
         let mut n = 0;
-        self.each_entry(old, old + span, |va, pte| unsafe {
+        let mut one = |va: usize, pte: *mut u64| unsafe {
             let Some(to) = self.walk(dst + (va - old), false) else { return };
             if dup {
                 let e = *pte;
@@ -3924,7 +4027,9 @@ impl PageTable {
                     n = 0;
                 }
             }
-        });
+        };
+        self.each_entry(old, whole.start, &mut one);
+        self.each_entry(whole.end, end, &mut one);
         flush_pages_in(self.root_pa(), &vas[..n]);
         pte_new();
         self.note(b'm', dst, new.end, new.prot);
@@ -5800,6 +5905,9 @@ impl PageTable {
             return None;
         }
         let r = PageTable::new().and_then(|new| {
+            if self.uneven.load(Ordering::SeqCst) != 0 {
+                return None;
+            }
             let areas = self.areas()?;
             let ok = self.copy_ptes(&new, &areas, true);
             // 親の PTE を書きこみ禁止にしたので、しくじっても消す
