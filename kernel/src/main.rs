@@ -346,8 +346,8 @@ pub extern "C" fn kmain() -> ! {
     arch::power::prepare(sysacpi::s5, sysacpi::pts5);
     audit::init();
     // 装置のないファイルシステム (Linux の register_filesystem: mount(2) と、起動のときの /proc や /sys が引く)
-    vfs::register_filesystem("proc", |_| Ok(procfs::new_root()));
-    vfs::register_filesystem("sysfs", |_| Ok(sysfs::new_root()));
+    vfs::register_filesystem("proc", procfs::mount);
+    vfs::register_filesystem("sysfs", sysfs::mount);
     // 部屋やコンテナの /dev/pts (マウントごとに別の端末の組)
     vfs::register_filesystem("devpts", devpts::mount);
     vfs::register_filesystem("securityfs", |_| Ok(securityfs::new_root()));

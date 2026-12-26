@@ -65,6 +65,12 @@ pub struct PtsFs {
     ptys: RefCell<Vec<Option<Rc<Slave>>>>,
 }
 
+impl Drop for PtsFs {
+    fn drop(&mut self) {
+        fs_gone(self.fs);
+    }
+}
+
 impl PtsFs {
     /// 新しい端末を、空いているいちばん小さい番号に置く。持ち主は開いた人 (オプションがあればそれ)
     fn add(self: &Rc<Self>) -> Result<TtyRef, i64> {

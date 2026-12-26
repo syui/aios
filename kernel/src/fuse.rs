@@ -454,6 +454,12 @@ struct St {
     no_bmap: bool,
 }
 
+impl Drop for Conn {
+    fn drop(&mut self) {
+        vfs::fs_gone(self.fs);
+    }
+}
+
 impl Conn {
     /// /dev/fuse を読む人が眠るところ
     fn chan(&self) -> usize {

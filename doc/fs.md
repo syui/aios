@@ -577,6 +577,24 @@ test/mntparent.c、test/mntlocked.c、test/nsfd.c は root で Linux と同じ�
 (Linux の calculate_f_flags。vfs::mount_st)。コンテナの道具 (runc) は、ここで見た印をつけて bind をマウントしなおす。パイプ、
 ソケット、名前のない inode、pidfd は、それぞれのファイルシステムの f_type で (file::OpenFile::own_fs)。test/nsfd.c。
 
+### /proc のオプションと、見せるプロセス
+
+procfs.rs の Sb (Linux の struct proc_fs_info)。マウントごとに 1 つ。
+
+- 見せるのは、マウントした人の PID の namespace のプロセスで、番号もそのもの (stat、status、children、self、fdinfo ...)。だれが読んでも
+  同じ (外から中の /proc を見ると中の番号。そこにいない人の self は ENOENT)。中身を作るあいだだけ、番号の読みかえ (ns.rs の to_local) の
+  向きをそのマウントのものにする (`ns::view`)。pidns=PATH (fsconfig なら口でも) で、自分の内の namespace のものも
+- hidepid=: ほかの人の /proc/PID を、1 (noaccess) は中に入れず (EPERM)、2 (invisible) はあることも見せず (ENOENT)、4 (ptraceable) は
+  ptrace で読める人だけに。1 と 2 は gid= のグループの人には見せる。mount -o remount で変えられる
+- subset=pid: プロセスと self、thread-self だけ (マウントするときだけ)
+- ユーザーの namespace の中で新しくマウントできる proc と sysfs は、いま同じものが、上に何もかぶさらずに見えているときだけ
+  (`vfs::not_revealing`。Linux の mount_too_revealing。だめなら EPERM)。コンテナが /proc/sys の上にかぶせたもの、読むだけにしたものを、
+  マウントしなおして見る・書くことができないように。subset=pid のものはいつでも。aibox の部屋がかくす /proc/ai なども同じ
+- proc、sysfs、cgroup2 をマウントできるのは、いまいる PID、NET、cgroup の namespace の持ち主に CAP_SYS_ADMIN を持つ人だけ
+  (`ns::may_mount`。Linux の mount_capable)。マウントの namespace だけを自分で作った人は EPERM
+
+test/procopts.c、test/revealing.c。
+
 ### 新しい mount の API (fsopen、fsmount、move_mount、open_tree)
 
 newmount.rs (extra)。

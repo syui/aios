@@ -34,6 +34,14 @@ pub struct Sb {
     anon: bool,
 }
 
+impl Drop for Sb {
+    fn drop(&mut self) {
+        if !self.anon {
+            fs_gone(self.id);
+        }
+    }
+}
+
 impl Sb {
     /// 言わなければ、どちらも RAM のページの半分 (Linux の shmem_default_max_blocks と max_inodes)
     fn new(max_blocks: usize, max_inodes: usize) -> Arc<Sb> {
@@ -734,9 +742,12 @@ impl Options {
 /// 付けなおし (mount -o remount,size=…): size と nr_inodes を変え、見せる文字もそのとおりに (Linux の shmem_reconfigure:
 /// mode と uid、gid は、はじめのまま)
 pub fn reconfigure(root: &InodeRef, o: &Options) -> Result<(), i64> {
-    let Some(t) = root.as_any().downcast_ref::<TmpInode>() else { return Ok(()) };
-    t.sb.change(o)?;
-    let old = crate::vfs::fs_opts(t.sb.id);
+    root.as_any().downcast_ref::<TmpInode>().map_or(Ok(()), |t| reconfigure_sb(&t.sb, o))
+}
+
+fn reconfigure_sb(sb: &Sb, o: &Options) -> Result<(), i64> {
+    sb.change(o)?;
+    let old = crate::vfs::fs_opts(sb.id);
     let keep = |k: &str| old.split(',').find(|s| s.starts_with(k)).map(|s| alloc::format!(",{}", s)).unwrap_or_default();
     let mut s = o.blocks.map_or_else(|| keep("size="), |b| alloc::format!(",size={}k", b * (PGSIZE as u64 / 1024)));
     s.push_str(&o.inodes.map_or_else(|| keep("nr_inodes="), |n| alloc::format!(",nr_inodes={}", n)));
@@ -744,7 +755,7 @@ pub fn reconfigure(root: &InodeRef, o: &Options) -> Result<(), i64> {
         s.push(',');
         s.push_str(kv);
     }
-    set_fs_opts(t.sb.id, s);
+    set_fs_opts(sb.id, s);
     Ok(())
 }
 
@@ -757,7 +768,7 @@ pub fn parse_data(data: &str) -> Result<Options, i64> {
             Some((k, v)) => (k, Some(v)),
             None => (kv, None),
         };
-        if matches!(k, "ro" | "rw" | "sync" | "async" | "dirsync" | "lazytime" | "nolazytime" | "mand" | "nomand" | "source") {
+        if crate::vfs::generic_opt(k) {
             continue;
         }
         match o.param(k, v) {
@@ -810,6 +821,10 @@ impl TmpInode {
 }
 
 impl Inode for TmpInode {
+    fn reconfigure(&self, data: &str) -> Result<(), i64> {
+        reconfigure_sb(&self.sb, &parse_data(data)?)
+    }
+
     // ディレクトリの中の 1 つと、呼ぶ人の 1 つ (リンクがいくつもあれば、いつも true)
     fn others(&self, rc: usize) -> bool {
         rc > 2

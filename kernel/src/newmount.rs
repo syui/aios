@@ -62,6 +62,8 @@ struct Params {
     ro: Option<bool>,
     /// tmpfs のオプション (mode、uid、gid、size、nr_inodes ...)
     tmpfs: crate::tmpfs::Options,
+    /// proc のオプション (hidepid、gid、subset、pidns)
+    proc: crate::procfs::Options,
     /// ほかの種類のオプション ("," でつないだもの: cgroup2 の nsdelegate など)
     data: String,
 }
@@ -94,12 +96,12 @@ impl FsCtx {
 
     /// 1 つの値 (Linux の vfs_parse_fs_param: 共通の印、ファイルシステムのもの、source の順。知らなければ
     /// "<種類>: Unknown parameter '<名前>'")
-    fn param(&self, key: &str, val: Option<&str>) -> Result<(), i64> {
+    fn param(&self, key: &str, val: Option<&str>, file: Option<&InodeRef>) -> Result<(), i64> {
         let mut p = self.p.borrow_mut();
         match key {
             "ro" => p.ro = Some(true),
             "rw" => p.ro = Some(false),
-            "sync" | "async" | "dirsync" | "lazytime" | "nolazytime" | "mand" | "nomand" => {}
+            _ if vfs::generic_opt(key) && key != "source" => {}
             _ => {
                 let t = self.fstype.as_str();
                 if t == "tmpfs" && key != "source" {
@@ -109,8 +111,17 @@ impl FsCtx {
                         Ok(false) => {}
                     }
                 }
+                if t == "proc" && key != "source" {
+                    match p.proc.param(key, val, file) {
+                        Ok(true) => return Ok(()),
+                        Err((e, why)) => {
+                            self.invalf(why);
+                            return Err(e);
+                        }
+                        Ok(false) => {}
+                    }
+                }
                 match (t, key) {
-                    ("proc", "hidepid" | "gid" | "subset" | "pidns") => {}
                     // cgroup2 のオプション (FSCONFIG_CREATE で cgroup.rs に渡す)
                     ("cgroup2", "nsdelegate" | "favordynmods" | "memory_localevents" | "memory_recursiveprot" | "memory_hugetlb_accounting" | "pids_localevents") => {
                         if !p.data.is_empty() {
@@ -153,10 +164,12 @@ impl FsCtx {
             return Err(-EBUSY);
         }
         may_mount()?;
-        let p = self.p.borrow();
+        let mut p = self.p.borrow_mut();
         let made = (|| -> Result<InodeRef, i64> {
             if self.fstype == "tmpfs" {
                 p.tmpfs.new_root()
+            } else if self.fstype == "proc" {
+                core::mem::take(&mut p.proc).new_root()
             } else {
                 vfs::mount_fs(&self.fstype, p.source.as_deref(), &p.data, p.ro == Some(true))
             }
@@ -190,6 +203,7 @@ impl FsCtx {
         let p = core::mem::take(&mut *self.p.borrow_mut());
         if let Some(r) = self.root.borrow().as_ref() {
             crate::tmpfs::reconfigure(r, &p.tmpfs)?;
+            p.proc.change(r)?;
             if let Some(ro) = p.ro {
                 vfs::remount_sb(r, ro)?;
             }
@@ -277,12 +291,9 @@ fn fsconfig(fd: i64, cmd: u64, keyp: usize, valp: usize, aux: i64) -> Result<i64
     let key = if k { Some(user_str(keyp)?) } else { None };
     let val = match cmd {
         SET_STRING | SET_PATH | SET_PATH_EMPTY => Some(user_str(valp)?),
-        SET_FD => {
-            file_of(aux as u64).map_err(|_| -EBADF)?;
-            None
-        }
         _ => None,
     };
+    let file = if cmd == SET_FD { file_of(aux as u64).map_err(|_| -EBADF)?.borrow().node().map(|(i, _)| i.clone()) } else { None };
     match cmd {
         CMD_CREATE | CMD_CREATE_EXCL => c.create(),
         CMD_RECONFIGURE => c.reconfigure(),
@@ -290,7 +301,7 @@ fn fsconfig(fd: i64, cmd: u64, keyp: usize, valp: usize, aux: i64) -> Result<i64
             if !matches!(c.phase.get(), Phase::Create | Phase::Reconf) {
                 return Err(-EBUSY);
             }
-            c.param(&key.unwrap_or_default(), val.as_deref()).map(|_| 0)
+            c.param(&key.unwrap_or_default(), val.as_deref(), file.as_ref()).map(|_| 0)
         }
     }
 }
@@ -311,7 +322,7 @@ fn fsmount(fd: i64, flags: u64, attrs: u64) -> Result<i64, i64> {
         return Err(-EBUSY);
     }
     let source = core::mem::take(&mut *c.p.borrow_mut()).source.unwrap_or_else(|| String::from("none"));
-    let id = vfs::detached_new(root.clone(), &source, &c.fstype, attrs & vfs::ATTR_RDONLY != 0, attrs & !vfs::ATTR_RDONLY);
+    let id = vfs::detached_new(root.clone(), &source, &c.fstype, attrs & vfs::ATTR_RDONLY != 0, attrs & !vfs::ATTR_RDONLY)?;
     c.phase.set(Phase::Reconf);
     let (fd, file) = path_fd(root, Spot::new(vfs::detached_path(id)), flags & 1 != 0)?;
     vfs::detached_file(id, &file);

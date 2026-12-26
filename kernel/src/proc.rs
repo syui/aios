@@ -1170,6 +1170,8 @@ pub struct Proc {
     pub start: u64,
     /// PID の namespace (ns.rs。None ははじめのもの) と、その中の番号
     pub pid_ns: Option<alloc::rc::Rc<crate::ns::Pid>>,
+    /// /proc を読んでいるあいだの、番号を見せる PID の namespace (ns.rs の view)
+    pub pid_view: Option<Option<alloc::rc::Rc<crate::ns::Pid>>>,
     pub vpid: u32,
     /// 外側の段の番号 (外から 2 つめの段から順に: いちばん外は pid、いちばん内は vpid。入れ子でなければ空)
     pub vpids: Vec<u32>,
@@ -1368,6 +1370,7 @@ impl Proc {
         child_sys_ns: 0,
         start: 0,
         pid_ns: None,
+        pid_view: None,
         vpid: 0,
         vpids: Vec::new(),
         recent: 0,

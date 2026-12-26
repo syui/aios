@@ -662,15 +662,57 @@ fn global_in(g: u32, v: &Option<Rc<Pid>>) -> Option<u32> {
     }
 }
 
+/// いま、番号を見せる PID の namespace: いまのプロセスのもの (/proc を読んでいるあいだは、そのマウントのもの: view)
+fn viewer() -> &'static Option<Rc<Pid>> {
+    let p = crate::proc::current();
+    p.pid_view.as_ref().unwrap_or(&p.pid_ns)
+}
+
+/// 落とすまで、to_local と to_global を PID の namespace v で。いまのままでよければ None
+pub fn view(v: &Option<Rc<Pid>>) -> Option<View> {
+    if same_pid_ns(v, viewer()) { None } else { Some(View(crate::proc::current().pid_view.replace(v.clone()))) }
+}
+
+pub struct View(Option<Option<Rc<Pid>>>);
+
+impl Drop for View {
+    fn drop(&mut self) {
+        crate::proc::current().pid_view = self.0.take();
+    }
+}
+
+/// いまのプロセスが、PID の namespace n の /proc をマウントしてよいか (Linux の proc_parse_pidns_param: 持ち主の CAP_SYS_ADMIN と、
+/// 自分のか、その内のもの)
+pub fn may_show(n: &Option<Rc<Pid>>) -> bool {
+    let p = crate::proc::current();
+    let mut at = n;
+    let inside = loop {
+        match at {
+            _ if same_pid_ns(at, &p.pid_ns) => break true,
+            Some(x) => at = &x.parent,
+            None => break false,
+        }
+    };
+    inside && may_mount(n.as_ref().map(|n| &n.own)).is_ok()
+}
+
+/// 持ち主が own (None ははじめから) の namespace のものを見せるファイルシステム (proc は PID、sysfs は NET、cgroup2 は cgroup) を、いまの
+/// プロセスがマウントしてよいか (Linux の mount_capable: fc->user_ns の CAP_SYS_ADMIN)。だめなら EPERM。マウントの namespace だけを
+/// 自分で作った人に、外のプロセスや cgroup の木は見せない
+pub fn may_mount(own: Option<&Own>) -> Result<(), i64> {
+    let Some(p) = crate::proc::try_current() else { return Ok(()) };
+    if own.unwrap_or(&Own::INIT).may(&p.cred, crate::cred::CAP_SYS_ADMIN) { Ok(()) } else { Err(-crate::cred::EPERM) }
+}
+
 /// 本当の番号 g のプロセス (スレッド) は、いまのプロセスから見ると何番か (見えなければ None)
 pub fn to_local(g: u32) -> Option<u32> {
-    global_in(g, &crate::proc::current().pid_ns)
+    global_in(g, viewer())
 }
 
 /// 本当の番号 g の、いまのプロセスの PID の namespace から p のいる namespace までの、それぞれの段の番号 (タブで区切る。
 /// 見えなければ 0。/proc/PID/status の NSpid や NSpgid、pidfd の fdinfo: Linux の task_state)
 pub fn numbers(g: u32, p: &crate::proc::Proc) -> alloc::string::String {
-    let me = &crate::proc::current().pid_ns;
+    let me = viewer();
     let mut s = alloc::format!("{}", global_in(g, me).unwrap_or(0));
     let mut inner = Vec::new();
     let mut v = p.pid_ns.as_ref();
@@ -702,7 +744,7 @@ pub fn local_or_0(g: u32) -> u32 {
 /// 前はゾンビを見ず、Go の os/exec (pidfd がないとき: waitid(P_PID, WNOWAIT) → wait4(pid)) が PID の namespace の中で
 /// ECHILD になった (aibox --image の gitea が git を待てなかった)。中の番号は使いまわさないので、同じ番号はひとつだけ
 pub fn to_global(l: u32) -> Option<u32> {
-    global_of(l, &crate::proc::current().pid_ns)
+    global_of(l, viewer())
 }
 
 /// PID の namespace v の番号 l の、本当の番号 (なければ None)

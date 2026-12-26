@@ -3682,6 +3682,7 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
             }
         }
     }
+    crate::ns::may_mount(proc::current().cred.ns.cgroup.as_ref().map(|n| &n.own))?;
     // はじめの namespace でかぶせたときだけ変えられる (Linux の apply_cgroup_root_flags と同じく、中からは見ない)。
     // nsdelegate は書いたときだけ立て、pids_localevents はかぶせるたびにそのとおりに (Linux はどちらもかぶせるたび)
     if proc::current().cred.ns.cgroup.is_none() {

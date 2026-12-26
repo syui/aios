@@ -163,6 +163,7 @@ impl Drop for FatFs {
         if let Err(e) = self.commit() {
             crate::println!("vfat: error {}", e);
         }
+        crate::vfs::fs_gone(self.id);
     }
 }
 

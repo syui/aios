@@ -392,6 +392,16 @@ pub trait Inode {
     fn gathers(&self) -> bool {
         false
     }
+    /// 新しくマウントすると、かくしてあるものが見えるかもしれない根か (Linux の SB_I_USERNS_VISIBLE: proc と sysfs。not_revealing)
+    fn reveals(&self) -> bool {
+        false
+    }
+
+    /// 付けなおし (mount -o remount) の data (Linux の fs_context_operations の reconfigure): tmpfs と proc だけ。ほかは見ない
+    fn reconfigure(&self, _data: &str) -> Result<(), i64> {
+        Ok(())
+    }
+
     fn truncate(&self, len: usize) -> Result<(), i64>;
     fn readlink(&self) -> Result<String, i64>;
 
@@ -852,8 +862,21 @@ pub fn kill_fcaps(ino: &InodeRef) -> Result<(), i64> {
 }
 
 static NEXT_FS: Bkl<usize> = Bkl::new(0);
+/// なくなったファイルシステム (fs_gone)。その記録は、つぎに作るときに捨てる
+static GONE_FS: crate::spinlock::SpinLock<Vec<usize>> = crate::spinlock::SpinLock::new(Vec::new());
+
+/// ファイルシステム fs がなくなった (その Drop から。大きなロックの外でも)
+pub fn fs_gone(fs: usize) {
+    GONE_FS.lock().push(fs);
+}
 
 pub fn new_fs_id() -> usize {
+    let gone = core::mem::take(&mut *GONE_FS.lock());
+    for fs in gone {
+        FS_OPTS.get().remove(&fs);
+        FS_OWNER.get().remove(&fs);
+        SB_RO.get().remove(&fs);
+    }
     *NEXT_FS.get() += 1;
     *NEXT_FS.get()
 }
@@ -1122,6 +1145,11 @@ static SB_RO: Bkl<alloc::collections::BTreeSet<usize>> = Bkl::new(alloc::collect
 /// ファイルシステムごとのオプションの文字 (Linux の s_op->show_options: それぞれ "," から。tmpfs::Options が置く)。
 /// mountinfo の終わりの欄、/proc/mounts、statmount の MNT_OPTS と OPT_ARRAY
 static FS_OPTS: Bkl<alloc::collections::BTreeMap<usize, String>> = Bkl::new(alloc::collections::BTreeMap::new());
+
+/// ファイルシステムによらないオプションの名前 (mount の印が決める。受けるだけ)
+pub fn generic_opt(k: &str) -> bool {
+    matches!(k, "ro" | "rw" | "sync" | "async" | "dirsync" | "lazytime" | "nolazytime" | "mand" | "nomand" | "source")
+}
 
 pub fn set_fs_opts(fs: usize, s: String) {
     if s.is_empty() {
@@ -1729,7 +1757,31 @@ pub fn mount_ro(path: &str, fsroot: InodeRef, source: &str, fstype: &str, ro: bo
     if at(&target, false, |l, i, rel| rel.is_empty() && !l[i].is_top() && l[i].fs() == fsroot.id().0) == Some(true) {
         return Err(-16);
     }
-    attach(alloc::vec![Mount::new(fsroot, source, fstype, ro, attrs)], &target, dir)
+    let mut m = Mount::new(fsroot, source, fstype, ro, attrs);
+    m.locked = not_revealing(&m)?;
+    attach(alloc::vec![m], &target, dir)
+}
+
+/// 新しくマウントする m (proc か sysfs: Inode::reveals) で、いまの namespace でかくしてあるものが見えてしまわないか (Linux の
+/// mount_too_revealing)。よいのは、同じ種類の、外せないもの (Mount::fixed) が上にかぶさっていないマウントがもうあって、その外せない印より
+/// ゆるくないとき。その外せない印を返す。でなければ EPERM。はじめの namespace の特権のある人は、いつでもよい
+fn not_revealing(m: &Mount) -> Result<u32, i64> {
+    let ns = current_mnt();
+    if !m.root.reveals() || ns.own.id() == crate::ns::INIT_USER && global_admin() {
+        return Ok(0);
+    }
+    let l = ns.list.borrow();
+    // (マウントするためだけの、いつも空のディレクトリ (sysfs の 0555: /sys/fs/cgroup など) にかぶせたものは、何もかくしていない。いま空な
+    // だけのものは、あとで中身ができる)
+    let empty = |d: &InodeRef| **m.fstype == *"sysfs" && d.meta().mode & 0o777 == 0o555 && d.readdir().is_ok_and(|v| v.is_empty());
+    let covers = |c: &Mount| c.fixed && !c.on.as_ref().is_some_and(empty);
+    l.iter()
+        .filter(|o| **o.fstype == **m.fstype && o.root_path.trim_matches('/').is_empty())
+        .filter(|o| m.ro || o.locked & ATTR_RDONLY == 0 && !sb_ro(o.fs()))
+        .filter(|o| o.locked & ATTR_ATIME == 0 || (o.attrs ^ m.attrs) & ATTR_ATIME == 0)
+        .find(|o| !l.iter().any(|c| c.parent == o.id && c.id != o.id && covers(c)))
+        .map(|o| o.locked & (ATTR_RDONLY | ATTR_ATIME))
+        .ok_or(-crate::cred::EPERM)
 }
 
 /// bind マウント (MS_BIND): src (先頭 / なし、たどったあと) の root (ディレクトリかファイル。path も同じ種類) を path に。mountinfo の root の欄と、
@@ -2063,9 +2115,8 @@ pub fn remount(path: &str, attrs: u32, keep_atime: bool, sb: bool, data: &str) -
         m.clone().set_attrs(want(m)).map(|_| m.root.clone())
     })?;
     if sb {
-        // オプションを変えられるのは tmpfs だけ (ほかは、前から見ていない)
-        if !data.is_empty() && root.as_any().is::<crate::tmpfs::TmpInode>() {
-            crate::tmpfs::reconfigure(&root, &crate::tmpfs::parse_data(data)?)?;
+        if !data.is_empty() {
+            root.reconfigure(data)?;
         }
         remount_sb(&root, ro)?;
     }
@@ -2916,8 +2967,10 @@ pub fn detached_id(path: &str) -> Option<u32> {
 }
 
 /// 作ったファイルシステムの根を、はなれたマウントに (fsmount)。番号を返す
-pub fn detached_new(root: InodeRef, source: &str, fstype: &str, ro: bool, attrs: u32) -> u32 {
-    detach(alloc::vec![Mount::new(root, source, fstype, ro, attrs)])
+pub fn detached_new(root: InodeRef, source: &str, fstype: &str, ro: bool, attrs: u32) -> Result<u32, i64> {
+    let mut m = Mount::new(root, source, fstype, ro, attrs);
+    m.locked = not_revealing(&m)?;
+    Ok(detach(alloc::vec![m]))
 }
 
 /// 木 mounts を、はなれたマウントに。番号を返す
