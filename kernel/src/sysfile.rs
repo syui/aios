@@ -1,6 +1,7 @@
 // ファイルまわりのシステムコール
 use crate::file::{self, FileRef, Kind, Pipe, Stat, EBADF, EINVAL};
 use crate::cred::{self, Cred, R as PR, W as PW, X as PX};
+use crate::cuts::Cutting;
 use crate::fs;
 use crate::home::Spot;
 // ファイルの出来事の知らせ (Linux の fsnotify: inotify は vfs::notify の向こう)
@@ -2256,6 +2257,7 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
                 ino.ready(vfs::Soon::Truncate(0));
                 vfs::drop_privs(&ino)?;
                 let before = ino.meta().mtime;
+                let _cut = Cutting::truncate(&ino, 0);
                 ino.truncate(0)?;
                 if ino.meta().mtime == before {
                     // 時刻を持たないファイルシステム (fusectl、securityfs、nsfs など: set_mtime が EPERM) は切りつめだけで
@@ -3208,7 +3210,9 @@ pub fn ftruncate(fd: u64, len: i64) -> R {
     // ATTR_CTIME を渡す。truncate(2) は渡さないので、tmpfs は大きさが変わらなければ変えない。ext4 は ext4_truncate が
     // いつも変える)
     let before = ino.meta().mtime;
+    let cut = Cutting::truncate(&ino, len as usize);
     ino.truncate(len as usize)?;
+    drop(cut);
     if ino.meta().mtime == before {
         ino.set_times(None, Some(crate::timer::stamp_ns()))?;
     }
@@ -3285,6 +3289,7 @@ pub fn fallocate(fd: u64, mode: u64, off: i64, len: i64) -> R {
     }
     let (from, n) = (off as usize, len as usize);
     ino.ready(if mode & (PUNCH_HOLE | ZERO_RANGE) != 0 { vfs::Soon::Punch(from, n) } else { vfs::Soon::Write(Some(from), n) });
+    let _cut = Cutting::punch(&ino, mode, from, n);
     ino.fallocate(mode, off as u64, len as u64, &|| vfs::drop_privs(&ino))?;
     Ok(0)
 }
@@ -3297,6 +3302,7 @@ pub fn punch(ino: &InodeRef, off: usize, len: usize) -> Result<(), i64> {
         return Err(-vfs::EPERM);
     }
     ino.ready(vfs::Soon::Punch(off, len));
+    let _cut = Cutting::punch(ino, PUNCH_HOLE_KEEP_SIZE, off, len);
     ino.fallocate(PUNCH_HOLE_KEEP_SIZE, off as u64, len as u64, &|| vfs::drop_privs(ino))
 }
 
@@ -3340,7 +3346,9 @@ pub fn truncate(pathp: usize, len: i64) -> R {
     crate::security::path_truncate(&full, ino.meta().uid)?;
     vfs::fsize_grow(&ino, len as u64)?;
     vfs::drop_privs(&ino)?;
+    let cut = Cutting::truncate(&ino, len as usize);
     ino.truncate(len as usize)?;
+    drop(cut);
     // Linux の fsnotify_change: 入っているディレクトリにも (名前つき)
     let p = notify_parent(&full);
     inotify::dentry(p.as_ref().map(|(d, n)| (d, n.as_str())), &ino, inotify::IN_MODIFY);

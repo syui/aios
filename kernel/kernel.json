@@ -77,6 +77,7 @@
   {"name": "nullfs", "type": "core", "src": "src/nullfs.rs", "what": "nullfs (Linux の fs/nullfs.c): ずっとからっぽのディレクトリ 1 つ。からっぽのマウントの namespace (UNSHARE_EMPTY_MNTNS) の根。test/nullfs.c"},
   {"name": "tmpfs", "type": "core", "src": "src/tmpfs.rs", "what": "tmpfs: メモリ上のファイルシステム"},
   {"name": "initrd", "type": "core", "src": "src/initrd.rs", "what": "ビルド時に埋め込んだ initramfs (cpio newc)。起動時に fs が tmpfs へ展開する"},
+  {"name": "cuts", "type": "core", "src": "src/cuts.rs", "what": "切りつめと穴あけの前に、なくなるページを、写しているすべてのアドレス空間から、大きなロックをゆずりながら外す (Linux の unmap_mapping_range)。そのあいだ、同じところに触った人と、fork、mremap は待つ (invalidate_lock)"},
   {"name": "cred", "type": "core", "src": "src/cred.rs", "what": "ユーザーとグループ (資格情報) と、ファイルのパーミッションの判定"},
   {"name": "security", "type": "core", "src": "src/security.rs", "what": "LSM のフック (Linux の security.c と lsm_syscalls.c): core は AppArmor や landlock を名前で呼ばずにここを呼ぶ。LSM は main.rs が起動のときにつなぐ (CONFIG_LSM の順: landlock、AppArmor)。ラベル (Label) と exec の答え (Bprm)、lsm_* のシステムコール"},
   {"name": "ns", "type": "core", "src": "src/ns.rs", "what": "namespace: プロセスから見える世界を分ける (Linux と同じ CLONE_NEW* と unshare)。Linux と同じく core (pid、uid、ホスト名の読みかえ。mount の namespace はパスをたどるたびに見る)。LSM は作るときだけ見る (security::namespace_init)", "off": "clone と unshare の CLONE_NEW* が EINVAL"},

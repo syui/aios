@@ -1958,6 +1958,18 @@ struct Live {
 }
 static LIVE: Bkl<Live> = Bkl::new(Live { bits: [0; kstack::WORDS], n: 0, leaders: 0, top: 0 });
 
+impl Live {
+    /// from からあとの、はじめの印のあるスロット
+    fn next(&self, from: usize) -> Option<usize> {
+        let (w, b) = (from / 64, from % 64);
+        let at = |w: usize, bits: u64| (bits != 0).then(|| w * 64 + bits.trailing_zeros() as usize);
+        if w >= self.top {
+            return None;
+        }
+        at(w, self.bits[w] & u64::MAX << b).or_else(|| (w + 1..self.top).find_map(|w| at(w, self.bits[w])))
+    }
+}
+
 fn slot_of(p: &Proc) -> usize {
     p.slot()
 }
@@ -2745,6 +2757,36 @@ pub fn each_pagetable_of(keep: impl Fn(&Proc) -> bool, mut f: impl FnMut(&mut Pa
     for (parent, mm) in NEWBORN.get().iter() {
         if keep(&procs()[*parent]) && first_seen(&mut mm.get().walked, walk) {
             f(&mut mm.get().pt);
+        }
+    }
+}
+
+/// each_pagetable の、ゆずりながら見るもの (cuts.rs)。f は表と、見はじめる番地 (はじめは 0) を受け、つづきがあればその番地を答える。
+/// 見ているあいだにできたアドレス空間は、見ないことがある
+pub fn each_pagetable_way(mut f: impl FnMut(&mut PageTable, usize) -> Option<usize>) {
+    let walk = mm_id();
+    // 持っているあいだに終わったプロセスのものも、さいごまで
+    let mut one = |mm: &Shared<Mm>| {
+        if first_seen(&mut mm.get().walked, walk) {
+            let mut from = 0;
+            while let Some(next) = f(&mut mm.get().pt, from) {
+                from = next;
+                give_way();
+            }
+        }
+    };
+    // 生まれる前のものを先に: ゆずっているあいだに生まれると、もう見おわったスロットに入るかもしれない
+    let newborn: Vec<Shared<Mm>> = NEWBORN.get().iter().map(|(_, mm)| mm.clone()).collect();
+    newborn.iter().for_each(&mut one);
+    let (mut i, mut n) = (0, 0);
+    while let Some(s) = LIVE.get().next(i) {
+        i = s + 1;
+        if let Some(mm) = procs()[s].mm.clone() {
+            one(&mm);
+        }
+        n += 1;
+        if n % 16 == 0 {
+            give_way();
         }
     }
 }

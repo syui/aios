@@ -409,15 +409,46 @@ pub fn drop_file_pages(id: (usize, u64), first: usize, last: usize, cows: bool) 
     if first > last {
         return;
     }
-    if mapped(id) {
+    // もう、ゆずりながら外してあれば (cuts.rs)、見て回らない
+    if mapped(id) && !crate::cuts::done(id, first, last, cows) {
         crate::proc::each_pagetable(|pt| pt.drop_file_range(id, first, last, cows));
     }
-    let keys: Vec<FileKey> = shared_file().range((id.0, id.1, first)..=(id.0, id.1, last)).map(|(k, _)| *k).collect();
-    for k in keys {
-        if let Some(c) = shared_file().remove(&k) {
+    each_key(id, first, last, |k| {
+        if let Some(c) = shared_file().remove(k) {
             kalloc::put(c.page);
         }
+    });
+}
+
+/// 写しの表にある、ファイル id のページ [first, last] の鍵をみな f に。64 ずつ取り出す: f は表から消してよく、ゆずってもよい
+fn each_key(id: (usize, u64), first: usize, last: usize, mut f: impl FnMut(&FileKey)) {
+    let (mut from, hi) = (first, (id.0, id.1, last));
+    loop {
+        let (mut buf, mut n) = ([(0usize, 0u64, 0usize); 64], 0);
+        for (k, _) in shared_file().range((id.0, id.1, from)..=hi).take(buf.len()) {
+            buf[n] = *k;
+            n += 1;
+        }
+        buf[..n].iter().for_each(&mut f);
+        if n < buf.len() || buf[n - 1].2 >= last {
+            break;
+        }
+        from = buf[n - 1].2 + 1;
     }
+}
+
+/// ファイル id のページ [first, last] のうち、もうだれも写していなくて、書いてもいないものを、ゆずりながら写しの表から捨てる (cuts.rs)
+pub fn forget_clean(id: (usize, u64), first: usize, last: usize) {
+    let mut n = 0;
+    each_key(id, first, last, |k| {
+        if shared_file().get(k).is_some_and(|c| !c.dirty) {
+            forget_unmapped(k);
+        }
+        n += 1;
+        if n % 64 == 0 {
+            crate::proc::give_way();
+        }
+    });
 }
 
 // ---- 読むだけのファイルのページ (ページキャッシュ) ----
@@ -1832,7 +1863,7 @@ static MAPPED: [AtomicU32; 4096] = [const { AtomicU32::new(0) }; 4096];
 
 /// ファイル id を写している領域が、どこかにあるか (ないと言えば、ない。あると言っても、ほかのファイルのものかもしれない)。写して
 /// いないファイルを短くするたびに、すべてのアドレス空間をなめないように (Linux の mapping_mapped)
-fn mapped(id: (usize, u64)) -> bool {
+pub fn mapped(id: (usize, u64)) -> bool {
     MAPPED[Counted::slot(id)].load(Ordering::SeqCst) != 0
 }
 
@@ -1937,6 +1968,21 @@ impl Vma {
     // [lockless]
     fn bare(&self) -> bool {
         self.name.is_none() && self.file.is_none() && self.guard.is_none() && matches!(self.back, Backing::Anon)
+    }
+
+    /// start から始まるこの領域の中で、ファイル id のページ [first, last] にあたるところ
+    fn part(&self, start: usize, id: (usize, u64), first: usize, last: usize) -> Option<(usize, usize)> {
+        let Backing::File { ino, off, .. } = &self.back else { return None };
+        if ino.id() != id {
+            return None;
+        }
+        let lo = start + first.saturating_mul(PGSIZE).saturating_sub(*off);
+        let hi = match last.checked_add(1).and_then(|l| l.checked_mul(PGSIZE)) {
+            Some(e) if e > *off => start.saturating_add(e - off),
+            Some(_) => start,
+            None => self.end,
+        };
+        Some((lo.max(start), hi.min(self.end))).filter(|(lo, hi)| lo < hi)
     }
 
     /// start から始まるこの領域のページの、写しの表での鍵の範囲 (MAP_SHARED のものと、MAP_PRIVATE の穴の 0 のページ)。
@@ -2050,6 +2096,8 @@ struct Sleepy {
     have: Option<SleepyPage>,
     /// 読んでいるあいだに変わったので読みなおした回数
     stale: u8,
+    /// 触ったファイルの、そのページを切っている: 終わるのを待つ (cuts.rs)
+    cut: bool,
 }
 
 /// 読んだページ (使わなければ返す)
@@ -2071,6 +2119,9 @@ impl Sleepy {
         let p = crate::proc::current();
         if p.killed || crate::signal::fatal_pending(p) {
             return Err(FaultErr::Killed);
+        }
+        if core::mem::take(&mut self.cut) {
+            return crate::cuts::wait().map_err(|_| FaultErr::Killed);
         }
         let Some((ino, page)) = self.want.take() else { return Err(FaultErr::Bus) };
         self.have = None;
@@ -3111,9 +3162,12 @@ pub static FAULT_KIND: [(core::sync::atomic::AtomicU64, core::sync::atomic::Atom
 const FAULT_AROUND: usize = 16;
 
 /// fault-around のまど: page_va をふくむ FAULT_AROUND ページの境目のまど (同じ PTE の表の中) を、領域 [start, end) と、
-/// ファイルのページがまるごと写せるところ (fend の前) に切ったもの
+/// ファイルのページがまるごと写せるところ (fend の前) に切ったもの。どこかのファイルを切っているとちゅうなら (cuts.rs)、このページだけ
 // [lockless]
 fn around(start: usize, end: usize, fend: usize, page_va: usize) -> (usize, usize) {
+    if crate::cuts::any() {
+        return (page_va, page_va);
+    }
     let w = FAULT_AROUND * PGSIZE;
     let lo = (page_va & !(w - 1)).max(start);
     let hi = ((page_va & !(w - 1)) + w).min(end).min(pg_down(fend));
@@ -3668,20 +3722,8 @@ impl PageTable {
         let _m = self.mutating();
         let mut ranges = Bag::new();
         for (&s, v) in &self.vmas {
-            if v.shared
-                && let Backing::File { ino, off, .. } = &v.back
-                && ino.id() == id
-            {
-                let lo = s + (first.saturating_mul(PGSIZE)).saturating_sub(*off);
-                let hi = match last.checked_add(1).and_then(|l| l.checked_mul(PGSIZE)) {
-                    Some(e) if e > *off => s.saturating_add(e - off),
-                    Some(_) => s,
-                    None => v.end,
-                };
-                let (lo, hi) = (lo.max(s), hi.min(v.end));
-                if lo < hi {
-                    ranges.push((lo, hi));
-                }
+            if let Some(r) = v.part(s, id, first, last).filter(|_| v.shared) {
+                ranges.push(r);
             }
         }
         let mut vas = Vas::new();
@@ -3703,20 +3745,8 @@ impl PageTable {
         let _m = self.mutating();
         let mut ranges = Bag::new();
         for (&s, v) in &self.vmas {
-            if let Backing::File { ino, off, .. } = &v.back
-                && ino.id() == id
-            {
-                // 領域の中で、ファイルのページ first..=last にあたるところ
-                let lo = s + (first * PGSIZE).saturating_sub(*off);
-                let hi = match last.checked_add(1).and_then(|l| l.checked_mul(PGSIZE)) {
-                    Some(e) if e > *off => s.saturating_add(e - off),
-                    Some(_) => s,
-                    None => v.end,
-                };
-                let (lo, hi) = (lo.max(s), hi.min(v.end));
-                if lo < hi {
-                    ranges.push((lo, hi, v.shared || cows));
-                }
+            if let Some((lo, hi)) = v.part(s, id, first, last) {
+                ranges.push((lo, hi, v.shared || cows));
             }
         }
         if ranges.is_empty() {
@@ -3740,6 +3770,59 @@ impl PageTable {
             });
         }
         g.flush(self);
+    }
+
+    /// drop_file_range の、番地 from から SOME こほどずつ (cuts.rs が、あいだでゆずる)。つづきがあれば、そのはじめ。private に書いた
+    /// ものは外さず、あれば cows に
+    pub fn drop_file_some(&mut self, id: (usize, u64), first: usize, last: usize, from: usize, cows: &mut bool) -> Option<usize> {
+        const SOME: usize = 4096;
+        let _m = self.mutating();
+        self.update_hiwater();
+        let mut g = Gather::new(self.root_pa());
+        let start = self.vmas.range(..=from).next_back().filter(|(_, v)| v.end > from).map_or(from, |(&s, _)| s);
+        let (mut did, mut next) = (0, None);
+        'all: for (&s, v) in self.vmas.range(start..) {
+            if did >= SOME {
+                next = Some(s);
+                break;
+            }
+            did += 1;
+            let Some((lo, hi)) = v.part(s, id, first, last) else { continue };
+            let mut va = lo.max(from);
+            // 2 MiB (1 つのテーブル) ずつ
+            while self.next_table(&mut va, hi).is_some() {
+                if did >= SOME {
+                    next = Some(va);
+                    break 'all;
+                }
+                let end = ((va | 0x1f_ffff) + 1).min(hi);
+                did += (end - va) / PGSIZE / 8 + 1;
+                self.each_entry(va, end, |va, pte| unsafe {
+                    if is_swap(*pte) || *pte & PTE_KIND == 0 {
+                        *cows |= !v.shared;
+                        // 共有なら、写したページの PTE にはかならず種類の印がある
+                        return;
+                    }
+                    did += 1;
+                    g.add(self, *pte, va);
+                    *pte = 0;
+                });
+                va = end;
+            }
+        }
+        g.flush(self);
+        next
+    }
+
+    /// ファイル id を写しているか
+    fn maps(&self, id: (usize, u64)) -> bool {
+        self.vmas.values().any(|v| matches!(&v.back, Backing::File { ino, .. } if ino.id() == id))
+    }
+
+    /// 番地 va が、いま切っているファイルの、なくなるページなら、待つか (cuts::meet)
+    fn being_cut(&self, va: usize, can: bool) -> bool {
+        let Some((s, v)) = self.find(va) else { return false };
+        crate::cuts::meet(can, |id, first, last| v.part(s, id, first, last).is_some_and(|(lo, hi)| lo <= va && va < hi))
     }
 
     /// 数えている (Vma::acct) ページを足し引きする
@@ -4080,12 +4163,18 @@ impl PageTable {
         crate::proc::wakeup(&raw const self.uneven as usize);
     }
 
-    /// ほかのスレッドの mprotect のとちゅうでなくなるまで待つ (PTE をそのまま写す・動かす前に)
+    /// ほかのスレッドの mprotect のとちゅうでも、写しているファイルを切っているとちゅう (cuts.rs) でもなくなるまで待つ (PTE をそのまま
+    /// 写す・動かす前に)
     pub fn settled(&self) -> Result<(), i64> {
-        while self.uneven.load(Ordering::SeqCst) != 0 {
-            crate::proc::sleep_killable(&raw const self.uneven as usize)?;
+        loop {
+            if self.uneven.load(Ordering::SeqCst) != 0 {
+                crate::proc::sleep_killable(&raw const self.uneven as usize)?;
+            } else if crate::cuts::any() && crate::cuts::meet(true, |id, _, _| self.maps(id)) {
+                crate::cuts::wait()?;
+            } else {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     /// 領域の終わり (brk で伸ばす)。start から始まる領域を end まで伸ばすか縮める
@@ -4928,6 +5017,10 @@ impl PageTable {
                 if write && !force && crate::smp::turn() != turn && self.find(va).is_some_and(|(_, v)| v.prot & PROT_WRITE == 0) {
                     return Err(FaultErr::Access);
                 }
+                if crate::cuts::any() && self.being_cut(va, wait) {
+                    sleepy.cut = true;
+                    return Err(FaultErr::Sleep);
+                }
                 self.fault_page_inner(va, write, force, kind, sleepy)
             };
             match if wait { crate::proc::io_restart(go) } else { go() } {
@@ -5631,6 +5724,9 @@ impl PageTable {
         }
         let mut around_file = false;
         let (new, fresh, put) = if let (false, Backing::File { ino, off, fend, ver }) = (has_page(e), &v.back) {
+            if crate::cuts::any() {
+                return (false, None);
+            }
             // 読むだけで、ページキャッシュに同じ版があるとき (ないか書くなら大きなロックを持って読みこむ)
             let foff = off + (page_va - start);
             if fend.saturating_sub(page_va) < PGSIZE || foff % PGSIZE != 0 {
