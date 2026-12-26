@@ -2755,6 +2755,30 @@ pub fn each_pagetable_of(keep: impl Fn(&Proc) -> bool, mut f: impl FnMut(&mut Pa
             f(&mut mm.get().pt);
         }
     }
+    for (parent, mm) in NEWBORN.get().iter() {
+        if keep(&procs()[*parent]) && first_seen(&mut mm.get().walked, walk) {
+            f(&mut mm.get().pt);
+        }
+    }
+}
+
+/// 親の表を写しおえて、子がまだみなに見えないアドレス空間 (親のスロットと)。そこで眠るあいだにファイルが短くなっても、写したページが
+/// 外れるように (each_pagetable)
+static NEWBORN: Bkl<Vec<(usize, Shared<Mm>)>> = Bkl::new(Vec::new());
+
+struct Newborn(());
+
+impl Newborn {
+    fn new(parent: &Proc, mm: &Shared<Mm>) -> Newborn {
+        NEWBORN.get().push((slot_of(parent), mm.clone()));
+        Newborn(())
+    }
+}
+
+impl Drop for Newborn {
+    fn drop(&mut self) {
+        NEWBORN.get().retain(|(s, _)| *s != slot_of(current()));
+    }
 }
 
 /// 空きスロットを取り、forkret から EL0 へ戻れるようにする。しくじれば Linux の copy_process と同じ番号で: 数が上限
@@ -4508,6 +4532,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         Some(at) => {
             let f = crate::file::new(crate::file::Kind::PidFd(0), crate::file::O_RDWR | if thread { crate::file::PIDFD_THREAD } else { 0 } | if has(CLONE_PIDFD_AUTOKILL) { crate::file::PIDFD_AUTOKILL } else { 0 });
             let fd = parent.files().add(f.clone(), true, 0)?;
+            let _seen = Newborn::new(parent, &mm);
             if parent.pt().copy_out(at, &(fd as i32).to_le_bytes()).is_none() {
                 parent.files().set(fd, None);
                 return Err(-14);
