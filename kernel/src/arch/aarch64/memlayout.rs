@@ -243,9 +243,11 @@ pub fn kpti_tables(va: usize, len: usize) {
 }
 
 /// [va, va + len) がカーネルのスタックかもしれないところ (物理メモリの写しか、写したスタック) か: バックトレースが読む前に
+/// (va はユーザーの入れた値のことがある: 足すとあふれる)
+// [lockless]
 pub fn is_stack(va: usize, len: usize) -> bool {
     let lo = p2v(ram_base());
-    va >= lo && va + len <= lo + ram_size() || crate::kstack::contains(va, len)
+    va >= lo && va - lo + len <= ram_size() || crate::kstack::contains(va, len)
 }
 
 /// [pa, pa + len) が通常のメモリとして写像してある範囲か

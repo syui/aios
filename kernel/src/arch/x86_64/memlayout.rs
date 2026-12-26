@@ -302,10 +302,11 @@ pub fn set_vmap_slot(slot: usize, pd: usize) {
 }
 
 /// [va, va + len) がカーネルのスタックかもしれないところ (カーネルの中の起動のスタック、物理メモリの写し、写したスタック) か:
-/// バックトレースが読む前に
+/// バックトレースが読む前に (va はユーザーの入れた値のことがある: 足すとあふれる)
+// [lockless]
 pub fn is_stack(va: usize, len: usize) -> bool {
     let (a, b) = (&raw const _start as usize, &raw const __kernel_end as usize);
-    va >= a && va + len <= b || va >= KBASE && va + len <= KBASE + phystop() || crate::kstack::contains(va, len)
+    va >= a && va - a + len <= b - a || va >= KBASE && va - KBASE + len <= phystop() || crate::kstack::contains(va, len)
 }
 
 /// [pa, pa + len) が通常のメモリとして写像してある範囲か

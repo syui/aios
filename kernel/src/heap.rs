@@ -161,6 +161,7 @@ fn callers() -> [usize; DEPTH] {
     callers_from(2)
 }
 
+/// フレームポインタをたどる。いちばん外の箱 (入口) の前の値は、ユーザーのレジスタそのもの: カーネルのスタックの中だけを読む
 #[inline(never)]
 // [lockless]
 pub fn callers_from(skip0: usize) -> [usize; DEPTH] {
@@ -168,7 +169,7 @@ pub fn callers_from(skip0: usize) -> [usize; DEPTH] {
     let mut fp = crate::arch::frame_pointer();
     let mut i = 0;
     let mut skip = skip0;
-    while i < DEPTH && fp != 0 && fp % 16 == 0 && fp >= crate::memlayout::KBASE {
+    while i < DEPTH && fp % 16 == 0 && crate::memlayout::is_stack(fp, 16) {
         let (next, lr) = unsafe { (*(fp as *const usize), *((fp + 8) as *const usize)) };
         if lr == 0 {
             break;
