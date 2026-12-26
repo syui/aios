@@ -5,8 +5,8 @@ pkgrel=1
 pkgdesc='aish plugin to see and use the aiwm desktop: windows, pointer, keys, pictures of the screen'
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
-# 絵を MCP の image として渡す aish と、口 (かこみと、窓の pid も) と `aiwm shot` のある aiwm と、字の場所を答える aiterm
-depends=('base>=0.0.1.r1670' 'aiwm>=0.0.1.r96' 'aiterm>=0.0.1.r96')
+# 絵を MCP の image として渡す aish と、口 (字の read と、変わったところの since も) と `aiwm shot` のある aiwm と、字の場所を答える aiterm
+depends=('base>=0.0.1.r1670' 'aiwm>=0.0.1.r113' 'aiterm>=0.0.1.r96')
 optdepends=('aivoice: say を声でも (voice)')
 makedepends=('rustup')
 backup=(etc/aishrc.d/aish-desk.rc)
