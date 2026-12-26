@@ -684,6 +684,8 @@ pub struct OpenFile {
     /// 開いたときに、このファイルの中身の前の許し (FAN_PRE_ACCESS) を待つ印があった: 読む・書く・写す前に聞く (Linux の
     /// FMODE_FSNOTIFY_HSM。あとで置かれた印は、開きなおすまで聞かない)
     pub hsm: bool,
+    /// 先読みの知らせ (posix_fadvise の POSIX_FADV_NORMAL 0、RANDOM 1、SEQUENTIAL 2: Linux の FMODE_RANDOM と f_ra)
+    pub advice: u8,
     /// 読んでいる途中の、文字で作った中身 (Inode::text) と、次に読む位置
     text: Text,
     /// 開くたびにちがう番号 (fast_getdents: 門の外で読んでいるあいだに閉じて、同じ場所に別のものが開かれていないか)
@@ -849,6 +851,7 @@ pub fn new(mut kind: Kind, flags: u32) -> FileRef {
         nonotify: flags & O_PATH != 0,
         noperm: crate::vfs::notify::PERM_WATCHED.load(core::sync::atomic::Ordering::Relaxed) == 0,
         hsm,
+        advice: 0,
         text: None,
         serial: SERIAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
     }))
@@ -1208,6 +1211,7 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
     of.serial = SERIAL.fetch_add(1, Relaxed);
     of.noperm = crate::vfs::notify::PERM_WATCHED.load(Relaxed) == 0;
     of.hsm = false;
+    of.advice = 0;
     let fd = place_locked(&mut t.fds, &t.shelf, slot, file, flags & O_CLOEXEC != 0);
     drop(shelf);
     drop(gate);

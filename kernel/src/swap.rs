@@ -527,7 +527,7 @@ fn wrote(slot: Slot, r: Result<(), i64>) {
 }
 
 /// 次に書く、つづいたスロット (場所もつづいているもの) を Writing にして
-fn next_run() -> Option<(Part, u64, Vec<(Slot, *const u8)>)> {
+fn next_run() -> Option<(Part, u64, Vec<(Slot, *mut u8)>)> {
     let (c, hand) = (CACHE.get(), *HAND.get());
     let first = c.range(hand..).chain(c.range(..hand)).find(|(_, h)| h.state == State::Queued).map(|(&s, _)| s)?;
     let a = area(first)?;
@@ -538,7 +538,7 @@ fn next_run() -> Option<(Part, u64, Vec<(Slot, *const u8)>)> {
             break;
         }
         h.state = State::Writing;
-        run.push((s, h.page as *const u8));
+        run.push((s, h.page));
     }
     *HAND.get() = first + run.len() as u64;
     Some((a.part, sector, run))
@@ -550,7 +550,7 @@ extern "C" fn kswapd() -> ! {
             crate::proc::sleep_nointr(work_chan());
             continue;
         };
-        let pages: Vec<*const u8> = run.iter().map(|r| r.1).collect();
+        let pages: Vec<*mut u8> = run.iter().map(|r| r.1).collect();
         let r = block::write_pages_part(&part, sector, &pages, PGSIZE);
         PSWPOUT.fetch_add(run.len() as u64, Relaxed);
         for &(slot, _) in &run {

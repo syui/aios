@@ -935,9 +935,9 @@ fn write(key: usize, sector: u64, buf: &[u8], sleep: bool) -> Result<(), i64> {
     rw(key, sector, &[(buf.as_ptr() as *mut u8, buf.len())], true, sleep)
 }
 
-fn write_pages(key: usize, sector: u64, pages: &[*const u8], each: usize, sleep: bool) -> Result<(), i64> {
-    let v: Vec<(*mut u8, usize)> = pages.iter().map(|&p| (p as *mut u8, each)).collect();
-    rw(key, sector, &v, true, sleep)
+fn rw_pages(key: usize, sector: u64, pages: &[*mut u8], each: usize, write: bool, sleep: bool) -> Result<(), i64> {
+    let v: Vec<(*mut u8, usize)> = pages.iter().map(|&p| (p, each)).collect();
+    rw(key, sector, &v, write, sleep)
 }
 
 /// 書きこみのキャッシュをディスクへ。キャッシュがないか、前の flush から書いていなければ何もしない
@@ -1239,7 +1239,7 @@ fn attach(k: usize) {
         key: k,
         read,
         write,
-        write_pages,
+        pages: rw_pages,
         flush,
         discard: if i.trim { Some(discard) } else { None },
         ro_set: 0,

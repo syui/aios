@@ -341,6 +341,8 @@ const ROOT_INO: u32 = 2;
 const CACHE_BLOCKS: usize = 16384;
 /// alloc_block_run がさがす、つづいた空きの長さの上限 (ブロック。4 KiB なら 8 MiB: Linux の mballoc の上限と同じ)
 const RUN_MAX: u64 = 2048;
+/// fallocate が、ext4 のロックを放さずにつづける長さ (ExtFs::ext_prealloc)
+const PREALLOC_NS: u64 = 1_000_000;
 /// alloc_block_run が、つづいた空きをさがして見るグループのビットマップの数
 const RUN_GROUPS: u32 = 8;
 /// 小さいファイル (はじめの write がこれより少ないブロックのもの。Linux の mballoc の mb_stream_req) は、inode の場所に
@@ -348,7 +350,10 @@ const RUN_GROUPS: u32 = 8;
 const SMALL: u32 = 16;
 /// およそ 2 MiB (Linux の mb_group_prealloc は 512)。2 のべきでないのは、alloc_block_run がべきならそろえたところだけを見るので
 const SMALL_RUN: u32 = 500;
-/// ファイルを読むとき、まとめて読むブロックの数 (128 KiB)
+/// ファイルを読むとき、まとめて読むバイト数 (Linux の read_ahead_kb の既定) と、つづけて読むときのその上限 (ExtFs::window)
+const AROUND: usize = 128 << 10;
+const AHEAD_MAX: usize = 512 << 10;
+/// inode の表を、まとめて読むブロックの数
 const READ_AHEAD: usize = 32;
 /// Cache の order で、先読みしてから 1 度も見ていないブロックの印
 const AHEAD: u64 = 1 << 63;
@@ -981,19 +986,22 @@ impl Cache {
     }
 
     /// 入れもの s (memcg.rs の番号) と子孫が charge したブロックで、書いていなくて、だれも写していないものを、古いものから
-    /// n こまで捨てる (Linux の入れものの LRU の回収: groups)。捨てた数。order に残ったものは、あとでまとめて片づける
+    /// n こまで捨てる (Linux の入れものの LRU の回収: groups)。先読みしたものは 1 度だけ見のがす (evict_within と同じ: これから
+    /// 使う。見のがさないと、写しているページは捨てられないので、読んだばかりのものから捨てては、また読んだ)。捨てた数。order に
+    /// 残ったものは、あとでまとめて片づける
     fn evict_memcg(&mut self, s: u16, n: usize) -> usize {
         use crate::memcg::Next;
         let mut groups = core::mem::replace(&mut self.groups, crate::memcg::Lists::new());
         let mut freed = 0;
-        groups.walk(s, |c, x| {
+        groups.walk(s, |c, o| {
             if freed >= n {
                 return Next::Stop;
             }
+            let x = o & !AHEAD;
             // 外したあとにほかの入れものが読みなおしたものは、そちらの列にある
             let Some(&p) = self.map.get(&x).filter(|p| crate::memcg::owner(**p) == c) else { return Next::Drop };
-            if kalloc::refs(p) > 1 || self.busy(x) {
-                return Next::Keep;
+            if o != x || kalloc::refs(p) > 1 || self.busy(x) {
+                return Next::Again(x);
             }
             self.map.remove(&x);
             self.unread(x, x + 1);
@@ -1011,7 +1019,7 @@ impl Cache {
     // [lockless]
     fn enlist(&mut self, b: u64, p: *mut u8, mark: u64) {
         self.order.push_back(b | mark);
-        self.enlist_group(b, p);
+        self.enlist_group(b | mark, p);
     }
 
     // [lockless]
@@ -1019,7 +1027,7 @@ impl Cache {
         self.groups.add(p, b);
         if self.groups.crowded(self.map.len()) {
             let map = &self.map;
-            self.groups.tidy(|b| map.get(b).copied());
+            self.groups.tidy(|b| map.get(&(b & !AHEAD)).copied());
         }
     }
 
@@ -2469,20 +2477,49 @@ impl ExtFs {
         }
     }
 
-    /// 先読み: ディスクの b から n ブロックを 1 回で読み、キャッシュにないものを覚える
-    fn read_ahead(&self, b: u64, n: usize) -> Result<(), i64> {
+    /// いまのタスクが、先読みでためてよいブロックの数: 覚えてよい数か、いる入れものの上限の、小さいほうの半分 (それより多くは、
+    /// 読んだものをまた捨てることになる)
+    fn ahead_room(&self) -> usize {
+        let cap = crate::proc::try_current().map_or(u64::MAX, |p| crate::memcg::cap(p.memcg));
+        cap.min(cache_limit(self.bsize) as u64) as usize / 2
+    }
+
+    /// 先読み: ディスクの b から n ブロックを 1 回で読み、キャッシュにないものを覚える。覚えるページをとってから、そこへじかに
+    /// (とれなければ、とれたところまで。空きが min を割っていたら、いるものだけ)。答えは、読んだブロックの数
+    fn read_ahead(&self, b: u64, n: usize) -> Result<usize, i64> {
         if b >= self.blocks || n as u64 > self.blocks - b {
             return Err(-EIO);
         }
-        let spb = (self.bsize / crate::block::SECTOR) as u64;
-        // ディスクから全部読む (0 にしない)
-        let mut buf: Vec<u8> = Vec::with_capacity(n * self.bsize);
-        unsafe { buf.set_len(n * self.bsize) };
+        struct Pages(Vec<*mut u8>);
+        impl Drop for Pages {
+            fn drop(&mut self) {
+                self.0.iter().for_each(|&p| kalloc::free(p));
+            }
+        }
+        let n = n.min(self.ahead_room() / 4).max(1);
+        let mut pages = Pages(Vec::with_capacity(n));
+        {
+            let mut c = self.cache.borrow_mut();
+            while pages.0.len() < n && (pages.0.is_empty() || !kalloc::below_min()) {
+                // 上限をこえていたら 1 つ捨てる (捨てられなくても先読みは続ける: 写されているページで上限をこえているとき)
+                if cache_full(c.map.len() + pages.0.len(), self.bsize) {
+                    c.evict_one();
+                }
+                // (ディスクから全部読むので 0 にしない)
+                let Some(p) = kalloc::alloc_dirty() else { break };
+                pages.0.push(p);
+            }
+        }
+        if pages.0.is_empty() {
+            return Ok(0);
+        }
+        let n = pages.0.len() as u64;
+        let read = |sleep| crate::block::read_pages(b * (self.bsize / crate::block::SECTOR) as u64, &pages.0, self.bsize, sleep);
         // 読むだけの道なら眠って待つ (with_block_sleep と同じ: そのあいだに書かれたら、キャッシュに入れてからやりなおす)
         let g0 = self.wgen.get();
         let mut c = if self.writing.get() == 0 && crate::proc::io_sleep_ok() {
-            let id = self.cache.borrow_mut().read_begin(b, b + n as u64);
-            let r = crate::block::read_wait(b * spb, &mut buf);
+            let id = self.cache.borrow_mut().read_begin(b, b + n);
+            let r = read(true);
             let mut c = self.cache.borrow_mut();
             let fresh = c.read_end(id);
             r?;
@@ -2491,38 +2528,55 @@ impl ExtFs {
             }
             c
         } else {
-            crate::block::read(b * spb, &mut buf)?;
+            read(false)?;
             self.cache.borrow_mut()
         };
-        // 入れるのは、いまないものだけ。先に選んでおく: 下で捨てるのは、この中の、読んでいるあいだに書き出されて、読んだ中身より
-        // 新しいものかもしれない
-        let miss: Vec<usize> = (0..n).filter(|&k| !c.map.contains_key(&(b + k as u64))).collect();
-        for k in miss {
-            let blk = b + k as u64;
-            // 上限をこえていたら 1 つ捨てる (捨てられなくても先読みは続ける: 写されているページで上限をこえているとき)
-            if cache_full(c.map.len(), self.bsize) {
-                c.evict_one();
+        // 入れるのは、いまないものだけ
+        for (blk, p) in (b..b + n).zip(core::mem::take(&mut pages.0)) {
+            if c.map.contains_key(&blk) {
+                kalloc::free(p);
+                continue;
             }
-            let Some(p) = kalloc::alloc_dirty() else { break };
-            unsafe { core::ptr::copy_nonoverlapping(buf[k * self.bsize..].as_ptr(), p, self.bsize) };
             charge_file(p);
             c.map.insert(blk, p);
             c.enlist(blk, p, AHEAD);
             c.readahead += 1;
         }
         drop(c);
-        if self.wgen.get() != g0 { Err(-crate::vfs::ERETRY) } else { Ok(()) }
+        if self.wgen.get() != g0 { Err(-crate::vfs::ERETRY) } else { Ok(n as usize) }
     }
 
-    /// 写したところのフォルトで、ファイルのブロック lb がキャッシュになかった: まわりの READ_AHEAD ブロック (128 KiB。
-    /// lb がまん中) のうちキャッシュにないものを、ディスクの上でつながっているぶんずつ 1 回で読む (Linux の mmap の
-    /// read-around。プログラムの起動はファイルのあちこちを写してさわるので、1 ページずつ読むと、おそいディスクでは
-    /// そのたびに探しにいく)。読めなくてもよい (あとで 1 つずつ)
-    fn read_around(&self, ino: u32, r: &mut Raw, lb: u64) {
+    /// ファイルのブロック lb がキャッシュになかったとき、どこからどこまで読むか (Linux の page_cache_sync_ra と do_sync_mmap_readahead)。
+    /// 開いた口に位置を覚えず、キャッシュを見て決める (Linux の try_context_readahead):
+    ///   すぐ前まで読んである      つづけて読んでいる: その長さの 2 倍を、AHEAD_MAX まで
+    ///   ファイルのはじめから      AROUND
+    ///   ほか                      頼まれた分だけ。写したところのフォルトなら、まわりの AROUND (lb がまん中。プログラムの起動は
+    ///                             ファイルのあちこちにさわるので)
+    /// 前はどれもまわりの AROUND だったので、つづけて読むと 64 KiB ずつの要求になり、とびとびの 4 KiB の read (データベース) は
+    /// 頼んだものの 30 倍を読んだ
+    fn window(&self, ino: u32, r: &mut Raw, lb: u64, ra: &crate::vfs::FaultRa) -> (u64, u64) {
+        let [around, most, want] = [AROUND, AHEAD_MAX, ra.want.saturating_mul(PGSIZE)].map(|n| (n / self.bsize) as u64);
+        let fault = ra.want == 0;
+        let last = r.size().div_ceil(self.bsize as u64);
+        let to = |n: u64| (lb + n.clamp(1, most)).min(last).max(lb + 1);
+        if ra.rand {
+            return (lb, to(want));
+        }
+        let mut before = 0;
+        while before < (most / 2).min(lb) && self.map(ino, r, lb - 1 - before, false).is_ok_and(|b| b != 0 && self.cached(b)) {
+            before += 1;
+        }
+        if fault && !ra.seq && before < around / 2 {
+            return (lb - lb.min(around / 2), to(around / 2));
+        }
+        let ahead = if before > 0 { 2 * before } else if lb == 0 || ra.seq { around } else { 0 };
+        (lb, to(want.max(ahead)))
+    }
+
+    /// ファイルの [fb, end) のうちキャッシュにないものを、ディスクの上でつながっているぶんずつ 1 回で読む。読めなくてもよい
+    /// (あとで 1 つずつ)
+    fn read_around(&self, ino: u32, r: &mut Raw, (mut fb, end): (u64, u64)) {
         let _p = crate::prof::span("extfs:read_around");
-        let last = (r.size() as usize).div_ceil(self.bsize) as u64;
-        let mut fb = lb.saturating_sub(READ_AHEAD as u64 / 2);
-        let end = (fb + READ_AHEAD as u64).min(last);
         while fb < end {
             let Ok(b) = self.map(ino, r, fb, false) else { return };
             if b == 0 || self.cached(b) {
@@ -2533,10 +2587,10 @@ impl ExtFs {
             while fb + k < end && self.map(ino, r, fb + k, false) == Ok(b + k) && !self.cached(b + k) {
                 k += 1;
             }
-            if self.read_ahead(b, k as usize).is_err() {
-                return;
+            match self.read_ahead(b, k as usize) {
+                Ok(n) if n > 0 => fb += n as u64,
+                _ => return,
             }
-            fb += k;
         }
     }
 
@@ -3094,11 +3148,13 @@ impl ExtFs {
         }
     }
 
+    /// goal のそばで、つづいて空いている want ブロック (なければ、いちばん長いつづき): (グループ, ビット, 長さ)。goal が空いていれば
+    /// そこ (長さは most まで見る)。見るグループは RUN_GROUPS こまで
     // [lockless]
-    fn alloc_block_run_once(&self, goal: u64, want: u32) -> Result<u64, i64> {
+    fn find_run(&self, goal: u64, want: u32, most: u32) -> Result<Option<(u32, u32, u32)>, i64> {
         let goal = goal.clamp(self.first_data_block, self.blocks_count() - 1);
         let gg = ((goal - self.first_data_block) / self.bpg as u64) as u32;
-        if want > 1 {
+        {
             // 2 のべき (書きたすファイルの大きさにあわせたもの) なら、そのべきにそろえたところから
             let align = want.is_power_of_two() && want <= self.bpg;
             let gbit = (goal - self.group_start(gg)) as u32;
@@ -3116,8 +3172,11 @@ impl ExtFs {
                 }
                 let n = self.blocks_in_group(g);
                 // goal そのものが空いていれば、それ (いまの extent がそのまま伸びる)
-                if k == 0 && self.free_after(g, gbit, 1) == 1 {
-                    return self.take_bit(g, gbit);
+                if k == 0 {
+                    let n = self.free_after(g, gbit, most);
+                    if n > 0 {
+                        return Ok(Some((g, gbit, n)));
+                    }
                 }
                 let held = self.held_in(self.group_start(g), n);
                 let bm = self.block_bitmap(g);
@@ -3133,7 +3192,7 @@ impl ExtFs {
                     if b.is_some_and(|b| a.is_none_or(|a| b.1 > a.1)) { b } else { a }
                 })?;
                 match found {
-                    Some((bit, len)) if len >= want => return self.take_bit(g, bit),
+                    Some((bit, len)) if len >= want => return Ok(Some((g, bit, len))),
                     Some((bit, len)) if best.is_none_or(|b| len > b.2) => best = Some((g, bit, len)),
                     _ => {}
                 }
@@ -3142,10 +3201,19 @@ impl ExtFs {
                     break;
                 }
             }
-            if let Some((g, bit, _)) = best {
-                return self.take_bit(g, bit);
-            }
+            Ok(best)
         }
+    }
+
+    // [lockless]
+    fn alloc_block_run_once(&self, goal: u64, want: u32) -> Result<u64, i64> {
+        if want > 1
+            && let Some((g, bit, _)) = self.find_run(goal, want, 1)?
+        {
+            return self.take_bit(g, bit);
+        }
+        let goal = goal.clamp(self.first_data_block, self.blocks_count() - 1);
+        let gg = ((goal - self.first_data_block) / self.bpg as u64) as u32;
         let mut held_any = false;
         for k in 0..=2 * self.groups + 1 {
             // 2 回目のまわり: 放したばかりのものも (ディスクがいっぱい)
@@ -3697,14 +3765,15 @@ impl ExtFs {
             Soon::List | Soon::Read(..) => {
                 let n = r.size().div_ceil(self.bsize as u64);
                 let (mut fb, end) = match what {
-                    Soon::Read(off, len) => ((off / self.bsize) as u64, n.min((off + len).div_ceil(self.bsize) as u64)),
+                    Soon::Read(off, ref ra) => self.window(ino, &mut r, (off / self.bsize) as u64, ra),
                     _ => (0, n),
                 };
+                let most = (AROUND / self.bsize) as u64;
                 while fb < end {
                     let b = self.map(ino, &mut r, fb, false)?;
                     let mut k = 1;
                     if b != 0 && !self.cached(b) {
-                        while k < READ_AHEAD as u64 && fb + k < n && self.map(ino, &mut r, fb + k, false) == Ok(b + k) && !self.cached(b + k) {
+                        while k < most && fb + k < end && self.map(ino, &mut r, fb + k, false) == Ok(b + k) && !self.cached(b + k) {
                             k += 1;
                         }
                         if crate::proc::io_want(b, k) {
@@ -4197,6 +4266,19 @@ impl ExtFs {
             if !heavy() || crate::proc::current().killed || crate::proc::flush_sleepable(|| self.flush()).is_err() {
                 break;
             }
+        }
+    }
+
+    /// これから n ブロックとる (何も借りていないところ): のこりの空きに、放したことがまだコミットされていないもの (取らない) が多くて
+    /// 足りないなら、先にコミットする (Linux の ext4_should_retry_alloc)
+    fn commit_freed(&self, n: u64) {
+        let _e = fs_lock();
+        let held = {
+            let c = self.cache.borrow();
+            c.freed.0.iter().chain(&c.freed_wb.0).map(|(s, e)| e - s).sum::<u64>()
+        };
+        if held > 0 && self.sb_u64(12, 0x158).saturating_sub(held) < n && !self.ro && crate::proc::may_throttle() {
+            let _ = crate::proc::flush_sleepable(|| self.flush());
         }
     }
 
@@ -4726,7 +4808,7 @@ impl ExtFs {
         let mut i = 0;
         while i < pages.len() {
             let j = run_end(i, pages.len(), &|k| pages[k].0);
-            let ptrs: Vec<*const u8> = pages[i..j].iter().map(|&(_, p)| p as *const u8).collect();
+            let ptrs: Vec<*mut u8> = pages[i..j].iter().map(|&(_, p)| p).collect();
             crate::blkcg::paid(|| crate::block::write_pages_wait(pages[i].0 * spb, &ptrs, self.bsize))?;
             i = j;
         }
@@ -5737,10 +5819,44 @@ impl ExtFs {
         self.modify_data_block_adopt(pb, true, Some((ino, lb)), |d| d.fill(0))
     }
 
+    /// 穴の lb から、つぎの extent (未初期化のものも) のはじめまでのブロックの数
+    fn ext_hole(&self, r: &Raw, lb: u64) -> Result<u64, i64> {
+        let (mut node, mut next) = (r.0[40..100].to_vec(), 1u64 << 32);
+        loop {
+            let n = ext_head(&node, None, None)?;
+            let key = |i: usize| u32_at(&node, 12 + i * 12) as u64;
+            let i = (0..n).find(|&i| key(i) > lb).inspect(|&i| next = next.min(key(i))).unwrap_or(n);
+            if u16_at(&node, 6) == 0 || i == 0 {
+                return Ok(next.saturating_sub(lb).max(1));
+            }
+            node = self.ext_child(&node, i - 1)?;
+        }
+    }
+
+    /// 未初期化の extent にするブロックを、goal のそばに、つづいて most こまで (さがすのは want こつづいた空き): (はじめ, 数)。キャッシュにページは作らない (書くまで
+    /// だれも中身を見ない。書くときに ext_convert が 0 のページを作る)。前は 1 つごとに 0 のページを作って書き出す印をつけたので、
+    /// メモリより大きい fallocate 1 回で機械が落ちた
+    fn alloc_unwritten(&self, goal: u64, want: u32, most: u32) -> Result<(u64, u32), i64> {
+        let (b, k) = match self.find_run(goal, want.min(most), most)? {
+            Some((g, bit, len)) => {
+                // (free_run は want まで数える)
+                let k = if len < want { len } else { self.free_after(g, bit, most) }.clamp(1, most);
+                (self.take_bits(g, bit, k)?, k)
+            }
+            // つづいた空きがない (ほとんどいっぱい): 1 つずつ
+            None => (self.alloc_block(goal)?, 1),
+        };
+        let mut c = self.cache.borrow_mut();
+        // (前の持ち主の中身と、alloc_block の 0 のページ)
+        c.forget_blocks(b, b + k as u64);
+        c.fresh.remove_range(b, b + k as u64, |_, _| ());
+        Ok((b, k))
+    }
+
     /// 論理ブロック [from, to) の穴に、未初期化のブロックをとる (fallocate。Linux の EXT4_GET_BLOCKS_CREATE_UNWRIT_EXT:
     /// 0 として読み、SEEK_DATA では穴。書くときに初期化ずみになる)。もうあるものはそのまま。とれなくなったら
-    /// ENOSPC (とった分は残す。Linux と同じ)
-    fn ext_prealloc(&self, ino: u32, r: &mut Raw, from: u64, to: u64) -> Result<(), i64> {
+    /// ENOSPC (とった分は残す。Linux と同じ)。答えは、どこまでしたか: 長くかかるなら、とちゅうまで (PREALLOC_NS)
+    fn ext_prealloc(&self, ino: u32, r: &mut Raw, from: u64, to: u64) -> Result<u64, i64> {
         let per = (self.bsize / 512) as i64;
         // まだ木に入れていない、つながったもの (論理, 物理, 数)
         let mut run: Option<(u64, u64, u32)> = None;
@@ -5758,8 +5874,9 @@ impl ExtFs {
                 None => Ok(()),
             }
         };
-        let mut lb = from;
-        while lb < to {
+        let (mut lb, mut want) = (from, RUN_MAX as u32);
+        let until = crate::timer::uptime_ns() + PREALLOC_NS;
+        while lb < to && (lb == from || crate::timer::uptime_ns() < until) {
             let (p, n, _) = self.ext_lookup(r, lb)?;
             if p != 0 {
                 flush(r, &mut run)?;
@@ -5774,24 +5891,31 @@ impl ExtFs {
                     _ => self.group_start(self.group_of(ino)),
                 },
             };
-            let b = match self.alloc_block_run(goal, (to - lb).min(RUN_MAX) as u32) {
+            let hole = self.ext_hole(r, lb)?;
+            let most = (to - lb).min(hole).min(RUN_MAX) as u32;
+            let (b, k) = match self.alloc_unwritten(goal, want, most) {
                 Ok(b) => b,
                 Err(e) => {
                     flush(r, &mut run)?;
                     return Err(e);
                 }
             };
-            r.add_blocks512(per, self.bsize);
+            // すきまだらけのディスクで、長い空きを毎回さがし回らない: いま見つかった長さのものを、つづけて (次の回に、また長いものから)
+            if k < want.min(most) {
+                want = k;
+            }
+            r.add_blocks512(per * k as i64, self.bsize);
             match &mut run {
-                Some((_, rb, k)) if *rb + *k as u64 == b && *k < EXT_INIT_MAX_LEN - 1 => *k += 1,
+                Some((_, rb, n)) if *rb + *n as u64 == b && *n + k < EXT_INIT_MAX_LEN => *n += k,
                 _ => {
                     flush(r, &mut run)?;
-                    run = Some((lb, b, 1));
+                    run = Some((lb, b, k));
                 }
             }
-            lb += 1;
+            lb += k as u64;
         }
-        flush(r, &mut run)
+        flush(r, &mut run)?;
+        Ok(lb.min(to))
     }
 
     /// ファイル (extent のもの) の [from, to) バイトを 0 にする (fallocate の PUNCH_HOLE と ZERO_RANGE): まるごと入る
@@ -5841,11 +5965,11 @@ impl ExtFs {
     // ---- 中身の読み書き ----
 
     fn read_data(&self, ino: u32, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
-        self.read_data_raw(ino, self.read_inode(ino)?, off, buf)
+        self.read_data_raw(ino, self.read_inode(ino)?, off, buf, &crate::vfs::FaultRa { want: 1, ..crate::vfs::FaultRa::NONE })
     }
 
     /// 読んである inode (r) で
-    fn read_data_raw(&self, ino: u32, mut r: Raw, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
+    fn read_data_raw(&self, ino: u32, mut r: Raw, off: usize, buf: &mut [u8], ra: &crate::vfs::FaultRa) -> Result<usize, i64> {
         if r.flags() & INLINE_DATA_FL != 0 {
             return Err(-EIO);
         }
@@ -5888,17 +6012,21 @@ impl ExtFs {
                     if crate::proc::noio_on() {
                         return if done > 0 { Ok(done) } else { Err(-NOIO_EAGAIN) };
                     }
-                    // ディスクの上でつながっている後ろのブロックも 1 回で読む (最大 READ_AHEAD)
-                    let last = (size.div_ceil(self.bsize) as u64).saturating_sub(fb);
+                    let want = if ra.want == 0 { 0 } else { ra.want.max((len - done).div_ceil(PGSIZE)) };
+                    let (start, end) = self.window(ino, &mut r, fb, &crate::vfs::FaultRa { want, ..*ra });
+                    if start < fb {
+                        let g0 = self.wgen.get();
+                        self.read_around(ino, &mut r, (start, fb));
+                        if self.wgen.get() != g0 {
+                            return Err(-crate::vfs::ERETRY);
+                        }
+                    }
+                    // ディスクの上でつながっている後ろのブロックも 1 回で読む
                     let mut k = 1;
-                    while (k as u64) < last.min(READ_AHEAD as u64)
-                        && self.map(ino, &mut r, fb + k as u64, false)? == b + k as u64
-                        && !self.cached(b + k as u64)
-                    {
+                    while fb + (k as u64) < end && self.map(ino, &mut r, fb + k as u64, false)? == b + k as u64 && !self.cached(b + k as u64) {
                         k += 1;
                     }
-                    self.read_ahead(b, k)?;
-                    fresh = k as u64;
+                    fresh = self.read_ahead(b, k)? as u64;
                 }
                 self.with_block(b, |d| buf[done..done + n].copy_from_slice(&d[bo..bo + n]))?;
                 // RWF_DONTCACHE: いま読んだブロックはキャッシュに残さない (前からあったものは残る: Linux の dropbehind)
@@ -7296,6 +7424,71 @@ impl ExtInode {
         self.fs.write_inode(self.ino, &r)
     }
 
+    /// fallocate の 1 回分 (ext4 のロックの中で): mode のことを at から。はじめ (at == off) に、穴をあけるところも。答えは、どこまで
+    /// したか
+    fn fallocate_from(&self, mode: u32, off: u64, at: u64, end: u64, modified: &dyn Fn() -> Result<(), i64>) -> Result<u64, i64> {
+        const KEEP_SIZE: u32 = 0x01;
+        const PUNCH_HOLE: u32 = 0x02;
+        const ZERO_RANGE: u32 = 0x10;
+        let first = at == off;
+        if first {
+            self.not_swapfile()?;
+            modified()?;
+        }
+        crate::vm::file_changed(self.id());
+        let res = self.write_op(|| {
+            let mut r = self.raw()?;
+            if r.mode() & S_IFMT != S_IFREG {
+                return Err(-EOPNOTSUPP);
+            }
+            r.touch();
+            let (size, bs) = (r.size(), self.fs.bsize as u64);
+            // extent のないファイル (ブロックの表) は、どれもできない
+            if r.flags() & EXTENTS_FL == 0 {
+                self.fs.write_inode(self.ino, &r)?;
+                return Err(-EOPNOTSUPP);
+            }
+            // 穴をあける (0 にする) ところのまるごとのページは、写しているところから外す (Linux の truncate_pagecache_range)
+            let drop_pages = |from: u64, to: u64| {
+                if from < to {
+                    let (first, last) = ((from as usize).div_ceil(PGSIZE), (to as usize) / PGSIZE);
+                    if first < last {
+                        crate::vm::drop_file_pages(self.id(), first, last - 1, false);
+                    }
+                }
+            };
+            let alloc = |r: &mut Raw| self.fs.ext_prealloc(self.ino, r, at / bs, end.div_ceil(bs)).map(|lb| (lb * bs).min(end));
+            let res = match mode & !KEEP_SIZE {
+                // 大きさより先は見ない。終わりは大きさのあるページの終わりまで (ext4_punch_hole)
+                PUNCH_HOLE if off < size => {
+                    let to = end.min(size.next_multiple_of(PGSIZE as u64));
+                    drop_pages(off, to);
+                    self.fs.punch(self.ino, &mut r, off, to).map(|_| end)
+                }
+                PUNCH_HOLE => Ok(end),
+                // 0 にして (まるごとのブロックは外し、はしは中を 0 に)、穴になったところに未初期化のブロック
+                ZERO_RANGE if first => {
+                    drop_pages(off, end);
+                    self.fs.punch(self.ino, &mut r, off, end).and_then(|_| alloc(&mut r))
+                }
+                _ => alloc(&mut r),
+            };
+            if let Ok(to) = res
+                && mode & (KEEP_SIZE | PUNCH_HOLE) == 0
+                && to > size
+            {
+                // 伸ばす: 終わりのブロックの、終わりの先を 0 に (写しで書いたものがあれば消える)
+                self.fs.zero_gap(self.ino, &mut r, size as usize, to as usize);
+                self.fs.late_grow(self.ino, size);
+                r.set_size(to);
+            }
+            self.fs.write_inode(self.ino, &r)?;
+            res
+        });
+        crate::vm::file_changed(self.id());
+        res
+    }
+
     /// 書きかえる操作: 終わったらディスクへ書き出す
     fn write_op<T>(&self, f: impl FnOnce() -> Result<T, i64>) -> Result<T, i64> {
         self.fs.check_rw()?;
@@ -7862,11 +8055,42 @@ impl Inode for ExtInode {
     }
 
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
+        self.fault_read(off, buf, &crate::vfs::FaultRa { want: 1, ..crate::proc::read_hint() })
+    }
+
+    /// WILLNEED: off から len バイト (0 なら終わりまで) を、眠って読んでおく (Linux の force_page_cache_ra)。ahead_room まで。
+    /// 入れものの memory.max と io.max は、とちゅうでも守る (1 度に頼んで、上限より多く先に読まない)
+    fn fadvise(&self, advice: u64, off: u64, len: u64) {
+        const WILLNEED: u64 = 3;
+        if advice != WILLNEED {
+            return;
+        }
+        let bs = self.fs.bsize as u64;
+        let end = if len == 0 { u64::MAX } else { off.saturating_add(len) }.div_ceil(bs);
+        let (mut fb, step) = (off / bs, AHEAD_MAX as u64 / bs);
+        for _ in 0..(self.fs.ahead_room() as u64).div_ceil(step) {
+            crate::vm::free_room(AHEAD_MAX);
+            let more = crate::proc::io_sleepable(|| {
+                let _e = fs_lock();
+                let mut r = self.raw().ok()?;
+                let to = end.min(r.size().div_ceil(bs)).min(fb + step);
+                (r.mode() & S_IFMT == S_IFREG && r.flags() & INLINE_DATA_FL == 0 && fb < to).then(|| self.fs.read_around(self.ino, &mut r, (fb, to)))
+            });
+            crate::proc::give_way();
+            let me = crate::proc::current();
+            if more.is_none() || me.killed || crate::signal::fatal_pending(me) {
+                break;
+            }
+            fb += step;
+        }
+    }
+
+    fn fault_read(&self, off: usize, buf: &mut [u8], ra: &crate::vfs::FaultRa) -> Result<usize, i64> {
         let _e = fs_lock();
         let _p = crate::prof::span("extfs:read");
         let r = self.raw()?;
         match r.mode() & S_IFMT {
-            S_IFREG => self.fs.read_data_raw(self.ino, r, off, buf),
+            S_IFREG => self.fs.read_data_raw(self.ino, r, off, buf, ra),
             S_IFDIR => Err(-EISDIR),
             _ => Err(crate::why::inval()),
         }
@@ -7978,15 +8202,19 @@ impl Inode for ExtInode {
 
     fn resident(&self, foff: usize) -> Option<bool> {
         let _e = fs_lock();
-        if self.fs.bsize != PGSIZE {
-            return None;
-        }
         let mut r = self.raw().ok()?;
         if r.mode() & S_IFMT != S_IFREG || r.flags() & INLINE_DATA_FL != 0 {
             return None;
         }
-        let b = self.fs.map(self.ino, &mut r, (foff / PGSIZE) as u64, false).ok()?;
-        Some(b != 0 && self.fs.cached(b))
+        let bs = self.fs.bsize;
+        let (lb, last) = ((foff / bs) as u64, r.size().div_ceil(bs as u64));
+        for lb in lb..(lb + (PGSIZE / bs).max(1) as u64).min(last).max(lb + 1) {
+            let b = self.fs.map(self.ino, &mut r, lb, false).ok()?;
+            if b == 0 || !self.fs.cached(b) {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 
     fn cache_bits(&self, w: &mut crate::vfs::CacheBits) -> u64 {
@@ -8023,7 +8251,7 @@ impl Inode for ExtInode {
     /// ファイルの foff のページそのもの: ブロックのキャッシュのページ (ブロックが 1 ページのとき。参照をひとつ足して)。
     /// 穴 (と未初期化のブロック) は None。alloc なら、ブロックをとって (写しの穴のページを引きとって: adopt_hole)
     /// 書き出す印をつけ、更新時刻をいまに (写しに書くとき: Linux の page_mkwrite)。終わりの先 (同じページの中) は 0 に
-    fn page_frame(&self, foff: usize, alloc: bool) -> Result<Option<*mut u8>, i64> {
+    fn page_frame(&self, foff: usize, alloc: bool, ra: &crate::vfs::FaultRa) -> Result<Option<*mut u8>, i64> {
         let _p = crate::prof::span("extfs:page_frame");
         let _e = fs_lock();
         if self.fs.bsize != PGSIZE || foff % PGSIZE != 0 {
@@ -8041,7 +8269,8 @@ impl Inode for ExtInode {
                 return Ok(None);
             }
             if !crate::proc::noio_on() && !self.fs.cached(b) {
-                self.fs.read_around(self.ino, &mut r, lb);
+                let w = self.fs.window(self.ino, &mut r, lb, ra);
+                self.fs.read_around(self.ino, &mut r, w);
             }
             // まわりを読んで眠っているあいだに書かれていたら、b がまだこのファイルのものかわからない
             if self.fs.wgen.get() != g0 {
@@ -8269,68 +8498,39 @@ impl Inode for ExtInode {
     }
 
     fn fallocate(&self, mode: u32, off: u64, len: u64, modified: &dyn Fn() -> Result<(), i64>) -> Result<(), i64> {
-        let _e = fs_lock();
-        let _p = crate::prof::span("extfs:fallocate");
         const KEEP_SIZE: u32 = 0x01;
         const PUNCH_HOLE: u32 = 0x02;
         const ZERO_RANGE: u32 = 0x10;
+        const EINTR: i64 = 4;
         // Linux の ext4_fallocate の順: できない mode (COLLAPSE_RANGE と INSERT_RANGE はまだ) は EOPNOTSUPP、
         // file_modified (setuid と setgid を落とし、時刻をいまに)、それから mode ごと。場所をとるとき (mode 0) と
         // ZERO_RANGE は、Linux と同じく未初期化のブロックをとる (0 として読み、SEEK_DATA では穴、書くと初期化ずみ)
         if mode & !(KEEP_SIZE | PUNCH_HOLE | ZERO_RANGE) != 0 {
             return Err(-EOPNOTSUPP);
         }
-        self.not_swapfile()?;
-        modified()?;
-        crate::vm::file_changed(self.id());
-        let res = self.write_op(|| {
-            let mut r = self.raw()?;
-            if r.mode() & S_IFMT != S_IFREG {
-                return Err(-EOPNOTSUPP);
+        // 場所をとるのは、すこしずつ (PREALLOC_NS): あいだに ext4 のロックを放してゆずる (Linux の ext4_alloc_file_blocks も、
+        // extent ごとにトランザクションを分けて、大きさもそこまでに)
+        let (end, bs) = (off + len, self.fs.bsize as u64);
+        let mut at = off;
+        while at < end {
+            if mode & PUNCH_HOLE == 0 {
+                self.fs.commit_freed((end - at) / bs);
             }
-            r.touch();
-            let (size, end, bs) = (r.size(), off + len, self.fs.bsize as u64);
-            let extents = r.flags() & EXTENTS_FL != 0;
-            // 穴をあける (0 にする) ところのまるごとのページは、写しているところから外す (Linux の truncate_pagecache_range)
-            let drop_pages = |from: u64, to: u64| {
-                if from < to {
-                    let (first, last) = ((from as usize).div_ceil(PGSIZE), (to as usize) / PGSIZE);
-                    if first < last {
-                        crate::vm::drop_file_pages(self.id(), first, last - 1, false);
-                    }
-                }
+            at = {
+                let _e = fs_lock();
+                let _p = crate::prof::span("extfs:fallocate");
+                self.fallocate_from(mode, off, at, end, modified)?
             };
-            let res = match mode & !KEEP_SIZE {
-                // extent のないファイル (ブロックの表) は、どれもできない
-                _ if !extents => Err(-EOPNOTSUPP),
-                PUNCH_HOLE => {
-                    // 大きさより先は見ない。終わりは大きさのあるページの終わりまで (ext4_punch_hole)
-                    if off < size {
-                        let to = end.min(size.next_multiple_of(PGSIZE as u64));
-                        drop_pages(off, to);
-                        self.fs.punch(self.ino, &mut r, off, to)
-                    } else {
-                        Ok(())
-                    }
-                }
-                // 0 にして (まるごとのブロックは外し、はしは中を 0 に)、穴になったところに未初期化のブロック
-                ZERO_RANGE => {
-                    drop_pages(off, end);
-                    self.fs.punch(self.ino, &mut r, off, end).and_then(|_| self.fs.ext_prealloc(self.ino, &mut r, off / bs, end.div_ceil(bs)))
-                }
-                _ => self.fs.ext_prealloc(self.ino, &mut r, off / bs, end.div_ceil(bs)),
-            };
-            if res.is_ok() && mode & (KEEP_SIZE | PUNCH_HOLE) == 0 && end > size {
-                // 伸ばす: 終わりのブロックの、終わりの先を 0 に (写しで書いたものがあれば消える)
-                self.fs.zero_gap(self.ino, &mut r, size as usize, end as usize);
-                self.fs.late_grow(self.ino, size);
-                r.set_size(end);
+            crate::proc::give_way();
+            let me = crate::proc::current();
+            if at < end && (me.killed || crate::signal::fatal_pending(me)) {
+                return Err(-EINTR);
             }
-            self.fs.write_inode(self.ino, &r)?;
-            res
-        });
-        crate::vm::file_changed(self.id());
-        res
+            if at < end {
+                self.ready(crate::vfs::Soon::Write(Some(at as usize), bs as usize));
+            }
+        }
+        Ok(())
     }
 
     fn truncate(&self, len: usize) -> Result<(), i64> {

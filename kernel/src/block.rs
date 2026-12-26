@@ -270,8 +270,8 @@ pub struct Gendisk {
     /// 終わりの bool は、眠って待ってよいか (だめなら回って)
     pub read: fn(usize, u64, &mut [u8], bool) -> Result<(), i64>,
     pub write: fn(usize, u64, &[u8], bool) -> Result<(), i64>,
-    /// ページのキャッシュから写さずに、pages を (each バイトずつ) つづけて書く
-    pub write_pages: fn(usize, u64, &[*const u8], usize, bool) -> Result<(), i64>,
+    /// pages (ページのキャッシュのページ。each バイトずつ) へじかに、つづけて読む・つづけて書く (さいごの 2 つは、書くか、眠ってよいか)
+    pub pages: fn(usize, u64, &[*mut u8], usize, bool, bool) -> Result<(), i64>,
     /// 書きこみのキャッシュをディスクへ
     pub flush: fn(usize, bool) -> Result<(), i64>,
     /// 捨てる (始まり、セクタ数、1 つのコマンドの上限 (0 は装置のもの)、かたまりのセクタ数、眠ってよいか)。出したコマンドの数を
@@ -1046,33 +1046,48 @@ pub fn write(sector: u64, buf: &[u8]) -> Result<(), i64> {
     write_part(&p, sector, buf)
 }
 
+/// root の区画の sector から、pages (each バイトずつ) へつづけて読む (extfs の先読み: キャッシュのページそのものへ)
+pub fn read_pages(sector: u64, pages: &[*mut u8], each: usize, sleep: bool) -> Result<(), i64> {
+    let _p = crate::prof::span("block:read");
+    crate::proc::io_add(crate::proc::IO_READ_BYTES, (pages.len() * each) as u64);
+    rw_pages(&root(), sector, pages, each, false, sleep)
+}
+
 /// root の区画の sector から、pages (each バイトずつ) をつづけて、眠って待って書く (extfs の眠って書く書き出しの、
-/// ファイルの中身: キャッシュのページそのものから)。virtio と NVMe は写さずに 1 つの要求で (入るだけずつ)、SD は 1 つの
-/// バッファに写してから
-pub fn write_pages_wait(sector: u64, pages: &[*const u8], each: usize) -> Result<(), i64> {
+/// ファイルの中身: キャッシュのページそのものから)
+pub fn write_pages_wait(sector: u64, pages: &[*mut u8], each: usize) -> Result<(), i64> {
     write_pages_part(&root(), sector, pages, each)
 }
 
-/// write_pages_wait の、区画 p に書くもの
-pub fn write_pages_part(p: &Part, sector: u64, pages: &[*const u8], each: usize) -> Result<(), i64> {
-    if let Some(g) = gendisk(p.disk) {
-        let _p = crate::prof::span("block:write");
-        let n = (pages.len() * each / SECTOR) as u64;
-        if sector + n > p.len || g.dead || crate::debug::should_fail_io() {
-            return Err(-5);
-        }
-        if read_only(p) {
-            return Err(-30);
-        }
-        let t0 = crate::timer::uptime_ns();
-        let r = (g.write_pages)(g.key, p.start + sector, pages, each, true);
-        gd_count(p, true, p.start + sector, n, t0, &r);
-        return r;
+/// write_pages_wait の、区画 p に書くもの (swap.rs)
+pub fn write_pages_part(p: &Part, sector: u64, pages: &[*mut u8], each: usize) -> Result<(), i64> {
+    let _p = crate::prof::span("block:write");
+    if crate::debug::should_fail_io() {
+        return Err(-5);
     }
-    let d = dev()?;
     if read_only(p) {
         return Err(-30);
     }
+    rw_pages(p, sector, pages, each, true, true)
+}
+
+/// 区画 p の sector から、pages をつづけて読み書きする。virtio と NVMe は写さずに 1 つの要求で (入るだけずつ)、SD は 1 つの
+/// バッファに写して
+fn rw_pages(p: &Part, sector: u64, pages: &[*mut u8], each: usize, write: bool, sleep: bool) -> Result<(), i64> {
+    let all = (pages.len() * each / SECTOR) as u64;
+    if sector + all > p.len {
+        return Err(-5);
+    }
+    if let Some(g) = gendisk(p.disk) {
+        if g.dead {
+            return Err(-5);
+        }
+        let t0 = crate::timer::uptime_ns();
+        let r = (g.pages)(g.key, p.start + sector, pages, each, write, sleep);
+        gd_count(p, write, p.start + sector, all, t0, &r);
+        return r;
+    }
+    let d = dev()?;
     // 写さずに渡せるのは virtio でかたまりを 2 つ以上入れられるときと NVMe (ページごとの PRP)。ほかは 1 つのバッファに写して
     let direct = (d == Dev::Virtio && virtio_blk::max_segs() > 1) || d == Dev::Nvme;
     let per = match d {
@@ -1084,29 +1099,41 @@ pub fn write_pages_part(p: &Part, sector: u64, pages: &[*const u8], each: usize)
     let spp = (each / SECTOR) as u64;
     let mut at = sector;
     for chunk in pages.chunks(per) {
-        let _p = crate::prof::span("block:write");
         let n = chunk.len() as u64 * spp;
-        if at + n > p.len || crate::debug::should_fail_io() {
-            return Err(-5);
-        }
         let t0 = crate::timer::uptime_ns();
-        crate::trace::blk(true, p.start + at, n);
-        let r = if d == Dev::Nvme {
-            nvme::write_pages_wait(p.start + at, chunk, each)
-        } else if direct {
-            virtio_blk::write_pages_wait(p.start + at, chunk, each)
-        } else {
-            let mut buf = alloc::vec::Vec::with_capacity(chunk.len() * each);
-            for &pg in chunk {
-                buf.extend_from_slice(unsafe { core::slice::from_raw_parts(pg, each) });
-            }
-            raw_write_wait(d, p.start + at, &buf)
+        crate::trace::blk(write, p.start + at, n);
+        let r = match d {
+            Dev::Nvme => nvme::rw_pages(p.start + at, chunk, each, write, sleep),
+            Dev::Virtio if direct => virtio_blk::rw_pages(p.start + at, chunk, each, write, sleep),
+            _ => bounced(d, p.start + at, chunk, each, write, sleep),
         };
         crate::trace::blk_done(t0);
-        count(p, true, p.start + at, n, t0, &r);
+        count(p, write, p.start + at, n, t0, &r);
         r?;
         at += n;
     }
+    Ok(())
+}
+
+/// rw_pages の、1 つのバッファに写してするもの (とれなければ、ページごとに)
+fn bounced(d: Dev, sector: u64, pages: &[*mut u8], each: usize, write: bool, sleep: bool) -> Result<(), i64> {
+    // SAFETY: pages はみな、呼ぶ人の each バイト
+    let part = |p: *mut u8| unsafe { core::slice::from_raw_parts_mut(p, each) };
+    let io = |at: u64, b: &mut [u8]| match (write, sleep) {
+        (true, true) => raw_write_wait(d, at, b),
+        (true, false) => raw_write(d, at, b),
+        (false, true) => raw_read_wait(d, at, b),
+        (false, false) => raw_read(d, at, b),
+    };
+    let Ok(mut buf) = crate::heap::try_vec(pages.len() * each, false) else {
+        return pages.iter().zip(0..).try_for_each(|(&p, i)| io(sector + i * (each / SECTOR) as u64, part(p)));
+    };
+    if write {
+        buf.chunks_mut(each).zip(pages).for_each(|(b, &p)| b.copy_from_slice(part(p)));
+        return io(sector, &mut buf);
+    }
+    io(sector, &mut buf)?;
+    buf.chunks(each).zip(pages).for_each(|(b, &p)| part(p).copy_from_slice(b));
     Ok(())
 }
 

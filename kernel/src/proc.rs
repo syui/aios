@@ -958,6 +958,8 @@ pub struct Proc {
     /// memory.high (上限を見ない ext4 のページなら memory.max も) をこえて charge したページの数: ユーザーへ戻るときに
     /// 回収して待たせる (memcg::handle_high → cgroup.rs の mem_high。Linux の memcg_nr_pages_over_high)
     pub memcg_high: u32,
+    /// memcg_high を払っているところ (memcg::handle_high。回収の中の give_way から、かさねて入らない)
+    pub memcg_paying: bool,
     /// このタスクのカーネルのスタックを数えた memory の入れもの (作ったタスクのもの。0 は数えていない)。終わるときに外す
     pub kstack_memcg: u16,
     /// cgroup の io controller の入れもの (blkcg.rs の番号。0 は根: 数えない)。cgroup.rs が cgroup と入れものが変わる
@@ -1169,6 +1171,8 @@ pub struct Proc {
     pub noio: u32,
     /// 新しく読んだものをキャッシュに残さない区間 (RWF_DONTCACHE)
     pub dontcache: u32,
+    /// read のとちゅう: 開いた口の先読みの知らせと、のこりのページの数 (64 KiB ずつ読むので、キャッシュの下からは見えない)
+    read_hint: crate::vfs::FaultRa,
     /// io_restart の中か: 中なら、ディスクから読みたいところ (はじめのブロック, 数。まだなければ数が 0)
     io_want: Option<(u64, u64)>,
     /// 大きなロックなしの道 (syscall::fast) が、キャッシュになくてやめたブロック [b, b + n) (fast_want)
@@ -1285,6 +1289,7 @@ impl Proc {
         cg1: Vec::new(),
         memcg: 0,
         memcg_high: 0,
+        memcg_paying: false,
         kstack_memcg: 0,
         iocg: 0,
         io_until: 0,
@@ -1404,6 +1409,7 @@ impl Proc {
         io_want: None,
         fast_want: None,
         dontcache: 0,
+        read_hint: crate::vfs::FaultRa::NONE,
         woken_ns: 0,
         yielded: false,
         slice: 0,
@@ -4884,12 +4890,23 @@ pub fn copied_page() {
 /// ほかの CPU はカーネルに入れず、cpu0 ならタイマも止まる: ふつうの人が機械を止められ、20 秒で softlockup の panic になった。
 /// ロックは短く放しながらでも、割り込みは止めたままなので、この CPU のタイマの時刻が過ぎていれば、すぐ (この CPU で期限を決めて
 /// 眠っているものが、ほかの CPU の tick まで 10 ms 待っていた)。起こされたものにゆずる印がついていても、すぐ。
-/// 使った時間は順番と cpu.max にもつける (割り込みが来ないので、tick では数えられない)
+/// 使った時間は順番と cpu.max にもつける (割り込みが来ないので、tick では数えられない)。cgroup の memory と io の上限をこえていれば、
+/// ここで払う (眠る)
 #[cold]
 pub fn give_way() {
     use core::sync::atomic::Ordering::Relaxed;
     if !crate::smp::holding() || cur().is_none() || noio_on() {
         return;
+    }
+    // 1 回の呼び出しがたくさん使うなら、cgroup の上限はそのとちゅうでも守らせる (Linux の try_charge_memcg の終わりの
+    // __mem_cgroup_handle_over_high と、読みの中で待つ blk-throttle)。ユーザーへ戻る前だけ (entry::pay) だと、64 MiB の write や
+    // sendfile 1 回で、16 MiB の箱が 80 〜 130 MiB まで持てた
+    let me = current();
+    if me.memcg_high > crate::memcg::OVER_BATCH {
+        crate::memcg::handle_high();
+    }
+    if me.io_until != 0 {
+        crate::blkcg::wait();
     }
     let s = &STAY[crate::smp::id()];
     if crate::timer::late() || take_resched() {
@@ -5502,6 +5519,19 @@ pub fn noio<R>(f: impl FnOnce() -> R) -> R {
 // [lockless]
 pub fn dontcache_on() -> bool {
     cur().is_some_and(|i| procs()[i].dontcache > 0)
+}
+
+/// いまの read の先読みの知らせ (read_hinted)
+pub fn read_hint() -> crate::vfs::FaultRa {
+    cur().map_or(crate::vfs::FaultRa::NONE, |i| procs()[i].read_hint)
+}
+
+/// f のあいだの読みは、hint のもの (ExtFs::window)
+pub fn read_hinted<R>(hint: crate::vfs::FaultRa, f: impl FnOnce() -> R) -> R {
+    current().read_hint = hint;
+    let r = f();
+    current().read_hint = crate::vfs::FaultRa::NONE;
+    r
 }
 
 pub fn dontcache<R>(f: impl FnOnce() -> R) -> R {

@@ -699,7 +699,8 @@ fn do_sendfile(out_fd: u64, in_fd: u64, ppos: Option<&mut i64>, count: usize) ->
                             Err(_) => break,
                         };
                         done += w;
-                        if w < k {
+                        proc::give_way();
+                        if w < k || proc::current().killed {
                             break;
                         }
                     }

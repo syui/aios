@@ -254,7 +254,8 @@ fn system_call(tf: &mut TrapFrame) {
     signal::deliver(tf, intr);
 }
 
-/// ユーザーへ戻る前に、使いすぎた人を待たせる (システムコールからも、フォルトからも: 写したところに書くだけのプログラムにも効く)
+/// ユーザーへ戻る前に、使いすぎた人を待たせる (システムコールからも、フォルトからも: 写したところに書くだけのプログラムにも効く)。
+/// 1 回の呼び出しがたくさん使うなら、とちゅうでも (proc::give_way)
 fn pay() {
     // 書き出しが追いつかないほど書いた: 待つ
     crate::vfs::balance_dirty();
@@ -281,11 +282,11 @@ fn fault_wait(addr: usize) -> bool {
         return true;
     }
     for n in 0..16 {
-        let Some((ino, foff)) = proc::current().pt().fault_reads(addr) else { return n > 0 };
-        match proc::io_sleepable(|| ino.page_frame(foff, false)) {
+        let Some((ino, foff, ra)) = proc::current().pt().fault_reads(addr) else { return n > 0 };
+        match proc::io_sleepable(|| ino.page_frame(foff, false, &ra)) {
             Ok(Some(p)) => crate::kalloc::put(p),
             Err(e) if e == -crate::vfs::ERETRY => continue,
-            Err(e) if e == -crate::vfs::ENODEV => ino.ready(crate::vfs::Soon::Read(foff, crate::memlayout::PGSIZE)),
+            Err(e) if e == -crate::vfs::ENODEV => ino.ready(crate::vfs::Soon::Read(foff, ra)),
             _ => {}
         }
         break;

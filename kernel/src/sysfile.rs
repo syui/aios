@@ -497,8 +497,11 @@ fn stream_has_data(f: &FileRef) -> Option<usize> {
     }
 }
 
-/// NOWAIT (noio) と DONTCACHE の区間で f を
-fn read_wrapped<T>(flags: u32, f: impl FnOnce() -> T) -> T {
+/// NOWAIT (noio) と DONTCACHE の区間で、o のここから left バイトを読む f を
+fn read_wrapped<T>(o: &FileRef, left: usize, flags: u32, f: impl FnOnce() -> T) -> T {
+    let advice = o.borrow().advice;
+    let hint = vfs::FaultRa { rand: advice == 1, seq: advice == 2, want: left.div_ceil(4096), ..vfs::FaultRa::NONE };
+    let f = || proc::read_hinted(hint, f);
     match (flags & RWF_NOWAIT != 0, flags & RWF_DONTCACHE != 0) {
         (true, true) => proc::noio(|| proc::dontcache(f)),
         (true, false) => proc::noio(f),
@@ -652,13 +655,14 @@ fn read_flags(fd: u64, buf: usize, len: usize, flags: u32, dontwait: bool, ra: u
         let r = match &file {
             Some(ino) => {
                 let pos = f.borrow().offset;
-                let r = read_wrapped(flags, || file::read_opt(&f, &mut tmp, nowait));
+                let r = read_wrapped(&f, len - done, flags, || file::read_opt(&f, &mut tmp, nowait));
                 if flags & RWF_NOWAIT != 0 && r == Err(-EAGAIN) {
                     nowait_kick(ino, pos, ra.max(len) - done);
                 }
                 r
             }
-            None => file::read_opt(&f, &mut tmp, nowait),
+            None if stream => file::read_opt(&f, &mut tmp, nowait),
+            None => read_wrapped(&f, len - done, 0, || file::read_opt(&f, &mut tmp, nowait)),
         };
         let n = match r {
             Ok(n) => n,
@@ -878,7 +882,7 @@ fn pread_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32, ra: usize)
         let pos = off as usize + done;
         let r = match &ino {
             Some((i, _)) if i.page_cacheable() => {
-                let r = read_wrapped(flags, || file::read_sleepable(i, pos, &mut tmp));
+                let r = read_wrapped(&f, len - done, flags, || file::read_sleepable(i, pos, &mut tmp));
                 // NOWAIT でキャッシュになかった: 読もうとしたところを読んでおいて (Linux の先読みのかわり)、EAGAIN
                 if flags & RWF_NOWAIT != 0 && r == Err(-EAGAIN) {
                     nowait_kick(i, pos, ra.max(len) - done);
@@ -1607,7 +1611,8 @@ pub fn pwritev(fd: u64, iov: usize, cnt: usize, off: i64, flags: u32) -> R {
 }
 
 /// posix_fadvise (fadvise64): DONTNEED はページキャッシュと ext4 のブロックのキャッシュから、だれも写していない・まだ
-/// 書いていないものを外す (そのあとの RWF_NOWAIT は EAGAIN)。先読みを自分でするもの (FUSE) には知らせをみな伝える
+/// 書いていないものを外す (そのあとの RWF_NOWAIT は EAGAIN)。NORMAL、RANDOM、SEQUENTIAL は開いた口に覚える (OpenFile::advice)。
+/// WILLNEED は読んでおく。先読みを自分でするもの (FUSE) には知らせをみな伝える
 /// (Inode::fadvise)。パイプには ESPIPE、知らない advice と負の off / len は EINVAL
 pub fn fadvise(fd: u64, off: i64, len: i64, advice: u64) -> R {
     const POSIX_FADV_DONTNEED: u64 = 4;
@@ -1622,6 +1627,9 @@ pub fn fadvise(fd: u64, off: i64, len: i64, advice: u64) -> R {
         if advice == POSIX_FADV_DONTNEED {
             crate::vm::uncache(&i, off as usize, len as usize);
             i.uncache(off as u64, len as u64);
+        }
+        if advice <= 2 {
+            f.borrow_mut().advice = advice as u8;
         }
         i.fadvise(advice, off as u64, len as u64);
     }

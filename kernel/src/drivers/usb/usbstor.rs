@@ -884,27 +884,30 @@ fn write_sectors(s: &Stor) -> usize {
     n.clamp(MIN_SECTORS, s.max_sectors)
 }
 
-/// pages (each バイトずつ) をつづけて書く (ページのキャッシュから、写さずに)
-fn write_pages(key: usize, sector: u64, pages: &[*const u8], each: usize, sleep: bool) -> Result<(), i64> {
-    let r = write_pieces(key, sector, pages, each, sleep);
-    // 分けて書いたものが、みな終わってから (途中で出た flush には、のこりが入らない)
-    disk_mut(key)?.unflushed.wrote();
+/// pages (each バイトずつ) へ、つづけて読み書きする (ページのキャッシュから、写さずに)
+fn rw_pages(key: usize, sector: u64, pages: &[*mut u8], each: usize, write: bool, sleep: bool) -> Result<(), i64> {
+    let r = pieces(key, sector, pages, each, write, sleep);
+    if write {
+        // 分けて書いたものが、みな終わってから (途中で出た flush には、のこりが入らない)
+        disk_mut(key)?.unflushed.wrote();
+    }
     r
 }
 
-fn write_pieces(key: usize, sector: u64, pages: &[*const u8], each: usize, sleep: bool) -> Result<(), i64> {
+fn pieces(key: usize, sector: u64, pages: &[*mut u8], each: usize, write: bool, sleep: bool) -> Result<(), i64> {
     let spp = (each / SECTOR) as u64;
     let (mut at, mut rest) = (sector, pages);
     while !rest.is_empty() {
-        let per = (write_sectors(disk_mut(key)?) * SECTOR / each).max(1);
+        let s = disk_mut(key)?;
+        let per = (if write { write_sectors(s) } else { s.max_sectors } * SECTOR / each).max(1);
         let chunk;
         (chunk, rest) = rest.split_at(per.min(rest.len()));
-        let v: Vec<(*mut u8, usize)> = chunk.iter().map(|&p| (p as *mut u8, each)).collect();
+        let v: Vec<(*mut u8, usize)> = chunk.iter().map(|&p| (p, each)).collect();
         if direct(&v) {
-            rw(key, at, &v, true, sleep)?;
+            rw(key, at, &v, write, sleep)?;
         } else {
             for (i, x) in v.iter().enumerate() {
-                rw_buf(key, at + i as u64 * spp, x.0, x.1, true, sleep)?;
+                rw_buf(key, at + i as u64 * spp, x.0, x.1, write, sleep)?;
             }
         }
         at += chunk.len() as u64 * spp;
@@ -1154,7 +1157,7 @@ fn probe(k: usize) -> Result<(), i64> {
         key: k,
         read,
         write,
-        write_pages,
+        pages: rw_pages,
         flush,
         discard: None,
         ro_set: 0,

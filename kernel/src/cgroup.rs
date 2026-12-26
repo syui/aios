@@ -1979,6 +1979,19 @@ fn mem_oom_wait(over: u16) -> bool {
     ok
 }
 
+/// いまのタスクが n ページ足す前に (memcg::free_room): 入らない入れもの (根の手前まで) の中を、入るまで回収する。memory.events の max を
+/// 数える。空かなければそのまま (こえた分は、足したあとに mem_over_max が: 書き出すか、OOM で殺す)
+pub fn mem_room(n: u64) {
+    use crate::memcg;
+    let full: Vec<(u16, &memcg::Memcg)> = memcg::chain(proc::current().memcg).filter(|(_, m)| !m.fits(n)).collect();
+    for (c, m) in full {
+        mem_event(c, memcg::E_MAX);
+        while !m.fits(n) && !proc::current().killed && mem_reclaim(c, m.short(n), false) > 0 {
+            proc::give_way();
+        }
+    }
+}
+
 /// 上限を見ずに charge した (ファイルのページ) あと、入れもの c が memory.max をこえていれば、memory.events の max を
 /// 数えて回収する (Linux の try_charge_memcg の回収を、ユーザーへ戻る前に)。まだディスクにないページしかなければ、
 /// 書き出してから。それでもこえていれば oom を数えて OOM で殺す

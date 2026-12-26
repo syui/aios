@@ -178,8 +178,9 @@ pub struct DirEntry {
 }
 
 /// 1 つのファイルシステムの中のもの (ファイル、ディレクトリ、リンク、デバイス)
-/// 写したところのフォルトの先読みの知らせ (Linux の vma の VM_RAND_READ (MADV_RANDOM)、VM_SEQ_READ (MADV_SEQUENTIAL)、
-/// VM_EXEC と、写しのファイルのページの範囲 [first, end))
+/// ファイルのページを読むときの、先読みの知らせ: とびとび (Linux の VM_RAND_READ (MADV_RANDOM) と FMODE_RANDOM
+/// (POSIX_FADV_RANDOM))、つづけて (VM_SEQ_READ と POSIX_FADV_SEQUENTIAL)、VM_EXEC、写しのファイルのページの範囲 [first, end)、read の
+/// 頼んだ、ここからののこりのページの数 (want。0 なら、写したところのフォルト)
 #[derive(Clone, Copy, Default)]
 pub struct FaultRa {
     pub rand: bool,
@@ -187,6 +188,11 @@ pub struct FaultRa {
     pub exec: bool,
     pub first: u64,
     pub end: u64,
+    pub want: usize,
+}
+
+impl FaultRa {
+    pub const NONE: FaultRa = FaultRa { rand: false, seq: false, exec: false, first: 0, end: 0, want: 0 };
 }
 
 /// cachestat が 1 度に見るページのまど: from から SPAN ページの、あるもの、汚れたもの、書いているものの印
@@ -250,8 +256,9 @@ pub trait Inode {
     /// read / write / 写し (mmap) がみな同じ 1 枚を見るので、どれで書いてもほかにすぐ映る (vm.rs の「ファイルのページは 1 枚」)。
     /// Ok(None) は穴 (ブロックがない: vm.rs が 0 のページを持ち、ブロックをとるとき adopt_hole でそのページを使ってもらう)。
     /// alloc なら、ブロックをとって (穴の 0 のページを引きとって) 書けるようにする (写しに書くとき: Linux の page_mkwrite)。
-    /// ファイルの終わりの先 (同じページの中) は 0 にしてある。ページで持たないもの (procfs、ブロックがページでないもの) は ENODEV
-    fn page_frame(&self, _foff: usize, _alloc: bool) -> Result<Option<*mut u8>, i64> {
+    /// ファイルの終わりの先 (同じページの中) は 0 にしてある。ページで持たないもの (procfs、ブロックがページでないもの) は ENODEV。
+    /// ra は、ディスクから読むなら、どれだけいっしょに読むか
+    fn page_frame(&self, _foff: usize, _alloc: bool, _ra: &FaultRa) -> Result<Option<*mut u8>, i64> {
         Err(-ENODEV)
     }
     /// 写し (MAP_SHARED) で foff のページに書いた (書いていた): ディスクに書き出す印をつけ、touch なら更新時刻をいまに
@@ -276,8 +283,8 @@ pub trait Inode {
         self.read_at(off, buf)
     }
     /// ページのキャッシュの知らせ (posix_fadvise の advice: NORMAL 0、RANDOM 1、SEQUENTIAL 2、WILLNEED 3、DONTNEED 4、
-    /// NOREUSE 5。readahead(2) と madvise の WILLNEED も WILLNEED で)。off から len バイト (0 なら終わりまで)。先読みを
-    /// 自分でするもの (FUSE: Linux の generic_fadvise) だけ
+    /// NOREUSE 5。readahead(2) と madvise の WILLNEED も WILLNEED で)。off から len バイト (0 なら終わりまで)。WILLNEED で
+    /// 読んでおくもの (ext4) と、先読みを自分でするもの (FUSE: Linux の generic_fadvise)
     fn fadvise(&self, _advice: u64, _off: u64, _len: u64) {}
     /// ページで持たないものの、写し (MAP_SHARED) で書いたページを書き出す (Linux の writepages: FUSE は WRITE_CACHE の
     /// WRITE を、だれでもないものとして)。既定は write_at
@@ -774,8 +781,8 @@ pub enum Soon<'a> {
     Replace(&'a str),
     /// 一覧を読む
     List,
-    /// いまの位置から len バイト読む (ページで持たないもの: 写したところのフォルト)
-    Read(usize, usize),
+    /// この位置のページを、知らせのとおりに読む (ページで持たないもの: 写したところのフォルト)
+    Read(usize, FaultRa),
     /// inode を書く (chmod、chown、時刻)
     Attr,
     /// いまの位置 (None なら終わり) から len バイト書く
