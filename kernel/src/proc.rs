@@ -204,6 +204,8 @@ pub struct Mm {
     /// exec で開いたもの (プログラムと ld.so: Linux の mm->exe_file と、ELF を写した vma の vm_file)。fork した写しも持つ
     /// ので、閉じる (CLOSE_NOWRITE) のは最後に持っていたものが終わるか exec したとき (exec::Image::held)
     pub files: Vec<FileRef>,
+    /// each_pagetable が見おわった印
+    pub walked: u64,
 }
 
 /// coredump_filter の既定 (MMF_DUMP_FILTER_DEFAULT: 無名の private と shared、ELF の頭、hugetlb の private)
@@ -1525,7 +1527,7 @@ impl Proc {
         self.personality = self.exec_personality(img.per_clear);
         // exec で受けつぐ印 (PR_SET_THP_DISABLE と coredump_filter) は、呼ぶ側が前のアドレス空間から写す (exec はここへ来る
         // 前に前のものを外している)
-        self.mm = Some(Mm::shared(Mm { id: mm_id(), pt: img.pagetable, heap_start: img.brk, brk: img.brk, start_stack: img.sp, vdso: img.vdso, mmap_next: img.mmap, exe: img.exe, exe_id: img.exe_id, args: img.args, dumpable: 1, user_ns: if img.nondump { crate::ns::INIT_USER } else { self.cred.ns.user_id() }, auxv: img.auxv, thp_disable: 0, mdwe: 0, def_lock: 0, membarrier: AtomicU32::new(0), cids: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: img.held }));
+        self.mm = Some(Mm::shared(Mm { walked: 0, id: mm_id(), pt: img.pagetable, heap_start: img.brk, brk: img.brk, start_stack: img.sp, vdso: img.vdso, mmap_next: img.mmap, exe: img.exe, exe_id: img.exe_id, args: img.args, dumpable: 1, user_ns: if img.nondump { crate::ns::INIT_USER } else { self.cred.ns.user_id() }, auxv: img.auxv, thp_disable: 0, mdwe: 0, def_lock: 0, membarrier: AtomicU32::new(0), cids: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: img.held }));
         self.tf().start_user(img.entry as u64, img.sp as u64);
         // PR_SPEC_DISABLE_NOEXEC は exec で外れる。PSTATE.SSBS は印から
         crate::cpuvuln::exec(&mut self.spec_ssb);
@@ -2579,14 +2581,12 @@ pub fn each_pagetable(f: impl FnMut(&mut PageTable)) {
 
 /// each_pagetable の、keep に合うプロセスのものだけ (memory の入れものの中のもの: vm::reclaim_memcg)
 pub fn each_pagetable_of(keep: impl Fn(&Proc) -> bool, mut f: impl FnMut(&mut PageTable)) {
-    let mut seen: Vec<usize> = Vec::new();
+    let walk = mm_id();
     for p in live() {
         let Some(mm) = p.mm.as_ref().filter(|_| p.state != State::Unused && keep(p)) else { continue };
-        if seen.contains(&mm.id()) {
-            continue;
+        if core::mem::replace(&mut mm.get().walked, walk) != walk {
+            f(&mut mm.get().pt);
         }
-        seen.push(mm.id());
-        f(&mut mm.get().pt);
     }
 }
 
@@ -3894,7 +3894,7 @@ fn drop_mm(p: &mut Proc) {
 /// 空のアドレス空間 (カーネルのスレッドと、終わるところで待つもの)
 fn empty_mm() -> Option<Shared<Mm>> {
     let pt = PageTable::new()?;
-    Some(Mm::shared(Mm { id: mm_id(), pt, heap_start: 0, brk: 0, start_stack: 0, vdso: 0, mmap_next: crate::aslr::MMAP, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, user_ns: crate::ns::INIT_USER, auxv: Vec::new(), thp_disable: 0, mdwe: 0, def_lock: 0, membarrier: AtomicU32::new(0), cids: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }))
+    Some(Mm::shared(Mm { walked: 0, id: mm_id(), pt, heap_start: 0, brk: 0, start_stack: 0, vdso: 0, mmap_next: crate::aslr::MMAP, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, user_ns: crate::ns::INIT_USER, auxv: Vec::new(), thp_disable: 0, mdwe: 0, def_lock: 0, membarrier: AtomicU32::new(0), cids: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }))
 }
 
 /// 空の fd の表
@@ -4218,7 +4218,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
             None => m.pt.fork(),
         };
         let pt = pt.ok_or(-ENOMEM)?;
-        Mm::shared(Mm { id: mm_id(), pt, heap_start: m.heap_start, brk: m.brk, start_stack: m.start_stack, vdso: m.vdso, mmap_next: m.mmap_next, exe: m.exe.clone(), exe_id: m.exe_id, args: m.args, dumpable: m.dumpable, user_ns: m.user_ns, auxv: m.auxv.clone(), thp_disable: m.thp_disable, mdwe: m.mdwe_child(), def_lock: 0, membarrier: AtomicU32::new(m.membarrier.load(core::sync::atomic::Ordering::Relaxed)), cids: 0, peak_vm: m.peak_vm, coredump_filter: m.coredump_filter, files: m.files.clone() })
+        Mm::shared(Mm { walked: 0, id: mm_id(), pt, heap_start: m.heap_start, brk: m.brk, start_stack: m.start_stack, vdso: m.vdso, mmap_next: m.mmap_next, exe: m.exe.clone(), exe_id: m.exe_id, args: m.args, dumpable: m.dumpable, user_ns: m.user_ns, auxv: m.auxv.clone(), thp_disable: m.thp_disable, mdwe: m.mdwe_child(), def_lock: 0, membarrier: AtomicU32::new(m.membarrier.load(core::sync::atomic::Ordering::Relaxed)), cids: 0, peak_vm: m.peak_vm, coredump_filter: m.coredump_filter, files: m.files.clone() })
     };
     let files = if flags & CLONE_FILES != 0 {
         parent.files.clone().unwrap()

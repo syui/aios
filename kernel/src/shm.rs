@@ -126,7 +126,7 @@ fn table() -> &'static mut Table {
 /// ino を写した領域の数 (アドレス空間ごとに 1 度: スレッドは同じ空間を持つ)。ファイルの参照の数ではない (触れた
 /// ページもファイルを持つ)
 fn attaches(ino: &InodeRef) -> usize {
-    crate::vm::file_maps(|i, _| same(i, ino))
+    crate::vm::file_maps(ino.id(), |_| true)
 }
 
 fn now() -> i64 {
