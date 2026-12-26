@@ -103,6 +103,8 @@ jobs:
           AIOS_ACCEL=kvm python3 test/everycut.py 600
           # ほかの人の FLUSH が出ているあいだの fsync も、自分の分が着くのを待つか
           AIOS_ACCEL=kvm python3 test/flushwait.py
+          # おそいディスクにたくさんの人が書いても、ほかの人は止まらず、機械も落ちないか
+          AIOS_ACCEL=kvm python3 test/slowdisk.py
 
       - name: SATA test
         # AHCI のディスク: 起こすまで触らない、起きて読み書き、捨てる、INTx、読めないセクタ

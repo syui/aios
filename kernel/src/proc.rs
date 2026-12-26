@@ -5284,6 +5284,12 @@ pub fn io_sleepable<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// いま、書いた人として書き出しを待ってよいか: カーネルのスレッド (書き出しのスレッド、loop) は待たず、読みをやりなおす途中
+/// (io_restart) と眠れないところ (noio) でも待たない
+pub fn may_throttle() -> bool {
+    crate::smp::holding() && cur().is_some_and(|i| !procs()[i].kthread && procs()[i].io_want.is_none() && procs()[i].noio == 0)
+}
+
 /// f のあいだ、書き出し (ext4 の flush) はディスクを眠って待つ (ほかの CPU は大きなロックと ext4 のロックを使える)。
 /// 呼ぶのは、RefCell も ext4 の中のものも持っていないところ (fsync、sync、RWF_SYNC の書きのあと、reboot)
 pub fn flush_sleepable<R>(f: impl FnOnce() -> R) -> R {

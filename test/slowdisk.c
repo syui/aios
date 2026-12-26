@@ -1,0 +1,131 @@
+// おそいディスクに、たくさんの人が書きつづけても、ほかの人は止まらないか (test/slowdisk.py が、書きこみをしぼった QEMU の中で動かす)
+//   slowdisk DIR SECS [N [MS]]   SECS 秒、N 人 (既定 64、待ってよいのは MS ミリ秒まで: 既定 1000): 書く人たち (飛び飛びの 4 KiB、小さなファイルを作って消す、大きな write) と、時計の人
+// 時計の人は、大きなロックの要る小さなシステムコール (ディスクはさわらない) を 1 ms ごとにして、いちばん長くかかった時間を言う
+// (Linux: 書く人だけが balance_dirty_pages で待つ)。書いたものは、さいごに読んで合っていること
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { B = 4096, MB = 1 << 20, SPAN = 40000, MAXW = 256 };
+static double now(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec + t.tv_nsec / 1e9;
+}
+static uint32_t *seen;
+static unsigned long *ops;
+static void die(const char *w) {
+  printf("slowdisk: %s: %s\n", w, strerror(errno));
+  fflush(stdout);
+  _exit(1);
+}
+
+static void scatter(int me) {
+  char n[32];
+  snprintf(n, sizeof n, "s%d", me);
+  int fd = open(n, O_RDWR | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) die("open");
+  uint32_t b[B / 4];
+  for (uint32_t i = 1, r = me * 7919 + 1;; i++) {
+    r = r * 1103515245 + 12345;
+    uint32_t at = (r >> 8) % SPAN;
+    for (int k = 0; k < B / 4; k++) b[k] = i;
+    if (pwrite(fd, b, B, (off_t)at * B) != B) die("pwrite");
+    seen[me * SPAN + at] = i;
+    ops[me]++;
+  }
+}
+
+static void churn(int me) {
+  char n[64];
+  for (int i = 0;; i++) {
+    if (i % 100 == 0) {
+      snprintf(n, sizeof n, "c%d-%d", me, i / 100);
+      mkdir(n, 0755);
+    }
+    snprintf(n, sizeof n, "c%d-%d/%d", me, i / 100, i % 100);
+    int fd = open(n, O_RDWR | O_CREAT, 0644);
+    if (fd < 0 || write(fd, n, sizeof n) != sizeof n) die("create");
+    close(fd);
+    if (i % 3 == 0) unlink(n);
+    ops[me]++;
+  }
+}
+
+static void big(int me) {
+  size_t n = 16 * MB;
+  char *b = malloc(n), name[32];
+  memset(b, me, n);
+  snprintf(name, sizeof name, "b%d", me);
+  int fd = open(name, O_RDWR | O_CREAT | O_TRUNC, 0644);
+  for (;; ops[me]++)
+    if (pwrite(fd, b, n, 0) != (ssize_t)n) die("big");
+}
+
+int main(int argc, char **argv) {
+  int secs = argc > 2 ? atoi(argv[2]) : 30, W = argc > 3 ? atoi(argv[3]) : 64;
+  if (W > MAXW) W = MAXW;
+  if (argc < 2 || chdir(argv[1])) die("chdir");
+  seen = mmap(0, (size_t)W * SPAN * 4, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  ops = mmap(0, B, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  static void (*const f[])(int) = {scatter, scatter, scatter, churn, churn, churn, big, scatter};
+  pid_t p[MAXW];
+  for (int i = 0; i < W; i++)
+    if (!(p[i] = fork())) f[i % 8](i);
+  double limit = (argc > 4 ? atoi(argv[4]) : 1000) / 1e3, t0 = now(), worst = 0, when = 0, last = t0;
+  unsigned long rounds = 0, slow = 0;
+  while (now() < t0 + secs) {
+    double a = now();
+    umask(022);
+    int fd = open("/proc/self/status", O_RDONLY);
+    char b[256];
+    read(fd, b, sizeof b);
+    close(fd);
+    struct timespec ms = {0, 1000000};
+    nanosleep(&ms, 0);
+    double d = now() - a;
+    if (d > worst) worst = d, when = a - t0;
+    slow += d > 0.1;
+    rounds++;
+    if (now() - last > 5) {
+      last = now();
+      unsigned long s = 0, c = 0, g = 0;
+      for (int i = 0; i < W; i++) *(f[i % 8] == scatter ? &s : f[i % 8] == churn ? &c : &g) += ops[i];
+      printf("  %2.0f s: longest %.0f ms, %lu blocks, %lu files, %lu big\n", last - t0, worst * 1e3, s, c, g);
+      fflush(stdout);
+    }
+  }
+  for (int i = 0; i < W; i++) kill(p[i], SIGKILL);
+  for (int i = 0; i < W; i++) waitpid(p[i], 0, 0);
+  // 書いたものは、キャッシュから捨てられていても、ディスクからでも同じ
+  unsigned long bad = 0, n = 0;
+  for (int me = 0; me < W; me++) {
+    if (f[me % 8] != scatter) continue;
+    char name[32];
+    snprintf(name, sizeof name, "s%d", me);
+    int fd = open(name, O_RDONLY);
+    for (int at = 0; at < SPAN; at++) {
+      uint32_t b[B / 4];
+      if (!seen[me * SPAN + at]) continue;
+      n++;
+      ssize_t k = pread(fd, b, B, (off_t)at * B);
+      // さいごの 1 つは、書いて印をつける前に止められたかもしれない
+      if (k != B || b[0] < seen[me * SPAN + at] || b[B / 4 - 1] != b[0]) bad++;
+    }
+    close(fd);
+  }
+  printf("%s %lu blocks read back, %lu wrong\n", bad ? "FAIL" : "ok", n, bad);
+  printf("%s the others wait %.0f ms at most (at %.0f s; %lu of %lu longer than 100 ms)\n", worst < limit ? "ok" : "FAIL", worst * 1e3, when, slow, rounds);
+  printf("slowdisk: %d failed\n", (bad != 0) + (worst >= limit));
+  return bad || worst >= limit;
+}

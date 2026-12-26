@@ -264,7 +264,7 @@ fn exec_depth(
     let cwd = crate::proc::current_cwd();
     let (exe, ino) = (t.exe, t.ino);
     let at = Spot::new(exe.clone());
-    ino.ready(crate::vfs::Soon::Attr);
+    ino.ready(crate::vfs::Soon::Xattr(false));
     let m = ino.meta();
     let (mut bprm, file) = match bprm {
         Some(b) => {

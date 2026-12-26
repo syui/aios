@@ -99,6 +99,13 @@ def fsck(img, how):
     return [x for x in t.split("\n") if not re.search(FINE, x) and not re.match(r"\S+: (\*+ )?.*\d+/\d+ (files|blocks)|\S+: \d+/\d+", x)]
 
 
+def last_words(text):
+    """落ちたのなら、そのわけから。でなければ、おしまいの 4 行"""
+    a = text.strip().split("\n")
+    at = next((i for i, x in enumerate(a) if "panic: panicked" in x), len(a) - 4)
+    return " / ".join(a[max(at, 0):][:12])
+
+
 def main():
     n = int(sys.argv[1]) if len(sys.argv) > 1 else 6
     os.makedirs(out, exist_ok=True)
@@ -127,7 +134,7 @@ def main():
         open(os.path.join(out, "run.log"), "w").write(text)
         why = []
         if not t0 or "a writer died" in text or "panic" in text:
-            why.append("the writers stopped: " + " / ".join(text.strip().split("\n")[-4:]))
+            why.append("the writers stopped: " + last_words(text))
         # 行の途中で切れたものは使わない
         synced = re.findall(r"^SYNC \w \d+ \d+(?=\n)", text, re.M)
         data = ("\n".join(synced) + "\n").encode()
@@ -141,7 +148,7 @@ def main():
         why += re.findall(r"^FAIL .*", text2, re.M)[:6]
         m = re.search(r"^latecut: (\d+) synced, .*", text2, re.M)
         if not m or "latecut: done" not in text2:
-            why.append("the check did not finish: " + " / ".join(text2.strip().split("\n")[-4:]))
+            why.append("the check did not finish: " + last_words(text2))
         why += ["e2fsck after: " + x for x in fsck(img, "-fn")[:6]]
         late = re.findall(r'"data_rounds":(\d+),"yields":(\d+),"late_commits":(\d+),"late_blocks":(\d+)', text)
         print("%s %d: %s %.1f s, %s%s" % ("FAIL" if why else "ok", i, how, wait, m.group(0)[9:] if m else "?", ", rounds %s yields %s late commits %s blocks %s" % late[-1] if late else ""), flush=True)

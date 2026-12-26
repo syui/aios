@@ -166,7 +166,8 @@ test/fchroot.c は root で Linux と 8 行同じ。
     閉じたファイル (Linux の auto_da_alloc)、extent でないファイル、シンボリックリンク、切りつめと穴あけのはし
   - 書き残しが 1 MiB までなら、みな先に書く (1 回ですむ)。ジャーナルのない ext4 も、みな
   - 分けた extent が入りきらないときは、根なら 1 段深くし、葉なら、その extent ののこりを先に書く
-  - たしかめは test/latecut.py (書いているとちゅうで電源を切り、e2fsck と、起こしなおして中身を見る)
+  - たしかめは test/latecut.py (書いているとちゅうで電源を切り、e2fsck と、起こしなおして中身を見る)、test/slowdisk.py (おそい
+    ディスクにたくさんの人が書く)
 - **ジャーナルと回復の印** (kernel/src/jbd2.rs): Linux と同じく、はじめて書くときにスーパーブロックに needs_recovery を立て、
   きれいに止めるとき (`mount -o remount,ro`、reboot(2)) に、ジャーナルを空にしてから消す。だから、動いているあいだの像を外から
   見ると、いつも印がある (e2fsck -n は journal recovery をとばすと言う)。ジャーナルは輪のように使い、頭は、次に書くところを

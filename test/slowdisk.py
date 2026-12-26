@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+# おそいディスクに、たくさんの人が書きつづけても、ほかの人は止まらず、機械も落ちないか (test/slowdisk.c)。x86_64 のカーネルを
+# QEMU で、書きこみをしぼったディスクに。
+#   python3 test/slowdisk.py [SECS (既定 50)] [人 (既定 128)]     先に python3 test/x86-vm.py build (busybox)
+#     AIOS_KERNEL に ELF があればそれを。AIOS_SLOWDISK に QEMU の -drive へ足すもの (既定 10 MB/s、1 秒に 150 回)。
+#     しくじった数を終了コードで
+# 前は、書く人が書き出しを待つのを 1 秒であきらめ、3 倍までたまると大きなロックを持ったまま自分でぜんぶ書いた: 26 秒で
+# 「CPU が 20 秒止まった」と見張り (lastwords.rs) が機械を落とした
+import importlib.util
+import os
+import re
+import sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("latecut", os.path.join(here, "latecut.py"))
+lc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(lc)
+lc.out = os.path.join(lc.vm.top, "build", "slowdisk")
+secs, who = (int(sys.argv[i]) if len(sys.argv) > i else n for i, n in ((1, 50), (2, 128)))
+# (エミュレーションでは、人の数だけ CPU の番を待つのが長い)
+kvm = os.environ.get("AIOS_ACCEL", "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg") == "kvm"
+lc.INIT = """#!/bin/sh
+export PATH=/bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t tmpfs tmpfs /tmp
+mkdir -p /w
+/t/slowdisk /w %d %d %d
+echo "slowdisk: end"
+poweroff -f
+""" % (secs, who, 1000 if kvm else 5000)
+
+
+def main():
+    os.makedirs(lc.out, exist_ok=True)
+    kernel, img = lc.vm.kernel(), lc.build("slowdisk", junk=0)
+    slow = os.environ.get("AIOS_SLOWDISK", "throttling.bps-write=10000000,throttling.iops-write=150")
+    drive = lambda d: ["-drive", "if=none,id=d,format=raw,file=%s,%s" % (d, slow), "-device", "virtio-blk-pci,drive=d"]
+    text = lc.boot(kernel, img, drive, lambda b: b"slowdisk: end" in b or b"end Kernel panic" in b, secs + 240)
+    open(os.path.join(lc.out, "run.log"), "w").write(text)
+    os.remove(img)
+    print("\n".join(re.findall(r"^(?:ok|FAIL|  +\d+ s:|slowdisk:|panic|watchdog).*", text, re.M)))
+    m = re.search(r"^slowdisk: (\d+) failed", text, re.M)
+    if not m:
+        print("FAIL the machine stopped: " + lc.last_words(text))
+        print("slowdisk: 1 failed")
+    return int(m[1]) if m else 1
+
+
+sys.exit(main())

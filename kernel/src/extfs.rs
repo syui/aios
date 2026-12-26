@@ -4050,23 +4050,55 @@ impl ExtFs {
     /// たまっていれば (メタデータはジャーナルの 1/4 か 512 ブロック、中身はキャッシュの 1/4)、
     /// または 5 秒たっていれば、書き出しのスレッド (vfs::kick_flusher) に頼む: 書く人はディスクを待たず、書き出しは
     /// 大きなロックを放して眠りながら (Linux の jbd2 の kjournald2 と同じ)。追いつかずに 2 倍までたまったら、書いた人を
-    /// システムコールの終わりで待たせる (vfs::balance_dirty。Linux の balance_dirty_pages)。ここで書くのは、スレッドが
-    /// まだいない (起動のとちゅう) ときと、それでも 3 倍までたまったとき (ジャーナルに入りきらないほどためない)。
+    /// システムコールの終わりで待たせ (vfs::balance_dirty。Linux の balance_dirty_pages)、次に書きかえる操作は、減るまで始めない
+    /// (make_room)。ここで大きなロックを持ったまま書くのは、スレッドがまだいない (起動のとちゅう) ときと、メタデータがジャーナルに
+    /// 入りきらなくなりそうなときだけ (前は 3 倍までたまると、おそいディスクでは 20 秒をこえて機械が止まった)。
     /// ほかは sync、暇なとき (vfs::idle_sync)、再起動のときにまとめて 1 つのトランザクションで
     /// メタデータ (ジャーナルを通す) と中身 (直接書く) は別に数える (backlog)。中身は data_limit までためる
     fn maybe_flush(&self) -> Result<(), i64> {
         self.take_fast_writes();
         let (meta, data, data_limit) = self.backlog(&self.journal.borrow(), &self.cache.borrow(), 0);
         if meta >= 1 || data >= data_limit || crate::timer::coarse_ticks() >= self.last_flush.get() + 5 * crate::timer::HZ {
-            if meta < 3 && data < 3 * data_limit.max(data_least(self.bsize)) && crate::vfs::kick_flusher() {
-                if meta >= 2 || data >= 2 * data_limit {
-                    crate::vfs::throttle_me();
-                }
-                return Ok(());
+            let tight = || {
+                let c = self.cache.borrow();
+                let n = c.dirty.len() - c.times.len();
+                self.journal.borrow().as_ref().is_some_and(|j| !j.fits(n + n / 4, self.bsize))
+            };
+            if tight() || !crate::vfs::kick_flusher() {
+                return self.flush();
             }
-            return self.flush();
+            if meta >= 2 || data >= 2 * data_limit {
+                crate::vfs::throttle_me();
+            }
+            // 書けないディスク: たまりつづけるなら、書いた人に知らせる
+            if meta >= 3 || data >= 3 * data_limit.max(data_least(self.bsize)) {
+                self.flush_done.get().1?;
+            }
         }
         Ok(())
+    }
+
+    /// 書きかえる操作の前に (Inode::ready: 何も借りていないところ): 書き残しが 2 倍 (maybe_flush) までたまっていれば、減るまで
+    /// 始めない。ほかの書き出しが動いていれば待ち、いなければ自分で、どちらも眠って (Linux の balance_dirty_pages と、
+    /// トランザクションが空くのを待つ jbd2 の start_this_handle)。書き出しのスレッドだけを待つと、そのスレッドが FUSE の
+    /// デーモンを待ち、デーモンがここで待つことがある
+    fn make_room(&self) {
+        if self.ro || !crate::proc::may_throttle() {
+            return;
+        }
+        let _e = fs_lock();
+        let heavy = || {
+            let (meta, data, data_limit) = self.backlog(&self.journal.borrow(), &self.cache.borrow(), 0);
+            meta >= 2 || data >= 2 * data_limit
+        };
+        for _ in 0..8 {
+            while heavy() && self.flushing.get() != 0 && !crate::proc::current().killed {
+                crate::proc::sleep_nointr(self.flush_chan());
+            }
+            if !heavy() || crate::proc::current().killed || crate::proc::flush_sleepable(|| self.flush()).is_err() {
+                break;
+            }
+        }
     }
 
     /// 書いていないものの、たまりぐあい: (メタデータが、書き出しを頼む数の何倍か, 中身のブロックの数, その頼む数)。メタデータは、
@@ -7590,6 +7622,9 @@ impl Inode for ExtInode {
     }
     fn ready(&self, what: Soon) {
         crate::vm::free_room(0);
+        if what.changes() {
+            self.fs.make_room();
+        }
         crate::proc::io_restart(|| {
             let _e = fs_lock();
             let _ = self.fs.ready(self.ino, what);

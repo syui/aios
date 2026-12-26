@@ -721,6 +721,13 @@ pub enum Soon<'a> {
     Xattr(bool),
 }
 
+impl Soon<'_> {
+    /// 書きかえるものか (読んだ時刻のほかを)
+    pub fn changes(&self) -> bool {
+        !matches!(self, Soon::Look(_) | Soon::List | Soon::Read(..) | Soon::Xattr(false))
+    }
+}
+
 /// カーネルの中だけの戻り値: ディスクを眠って待つあいだにファイルシステムが書きかえられたので、読みを
 /// 頭からやりなおす (extfs の with_block → file::read_sleepable がやりなおす。ユーザーには返さない)
 pub const ERETRY: i64 = 512;
@@ -2310,7 +2317,7 @@ pub fn file_accessed(ino: &InodeRef, path: &str, flags: u32) {
         learn(u64::MAX);
         return;
     }
-    ino.ready(Soon::Attr);
+    ino.ready(Soon::Xattr(false));
     if ino.set_atime(now).is_ok()
         && cached
         && let Some(u) = relatime_until(&Meta { atime: now, ..m }, now)
