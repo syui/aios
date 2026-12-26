@@ -34,6 +34,14 @@ pub struct Sb {
     anon: bool,
 }
 
+impl Drop for Sb {
+    fn drop(&mut self) {
+        if !self.anon {
+            fs_gone(self.id);
+        }
+    }
+}
+
 impl Sb {
     /// 言わなければ、どちらも RAM のページの半分 (Linux の shmem_default_max_blocks と max_inodes)
     fn new(max_blocks: usize, max_inodes: usize) -> Arc<Sb> {
@@ -451,17 +459,16 @@ pub const F_SEAL_EXEC: u32 = 0x20;
 
 static NEXT_INO: Bkl<u64> = Bkl::new(1);
 
-/// inode の数と上限 (ヒープを使いきらないように: 1 つ 300 バイトほどで、作りつづけるとヒープが足りなくなる。
-/// 上限で ENOSPC。Linux の nr_inodes と同じ考え。ヒープの大きさに合わせて: 64 MiB で 65536)
+/// inode の数 (/proc/ai/mem の tmpfs)
 static INODES: Bkl<usize> = Bkl::new(0);
 
-fn inode_limit() -> usize {
-    (crate::heap::size() / 1024).max(65536)
+pub fn inodes() -> usize {
+    *INODES.get()
 }
 
-/// (いまの inode の数, 上限)。/proc/ai/mem の tmpfs
-pub fn inodes() -> (usize, usize) {
-    (*INODES.get(), inode_limit())
+/// 名前か inode を 1 つふやしてよいか: 名前もリンク先もヒープにあり、消すまでのこる (heap::keep)。だめなら ENOSPC
+fn room() -> Result<(), i64> {
+    crate::heap::keep(crate::memlayout::PGSIZE).map_err(|_| -ENOSPC)
 }
 
 impl Drop for TmpInode {
@@ -469,10 +476,10 @@ impl Drop for TmpInode {
         *INODES.get() -= 1;
         self.sb.put_inode();
         // 中のものは 1 つずつ (ふつうに落とすと、深いディレクトリでカーネルのスタックがあふれる)
-        let mut kids: Vec<Rc<TmpInode>> = match self.node.get_mut() {
-            Node::Dir(m) => core::mem::take(m).into_values().collect(),
-            _ => Vec::new(),
-        };
+        let mut kids = crate::heap::Bag::new();
+        if let Node::Dir(m) = self.node.get_mut() {
+            kids.extend(core::mem::take(m).into_values());
+        }
         while let Some(c) = kids.pop() {
             if Rc::strong_count(&c) == 1
                 && let Node::Dir(m) = &mut *c.node.borrow_mut()
@@ -735,9 +742,12 @@ impl Options {
 /// 付けなおし (mount -o remount,size=…): size と nr_inodes を変え、見せる文字もそのとおりに (Linux の shmem_reconfigure:
 /// mode と uid、gid は、はじめのまま)
 pub fn reconfigure(root: &InodeRef, o: &Options) -> Result<(), i64> {
-    let Some(t) = root.as_any().downcast_ref::<TmpInode>() else { return Ok(()) };
-    t.sb.change(o)?;
-    let old = crate::vfs::fs_opts(t.sb.id);
+    root.as_any().downcast_ref::<TmpInode>().map_or(Ok(()), |t| reconfigure_sb(&t.sb, o))
+}
+
+fn reconfigure_sb(sb: &Sb, o: &Options) -> Result<(), i64> {
+    sb.change(o)?;
+    let old = crate::vfs::fs_opts(sb.id);
     let keep = |k: &str| old.split(',').find(|s| s.starts_with(k)).map(|s| alloc::format!(",{}", s)).unwrap_or_default();
     let mut s = o.blocks.map_or_else(|| keep("size="), |b| alloc::format!(",size={}k", b * (PGSIZE as u64 / 1024)));
     s.push_str(&o.inodes.map_or_else(|| keep("nr_inodes="), |n| alloc::format!(",nr_inodes={}", n)));
@@ -745,7 +755,7 @@ pub fn reconfigure(root: &InodeRef, o: &Options) -> Result<(), i64> {
         s.push(',');
         s.push_str(kv);
     }
-    set_fs_opts(t.sb.id, s);
+    set_fs_opts(sb.id, s);
     Ok(())
 }
 
@@ -758,7 +768,7 @@ pub fn parse_data(data: &str) -> Result<Options, i64> {
             Some((k, v)) => (k, Some(v)),
             None => (kv, None),
         };
-        if matches!(k, "ro" | "rw" | "sync" | "async" | "dirsync" | "lazytime" | "nolazytime" | "mand" | "nomand" | "source") {
+        if crate::vfs::generic_opt(k) {
             continue;
         }
         match o.param(k, v) {
@@ -811,6 +821,10 @@ impl TmpInode {
 }
 
 impl Inode for TmpInode {
+    fn reconfigure(&self, data: &str) -> Result<(), i64> {
+        reconfigure_sb(&self.sb, &parse_data(data)?)
+    }
+
     // ディレクトリの中の 1 つと、呼ぶ人の 1 つ (リンクがいくつもあれば、いつも true)
     fn others(&self, rc: usize) -> bool {
         rc > 2
@@ -1112,9 +1126,7 @@ impl Inode for TmpInode {
     }
 
     fn create(&self, name: &str, mode: u32, node: NewNode) -> Result<InodeRef, i64> {
-        if *INODES.get() >= inode_limit() {
-            return Err(-ENOSPC);
-        }
+        room()?;
         crate::vfs::name_changed(self.id(), name);
         let mode = node.type_bits() | (mode & 0o7777);
         let node = match node {
@@ -1141,9 +1153,7 @@ impl Inode for TmpInode {
         if !matches!(*self.node.borrow(), Node::Dir(_)) {
             return Err(-ENOTDIR);
         }
-        if *INODES.get() >= inode_limit() {
-            return Err(-ENOSPC);
-        }
+        room()?;
         let t = TmpInode::new(&self.sb, S_IFREG | (mode & 0o7777), Node::File(Data::Owned(Pages::new(&self.sb))))?;
         t.attr.borrow_mut().nlink = 0;
         t.linkable.set(linkable);
@@ -1162,6 +1172,7 @@ impl Inode for TmpInode {
         }
         // つけたしたリンクも 1 つに数える (Linux の shmem_link。はじめの名前は inode の分)
         let more = t.attr.borrow().nlink > 0;
+        room()?;
         if more {
             self.sb.take_inode()?;
         }

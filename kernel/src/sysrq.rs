@@ -23,7 +23,7 @@ fn dump() {
             proc::State::Unused => "unused",
         };
         let tf = p.tf_ref();
-        crate::println!("[{}] pid {} tgid {} ppid {} {} chan {:#x} wake_at {} pc {:#x} x8 {} x0 {:#x}", p.slot(), p.pid, p.tgid, p.ppid, st, p.chan, p.wake_at, tf.pc(), tf.sysno(), tf.arg(0));
+        crate::println!("[{}] pid {} tgid {} ppid {} {} chan {:#x} wake_ns {} pc {:#x} x8 {} x0 {:#x}", p.slot(), p.pid, p.tgid, p.ppid, st, p.chan, p.wake_ns, tf.pc(), tf.sysno(), tf.arg(0));
     }
     crate::println!("ticks {} current {:?}", crate::timer::ticks(), proc::cur());
 }
@@ -52,13 +52,13 @@ pub fn threads_text() -> alloc::string::String {
             p.last_sys.0,
             p.last_sys.1,
             p.last_sys.2,
-            p.wake_at,
+            p.wake_ns / crate::timer::TICK_NS,
             p.nrun,
             core::str::from_utf8(&p.comm[..n]).unwrap_or("?")
         ));
         // poll / select で眠っているなら、見張っている印 (見張るものの場所の下 24 ビット)。* は何でも
         if p.state == proc::State::Sleeping && p.chan == proc::poll_chan() {
-            match &p.poll_keys {
+            match p.poll_keys.as_ref().and_then(|k| k.keys.as_ref()) {
                 None => out.push_str("      poll *\n"),
                 Some(k) => {
                     let ks: alloc::vec::Vec<alloc::string::String> = k.iter().take(16).map(|k| alloc::format!("{}", k & 0xffffff)).collect();

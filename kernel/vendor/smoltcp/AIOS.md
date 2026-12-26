@@ -138,14 +138,28 @@ heapless は 0.8 でなく 0.9.4 から (0.8 には RUSTSEC-2026-0574〜0582)。
   CUBIC は f64 で、窓を送ってよい残り (`max_send`) とくらべ、セグメントの大きさは窓を見なかった。いまは Linux の snd_cwnd のように
   セグメントで数え、出ているもの (送って ACK のないもの。重複 ACK の数は着いたものとして引く: SACK のない Reno の sacked_out) と
   くらべる。はじめは 10 (RFC 6928)、slow start は ACK された数だけ増やし (tcp_slow_start)、窓を使いきっていなければ増やさない
-  (tcp_cwnd_validate と tcp_is_cwnd_limited)。重複 ACK 3 つでアルゴリズムの ssthresh まで下げ (PRR はせず、一度に)、fast recovery の
-  あいだは増やさない。時間切れでは ssthresh を 1 度だけ下げ (同じ落ちの送りなおしでは下げない: tcp_enter_loss)、窓を 1 にして
-  slow start から。RTO より長くデータを送らなかったら、RTO ごとに半分にする (tcp_cwnd_restart)。CUBIC は tcp_cubic.c と同じ
+  (tcp_cwnd_validate と tcp_is_cwnd_limited)。SACK のない相手なら、重複 ACK 3 つでアルゴリズムの ssthresh まで一度に下げ、
+  fast recovery のあいだは増やさない (SACK があれば、つぎの項)。時間切れでは ssthresh を 1 度だけ下げ (同じ落ちの送りなおしでは下げない: tcp_enter_loss)、窓を 1 にして
+  slow start から。その時間切れがまちがいだったとわかったら (`process_loss`、`Undo`、`Frto`)、窓と ssthresh を元に戻して、残りは
+  送りなおさない (tcp_process_loss と tcp_try_undo_loss): 送りなおしたものより古い時刻印の ACK が来たとき (RFC 3522) と、
+  はじめの ACK のあとに新しいものを出してみて、1 度しか送っていないものの ACK が来たとき (F-RTO、RFC 5682 の 2.1)。送りなおした
+  ところの終わりは `AiosStats` の `resent`。RTO より長くデータを送らなかったら、RTO ごとに半分にする (tcp_cwnd_restart)。CUBIC は tcp_cubic.c と同じ
   整数の計算 (cubic_root の表、beta 717/1024、fast convergence、TCP friendliness。HyStart はしない: smoltcp は RTT を 1 往復に
   1 度、ms でしか測らない)、Reno は tcp_reno_cong_avoid と tcp_reno_ssthresh。アルゴリズムを変えても窓はそのまま。`aios_info` の
   `cwnd` と `ssthresh`。送る箱を広げる `grow_tx` も足した (広げるのは aios の inet.rs)。このファイルのテスト (`test_cwnd_*`、
-  `congestion` の中のもの。`--features socket-tcp-cubic,socket-tcp-reno` で) と test/x86-net.py。もとのテストのうち 2 つは
+  `test_frto_*`、`test_undo_by_timestamp`、`congestion` の中のもの。`--features socket-tcp-cubic,socket-tcp-reno` で) と test/x86-net.py。もとのテストのうち 2 つは
   輻輳制御なしで (時間切れのあと、窓 1 では 1 つしか送らない)
+- 送る側の SACK (`src/socket/tcp/sack.rs`、`src/socket/tcp.rs` の `board`、`find_loss`、`on_sack_cwnd`、`hole`、`piece`、
+  `reorder_at`、`congestion.rs` の `cut` と `reduce`): 足したもの (もとは相手の SACK を読まない)。RFC 6675 と Linux の
+  tcp_sacktag_write_queue、RACK、tcp_cwnd_reduction の考えで、segment の列がないので、バイトの範囲で持つ。相手が持つ範囲は 64 まで、
+  送りなおした範囲は 128 まで: 仕事はどれも表を 1 度たどるだけ (細かい SACK をたくさん送る相手に CPU を使わせない。あふれたものは
+  おぼえず、むだに送りなおすだけ)。穴のうしろに 3 つ分 (か 3 つの範囲) が届けば落ちた。それより少なければ、いちばん短い RTT の 4 分の
+  1 だけ待って、まだ穴なら落ちた。送りなおしたものは、それよりあとに送ったものが 3 つ届いてもまだなら、また落ちた。落ちた
+  ものは窓のゆるすだけまとめて送り、窓は届いた数に合わせて ssthresh へ下げる (PRR、RFC 6937)。smoltcp は届いた ACK をみな読んで
+  から送るので、読んだ ACK がゆるした分は次に送るまでためておく。時間切れのあとは、相手が持つところをとばす。SACK で持つと
+  言ったところの途中までの ACK が来たら (reneging)、言ったことをみな忘れる。`aios_info` の `sacked`、`lost`、`again`。
+  D-SACK (むだに送りなおしたとわかる) はまだ見ない。テストは `sack` と `congestion` の中のもの、`test_far_receiver` (200 ms はなれて、
+  いろいろに落とす相手)、test/x86-net.py
 
 - TCP のソケットの数 (`src/socket/tcp.rs` の `AiosStats`、`AiosInfo`、`aios_info`、`RttEstimator` の `min`): 足したもの。送った・
   受けたセグメントとデータのセグメント、送った・送りなおした・受けた・確かめられたバイト、送りなおしの数、受けたいちばん大きい
@@ -160,7 +174,8 @@ smoltcp を上げるときは、新しい版の写しにこれらをあてなお
   ソケットを見て回った (1 万本のつながりがあると 1 回 100 µs より上)。いまは、受けるものは番地とポートの表から
   (同じものが 2 つあれば、もとと同じく番号の小さいほう)、送るものは次にすることの時刻 (`poll_at`) の順の列から。ソケットに
   さわった人 (`get_mut`、`iter_mut`、`change`) は印 (`stale`) をつけるだけで、表を使う前に `settle` がそれだけを見なおす。
-  近所さがしを待つものは、答えがいつ来たか分からないので、送る前に毎回見る (`ask_neighbors`)。
+  近所さがしを待つものは、近所の表が変わったとき (答えが来た、しくじった、番地や道が変わった: `neighbor.rs` の `changed`) だけ、
+  みな見なおす (`ask_neighbors`)。それぞれが自分で聞きなおす時刻は、列にある。
   `AIOS_CHECK` を立てると (aios の試し用のカーネル)、みなに送らせてみて、列になかったのに送ったものを `AIOS_MISSED` に数える。
 - 変わったソケット (`SocketSet::take_touched`): 足したもの。パケットを受けたもの、送るデータグラムが出ていったもの、
   時計で状態の変わったものだけを返す。aios の net.rs は、その持ち主だけを起こす。`SocketHandle::index` と

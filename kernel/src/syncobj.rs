@@ -25,7 +25,6 @@ const EBADF: i64 = 9;
 const ENOMEM: i64 = 12;
 const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
-const EMFILE: i64 = 24;
 const ETIME: i64 = 62;
 
 // ioctl の番号 (drm.h)
@@ -636,7 +635,7 @@ pub fn ioctl(tab: &Bkl<Table>, nr: u32, a: &mut [u8]) -> Result<(), i64> {
                     return Err(-EINVAL);
                 }
                 let ops = Rc::new(SyncobjFile(find(tab, h).ok_or(-EINVAL)?));
-                me.files().add(file::new(Kind::Ops(ops), file::O_RDONLY), true, 0).ok_or(-EMFILE)?
+                me.files().add(file::new(Kind::Ops(ops), file::O_RDONLY), true, 0)?
             };
             set32(a, 8, fd as u32);
             Ok(())

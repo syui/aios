@@ -13,6 +13,7 @@
 // aios なら、/proc/bkl のロックなしの getdents64 の数が増えること
 // 1 行に ok NAME か FAIL NAME、おしまいに dentsfast: N failed
 #define _GNU_SOURCE
+#define _LARGEFILE64_SOURCE // musl の struct dirent64
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>

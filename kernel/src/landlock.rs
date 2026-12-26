@@ -122,6 +122,10 @@ fn view(d: &Domain) -> &Layers {
 
 /// path が base の下か (base 自身も)
 fn beneath(path: &str, base: &str) -> bool {
+    // ほかのマウントの namespace か、はなれたマウントのもの (home.rs の印つき) は、文字でなく、ものとして
+    if path.starts_with('\0') || base.starts_with('\0') {
+        return crate::vfs::beneath_far(path, base);
+    }
     base.is_empty() || path == base || (path.starts_with(base) && path.as_bytes().get(base.len()) == Some(&b'/'))
 }
 
@@ -426,7 +430,7 @@ pub fn create_ruleset(attr: usize, size: usize, flags: u64) -> R {
     }
     let r = Rc::new(RefCell::new(Ruleset { fs, net, scoped, perms, quiet_fs: qfs, quiet_net: qnet, ..Default::default() }));
     let f = crate::file::new(crate::file::Kind::Landlock(r), crate::file::O_RDWR);
-    let fd = crate::proc::current().files().add(f, true, 0).ok_or(-24)?;
+    let fd = crate::proc::current().files().add(f, true, 0)?;
     Ok(fd as i64)
 }
 
@@ -470,7 +474,8 @@ pub fn add_rule(fd: u64, ty: u64, attr: usize, flags: u64) -> R {
             if !is_dir && allowed & !FS_FILE != 0 {
                 return Err(crate::why::inval());
             }
-            rs.paths.push((path.trim_start_matches('/').into(), allowed));
+            let base = f.node().map_or_else(|| path.trim_start_matches('/').into(), |(_, s)| s.here().trim_start_matches('/').into());
+            rs.paths.push((base, allowed));
             Ok(0)
         }
         NET_PORT => {

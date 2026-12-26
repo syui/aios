@@ -201,7 +201,7 @@ def main():
         open(conf, "w").write('[inject-error]\nevent = "read_aio"\nerrno = "5"\nsector = "40000"\nonce = "on"\n\n[inject-error]\nevent = "read_aio"\nerrno = "5"\nsector = "50000"\nonce = "off"\n')
         log = boot(elf, "bad", "aiostest=bad root=PARTUUID=%s2" % STICK[:-1], usb +
                    ["-drive", "if=none,id=b,format=raw,werror=report,rerror=report,file=blkdebug:%s:%s" % (conf, img("foreign.img")), "-device", "ide-hd,drive=b,bus=ide.0"])
-        check("a sector that cannot be read", log, ["once: ok\n", "bad: I/O error\n" if "bad: I/O error" in log else "bad: Input/output error\n", "next: ok\n", "first: ok\n", "errors: 0x7\n"] + done)
+        check("a sector that cannot be read", log, ["once: ok\n", "bad: I/O error\n" if "bad: I/O error" in log else "bad: Input/output error\n", "next: ok\n", "first: ok\n", "errors: 0x7\n", "I/O error, dev sdb, sector 50000 op 0x0:(READ)"] + done)
     if "slow" in names:
         qmp = os.path.join(tempfile.mkdtemp(prefix="ahci"), "q")
         log = boot(elf, "slow", "aiostest=slow root=PARTUUID=%s2" % STICK[:-1], usb +

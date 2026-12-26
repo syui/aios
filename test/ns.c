@@ -15,6 +15,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <dirent.h>
@@ -150,8 +151,10 @@ static int pid_first(void) {
     /* 孫は 2 番、wait は中の番号 */
     pid_t g = fork(); if (g == 0) _exit(getpid() == 2 ? 0 : 1);
     int st; pid_t w = waitpid(-1, &st, 0); if (w != 2 || WEXITSTATUS(st)) _exit(3);
-    /* /proc には中のものだけ、/proc/self は 1 */
-    char l[16] = {0}; readlink("/proc/self", l, 15); if (strcmp(l, "1")) _exit(4);
+    /* 外でマウントした /proc は、外の番号のまま (Linux の proc_pid_ns)。中でマウントしなおすと、中のものだけで、self は 1 */
+    char l[16] = {0}; readlink("/proc/self", l, 15); if (atoi(l) <= 1) _exit(4);
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS) || mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, 0)) _exit(9);
+    memset(l, 0, sizeof l); readlink("/proc/self", l, 15); if (strcmp(l, "1")) _exit(4);
     DIR *d = opendir("/proc"); struct dirent *e; int n = 0, other = 0;
     while ((e = readdir(d))) { if (e->d_name[0] >= '0' && e->d_name[0] <= '9') { n++; if (strcmp(e->d_name, "1")) other++; } }
     if (n != 1 || other) _exit(5);

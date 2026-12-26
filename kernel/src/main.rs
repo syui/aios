@@ -72,6 +72,7 @@ mod lockstat;
 mod fs;
 mod futex;
 mod heap;
+mod home;
 mod fasync;
 mod tlsf;
 mod initrd;
@@ -143,6 +144,7 @@ mod hwmon;
 mod systty;
 mod sysmisc;
 mod hwrng;
+mod devkmsg;
 mod ged;
 mod sndctl;
 mod sndmon;
@@ -282,6 +284,7 @@ pub extern "C" fn kmain() -> ! {
     vfs::notify::register_fan(&fanotify::OPS);
     // AF_UNIX: fd を閉じたあとの gc (システムコールの終わり) と、大きなロックなしの read / write (syscall::fast)
     file::register_release_deferred(unix::gc_check);
+    file::register_sent(unix::each_sent);
     file::register_fast_rw_sock(unix::fast_rw);
     syscall::register(socket::SYSCALLS, socket::sys);
     syscall::register(module::SYSCALLS, module::sys);
@@ -299,14 +302,14 @@ pub extern "C" fn kmain() -> ! {
     timer::init();
     // CPU の PMU (ARMv8 PMUv3: DTB の arm,armv8-pmuv3。割り込みは GIC のあとで)
     pmu::init();
-    // itimer と POSIX タイマー (Linux の CONFIG_POSIX_TIMERS)、timerfd の期限 (その時刻に: Linux の hrtimer。CPU の時計は
-    // tick ごと)
+    // itimer と POSIX タイマー (Linux の CONFIG_POSIX_TIMERS)、timerfd
     syscall::register(posix_timers::SYSCALLS, posix_timers::sys);
     timer::every(1, posix_timers::tick);
-    timer::every(1, timerfd::tick);
-    timer::hr_hook(posix_timers::hr);
+    timer::every(1, timer::cpu_run);
+    timer::on_set(posix_timers::clock_was_set);
+    timer::on_set(timerfd::clock_was_set);
     signal::on_dequeue(posix_timers::dequeued);
-    timer::hr_hook(timerfd::hr);
+    signal::on_heard(posix_timers::heard);
     vdso::init();
     // ACPI の機械は RTC を表に書かない (PL031 は DTB だけ): 読めなければ、時刻は EFI の GetTime から (Linux の rtc-efi)。
     // QEMU は PL031 も読めるので、ちがいを出す (test/acpi-boot.sh でたしかめる)。PC では聞かない
@@ -343,8 +346,8 @@ pub extern "C" fn kmain() -> ! {
     arch::power::prepare(sysacpi::s5, sysacpi::pts5);
     audit::init();
     // 装置のないファイルシステム (Linux の register_filesystem: mount(2) と、起動のときの /proc や /sys が引く)
-    vfs::register_filesystem("proc", |_| Ok(procfs::new_root()));
-    vfs::register_filesystem("sysfs", |_| Ok(sysfs::new_root()));
+    vfs::register_filesystem("proc", procfs::mount);
+    vfs::register_filesystem("sysfs", sysfs::mount);
     // 部屋やコンテナの /dev/pts (マウントごとに別の端末の組)
     vfs::register_filesystem("devpts", devpts::mount);
     vfs::register_filesystem("securityfs", |_| Ok(securityfs::new_root()));
@@ -360,6 +363,7 @@ pub extern "C" fn kmain() -> ! {
     vfs::register_filesystem("fusectl", fuse::mount_ctl);
     fuse::init();
     loopdev::init();
+    devkmsg::init();
     // /dev/hwrng (hw_random: 乱数の装置のドライバは、それより前に hwrng.rs に置いている)
     hwrng::init();
     // /dev/uhid (Bluetooth の装置)

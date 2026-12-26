@@ -23,6 +23,8 @@ mkdir -p r/bin r/data r/etc l/blobs/sha256
 cp /usr/bin/aish /usr/bin/coreutils r/bin/
 ln -s aish r/bin/sh
 NG=${NETGATE:-}
+kills() { sed 's/.*"oom_kills":\([0-9]*\),.*/\1/' /proc/ai/heap; }
+kills0=$(kills)
 [ -n "$NG" ] || { fetch http://10.0.2.2:8000/bin/netgate -o netgate > /dev/null 2>&1 && NG=$D/netgate; }
 [ -n "$NG" ] && cp "$NG" r/bin/netgate && chmod 755 r/bin/netgate
 for c in cat cut dd df echo head id ls sleep stat tail touch wc chroot hostname printf true cp chmod tr test; do ln -s coreutils r/bin/$c; done
@@ -49,6 +51,16 @@ I="--image $D/l"
 # はじめの 1 つで層をひろげる。そのあとは、いっしょに動かす
 t runs "$(run $I sh -c 'echo hi; id -u' | tail -2)" "$(printf 'hi\n1000')"
 p() { name=$1; shift; "$@" > "$name.out" 2>&1; echo "rc $?" >> "$name.out"; }
+# p を、出力に $1 (grep の式) が出るまで (20 秒まで): サーバーの起きる早さは、機械とその混みぐあいによる
+pw() {
+  re=$1
+  shift
+  for _ in $(seq 40); do
+    p "$@"
+    grep -q "$re" "$1.out" && return
+    sleep 0.5
+  done
+}
 
 p caps run $I cat /proc/self/status &
 p root run $I sh -c 'touch /x; touch /bin/x; (: > /data/x)' &
@@ -66,6 +78,7 @@ p shmem run -m 24m $I sh -c 'exec head -c 60000000 /dev/zero > /tmp/f' &
 p init run --init $I sh -c '(sleep 0.2 &); sleep 0.6; for f in /proc/[0-9]*/stat; do cat $f; done; exit 7' &
 p chroot run $I chroot / true &
 p hostname run $I hostname elsewhere &
+p kernel run $I sh -c 'cd /proc; ls ai 2>/dev/null; cat bkl kmsg strace sysstat threads 2>/dev/null; stat -c %a /sys; (echo x > ai/ctl) 2>/dev/null && echo written; echo end' &
 p nested run $I sh -c 'ls /run/aiosd.sock' &
 p small run -m 1m $I true &
 p bad run -m 5x $I true &
@@ -104,8 +117,9 @@ if [ -n "$NG" ]; then
   box=$!
   $A -p 127.0.0.1:7102:80 $I netgate serve 80 second > pub2.out 2>&1 &
   box2=$!
-  sleep 2
-  p published r/bin/netgate say 127.0.0.1 7100
+  pw '^rc 0' published r/bin/netgate say 127.0.0.1 7100
+  pw '^rc 0' second r/bin/netgate say 127.0.0.1 7102
+  grep -c ':1BBC 00000000:0000 0A' /proc/net/tcp > shown.out
   p inner r/bin/netgate say 127.0.0.1 80
   p taken run -p 7100:81 $I true
   p one run $I netgate kill1
@@ -153,9 +167,8 @@ networks: {away: }
 EOF
   C="$A compose -p guard -f c/compose.yml"
   p c-up $C up -d
-  sleep 2
-  p c-page r/bin/netgate say 127.0.0.1 7103
-  p c-ps $C ps
+  pw '^rc 0' c-page r/bin/netgate say 127.0.0.1 7103
+  pw '^flaky  *exited' c-ps $C ps
   p c-again $C up -d
   echo ping | $C exec -T db sh -c 'cat; id -u; hostname; test -e /tmp/up; exit 9' > c-exec.out 2>&1; echo "rc $?" >> c-exec.out
   p c-noexec $C exec flaky true
@@ -166,8 +179,7 @@ EOF
   kill $x
   wait $x 2>/dev/null
   $C restart web
-  sleep 1
-  p c-page2 r/bin/netgate say 127.0.0.1 7103
+  pw '^rc 0' c-page2 r/bin/netgate say 127.0.0.1 7103
   for f in /proc/[0-9]*/cmdline; do tr '\0' ' ' < $f 2>/dev/null; echo; done | grep -c '^sleep 96' > c-left.out
   # もう一度の up -d: web は変わり、extra は新しく (volume に image の /bin の中身)、flaky はなくなり、db は動いたまま
   $C exec -T db touch /tmp/same
@@ -185,11 +197,10 @@ EOF
   O=$C
   C="$A compose -p guard -f c/next.yml -f c/more.yml"
   p c-change $C up -d
-  sleep 1
-  p c-page3 r/bin/netgate say 127.0.0.1 7103
+  pw '^rc 0' c-page3 r/bin/netgate say 127.0.0.1 7103
   p c-kept $C exec -T db ls /tmp/same
-  p c-udp $C exec -T web netgate ask extra 5433
-  p c-udp2 r/bin/netgate ask 127.0.0.1 7104
+  pw '^rc 0' c-udp $C exec -T web netgate ask extra 5433
+  pw '^rc 0' c-udp2 r/bin/netgate ask 127.0.0.1 7104
   p c-orphans $C up -d --remove-orphans
   p c-ps2 $C ps
   printf 'services: {extra: {image: %s/none}}\n' $D > c/more.yml
@@ -225,10 +236,12 @@ t tmpfs-noexec "$(grep -c '^126$' tmpdef.out)" 1
 t tmpfs-exec "$(grep -c '^0$' tmpexec.out)" 1
 t pids-limit "$(grep -c "fork" forks.out | grep -c '^[1-9]')" 1
 t memory-limit "$(tail -1 memory.out)$(grep -c survived memory.out)" "rc 1370"
+t memory-limit-own "$(kills)" "$kills0"
 t memory-limit-tmpfs "$(tail -1 shmem.out)" "rc 137"
 t init "$(grep -c ') Z ' init.out)$(tail -1 init.out)" "0rc 7"
 t no-chroot "$(grep -c 'Operation not permitted' chroot.out)" 1
 t no-hostname "$(grep -c 'Operation not permitted' hostname.out)" 1
+t no-kernel-tools "$(o kernel)" "$(printf '755\nend\nrc 0')"
 t no-aiosd "$(tail -1 nested.out)" "rc 2"
 t too-small "$(tail -1 small.out)" "rc 125"
 t bad-size "$(tail -1 bad.out)" "rc 2"
@@ -238,6 +251,7 @@ t term-no-init "$(o term1)" "rc 143"
 t orphan "$(o orphan)" 0
 if [ -n "$NG" ]; then
   t publish "$(o published)" "$(printf 'published\nrc 0')"
+  t publish-shown "$(o shown)" 1
   t publish-only "$(o inner)" "$(printf 'refused\nrc 1')"
   t first-is-safe "$(o one)" "$(printf 'alive 2\nalive 1\nrc 0')"
   t publish-taken "$(tail -1 taken.out)" "rc 125"
@@ -253,7 +267,8 @@ if [ -n "$NG" ]; then
   t compose-ps "$(tr -s ' ' < c-ps.out | grep -E '^(db|web|flaky) ' | cut -d ' ' -f 1-3 | sed 's/ [0-9]*s$//')" "$(printf 'db running (healthy)\nflaky exited (3)\nweb running')"
   t compose-restart "$(sed -n 's/.*exited with code //p' c-flaky.out | head -3)" "$(printf '3, starting again in 100ms\n3, starting again in 200ms\n3')"
   t compose-same "$(grep -v 'flaky: was not running' c-again.out)$(grep -v flaky c-same.out)" "rc 0rc 0"
-  t compose-change "$(o c-change)" "$(printf 'aibox compose: extra: new\naibox compose: web: changed\naibox compose: flaky: not in the file any more, and left as it is (--remove-orphans stops it)\naibox compose: db: cannot reach extra until it starts again (aibox compose restart db)\nrc 0')"
+  # (flaky は、しくじって起きなおすところなら、つなげる先の知らせも出る)
+  t compose-change "$(o c-change | grep -v 'flaky: cannot reach')" "$(printf 'aibox compose: extra: new\naibox compose: web: changed\naibox compose: flaky: not in the file any more, and left as it is (--remove-orphans stops it)\naibox compose: db: cannot reach extra until it starts again (aibox compose restart db)\nrc 0')"
   t compose-changed "$(o c-page3)$(o c-kept)" "$(printf 'new\nrc 0/tmp/same\nrc 0')"
   t compose-udp "$(o c-udp)$(o c-udp2)" "$(printf '172.18.0.5\nrc 0172.17.0.1\nrc 0')"
   t compose-orphans "$(tail -1 c-orphans.out)$(grep -c flaky c-ps2.out)$(grep -c running c-ps2.out)" "rc 004"

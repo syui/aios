@@ -69,9 +69,9 @@ impl file::FileOps for SignalFile {
     fn nowait(&self) -> bool {
         true
     }
-    fn fdinfo(&self) -> alloc::string::String {
+    fn fdinfo(&self) -> Result<alloc::string::String, i64> {
         // Linux と同じ: 待っているシグナルの組 (16 進)
-        alloc::format!("sigmask:\t{:016x}\n", self.mask.get())
+        Ok(alloc::format!("sigmask:\t{:016x}\n", self.mask.get()))
     }
     fn event_gen(&self) -> u64 {
         crate::signal::GEN.load(core::sync::atomic::Ordering::Relaxed)
@@ -107,7 +107,7 @@ fn signalfd4(fd: i64, mask: usize, size: usize, flags: u64) -> Result<i64, i64> 
     }
     // Linux と同じく O_RDWR で開く (anon_inode_getfile)。書けば EINVAL
     let fl = file::O_RDWR | if flags & SFD_NONBLOCK != 0 { file::O_NONBLOCK } else { 0 };
-    let fd = proc::current().files().add(file::new(Kind::Ops(Rc::new(SignalFile { mask: Cell::new(m) })), fl), flags & SFD_CLOEXEC != 0, 0).ok_or(-24)?;
+    let fd = proc::current().files().add(file::new(Kind::Ops(Rc::new(SignalFile { mask: Cell::new(m) })), fl), flags & SFD_CLOEXEC != 0, 0)?;
     Ok(fd as i64)
 }
 

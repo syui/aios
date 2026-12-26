@@ -342,6 +342,9 @@ static const struct {
     {"fanotify-read-error", "fanotify の read で、2 つめから先のできごとの fd を開けない (EMFILE ほか) ときは、そのできごとをためたまま (先頭に戻す) で、写せた分の長さを返す。次の read はそのできごとから (またしくじればエラー)。Linux は写せた分を返し、しくじったできごとはなくなってエラーも分からない (fanotify(7) の BUGS)。test/chosen.c が確かめる"},
     {"fanotify-fd-perm", "fanotify のできごとの fd は、読む人 (read を呼んだ人の uid と capability) がそのファイルを event_f_flags の口で開けるときだけ渡す。開けなければ FAN_NOFD (FAN_REPORT_FD_ERROR なら -EACCES)。Linux は読む人を見ずに開いて渡すので、CAP_SYS_ADMIN のまま euid を変えた人に読めないファイルの fd が渡る (fanotify(7) の BUGS)。test/chosen.c が確かめる"},
     {"fsync-error-sticky", "ディスクへの書き出しにしくじったページは書いていない印をのこして次の書き出しでまた書き、書けるまで fsync (fdatasync、syncfs、sync_file_range、msync、O_SYNC の write も) がそのエラーを返す。Linux はページを書いたことにして、エラーは開いたものごとに 1 度だけ (やりなおしの fsync は 0 なのにデータはない: fsyncgate)。ロボットはディスクをしくじらせない (test/chosen.c が fail io で確かめる)"},
+    {"deep-path", "根からのパスが 64 KiB より長いディレクトリは cwd、根、マウント先にできず、そこのものは開けない (ENAMETOOLONG)。長いパスを持ちすぎると ENOMEM。Linux は dentry なので、深さに上限がない。aios はパスを文字で持つ (test/chosen.c と test/deeppath.c がたしかめる)"},
+    {"mount-total", "特権のない人のマウントは、どの namespace のものも合わせて、カーネルのヒープの 4 KiB に 1 つまで (ENOSPC)。Linux の上限は 1 つの namespace ごと (fs.mount-max) だけで、合わせた数は cgroup の memory.max に任せる (test/chosen.c がたしかめる)"},
+    {"pipe-hard", "fs.pipe-user-pages-hard は、はじめから RAM の 1/8 のページ (特権のない人がこえると pipe は ENFILE)。Linux のはじめは 0 (限りなし)。ロボットはそんなに作らない (test/chosen.c がたしかめる)"},
 };
 
 // 手本の Linux のまちがい (直るまで、Linux の側でただして答えにする。見つけた版と、どう直るべきかも)

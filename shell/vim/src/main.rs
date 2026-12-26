@@ -30,6 +30,7 @@ const VIM: &[Arg] = &[
     arg("pace", Int, "new と keys を打って見せる: 1 文字に何 ms か (new は 10、keys は 60 くらい。人が画面を見ているとき)。なければ一度に"),
     arg("ex", Str, "ex コマンド (w、wa、%s/a/b/g、u、cd DIR など)。出たものは out に"),
     arg("run", Str, "変えたものをみな保存して、このコマンドを vim のいまのディレクトリで動かし、終わるのを待つ (go test、make など。下の窓にも出る)。{status, ms, out, errors (path:行:桁: わけ)}。しくじれば、はじめのエラーの行に移って、まわりのソースも。!! なら前と同じコマンド"),
+    arg("live", Bool, "run を、ソースの右の、本物の端末の窓で (動く絵、色のあるもの、top のようなもの)。out は、終わったとき (running なら、いま) 見えているもの"),
     arg("wait_ms", Int, "run が終わるのを待つ長さ (既定 20000、50000 まで)。過ぎたら running: true。保存したあとの check なら既定 5000)。run なしでこれだけなら、つづきを待つ"),
     arg("stop", Bool, "動いている run を止める"),
     arg("keys", Str, "打つキー (gg=G、ihello<Esc> など。< そのものは <lt>)。さいごに打つ"),
@@ -81,7 +82,7 @@ fn main() {
         ],
     };
     let (me, mut demo) = (Arc::new(Mutex::new(Me::default())), None);
-    aish_plugin::run(spec, move |ev, v| match (ev, demo.as_ref().filter(|d: &&demo::Demo| d.busy())) {
+    aish_plugin::run(spec, move |ev, v| match (ev, demo.as_ref().filter(|d: &&demo::Demo| d.holds())) {
         // 見せているとちゅうの vim は、さわらせない
         ("tool", Some(d)) if s(v, "name") == "vim" => error(d.what()),
         ("tool", _) if s(v, "name") == "vim" => vim(v, &mut me.lock().unwrap()).unwrap_or_else(error),
@@ -152,7 +153,9 @@ fn vim(v: &Value, me: &mut Me) -> Result<Value, String> {
     if !edits.is_empty() {
         // 打って見せるのは、長くても SHOW まで (そのあいだ vim は答えない)
         let n = edits.iter().map(|e| s(e, "new").chars().count()).sum::<usize>().max(1) as u64;
-        q["pace"] = json!(a["pace"].as_u64().unwrap_or(0).min(SHOW.as_millis() as u64 / n));
+        // aish.vim は、直す所ごとに 200 ms、どこを直すかを見せる
+        let most = (SHOW.as_millis() as u64).saturating_sub(200 * edits.len() as u64) / n;
+        q["pace"] = json!(a["pace"].as_u64().unwrap_or(0).min(most));
         q["edits"] = json!(edits);
     }
     if !s(a, "keys").is_empty() {
@@ -185,6 +188,7 @@ fn vim(v: &Value, me: &mut Me) -> Result<Value, String> {
     }
     if !run.is_empty() {
         q["run"] = json!(run);
+        q["live"] = json!(a["live"] == true);
     }
     let mut notes = vec![];
     let mut r = match edited(&server, &mut q, &mut notes) {

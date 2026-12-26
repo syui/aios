@@ -144,7 +144,7 @@ pub fn record(pid: i32, st: i32) {
 }
 
 /// 知らせて消した (終わった) うしろのジョブの、プロセスごとのステータス。あとの wait PID が答えられるように (bash と同じく
-/// 覚えておく。新しいものから 64 まで)
+/// 覚えておく。新しいものから KEEP まで)
 static mut FORGOTTEN: Vec<(i32, i32)> = Vec::new();
 
 fn forget(j: &Job) {
@@ -153,8 +153,40 @@ fn forget(j: &Job) {
         f.retain(|(p, _)| *p != pid);
         f.push((pid, s.unwrap_or(0)));
     }
-    let n = f.len().saturating_sub(64);
+    let n = f.len().saturating_sub(KEEP);
     f.drain(..n);
+}
+
+/// 終わったジョブを覚えておく数
+const KEEP: usize = 4096;
+
+/// うしろのジョブの、もう終わった子をひきとる。ステータスはジョブに残すので、あとの wait、wait -n、jobs は同じ答え。ひきとらないと、長く
+/// 動くスクリプトが cmd & をくりかえすたびにゾンビが 1 つ残り、箱の pids.max や RLIMIT_NPROC を使いきる。コマンドの切れめごとに
+pub fn reap() {
+    if jobs().is_empty() {
+        return;
+    }
+    // だれか終わったかを、ひきとらずに見る。ジョブでない子 (コマンド置換など) は、それを待つところのもの
+    let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    if unsafe { libc::waitid(libc::P_ALL, 0, &mut si, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) } != 0 || unsafe { si.si_pid() } == 0 {
+        return;
+    }
+    let left: Vec<i32> = jobs().iter().flat_map(|j| j.pids.iter().filter(|(_, s)| s.is_none()).map(|(p, _)| *p)).collect();
+    for pid in left {
+        let mut st = 0;
+        if unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) } != pid {
+            continue;
+        }
+        record(pid, st);
+        if libc::WIFSIGNALED(st) && !interactive() && let Some(j) = jobs().iter().find(|j| j.pids.iter().any(|(p, _)| *p == pid)) {
+            crate::why::killed(pid, libc::WTERMSIG(st), &j.cmd);
+        }
+    }
+    let done = |j: &Job| matches!(j.state, JobState::Done(_));
+    for _ in KEEP..jobs().iter().filter(|j| done(j)).count() {
+        let old = jobs().iter().position(done).unwrap();
+        forget(&jobs().remove(old));
+    }
 }
 
 /// wait PID: その pid のジョブを待って、そのプロセスのステータス (パイプラインの途中のものでも)。もう知らせて消したもの
@@ -347,7 +379,7 @@ pub fn job_builtin(args: &[String]) -> Option<i32> {
             });
             Ok(0)
         }
-        "fg" | "bg" => find_job(args.get(1)).map(|idx| {
+        "fg" | "bg" => find_job(args.get(1)).and_then(|idx| if matches!(jobs()[idx].state, JobState::Done(_)) { Err("job has terminated".into()) } else { Ok(idx) }).map(|idx| {
             let j = &mut jobs()[idx];
             let target = if j.pgid > 0 { -j.pgid } else { j.pids[0].0 };
             if name == "fg" {
@@ -391,6 +423,11 @@ pub fn job_builtin(args: &[String]) -> Option<i32> {
                     continue;
                 }
                 match find_job(Some(a)) {
+                    // (もうひきとった番号は、ほかのプロセスのものかもしれない)
+                    Ok(idx) if matches!(jobs()[idx].state, JobState::Done(_)) => {
+                        eprintln!("kill: {}: no such process", a);
+                        st = 1;
+                    }
                     Ok(idx) => {
                         let j = &jobs()[idx];
                         let target = if j.pgid > 0 { -j.pgid } else { j.pids[0].0 };
@@ -443,6 +480,13 @@ fn wait(args: &[String]) -> Result<i32, i32> {
         while let Some(idx) = jobs().iter().position(|j| j.state == JobState::Running) {
             wait_job(idx, int)?;
         }
+        jobs().retain(|j| {
+            let done = matches!(j.state, JobState::Done(_));
+            if done {
+                forget(j);
+            }
+            !done
+        });
     }
     for a in ids {
         s = if a.starts_with('%') {
@@ -504,7 +548,10 @@ pub fn add_job(pgid: i32, pids: Vec<i32>, text: &str, bg: bool) -> i32 {
         if interactive() {
             eprintln!("[{}] {}", id, last_pid);
         }
+        reap();
         return 0;
     }
-    foreground(jobs().len() - 1)
+    let s = foreground(jobs().len() - 1);
+    reap();
+    s
 }

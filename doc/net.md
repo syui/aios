@@ -2,6 +2,7 @@
 
 ファイアウォール (nftables と conntrack)、netlink の道・番地・近所の表 (ip route、ip addr、ip neigh)、IPv6 (::1 と eth0)、
 分けた NET の中から見えるもの。どれも Linux と同じ口と答えで、`test/ldiff.sh` で手本の Linux とくらべる。
+つながらないとき、どこで止まっているかを調べるのは `aios net` (doc/tools.md の「つながらないわけ」)。
 
 ## 外からの TCP のつながり (inet.rs の ext_segment)
 
@@ -30,15 +31,23 @@ accept の行列 (backlog + 1) いっぱいなら SYN は捨て (相手が 1 秒
 tcp_sndbuf_expand と同じ 2 × max(10, cwnd) セグメントで、tcp_wmem[2] の 4 MiB まで。SO_SNDBUF を決めたものはその半分まで、みなの
 箱をあわせて RAM の 16 分の 1 まで)。32 KiB のままだと、往復 0.2 秒の相手へは 1 本 0.16 MB/s で頭打ちだった。出すのは、相手の
 窓と輻輳の窓の小さいほう。輻輳制御は写しの smoltcp で Linux と同じに書きなおした CUBIC (TCP_CONGESTION で reno も。
-kernel/vendor/smoltcp/AIOS.md): 窓はセグメントで数えて、はじめは 10。slow start は ACK されただけ増やし、重複 ACK 3 つで 70%
-(reno は半分)、時間切れで 1 にして slow start から。そのあとの増やしかたは tcp_cubic.c と同じ整数の計算。窓を使いきっていない
+kernel/vendor/smoltcp/AIOS.md): 窓はセグメントで数えて、はじめは 10。slow start は ACK されただけ増やし、落ちたとわかれば 70%
+(reno は半分)、時間切れで 1 にして slow start から (相手や道が止まっていただけで、落ちたのでなかったとわかれば、元の窓に戻す:
+F-RTO と時刻印)。そのあとの増やしかたは tcp_cubic.c と同じ整数の計算。窓を使いきっていない
 あいだは増やさず、RTO より長くデータを送らなかったら小さくする。tcp_info の snd_cwnd と snd_ssthresh はこの窓。
+
+落ちたところは、相手の SACK (届いたと言う範囲) を見て、まとめて送りなおす (kernel/vendor/smoltcp の `sack.rs`。Linux の
+tcp_sacktag_write_queue、RACK、PRR と同じ考え)。穴のうしろに 3 つ分届けば落ちた、少ししか届かなければ RTT の 4 分の 1 だけ待って
+から。窓は一度に下げず、届いた数に合わせて下げる。SACK は相手が好きに書けるので、おぼえる範囲は 64 まで、仕事はどれも 1 度たどる
+だけ (Linux の SACK Panic や SACK Slowness のように、細かい SACK で CPU やメモリを使わせない)。SACK のない相手には、いままでどおり
+重複 ACK で (穴は 1 往復に 1 つ)。
 
 たしかめ: `python3 test/x86-net.py BUSYBOX` は、QEMU の user のつなぎかた (SYN-ACK にすぐ答える) では見えないところを、
 イーサネットのフレームを自分で話す相手で見る: ACK の遅い相手、つながりかけのまま答えない相手、いちどにたくさんの SYN、ACK を
 ためる相手にむだに送りなおさないこと、落ちた 1 つだけを送りなおすこと、200 ms はなれた相手から (落ちるものがあっても) 速く
 落とせること (12 MiB が 2.7 秒。64 KiB の箱のままだと 50 秒)、200 ms はなれた相手へ (落ちるものがあっても) 速く送れること
-(12 MiB が 3.2 秒、落ちるものがあれば 14 秒。同じ相手へ Linux 7.3.9 は 2.4 秒と 12 秒。32 KiB の箱のままだと 77 秒)。
+(12 MiB が 2.9 秒、ところどころ落ちれば 13.0 秒、続けて 100 こ落ちれば 7.4 秒、相手が途中で 1 秒止まれば 3.8 秒。同じ相手へ
+Linux 7.3.9 は 3.0、12.4、7.4、3.9 秒。SACK を見なければ 100 こで 27.6 秒、32 KiB の箱のままだと 77 秒)。
 
 外の相手が答えなくなったら、Linux と同じころにあきらめる: connect は SYN を 1、2、3、4、5、7、11、19、35、67 秒に送りなおして
 131 秒で ETIMEDOUT (TCP_SYNCNT、TCP_USER_TIMEOUT があればそのとおりに)、つながったあとは tcp_retries2 (924.6 秒)、close した
@@ -91,8 +100,11 @@ Linux に同じことをする。
 
 まだ: 相手の MAC をまだ知らないときの RST と echo の答え
 (Linux は arp_queue で待たせる。aios は捨てて、次のものから)。輻輳制御の HyStart (smoltcp は RTT を 1 往復に 1 度、
-ms でしか測らないので、slow start は落ちるまで)、PRR (fast recovery では窓を一度に下げる)、SACK を見て穴をまとめて送りなおすこと
-(SACK のない Reno のように、穴は 1 往復に 1 つ)、送らないあいだに窓をちぢめること (tcp_cwnd_application_limited)。
+ms でしか測らないので、slow start は落ちるまで)、終わりのほうが落ちたときに時間切れより早く気づくこと (TLP)、むだに送りなおしたと
+わかったら窓を戻すこと (D-SACK)、送らないあいだに窓をちぢめること (tcp_cwnd_application_limited)。
+
+この機械の中どうしの TCP を閉じたあとの TIME_WAIT (60 秒) は、同じ組 (番地とポート) に 1 つ、全部で net.ipv4.tcp_max_tw_buckets まで
+(既定は Linux と同じく RAM 256 KiB に 1 つほど。4 GiB で 16384)。こえた分は、残らずに終わる (inet.rs の WAITS、test/timewait.c)。
 
 ## 分けた NET の口 (gate.rs)
 
@@ -106,11 +118,18 @@ ms でしか測らないので、slow start は落ちるまで)、PRR (fast reco
 - GATE_OUT (2): 出てよいところ (16 バイトずつ、256 まで。1 つの NET に 1 度だけ): インターネット、番地/長さ:ポート、
   中の 127.0.0.1 のポートを外の番地とポートへ (Link)、ほかの NET の番地 (Peer。172.16/12)、自分の番地 (Me)、
   1024 より下のポートもだれでも bind できる (docker の中と同じ)。中のソケットは外のポートを別に持つ (out_port) ので、ほかのものとぶつからない。
+  外のポート (28232 こ) は、機械のものみなで分けて使う: 1 つの NET は 4 分の 1 (7058) まで、分けた NET みなで 4 分の 3 まで (こえれば
+  EADDRNOTAVAIL)。閉じて送り終わりを待っているものも数え、それも 1 つの NET は 4 分の 1 まで。1 つの箱が開けるだけつないでも、この機械と
+  ほかの箱は外へつなげる (test/boxports.c)。
   決まりは TCP の connect と UDP の送るときと受けるときに見る
 
 - GATE_NET (3): bind していない TCP のソケットを、いまの NET の戸口にする。ほかの NET は、GATE_OUT の Peer で「この番地はこの戸口の
   向こう」と言い、その番地への connect と UDP は、戸口の NET で listen か bind しているもの (0.0.0.0 か、その番地に) へじかに入る。戸口は何度でも
   つけかえられるので、起こしなおしたサービスは同じ番地のまま。つなげるのは戸口のソケットを持つ人が選んだところだけ (compose の見はり役)
+
+外からの見えかた: わたした TCP の口は、外の /proc/net/tcp と ss に LISTEN として出る (持ち主は口をあけた aibox)。中から外へ出したものに
+返ってきた ICMP の到達不能と時間切れは、外のポートから中のソケットをさがして渡す (inet.rs の icmp4_sock): 答えのない相手を、時間切れまで
+待たない。
 
 NET をまたいだつながりは、相手には 127.0.0.1 からに見せない: 相手の番地は Me (なければ 172.17.0.2)、外からのものは 172.17.0.1。
 
@@ -277,6 +296,9 @@ kernel/src/netlink.rs。iproute2 の ip (route、addr、neigh、link、maddr)、
   (net::Addr4)。primary と secondary、lifetime (DEPRECATED、時間切れで消す)、primary を消すと同じ網の secondary もみな消える
   (promote_secondaries 0)、lease を消すと DHCP もやめる。smoltcp にも入れる (8 つまで)。lo の番地、peer の番地、lease の
   lifetime を変えるのは EOPNOTSUPP
+- 道のない相手への IPv4 の connect、送信、ping は、すぐ ENETUNREACH (net::routed4: 口の網の中でなく、ゲートウェイを通る道もない)。
+  2026-12-25 までは番地さえあれば出していて、だれも受けとらないので、つなぐほうは時間切れまで待った。口を決めたもの
+  (SO_BINDTODEVICE、IP_UNICAST_IF) は、道がなくても、その口の網にいるとみなして出す (ip_route_output_key_hash_rcu)
 - たしかめの順と errno は Linux (rtm_to_fib_config、inet_rtm_newaddr など) と同じ。ioctl (netif.rs、root だけ) の SIOCSIFADDR
   (0.0.0.0 なら DHCP にもどす)、SIOCSIFNETMASK、SIOCADDRT、SIOCDELRT でも変えられる
 - 知らせ: netlink、ioctl、DHCP で変わると RTM_NEWROUTE / DELROUTE / NEWADDR / DELADDR を RTMGRP_IPV4_ROUTE と
@@ -402,10 +424,10 @@ INET_DIAG_INFO で出す。TCP のソケットにはそのあと INET_DIAG_CONG 
   accept の子は listen のものを受けつぐ。中どうしのものに混みのしくみはなく、cwnd は 10 のまま (eth0 のものは smoltcp の
   CUBIC か Reno で、TCP_CONGESTION はつながったあとでも変えられる)。TCP_CC_INFO は長さ 0。
   UDP の TCP_INFO は EOPNOTSUPP
-- eth0 の TCP は smoltcp の `aios_info` (送った・受けたセグメントとバイト、RTT、RTO、窓の倍率、SACK、時刻の使い方、cwnd と ssthresh。
+- eth0 の TCP は smoltcp の `aios_info` (送った・受けたセグメントとバイト、RTT、RTO、窓の倍率、SACK (sacked、lost、retrans も)、時刻の使い方、cwnd と ssthresh。
   kernel/vendor/smoltcp/AIOS.md) から
 - まだないもの: データのあとで窓が広がること (Linux は受けた skb の truesize から scaling_ratio を出しなおして広げる。
-  test/tcpinfo.c はデータのあとの窓の数を出さない)、SACK と reordering、rcv_rtt、busy / rwnd_limited / sndbuf_limited の時間
+  test/tcpinfo.c はデータのあとの窓の数を出さない)、reordering、rcv_rtt、busy / rwnd_limited / sndbuf_limited の時間
 
 | ldiff | 見るもの | 手本の Linux 7.4-rc7 と |
 |---|---|---|

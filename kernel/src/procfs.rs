@@ -18,6 +18,7 @@
 //   /proc/net/pnp       DHCP でもらった DNS (Linux の ip=dhcp と同じ形。/etc/resolv.conf はここへのリンク)
 //   /proc/driver/...    ドライバの置くもの (NVIDIA: nvidia.rs)
 //   /proc/sys/...       カーネルの値 (sysctl.rs の表。root は書ける)
+use crate::home::Spot;
 use crate::ns::IdFile;
 use crate::proc::{self, Proc, State};
 use crate::vfs::*;
@@ -26,8 +27,10 @@ use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::any::Any;
+use core::cell::Cell;
 
 const EACCES: i64 = 13;
+const EBUSY: i64 = 16;
 const EIO: i64 = 5;
 const ESRCH: i64 = 3;
 const ERANGE: i64 = 34;
@@ -223,8 +226,156 @@ enum Node {
     Asound(u32),
 }
 
+/// 1 つのマウント (Linux の struct proc_fs_info): どの PID の namespace を見せるか (マウントした人のもの)、だれに何を見せるか
+struct Sb {
+    id: usize,
+    pid_ns: Option<Rc<crate::ns::Pid>>,
+    /// subset=pid: プロセスだけ (self と thread-self も)
+    only_pids: bool,
+    /// user の namespace (コンテナ) のもの: aios だけのもの (OURS) は出さない
+    boxed: bool,
+    /// hidepid= の番号 (OFF、NO_ACCESS、INVISIBLE、PTRACEABLE) と、それでも見てよいグループ (gid=)
+    hide: Cell<u8>,
+    gid: Cell<u32>,
+}
+
+/// /proc のすぐ下の、aios だけのもの。Linux のためのプログラムには要らず、箱の外のカーネルのようすが見えるので、箱の中の /proc にはない
+const OURS: [&str; 5] = ["ai", "bkl", "strace", "sysstat", "threads"];
+
+/// hidepid=: 1 は、ほかの人の /proc/PID の中に入れない。2 は、あることも見えない。4 は、ptrace で読める人のほかには見えない (gid= も効かない)
+const NO_ACCESS: u8 = 1;
+const INVISIBLE: u8 = 2;
+const PTRACEABLE: u8 = 4;
+const HIDES: [(u8, &str); 4] = [(0, "off"), (NO_ACCESS, "noaccess"), (INVISIBLE, "invisible"), (PTRACEABLE, "ptraceable")];
+
+impl Sb {
+    /// いまの人が、プロセス pid を見てよいか (Linux の has_pid_permissions)。least は、hidepid がこれより小さければ、だれでも
+    fn sees(&self, pid: u32, least: u8) -> bool {
+        let h = self.hide.get();
+        h < least || h != PTRACEABLE && crate::cred::current().in_group(self.gid.get()) || ptrace_may(pid, true).is_ok()
+    }
+
+    /// mountinfo などに見せる字 (proc_show_options)
+    fn show(&self) {
+        let mut s = String::new();
+        if self.gid.get() != 0 {
+            s += &format!(",gid={}", self.gid.get());
+        }
+        if let Some((_, name)) = HIDES.iter().find(|(h, _)| *h != 0 && *h == self.hide.get()) {
+            s += &format!(",hidepid={}", name);
+        }
+        if self.only_pids {
+            s += ",subset=pid";
+        }
+        set_fs_opts(self.id, s);
+    }
+}
+
+impl Drop for Sb {
+    fn drop(&mut self) {
+        fs_gone(self.id);
+    }
+}
+
+/// マウントのオプション (Linux の proc_fs_parameters)
+#[derive(Default)]
+pub struct Options {
+    gid: Option<u32>,
+    hide: Option<u8>,
+    only_pids: bool,
+    pid_ns: Option<Option<Rc<crate::ns::Pid>>>,
+}
+
+/// しくじり: errno と、fs のコンテキストに置くわけ
+type Bad = (i64, String);
+
+impl Options {
+    /// 1 つの値 (Linux の proc_parse_param)。file は FSCONFIG_SET_FD の口。proc のものでなければ Ok(false)
+    pub fn param(&mut self, key: &str, val: Option<&str>, file: Option<&InodeRef>) -> Result<bool, Bad> {
+        let bad = |why: String| (crate::why::inval(), format!("proc: {}", why));
+        let v = || val.filter(|v| !v.is_empty()).ok_or_else(|| bad(format!("Bad value for '{}'", key)));
+        match key {
+            "gid" => {
+                let g = kstrtouint(v()?).ok_or_else(|| bad("Bad value for 'gid'".into()))?;
+                self.gid = Some(crate::ns::take_gid(g).unwrap_or(u32::MAX));
+            }
+            "hidepid" => {
+                let s = v()?;
+                let h = kstrtouint(s).map_or_else(|| HIDES.iter().find(|h| h.1 == s), |n| HIDES.iter().find(|h| h.0 as u32 == n));
+                self.hide = Some(h.ok_or_else(|| bad(format!("unknown value of hidepid - {}", s)))?.0);
+            }
+            "subset" => {
+                if let Some(x) = v()?.split('+').find(|x| !matches!(*x, "" | "pid")) {
+                    return Err(bad(format!("unsupported subset option - {}", x)));
+                }
+                self.only_pids = true;
+            }
+            // 自分のか、その内のもので、持ち主の CAP_SYS_ADMIN があるものだけ (proc_parse_pidns_param)
+            "pidns" => {
+                let ino = match file {
+                    Some(f) => f.clone(),
+                    None => lookup(&proc::current().files().cwd(), v()?, true).map_err(|e| (e, "proc: failed to open the pidns".into()))?.1,
+                };
+                let Some(crate::ns::Which::Pid(n)) = ino.as_any().downcast_ref::<crate::ns::NsInode>().map(|n| &n.which) else {
+                    return Err(bad("pidns argument is not a pid namespace".into()));
+                };
+                if !crate::ns::may_show(n) {
+                    return Err((-EPERM, "proc: cannot set pidns to this namespace".into()));
+                }
+                self.pid_ns = Some(n.clone());
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    pub fn new_root(self) -> Result<InodeRef, i64> {
+        let pid_ns = self.pid_ns.unwrap_or_else(|| proc::try_current().and_then(|p| p.pid_ns.clone()));
+        crate::ns::may_mount(pid_ns.as_ref().map(|n| &n.own))?;
+        let id = new_fs_id();
+        let boxed = pid_ns.as_ref().is_some_and(|n| n.own.id() != crate::ns::INIT_USER);
+        let sb = Sb { id, pid_ns, only_pids: self.only_pids, boxed, hide: Cell::new(self.hide.unwrap_or(0)), gid: Cell::new(self.gid.unwrap_or(0)) };
+        sb.show();
+        if proc::try_current().is_some() {
+            set_fs_owner(id);
+        }
+        Ok(Rc::new(ProcInode { sb: Rc::new(sb), node: Node::Root, mm: None, auxv: Vec::new(), map: None }))
+    }
+
+    /// 付けなおし (proc_reconfigure): gid と hidepid だけ。subset は、はじめから、namespace は変えられない (EBUSY)
+    pub fn change(self, root: &InodeRef) -> Result<(), i64> {
+        let Some(i) = root.as_any().downcast_ref::<ProcInode>() else { return Ok(()) };
+        if self.pid_ns.is_some() {
+            return Err(-EBUSY);
+        }
+        if self.only_pids && !i.sb.only_pids {
+            return Err(crate::why::inval());
+        }
+        i.sb.gid.set(self.gid.unwrap_or(i.sb.gid.get()));
+        i.sb.hide.set(self.hide.unwrap_or(i.sb.hide.get()));
+        i.sb.show();
+        Ok(())
+    }
+}
+
+/// mount(2) の data から ("," で分けた key か key=value。知らないものは EINVAL)
+fn parse_data(data: &str) -> Result<Options, i64> {
+    let mut o = Options::default();
+    for kv in data.split(',').filter(|s| !s.is_empty()) {
+        let (k, v) = kv.split_once('=').map_or((kv, None), |(k, v)| (k, Some(v)));
+        if !generic_opt(k) && !o.param(k, v, None).map_err(|e| e.0)? {
+            return Err(crate::why::inval());
+        }
+    }
+    Ok(o)
+}
+
+pub fn mount(data: &str) -> Result<InodeRef, i64> {
+    parse_data(data)?.new_root()
+}
+
 pub struct ProcInode {
-    fs: usize,
+    sb: Rc<Sb>,
     node: Node,
     /// 開いたときのメモリ (Mm::id。0 はなし)。メモリを見せるもの (open_file) だけ。None は開いたものでない
     mm: Option<u64>,
@@ -232,10 +383,6 @@ pub struct ProcInode {
     auxv: Vec<u64>,
     /// 開いた uid_map など
     map: Option<Rc<crate::ns::MapFile>>,
-}
-
-pub fn new_root() -> InodeRef {
-    Rc::new(ProcInode { fs: new_fs_id(), node: Node::Root, mm: None, auxv: Vec::new(), map: None })
 }
 
 /// /proc/PID/attr の中 (LSM の属性: AppArmor が使うもの)
@@ -295,6 +442,17 @@ fn leader(pid: u32) -> Result<&'static mut Proc, i64> {
 /// oom_adj を書いて Linux と同じく 1 度だけ kmsg に知らせた
 static OOM_ADJ_WARNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Linux の kstrtouint (基数 0)
+fn kstrtouint(s: &str) -> Option<u32> {
+    let s = s.strip_prefix('+').unwrap_or(s);
+    let (d, radix) = match s.strip_prefix("0x").or(s.strip_prefix("0X")) {
+        Some(h) => (h, 16),
+        None if s.len() > 1 && s.starts_with('0') => (&s[1..], 8),
+        None => (s, 10),
+    };
+    u32::from_str_radix(d, radix).ok().filter(|_| !d.starts_with('+'))
+}
+
 /// Linux の kstrtoint (基数 0: 0x は 16 進、0 で始まれば 8 進。+ と - をつけられる。i32 におさまらなければ None)
 fn kstrtoint(s: &str) -> Option<i32> {
     let (neg, s) = match s.as_bytes().first() {
@@ -342,6 +500,34 @@ fn leader_any(pid: u32) -> Result<&'static mut Proc, i64> {
 }
 
 impl ProcInode {
+    /// readdir_offsets のなかみ
+    fn each_name(&self, pid: u32, pos: u64, f: &mut dyn FnMut(u64, &str, u64, u32) -> bool) -> Result<(), i64> {
+        let l = leader(pid)?;
+        if is_zombie(pid) {
+            return Ok(());
+        }
+        let from = pos.saturating_sub(2) as usize;
+        let mut give = |at: usize, name: String, node: Node| {
+            let c = self.at(node);
+            f(at as u64 + 2, &name, c.ino(), c.meta().mode)
+        };
+        match self.node {
+            // ptrace で読める人だけ (proc_map_files_readdir: EACCES)
+            Node::MapFilesDir(_) => {
+                aa_ptrace(pid, true)?;
+                let pt = &l.mm().pt;
+                let _h = pt.hold();
+                let _ = pt.file_maps().enumerate().skip(from).all(|(i, (s, e))| give(i, format!("{:x}-{:x}", s, e), Node::MapFile(pid, s, e)));
+            }
+            _ => {
+                let info = matches!(self.node, Node::FdInfoDir(_));
+                let n = l.files().fds.len();
+                let _ = (from..n).all(|i| l.files().fds.get(i).is_none_or(|f| f.is_none()) || give(i, format!("{}", i), if info { Node::FdInfo(pid, i) } else { Node::Fd(pid, i) }));
+            }
+        }
+        Ok(())
+    }
+
     /// プロセスのメモリ。開いたときのものでなくなっていれば (exec した、終わった) None: 読めるものも書けるものもない
     /// (Linux は開くときに mm_access で得た mm を持ち、使うときに mmget_not_zero。exec のあとの、権限の上がったプログラムの
     /// メモリを、その前に開いた口でさわれない)
@@ -362,8 +548,16 @@ impl ProcInode {
         leader(pid).map_err(|e| if self.mm.is_some() { -ESRCH } else { e })
     }
 
-    fn child(&self, node: Node) -> InodeRef {
-        Rc::new(ProcInode { fs: self.fs, node, mm: None, auxv: Vec::new(), map: None })
+    /// 同じマウントの、ほかのもの
+    fn at(&self, node: Node) -> ProcInode {
+        ProcInode { sb: self.sb.clone(), node, mm: None, auxv: Vec::new(), map: None }
+    }
+
+    /// 中身を作るあいだ、プロセスの番号を、このマウントの PID の namespace で (Linux の proc_pid_ns)。sysctl や System V IPC の
+    /// ものは、読む人の namespace で
+    fn view(&self) -> Option<crate::ns::View> {
+        let ours = matches!(self.node, Node::Root | Node::SelfLink | Node::ThreadSelf) || self.pid().is_some();
+        if ours { crate::ns::view(&self.sb.pid_ns) } else { None }
     }
 
     fn ino(&self) -> u64 {
@@ -496,13 +690,29 @@ impl ProcInode {
         }
     }
 
+    /// maps と smaps の、番地 at からの分と、つづきの番地 (None なら終わり)
+    fn map_part(&self, at: usize) -> Result<(String, Option<usize>), i64> {
+        let (pid, make): (u32, fn(&_, _, _) -> _) = match self.node {
+            Node::Maps(p) => (p, crate::vm::maps_text),
+            Node::Smaps(p) => (p, crate::vm::smaps_text),
+            _ => return Err(-ENOENT),
+        };
+        if is_zombie(pid) {
+            return Ok((String::new(), None));
+        }
+        let p = self.opened_task(pid)?;
+        let names = map_names(p);
+        self.mm_of(p).map_or(Ok((String::new(), None)), |mm| make(&mm, names, at))
+    }
+
     /// ファイルの中身
     fn content(&self) -> Result<String, i64> {
+        let _v = self.view();
         Ok(match self.node {
             // 終わって回収されていないもの (ゾンビ): アドレス空間から作るものは空か 0
-            Node::Cmdline(p) | Node::Maps(p) | Node::Smaps(p) | Node::CoredumpFilter(p) | Node::Timers(p) if is_zombie(p) => String::new(),
+            Node::Cmdline(p) | Node::CoredumpFilter(p) | Node::Timers(p) if is_zombie(p) => String::new(),
             Node::Statm(p) if is_zombie(p) => "0 0 0 0 0 0 0\n".into(),
-            Node::Mounts => crate::vfs::mounts_text(),
+            Node::Mounts => crate::vfs::mounts_text()?,
             Node::Cgroups => crate::cgroup::proc_cgroups().into(),
             // mount(2) で使える種類: tmpfs と、置いた順の proc、sysfs ... (ブロック装置の上のもの (fuseblk) は nodev なし)
             Node::Filesystems => core::iter::once(("tmpfs", true))
@@ -581,11 +791,11 @@ impl ProcInode {
             Node::AiFail => crate::fail::json(),
             Node::AiFw => crate::nftables::ai_json(),
             Node::AiFd(p) => crate::aiproc::fds_json(p)?,
-            Node::AiWhy => crate::whylog::text(if crate::aiproc::allowed() { None } else { Some(crate::cred::current().uid) }),
+            Node::AiWhy => crate::whylog::text(),
             Node::Strace => crate::trace::strace_get(),
             Node::Bkl => crate::lockstat::text(),
             // dmesg_restrict なら、root と wheel の人 (sudo で見られる人) だけ
-            Node::Kmsg if crate::kmsg::dmesg_restrict() && !crate::aiproc::allowed() => return Err(-EACCES),
+            Node::Kmsg if (crate::kmsg::dmesg_restrict() || crate::cred::current().ns.user.is_some()) && !crate::aiproc::allowed() => return Err(-EACCES),
             Node::Kmsg => crate::kmsg::text(),
             Node::Sysstat => crate::trace::sysstat(),
             Node::Modules => crate::module::proc_modules(),
@@ -604,14 +814,14 @@ impl ProcInode {
                 s
             }
             Node::NetConntrack => crate::conntrack::proc_text(),
-            Node::NetTcp => crate::socket::proc_net(true),
-            Node::NetUdp => crate::socket::proc_net(false),
+            Node::NetTcp => crate::socket::proc_net(true)?,
+            Node::NetUdp => crate::socket::proc_net(false)?,
             Node::NetSockstat => crate::socket::proc_sockstat(),
             Node::NetSnmp => crate::socket::proc_snmp(),
-            Node::NetUnix => crate::unix::proc_net(),
+            Node::NetUnix => crate::unix::proc_net()?,
             Node::NetStub(i) => match NET_STUBS[i as usize].0 {
-                "tcp6" => crate::inet::proc_net6(true),
-                "udp6" => crate::inet::proc_net6(false),
+                "tcp6" => crate::inet::proc_net6(true)?,
+                "udp6" => crate::inet::proc_net6(false)?,
                 "if_inet6" => crate::netlink::proc_if_inet6(),
                 "ipv6_route" => crate::netlink::proc_ipv6_route(),
                 "arp" => crate::netlink::proc_arp(),
@@ -620,8 +830,8 @@ impl ProcInode {
                 "igmp6" => crate::netlink::proc_igmp6(),
                 "mcfilter6" => crate::netlink::proc_mcfilter6(),
                 "netstat" => crate::syncookie::proc_netstat(),
-                "raw" => crate::socket::proc_raw(false),
-                "raw6" => crate::socket::proc_raw(true),
+                "raw" => crate::socket::proc_raw(false)?,
+                "raw6" => crate::socket::proc_raw(true)?,
                 "sockstat6" => {
                     let c = crate::inet::counts();
                     let raw6 = crate::socket::raw_inuse(true);
@@ -645,21 +855,14 @@ impl ProcInode {
                 s
             }
             Node::Stat(pid) => stat_line(leader_any(pid)?, true),
-            Node::Maps(pid) => {
-                let p = self.opened_task(pid)?;
-                let Some(mm) = self.mm_of(p) else { return Ok(String::new()) };
-                let n = map_names(p);
-                let pt = &mm.get().pt;
-                let _h = pt.hold();
-                pt.maps_text_named(n)
-            }
-            Node::Smaps(pid) => {
-                let p = self.opened_task(pid)?;
-                let Some(mm) = self.mm_of(p) else { return Ok(String::new()) };
-                let n = map_names(p);
-                let pt = &mm.get().pt;
-                let _h = pt.hold();
-                pt.smaps_text(n)
+            Node::Maps(_) | Node::Smaps(_) => {
+                let (mut s, mut more) = (String::new(), Some(0));
+                while let Some(at) = more {
+                    let part = self.map_part(at)?;
+                    s.push_str(&part.0);
+                    more = part.1;
+                }
+                s
             }
             Node::Stack(pid) => {
                 aa_ptrace(pid, false)?;
@@ -680,7 +883,7 @@ impl ProcInode {
             Node::FdInfo(pid, n) => {
                 let p = leader(pid)?;
                 let (f, cloexec) = p.files().get_other(n as u64).ok_or(-ENOENT)?;
-                let s = f.borrow().fdinfo(cloexec);
+                let s = f.borrow().fdinfo(cloexec)?;
                 s
             }
             // 開くときに mm_access (permission)
@@ -707,9 +910,9 @@ impl ProcInode {
             Node::Partitions => crate::block::proc_partitions(),
             Node::Buddyinfo => buddyinfo(),
             Node::Driver(i, d) if !driver_is_dir(i, d) => DRIVER.lock()[i as usize].1.clone(),
-            Node::SysvipcShm => crate::shm::proc_text(),
-            Node::SysvipcMsg => crate::msg::proc_text(),
-            Node::SysvipcSem => crate::sem::proc_text(),
+            Node::SysvipcShm => crate::shm::proc_text()?,
+            Node::SysvipcMsg => crate::msg::proc_text()?,
+            Node::SysvipcSem => crate::sem::proc_text()?,
             Node::Asound(k) => crate::sound::proc_text(k),
             Node::Vmstat => {
                 use core::sync::atomic::Ordering::Relaxed;
@@ -782,13 +985,10 @@ impl ProcInode {
             Node::Timers(pid) => timers_text(leader(pid)?),
             Node::Sched(pid) => sched_text(leader_any(pid)?),
             Node::SmapsRollup(pid) => {
-                let mm = self.mm_of(self.opened_task(pid)?).ok_or(-ESRCH)?;
-                let pt = &mm.get().pt;
-                let _h = pt.hold();
-                pt.smaps_rollup_text()
+                crate::vm::smaps_rollup_text(&self.mm_of(self.opened_task(pid)?).ok_or(-ESRCH)?)?
             }
             // mounts の行の device、場所、種類を (Linux の show_vfsstat: nfs などの数はない)
-            Node::Mountstats(pid) => crate::vfs::mounts_text_of(leader(pid)?.cred.ns.mnt.clone())
+            Node::Mountstats(pid) => crate::vfs::mounts_text_of(leader(pid)?.cred.ns.mnt.clone())?
                 .lines()
                 .map(|l| {
                     let f: Vec<&str> = l.split(' ').collect();
@@ -801,12 +1001,12 @@ impl ProcInode {
             // 改行なし (Linux の proc_loginuid_read と proc_sessionid_read)
             Node::LoginUid(pid) => format!("{}", crate::ns::show_uid_raw(leader_any(pid)?.cred.loginuid)),
             Node::SessionId(pid) => format!("{}", leader_any(pid)?.cred.sessionid),
-            Node::PidMounts(pid) => crate::vfs::mounts_text_of(leader(pid)?.cred.ns.mnt.clone()),
+            Node::PidMounts(pid) => crate::vfs::mounts_text_of(leader(pid)?.cred.ns.mnt.clone())?,
             // そのプロセスの namespace の表を、そのプロセスの chroot の根から
             Node::MountInfo(pid) => {
                 let p = leader(pid)?;
-                let root = p.files.as_ref().map(|f| f.get().root.trim_start_matches('/').to_string()).unwrap_or_default();
-                crate::vfs::mountinfo_text_of(p.cred.ns.mnt.clone(), &root)
+                let root = p.files.as_ref().map_or_else(Spot::root, |f| f.get().root_spot().into_owned());
+                crate::vfs::mountinfo_text_of(p.cred.ns.mnt.clone(), &root)?
             }
             Node::TaskFile(pid, tid, k) => {
                 let t = thread(pid, tid)?;
@@ -852,7 +1052,7 @@ impl ProcInode {
 /// /proc/PID/timers (Linux の show_timer): 新しいものから、ID、シグナルと値、知らせかたと相手、時計
 fn timers_text(l: &Proc) -> String {
     let mut s = String::new();
-    for t in l.timers.iter().rev() {
+    for t in l.timers.values().rev() {
         let how = match t.notify & !4 {
             1 => "none",
             2 => "thread",
@@ -1310,7 +1510,7 @@ fn fd_target(pid: u32, n: usize) -> Result<String, i64> {
     let (f, _) = p.files().get_other(n as u64).ok_or(-ENOENT)?;
     let f = f.borrow();
     let d = match f.node() {
-        Some((i, p)) if !i.as_any().is::<crate::ns::NsInode>() => crate::vfs::seen(p),
+        Some((i, p)) if !i.as_any().is::<crate::ns::NsInode>() => crate::vfs::seen(&p.here()),
         _ => f.describe(),
     };
     // 消したファイル (リンクが 0) は " (deleted)" つき (Linux の d_path: d_unlinked)
@@ -1389,7 +1589,7 @@ pub fn fd_link_file(cwd: &str, path: &str) -> Option<crate::file::FileRef> {
 
 impl Inode for ProcInode {
     fn id(&self) -> (usize, u64) {
-        (self.fs, self.ino())
+        (self.sb.id, self.ino())
     }
 
     /// 書けるもののうち、seq_file のもの (TaskFile の 2 は comm、4 は sched)
@@ -1402,7 +1602,7 @@ impl Inode for ProcInode {
     fn open_file(&self, flags: u32) -> Option<Result<InodeRef, i64>> {
         if let Node::IdMap(pid, f) = self.node {
             let map = leader_any(pid).and_then(|p| crate::ns::MapFile::open(&p.cred, f, flags & 3 != 0));
-            return Some(map.map(|m| Rc::new(ProcInode { fs: self.fs, node: self.node, mm: None, auxv: Vec::new(), map: Some(m) }) as InodeRef));
+            return Some(map.map(|m| Rc::new(ProcInode { sb: self.sb.clone(), node: self.node, mm: None, auxv: Vec::new(), map: Some(m) }) as InodeRef));
         }
         let (pid, may) = match self.node {
             Node::Maps(pid) | Node::Smaps(pid) | Node::SmapsRollup(pid) | Node::Environ(pid) | Node::Auxv(pid) | Node::Pagemap(pid) => (pid, mm_access(pid)),
@@ -1412,7 +1612,7 @@ impl Inode for ProcInode {
         Some(may.and_then(|_| leader(pid)).map(|p| {
             let mm = p.mm_get();
             let auxv = mm.as_ref().filter(|_| matches!(self.node, Node::Auxv(_))).map_or(Vec::new(), |m| m.get().auxv.clone());
-            Rc::new(ProcInode { fs: self.fs, node: self.node, mm: Some(mm.map_or(0, |m| m.get().id)), auxv, map: None }) as InodeRef
+            Rc::new(ProcInode { sb: self.sb.clone(), node: self.node, mm: Some(mm.map_or(0, |m| m.get().id)), auxv, map: None }) as InodeRef
         }))
     }
 
@@ -1428,6 +1628,8 @@ impl Inode for ProcInode {
             }
         }
         match self.node {
+            // hidepid (proc_pid_permission)
+            Node::Pid(pid) if !self.sb.sees(pid, NO_ACCESS) => Some(Err(if self.sb.hide.get() == INVISIBLE { -ENOENT } else { -EPERM })),
             // /proc/PID/fd: mode で入れなくても、自分のプロセスなら (Linux の proc_fd_permission: dumpable でなくなって
             // root のものになっても、自分の fd は見られる)
             Node::FdDir(pid) => Some(if leader(pid).is_ok_and(|p| p.tgid == proc::current().tgid) { Ok(()) } else { c.check(m, want) }),
@@ -1486,7 +1688,7 @@ impl Inode for ProcInode {
             let l = leader(pid).ok()?;
             let pt = &l.mm().pt;
             let _h = pt.hold();
-            return pt.file_map(s, e).map(|m| (m.2, m.3));
+            return pt.file_map(&l.cred.ns.mnt, s, e).map(|m| (m.2, m.3));
         }
         // ns のリンク: nsfs の口 (setns で入れる。開いているあいだ namespace はなくならない)
         if let Node::NsLink(pid, k) = self.node {
@@ -1509,7 +1711,7 @@ impl Inode for ProcInode {
         aa_ptrace(pid, true).ok()?;
         let (f, _) = leader(pid).ok()?.files().get_other(n as u64)?;
         let f = f.borrow();
-        f.node().map(|(ino, path)| (path.clone(), ino.clone()))
+        f.node().map(|(ino, path)| (path.here().into_owned(), ino.clone()))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1546,7 +1748,7 @@ impl Inode for ProcInode {
                 let rw = leader(pid).ok().and_then(|l| {
                     let pt = &l.mm().pt;
                     let _h = pt.hold();
-                    pt.file_map(s, e).map(|m| (m.0, m.1))
+                    pt.file_map(&l.cred.ns.mnt, s, e).map(|m| (m.0, m.1))
                 });
                 let (r, w) = rw.unwrap_or((false, false));
                 S_IFLNK | if r { 0o400 } else { 0 } | if w { 0o200 } else { 0 }
@@ -1605,6 +1807,23 @@ impl Inode for ProcInode {
         }
     }
 
+    fn text_part(&self, at: usize) -> Option<Result<(String, Option<usize>), i64>> {
+        match self.node {
+            Node::Maps(_) | Node::Smaps(_) => Some(self.map_part(at)),
+            _ => self.text().map(|r| r.map(|s| (s, None))),
+        }
+    }
+
+    /// subset=pid のものは、かくすものがない
+    fn reveals(&self) -> bool {
+        !self.sb.only_pids
+    }
+
+    /// 付けなおし (mount -o remount)
+    fn reconfigure(&self, data: &str) -> Result<(), i64> {
+        parse_data(data)?.change(&(Rc::new(self.at(self.node)) as InodeRef))
+    }
+
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
         // /proc/PID/mem (mem_rw): 位置は番地。読めたところまで。はじめから読めなければ EIO。カーネルのスレッドは 0
         if let Node::Mem(pid) = self.node {
@@ -1660,7 +1879,7 @@ impl Inode for ProcInode {
         }
         // /proc/ai/why も大きい: 同じように
         if self.node == Node::AiWhy {
-            return Ok(crate::whylog::read_at(off, buf, if crate::aiproc::allowed() { None } else { Some(crate::cred::current().uid) }));
+            return Ok(crate::whylog::read_at(off, buf));
         }
         // スタックの写しも (頼まれたところだけ作る)
         if let Node::AiCrash(n) = self.node {
@@ -1908,23 +2127,26 @@ impl Inode for ProcInode {
         if let Node::Cwd(pid) | Node::RootLink(pid) | Node::Exe(pid) | Node::Fd(pid, _) | Node::NsLink(pid, _) | Node::MapFile(pid, ..) = self.node {
             aa_ptrace(pid, true)?;
         }
+        let _v = self.view();
         match self.node {
-            Node::SelfLink => Ok(format!("{}", crate::ns::local_or_0(proc::current().tgid))),
+            // (このマウントの PID の namespace にいない人には、ない: proc_self_get_link)
+            Node::SelfLink => Ok(format!("{}", crate::ns::to_local(proc::current().tgid).ok_or(-ENOENT)?)),
             Node::ThreadSelf => {
                 let p = proc::current();
-                Ok(format!("{}/task/{}", crate::ns::local_or_0(p.tgid), crate::ns::local_or_0(p.pid)))
+                let l = |n: u32| crate::ns::to_local(n).ok_or(-ENOENT);
+                Ok(format!("{}/task/{}", l(p.tgid)?, l(p.pid)?))
             }
             Node::NetLink => Ok("self/net".into()),
             Node::MapFile(pid, s, e) => {
                 let l = leader(pid)?;
                 let pt = &l.mm().pt;
                 let _h = pt.hold();
-                pt.file_map(s, e).map(|m| crate::vfs::seen(&m.2)).ok_or(-ENOENT)
+                pt.file_map(&l.cred.ns.mnt, s, e).map(|m| crate::vfs::seen(&m.2)).ok_or(-ENOENT)
             }
             Node::Cwd(pid) => {
-                let f = leader(pid)?.files();
-                let name = crate::vfs::seen(&f.cwd);
-                Ok(match &f.cwd_ino {
+                let l = leader(pid)?;
+                let name = crate::vfs::seen(&proc::seats(l).ok_or(-ENOENT)?.0);
+                Ok(match &l.files().cwd_ino {
                     Some(i) => crate::vfs::cwd_name(name, i),
                     None => name,
                 })
@@ -1933,18 +2155,17 @@ impl Inode for ProcInode {
             // failfs の根 (fchroot の FD_FAILFS_ROOT) は Linux の failfs_dname と同じ名前
             Node::RootLink(pid) => {
                 let l = leader(pid)?;
-                let root = &l.files().root;
-                Ok(if root == crate::vfs::FAILFS { "failfs:/".into() } else { crate::vfs::seen(root) })
+                let root = proc::seats(l).ok_or(-ENOENT)?.1;
+                Ok(if root == crate::vfs::FAILFS { "failfs:/".into() } else { crate::vfs::seen(&root) })
             }
             Node::Exe(pid) => {
                 let p = leader(pid)?;
                 // カーネルのスレッドにはプログラムがない (Linux も ENOENT)
                 p.mm.as_ref().filter(|_| !p.kthread).ok_or(-ENOENT)?;
                 // 消した (新しいものに置きかえた) プログラムは " (deleted)" つき (Linux の d_path)
-                let name = crate::vfs::seen(&p.mm().exe);
                 Ok(match proc::exe_file(p) {
-                    Some((_, i)) => crate::vfs::cwd_name(name, &i),
-                    None => name,
+                    Some((name, i)) => crate::vfs::cwd_name(crate::vfs::seen(&name), &i),
+                    None => crate::vfs::seen(&crate::vfs::from_ns(&p.cred.ns.mnt, &p.mm().exe)),
                 })
             }
             Node::Fd(pid, n) => fd_target(pid, n),
@@ -1962,6 +2183,10 @@ impl Inode for ProcInode {
 
     fn lookup(&self, name: &str) -> Result<InodeRef, i64> {
         let num = name.parse::<u32>().ok();
+        let _v = self.view();
+        if self.node == Node::Root && (self.sb.only_pids && num.is_none() && !matches!(name, "self" | "thread-self") || self.sb.boxed && OURS.contains(&name)) {
+            return Err(-ENOENT);
+        }
         let node = match (self.node, name) {
             (Node::Root, "self") => Node::SelfLink,
             (Node::Root, "thread-self") => Node::ThreadSelf,
@@ -2045,7 +2270,14 @@ impl Inode for ProcInode {
                 (j, false) => Node::SysDir(j as u16, d + 1),
             },
             // PID の namespace の中なら、中の番号 (ns.rs)
-            (Node::Root, _) => Node::Pid(leader_any(crate::ns::to_global(num.ok_or(-ENOENT)?).ok_or(-ENOENT)?)?.tgid),
+            (Node::Root, _) => {
+                let pid = leader_any(crate::ns::to_global(num.ok_or(-ENOENT)?).ok_or(-ENOENT)?)?.tgid;
+                // hidepid (Linux は 2 のとき、引けるが stat と中へ入るのが ENOENT)
+                if !self.sb.sees(pid, INVISIBLE) {
+                    return Err(-ENOENT);
+                }
+                Node::Pid(pid)
+            }
             (Node::Pid(p), "stat") => Node::Stat(p),
             (Node::Pid(p), "cgroup") => Node::Cgroup(p),
             (Node::Pid(p), "status") => Node::Status(p),
@@ -2098,7 +2330,7 @@ impl Inode for ProcInode {
                 let l = leader(p)?;
                 let pt = &l.mm().pt;
                 let _h = pt.hold();
-                pt.file_map(s, e).ok_or(-ENOENT)?;
+                pt.file_map(&l.cred.ns.mnt, s, e).ok_or(-ENOENT)?;
                 Node::MapFile(p, s, e)
             }
             (Node::Pid(p), "net") => {
@@ -2116,7 +2348,7 @@ impl Inode for ProcInode {
             }
             (Node::Task(p, t), n) if TASK_FILES.contains(&n) => Node::TaskFile(p, t, TASK_FILES.iter().position(|x| *x == n).unwrap() as u8),
             // ほかはプロセスのもの (スレッドの中にないもの: task、map_files、mountstats、timens_offsets、timerslack_ns)
-            (Node::Task(p, _), n) if TASK_SHARED.contains(&n) => return ProcInode { fs: self.fs, node: Node::Pid(p), mm: None, auxv: Vec::new(), map: None }.lookup(n),
+            (Node::Task(p, _), n) if TASK_SHARED.contains(&n) => return self.at(Node::Pid(p)).lookup(n),
             (Node::NsDir(p), n) => Node::NsLink(p, NS_KINDS.iter().position(|k| *k == n).ok_or(-ENOENT)? as u8),
             (Node::FdDir(p), _) => {
                 let n = num.ok_or(-ENOENT)? as usize;
@@ -2130,19 +2362,31 @@ impl Inode for ProcInode {
             }
             _ => return Err(-ENOENT),
         };
-        Ok(self.child(node))
+        Ok(Rc::new(self.at(node)))
     }
 
     fn readdir(&self) -> Result<Vec<DirEntry>, i64> {
         let mut v = Vec::new();
+        let _v = self.view();
         let mut add = |name: String, node: Node| {
-            let c = ProcInode { fs: self.fs, node, mm: None, auxv: Vec::new(), map: None };
+            let c = self.at(node);
             v.push(DirEntry { name, ino: c.ino(), mode: c.meta().mode });
         };
         match self.node {
             Node::Root => {
                 add("self".into(), Node::SelfLink);
                 add("thread-self".into(), Node::ThreadSelf);
+                // 終わって回収されていないもの (ゾンビ) も (Linux の proc_pid_readdir)
+                for p in proc::live().filter(|p| p.is_leader()) {
+                    if let Some(l) = crate::ns::to_local(p.tgid)
+                        && self.sb.sees(p.tgid, INVISIBLE)
+                    {
+                        add(format!("{}", l), Node::Pid(p.tgid));
+                    }
+                }
+                if self.sb.only_pids {
+                    return Ok(v);
+                }
                 add("cgroups".into(), Node::Cgroups);
                 add("filesystems".into(), Node::Filesystems);
                 add("mounts".into(), Node::Mounts);
@@ -2174,11 +2418,8 @@ impl Inode for ProcInode {
                     add("ai".into(), Node::AiDir);
                 }
                 add("sys".into(), Node::SysDir(0, 0));
-                // 終わって回収されていないもの (ゾンビ) も (Linux の proc_pid_readdir)
-                for p in proc::live().filter(|p| p.is_leader()) {
-                    if let Some(l) = crate::ns::to_local(p.tgid) {
-                        add(format!("{}", l), Node::Pid(p.tgid));
-                    }
+                if self.sb.boxed {
+                    v.retain(|e| !OURS.contains(&e.name.as_str()));
                 }
             }
             Node::AiDir => {
@@ -2296,16 +2537,6 @@ impl Inode for ProcInode {
                 add("cgroup".into(), Node::Cgroup(p));
             }
             // ptrace で読める人だけ (proc_map_files_readdir: EACCES)
-            Node::MapFilesDir(p) | Node::FdDir(p) | Node::FdInfoDir(p) if is_zombie(p) => {}
-            Node::MapFilesDir(p) => {
-                aa_ptrace(p, true)?;
-                let l = leader(p)?;
-                let pt = &l.mm().pt;
-                let _h = pt.hold();
-                for (s, e) in pt.file_maps() {
-                    add(format!("{:x}-{:x}", s, e), Node::MapFile(p, s, e));
-                }
-            }
             Node::AttrDir(p, a) => {
                 for (k, n) in ATTRS.iter().enumerate() {
                     add((*n).into(), Node::Attr(p, a, k as u8));
@@ -2324,7 +2555,7 @@ impl Inode for ProcInode {
                 for (i, n) in TASK_FILES.iter().enumerate() {
                     add((*n).into(), Node::TaskFile(p, t, i as u8));
                 }
-                let pd = ProcInode { fs: self.fs, node: Node::Pid(p), mm: None, auxv: Vec::new(), map: None };
+                let pd = self.at(Node::Pid(p));
                 for n in TASK_SHARED {
                     if let Ok(i) = pd.lookup(n)
                         && let Some(c) = i.as_any().downcast_ref::<ProcInode>()
@@ -2338,16 +2569,16 @@ impl Inode for ProcInode {
                     add((*k).into(), Node::NsLink(p, i as u8));
                 }
             }
-            Node::FdDir(p) | Node::FdInfoDir(p) => {
-                let fds: Vec<usize> = leader(p)?.files().fds.iter().enumerate().filter(|(_, f)| f.is_some()).map(|(i, _)| i).collect();
-                let info = matches!(self.node, Node::FdInfoDir(_));
-                for n in fds {
-                    add(format!("{}", n), if info { Node::FdInfo(p, n) } else { Node::Fd(p, n) });
-                }
-            }
             _ => return Err(-ENOTDIR),
         }
         Ok(v)
+    }
+
+    /// fd と map_files (どちらも何万もある) は、位置から 1 つずつ。位置は Linux と同じ (proc_readfd_common は fd + 2、
+    /// proc_map_files_readdir は何番め + 2)
+    fn readdir_offsets(&self, pos: u64, f: &mut dyn FnMut(u64, &str, u64, u32) -> bool) -> Option<Result<(), i64>> {
+        let (Node::MapFilesDir(p) | Node::FdDir(p) | Node::FdInfoDir(p)) = self.node else { return None };
+        Some(self.each_name(p, pos, f))
     }
 
     fn create(&self, _: &str, _: u32, _: NewNode) -> Result<InodeRef, i64> {

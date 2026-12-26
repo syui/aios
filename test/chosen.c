@@ -1456,6 +1456,114 @@ static void fsync_error_sticky(int tmpfs) {
     rm(".ch-fe");
 }
 
+static void put(const char *p, const char *s) {
+    int f = open(p, O_WRONLY);
+    if (f >= 0 && write(f, s, strlen(s)) < 0) {}
+    close(f);
+}
+
+static void deep_path(void) {
+    // 255 文字の名前で 300 段掘る: aios は根から 64 KiB より深いところを cwd にできない (ENAMETOOLONG)
+    char top[4200], name[256];
+    snprintf(top, sizeof top, "%s/.chosen-deep", dir);
+    memset(name, 'd', 255), name[255] = 0;
+    mkdir(top, 0755);
+    int p[2];
+    if (pipe(p) < 0)
+        return;
+    pid_t c = fork();
+    if (c == 0) {
+        int n = 0, e = 0, made = 0;
+        if (chdir(top) < 0)
+            _exit(1);
+        while (n < 300 && !e) {
+            made = mkdir(name, 0755) == 0;
+            if (!made || chdir(name) < 0)
+                e = errno;
+            else
+                n++;
+        }
+        dprintf(p[1], "%d %d", n, e);
+        if (e && made)
+            rmdir(name);
+        for (int i = 0; i < n && chdir("..") == 0; i++)
+            rmdir(name);
+        _exit(0);
+    }
+    close(p[1]);
+    char b[64] = "", got[120];
+    int n = 0, e = -1;
+    if (read(p[0], b, sizeof b - 1) > 0)
+        sscanf(b, "%d %d", &n, &e);
+    close(p[0]);
+    waitpid(c, NULL, 0);
+    int clean = rmdir(top) == 0;
+    snprintf(got, sizeof got, "%d levels of 256 bytes, then %s%s", n, e ? strerror(e) : "no error", clean ? "" : " (left behind)");
+    check("deep-path", n > 200 && n <= 256 && e == ENAMETOOLONG && clean, n == 300 && !e && clean, got);
+}
+
+static void mount_total(void) {
+    // 特権のない人が、いくつもの namespace で、自分を自分の中に bind してマウントを倍々に: 1 つの namespace はどちらも fs.mount-max で
+    // 止まる。aios は合わせた数でも止まる (ヒープの 4 KiB に 1 つ)。Linux は (cgroup の上限のほかは) namespace をふやしただけふえる
+    enum { MOST = 12 };
+    char top[4200];
+    snprintf(top, sizeof top, "%s/.chosen-mounts", dir);
+    mkdir(top, 0777), chmod(top, 0777);
+    int back[2], hold[2], first = 0, n = 0, less = 0;
+    if (pipe(back) < 0 || pipe(hold) < 0)
+        return;
+    for (; n < MOST && !less; n++) {
+        if (fork() == 0) {
+            close(hold[1]);
+            int k = -1, uid = getuid() ? getuid() : 1000, gid = getuid() ? getgid() : 1000;
+            char m[64];
+            if ((getuid() || (setgid(gid) == 0 && setuid(uid) == 0)) && prctl(PR_SET_DUMPABLE, 1) == 0 && unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0) {
+                put("/proc/self/setgroups", "deny");
+                snprintf(m, sizeof m, "0 %d 1", uid), put("/proc/self/uid_map", m);
+                snprintf(m, sizeof m, "0 %d 1", gid), put("/proc/self/gid_map", m);
+                if (mount("t", top, "tmpfs", 0, 0) == 0 && chdir(top) == 0)
+                    for (k = 0; k < 30; k++) {
+                        snprintf(m, sizeof m, "%d", k), mkdir(m, 0755);
+                        if (mount(top, m, 0, MS_BIND | MS_REC, 0) < 0)
+                            break;
+                    }
+            }
+            if (write(back[1], &k, sizeof k) < 0 || read(hold[0], m, 1) < 0) {}
+            _exit(0);
+        }
+        int k = -1;
+        if (read(back[0], &k, sizeof k) != sizeof k || k < 0) {
+            first = k;
+            n++;
+            break;
+        }
+        if (n == 0)
+            first = k;
+        less = k < first || k < 15;
+    }
+    close(hold[1]), close(hold[0]), close(back[0]), close(back[1]);
+    while (wait(NULL) > 0) {}
+    rmdir(top);
+    char got[160];
+    snprintf(got, sizeof got, "%d doublings in the first namespace, %s after %d of them", first, less ? "fewer" : "never fewer", n);
+    if (first < 0)
+        printf("skip mount-total: no user namespaces here\n");
+    else
+        check("mount-total", less, !less, got);
+}
+
+static void pipe_hard(void) {
+    long n = -1;
+    char got[80];
+    FILE *f = fopen("/proc/sys/fs/pipe-user-pages-hard", "r");
+    if (f) {
+        if (fscanf(f, "%ld", &n) != 1) n = -1;
+        fclose(f);
+    }
+    snprintf(got, sizeof got, "fs.pipe-user-pages-hard is %ld", n);
+    check("pipe-hard", n > 0, n == 0, got);
+}
+
 int main(int argc, char **argv) {
     struct utsname u;
     on_aios = uname(&u) == 0 && !strcmp(u.sysname, "aios");
@@ -1501,6 +1609,9 @@ int main(int argc, char **argv) {
             setfl_sync();
             memcg_exact_charge();
             getrusage_fields();
+            deep_path();
+            mount_total();
+            pipe_hard();
         }
     }
     if (!on_aios)

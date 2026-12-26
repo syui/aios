@@ -9,10 +9,13 @@ pub use crate::arch::switch::FpState;
 use crate::cell::{Bkl, PerCpu};
 use crate::exec::{self, Image};
 use crate::file::{self, FileRef, Kind};
+use crate::home::Spot;
 use crate::kstack;
 use crate::smp::MAXCPU;
+use crate::timer::{Clock, Hr};
 use crate::trap::TrapFrame;
 use crate::vm::PageTable;
+use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -75,6 +78,7 @@ use crate::memlayout::KSTACK_SIZE;
 const KSTACK_PAGES: u64 = (KSTACK_SIZE / crate::memlayout::PGSIZE) as u64;
 
 pub const EINTR: i64 = 4;
+const EMFILE: i64 = 24;
 pub use crate::signal::{NSIG, SIGKILL};
 use crate::signal::{AltStack, PosixTimer, SigInfo, SigTable};
 
@@ -246,21 +250,22 @@ pub struct Fd {
     pub cloexec: bool,
 }
 
-/// fd テーブルとカレントディレクトリ (先頭 / なし)
-#[derive(Clone)]
+/// fd テーブルとカレントディレクトリ (先頭 / なし)。写すのは copy だけ
 pub struct Files {
     pub fds: Vec<Option<Fd>>,
     /// これより下の fd はみな埋まっている: 空きはここからさがす (Linux の fdtable の next_fd。1 万本のつながりを持つものが、
     /// 開くたびにはじめから見て回らないように)。空けた人が下げる (freed)
     low: Seen,
-    pub cwd: String,
+    cwd: Spot,
     /// いまのディレクトリの inode (Linux の fs->pwd の dentry のかわり: chdir と fchdir で持つ。None はまだ引いていない)。
     /// 消されたか (リンクが 0) を getcwd が見る (パスは同じ名前で作りなおされたものを指すかもしれない)
     pub cwd_ino: Option<crate::vfs::InodeRef>,
     /// cwd があるのをたしかめたときの vfs::dirs_gone (大きなロックなしの getcwd は、それからディレクトリが消えていなければ見ない)
     pub cwd_seen: Seen,
-    /// chroot のルート (先頭 / なし、"" は本当のルート。fork と exec で受けつぐ)
-    pub root: String,
+    /// chroot のルート (Spot::root() なら、していない。fork と exec で受けつぐ)
+    root: Spot,
+    /// chroot しているとき、root の inode (名前ではたどれなくなることがある)
+    pub root_ino: Option<crate::vfs::InodeRef>,
     /// RLIMIT_NOFILE のソフトの上限 (fork と exec で受けつぐ)
     pub nofile: usize,
     /// 作るファイルの mode から外すもの (umask。fork で受けつぐ。Linux の fs_struct と同じくスレッドで共有)
@@ -422,6 +427,21 @@ impl Gate {
     }
 }
 
+/// cwd か根 s を、いまのプロセスのマウントの namespace で: fd の表 (cwd と根もそこ) を分けているスレッドの 1 つが namespace を写すと、
+/// 表には写す前のものがのこるので、写したほうのものに
+fn own(s: &Spot) -> alloc::borrow::Cow<'_, Spot> {
+    use alloc::borrow::Cow;
+    let me = current();
+    match &me.cred.ns.mnt {
+        Some(ns) if s.mnt() != 0 && !me.files.as_ref().is_some_and(|f| f.private()) && !s.clear(ns.id, crate::vfs::mounts_ver()) => {
+            let mut c = s.clone();
+            crate::vfs::follow(ns, &mut c);
+            if c.mnt() == s.mnt() { Cow::Borrowed(s) } else { Cow::Owned(c) }
+        }
+        _ => Cow::Borrowed(s),
+    }
+}
+
 impl Files {
     /// fd i を v にする (表を伸ばすことも)。もとのものを返す。表を変えるのはこれと add だけ (gate のため)
     pub fn set(&mut self, i: usize, v: Option<Fd>) -> Option<Fd> {
@@ -460,6 +480,7 @@ impl Files {
     /// (statc::usable) で読んでいるあいだは待つ (前のものは門の外で落とす)。ino はそのディレクトリ (None ならパスから
     /// あとで引く: マウントを動かしたときなど)
     pub fn set_cwd_at(&mut self, cwd: String, ino: Option<crate::vfs::InodeRef>) {
+        let cwd = Spot::new(cwd);
         let old = {
             let _w = self.gate.write();
             self.cwd_seen.set(0);
@@ -472,7 +493,7 @@ impl Files {
 
     /// cwd がこの文字で、消したディレクトリなら、その inode (vfs::removed)
     pub fn dead_cwd(&self, cwd: &str) -> Option<crate::vfs::InodeRef> {
-        self.cwd_ino.as_ref().filter(|i| self.cwd == cwd && i.meta().nlink == 0).cloned()
+        self.cwd_ino.as_ref().filter(|i| i.meta().nlink == 0 && self.cwd() == cwd).cloned()
     }
 
     pub fn set_cwd(&mut self, cwd: String) {
@@ -480,12 +501,48 @@ impl Files {
     }
 
     /// chroot のルートを変える (set_cwd と同じく門を通して)
-    pub fn set_root(&mut self, root: String) {
+    pub fn set_root(&mut self, root: String, ino: Option<crate::vfs::InodeRef>) {
+        let root = if root.is_empty() { Spot::root() } else { Spot::new(root) };
+        let old_ino = core::mem::replace(&mut self.root_ino, ino.filter(|_| !root.is_root()));
         let old = {
             let _w = self.gate.write();
             core::mem::replace(&mut self.root, root)
         };
         drop(old);
+        drop(old_ino);
+    }
+
+    /// いまのディレクトリ (いまのプロセスの文字。先頭 / なし)
+    pub fn cwd(&self) -> String {
+        own(&self.cwd).here().into_owned()
+    }
+
+    /// いまのディレクトリの覚え (大きなロックなしの道から)
+    // [lockless]
+    pub fn cwd_spot(&self) -> &Spot {
+        &self.cwd
+    }
+
+    /// chroot のルート (先頭 / なし、"" は本当のルート)
+    pub fn root(&self) -> String {
+        if self.root.is_root() { String::new() } else { own(&self.root).here().into_owned() }
+    }
+
+    pub fn root_spot(&self) -> alloc::borrow::Cow<'_, Spot> {
+        own(&self.root)
+    }
+
+    /// chroot していないか
+    // [lockless]
+    pub fn at_root(&self) -> bool {
+        self.root.is_root()
+    }
+
+    /// マウントの namespace を写して入った人の cwd と根を、写したほうへ
+    pub fn follow(&mut self, ns: &crate::vfs::MountNs) {
+        let _w = self.gate.write();
+        crate::vfs::follow(ns, &mut self.cwd);
+        crate::vfs::follow(ns, &mut self.root);
     }
 
     /// ほかのプロセスの表から写す (procfs、pidfd_getfd)。持ち主は大きなロックなしで fd を置いたり棚へしまったり
@@ -514,13 +571,63 @@ impl Files {
         (low.max(min)..max).find(|&i| self.fds.get(i).is_none_or(|f| f.is_none()) && !self.shelf.reserved(i))
     }
 
-    /// minfd 以上で空いている一番小さい fd に置く。空きは門の中で選び、ほかのスレッドの大きなロックなしの open がとっておいた
-    /// fd (file::reserve) はとばす
-    pub fn add(&mut self, file: FileRef, cloexec: bool, minfd: usize) -> Option<usize> {
+    /// minfd 以上で空いている一番小さい fd に置く (なければ EMFILE)。空きは門の中で選び、ほかのスレッドの大きなロックなしの open が
+    /// とっておいた fd (file::reserve) はとばす。作ったばかりのもの (ほかに持つ人がいない) なら、開いたものの数 (file::room) と、
+    /// 持つ文字の量 (home::may_hold) も見る
+    pub fn add(&mut self, file: FileRef, cloexec: bool, minfd: usize) -> Result<usize, i64> {
+        if alloc::rc::Rc::strong_count(&file) == 1 {
+            crate::file::room(0)?;
+            file.borrow().node().map_or(Ok(()), |(_, s)| crate::home::may_hold(s.text(), 0))?;
+        }
         let _w = self.gate.write();
-        let i = self.free_fd(minfd, self.nofile)?;
+        let i = self.free_fd(minfd, self.nofile).ok_or(-EMFILE)?;
+        self.reach(i)?;
         self.set(i, Some(Fd { file, cloexec }));
-        Some(i)
+        Ok(i)
+    }
+
+    /// 開く前に: あと 1 つ開けるか (Linux は、パスを引く前に fd をとっておく: だめなら O_CREAT でも作らない)
+    pub fn spare(&self) -> Result<(), i64> {
+        self.free_fd(0, self.nofile).ok_or(-EMFILE)?;
+        crate::file::room(1)
+    }
+
+    /// 写しを 1 つ (fork、unshare、close_range、分けていたものの exec)。cwd と根の文字を、もう 1 組持ってよいか、fd の表が取れるか
+    pub fn copy(&self) -> Result<Files, i64> {
+        crate::home::may_hold(self.cwd.text(), 1)?;
+        crate::home::may_hold(self.root.text(), 1)?;
+        // (子がはじめに開くもののために、少しゆとりを: ぴったりだと、その 1 つめで必ず表を取りなおす)
+        let mut fds = Vec::new();
+        crate::heap::room_in(&mut fds, (self.fds.len() | 7) + 1)?;
+        fds.extend(self.fds.iter().cloned());
+        let mut new = self.bare();
+        new.fds = fds;
+        Ok(new)
+    }
+
+    /// fd のない写し
+    fn bare(&self) -> Files {
+        let Files { fds: _, low, cwd, cwd_ino, cwd_seen, root, root_ino, nofile, umask, gate, shelf, posix_locked } = self;
+        Files {
+            fds: Vec::new(),
+            low: low.clone(),
+            cwd: cwd.clone(),
+            cwd_ino: cwd_ino.clone(),
+            cwd_seen: cwd_seen.clone(),
+            root: root.clone(),
+            root_ino: root_ino.clone(),
+            nofile: *nofile,
+            umask: *umask,
+            gate: gate.clone(),
+            shelf: shelf.clone(),
+            posix_locked: *posix_locked,
+        }
+    }
+
+    /// fd i までの表を取る (取れなければ ENOMEM: Linux の expand_files)
+    fn reach(&mut self, i: usize) -> Result<(), i64> {
+        let n = (i + 1).saturating_sub(self.fds.len());
+        crate::heap::room_in(&mut self.fds, n)
     }
 
     /// fd i に置く (あったものは閉じる: dup2 と同じ。Linux の replace_fd: RLIMIT_NOFILE をこえれば EBADF)
@@ -534,6 +641,7 @@ impl Files {
             if self.shelf.reserved(i) {
                 return Err(-16);
             }
+            self.reach(i)?;
             self.set(i, Some(Fd { file, cloexec }))
         };
         // もとのものは門の外で落とす (最後の口なら、消したファイルの片づけでディスクを待って眠ることがある: そのあいだ、門を
@@ -742,8 +850,9 @@ pub fn io_counts(p: &Proc, thread: bool) -> [u64; 7] {
 }
 
 pub struct Proc {
-    /// 表の番号 (slot_mem が入れて、変わらない)
+    /// 表の番号と、取ったメモリの頭からのずれ (slot_mem が入れて、変わらない)
     idx: u16,
+    off: u8,
     pub state: State,
     /// 走っている (最後に走った) CPU
     pub cpu: usize,
@@ -794,6 +903,7 @@ pub struct Proc {
     /// setitimer の (期限 (起動からの ns), 間隔 (ns), 鳴った時刻) と POSIX タイマー (代表スレッドに置く)。くり返しは
     /// SIGALRM を受けとったときに、鳴った時刻からの間の目盛りで鳴らしなおす (それまで期限は 0: Linux と同じ)
     pub itimer: (u64, u64, u64),
+    pub itimer_due: Hr,
     /// setitimer の ITIMER_VIRTUAL (ユーザーの時間) と ITIMER_PROF (ユーザーとシステムの時間) の、(鳴るときのプロセスの CPU
     /// 時間 (ns、0 なら止まっている), 間隔)。代表スレッドに置く
     pub cpu_itimers: [(u64, u64); 2],
@@ -878,6 +988,8 @@ pub struct Proc {
     pub min_flt: u64,
     pub maj_flt: u64,
     pub nr_migrations: u64,
+    /// 切りかえたとき、みなの覚えを作っている途中だった (heap.rs の common の重なり)
+    heap_common: u32,
     /// ソケットで送ったメッセージと受けたメッセージ (send、sendto、sendmsg、sendmmsg の 1 つずつと、ソケットへの write。
     /// 受けるほうは 1 バイト以上受けたもの) と、ハンドラに渡したシグナルの数 (BSD の ru_msgsnd、ru_msgrcv、ru_nsignals。
     /// aios がえらんだちがい (getrusage-fields): Linux はいつも 0)
@@ -894,7 +1006,7 @@ pub struct Proc {
     pub ioac: IoAc,
     /// 代表スレッドだけ: 終わったスレッドの ioac (Linux の signal->ioac)
     pub ioac_dead: [u64; 7],
-    pub timers: Vec<PosixTimer>,
+    pub timers: BTreeMap<i32, PosixTimer>,
     /// 代表スレッドだけ: 次の POSIX タイマーの ID (Linux の next_posix_timer_id: 使いまわさずに増やす。exec でも消えない)
     pub timer_next_id: i32,
     /// 親が SIGCHLD を無視しているので、終わったらすぐ片付ける
@@ -1061,6 +1173,8 @@ pub struct Proc {
     pub start: u64,
     /// PID の namespace (ns.rs。None ははじめのもの) と、その中の番号
     pub pid_ns: Option<alloc::rc::Rc<crate::ns::Pid>>,
+    /// /proc を読んでいるあいだの、番号を見せる PID の namespace (ns.rs の view)
+    pub pid_view: Option<Option<alloc::rc::Rc<crate::ns::Pid>>>,
     pub vpid: u32,
     /// 外側の段の番号 (外から 2 つめの段から順に: いちばん外は pid、いちばん内は vpid。入れ子でなければ空)
     pub vpids: Vec<u32>,
@@ -1078,10 +1192,9 @@ pub struct Proc {
     pub last_regs: [u64; 3],
     /// 最後に落ちたときの sp (調べもの用)
     pub last_sp: u64,
-    /// この tick になったら起こす (0 なら無し)
-    pub wake_at: u64,
-    /// 精しい期限 (起動からの ns。0 は無し: sleep_until_ns。wake_at はそれを切り上げた tick で、念のため)
+    /// 眠っている期限 (起動からの ns。0 は無し: nap) と、それを待つところ
     pub wake_ns: u64,
+    wake_hr: Hr,
     /// その期限を決めた、壁の時計か TAI の時刻 (sleep_due。時計を合わせたら wake_ns を直す: clock_was_set)
     wake_due: Option<crate::timer::Due>,
     /// ソケットの受けとりで眠るときの締め切り (tick、0 なら無し。recvmmsg の timeout: socket::mmsg がおく)
@@ -1093,9 +1206,8 @@ pub struct Proc {
     pub restart_at: u64,
     /// このシステムコールが、はじめの期限のままでやりなおすもの (0 は無し。timeout_at が 1 度だけ使う)
     pub resume_at: u64,
-    /// 眠りの待ち行列のつなぎ (chan のもの、期限つきのもの)
+    /// 眠りの待ち行列のつなぎ
     wq: Link,
-    tm: Link,
     /// 走れるものの並びのつなぎ (RUNQ)
     rq: Link,
     /// pid のハッシュごとの並びのつなぎ (PIDS)
@@ -1106,15 +1218,21 @@ pub struct Proc {
     /// 親 (代表スレッド) の子の並びのつなぎ (Linux の sibling と real_parent)
     sib: Sib,
     /// poll で眠っているとき、起こしてほしいものの印 (None は何でも)
-    pub poll_keys: Option<Vec<usize>>,
+    pub poll_keys: Option<Rc<Polling>>,
     context: Context,
     pub tls: crate::arch::Tls,
     pub fp: FpState,
 }
 
 impl Proc {
+    /// このスロットのメモリを、いま fork しているもののに (か、だれのものでもなく: ヒープの札)
+    fn hand(&mut self, used: bool) {
+        unsafe { crate::heap::hand((self as *mut Proc as *mut u8).sub(self.off as usize), used) }
+    }
+
     const UNUSED: Self = Self {
         idx: 0,
+        off: 0,
         state: State::Unused,
         cpu: 0,
         pid: 0,
@@ -1141,6 +1259,7 @@ impl Proc {
         sid: 0,
         orig_x0: 0,
         itimer: (0, 0, 0),
+        itimer_due: Hr::new(),
         rlim: None,
         fsize_max: RLIM_INFINITY,
         mem_limited: false,
@@ -1179,6 +1298,7 @@ impl Proc {
         min_flt: 0,
         maj_flt: 0,
         nr_migrations: 0,
+        heap_common: 0,
         msgsnd: 0,
         msgrcv: 0,
         nsignals: 0,
@@ -1191,7 +1311,7 @@ impl Proc {
         ru_child: Ru::ZERO,
         maxrss: 0,
         cmaxrss: 0,
-        timers: Vec::new(),
+        timers: BTreeMap::new(),
         timer_next_id: 0,
         autoreap: false,
         exec_id: 0,
@@ -1252,6 +1372,7 @@ impl Proc {
         child_sys_ns: 0,
         start: 0,
         pid_ns: None,
+        pid_view: None,
         vpid: 0,
         vpids: Vec::new(),
         recent: 0,
@@ -1278,15 +1399,14 @@ impl Proc {
         last_lr: 0,
         last_regs: [0; 3],
         last_sp: 0,
-        wake_at: 0,
         wake_ns: 0,
+        wake_hr: Hr::new(),
         wake_due: None,
         recv_deadline: 0,
         call_at: 0,
         restart_at: 0,
         resume_at: 0,
         wq: Link::NONE,
-        tm: Link::NONE,
         rq: Link::NONE,
         ph: Link::NONE,
         kids: (NONE, NONE),
@@ -1491,6 +1611,7 @@ fn slot_mem(i: usize) -> bool {
     unsafe {
         p.write(Proc::UNUSED);
         (*p).idx = i as u16;
+        (*p).off = (p as usize - raw as usize) as u8;
     }
     PROCS[i].store(p, core::sync::atomic::Ordering::Release);
     true
@@ -1561,17 +1682,31 @@ pub fn each_files(mut f: impl FnMut(&mut Files)) {
 }
 
 /// 生きているプロセス (代表スレッド) をみな (Vec を使わない: oom.rs は取れないときに呼ばれる)
-/// マウントの namespace mnt のプロセスが使っているパス (先頭 / なし) を f に。Linux でマウントの数を増やしている
-/// もの: 開いたファイル (O_PATH も)、cwd と root、写したファイル (mmap と、動かしているプログラムのセグメント)。
-/// ファイルには inode の id もつける (同じところに重ねたマウントのどれのものか)。umount の EBUSY (vfs::umount) が数える。
-/// /dev/null などの装置と bind したソケットはパスを持たないので数えない (名前つきのパイプ (FIFO) は数える: node)
-pub fn each_path_in_mnt(mnt: u64, mut f: impl FnMut(&str, Option<(usize, u64)>)) {
+/// プロセスが使っているところ (each_held)
+pub enum Held<'a> {
+    /// 開いたファイル (O_PATH も)、cwd と根
+    Spot(&'a Spot),
+    /// 開いたものを持たない写し (大きなロックなしの mmap): 名前と inode の id
+    Name(&'a str, (usize, u64)),
+}
+
+/// 生きているプロセスが使っているところを、みな f に (そのプロセスのマウントの namespace の番号と)。Linux でマウントの数を増やして
+/// いるもの (vfs::users)。/dev/null などの装置と bind したソケットはパスを持たない (名前つきのパイプ (FIFO) は持つ: node)
+pub fn each_held(f: &mut dyn FnMut(u64, Held)) {
     let mut tables: Vec<usize> = Vec::new();
-    let mut pts: Vec<*const crate::vm::PageTable> = Vec::new();
+    let mut spaces: Vec<usize> = Vec::new();
     for p in live() {
-        if p.state == State::Zombie || p.cred.ns.mnt_id() != mnt {
+        if p.state == State::Zombie {
             continue;
         }
+        let ns = p.cred.ns.mnt_id();
+        let open = |of: &FileRef, f: &mut dyn FnMut(u64, Held)| {
+            if let Ok(of) = of.try_borrow()
+                && let Some((_, spot)) = of.node()
+            {
+                f(ns, Held::Spot(spot));
+            }
+        };
         if let Some(files) = &p.files
             && !tables.contains(&files.id())
         {
@@ -1581,29 +1716,27 @@ pub fn each_path_in_mnt(mnt: u64, mut f: impl FnMut(&str, Option<(usize, u64)>))
             let _w = t.gate.write();
             // 分けていない表の持ち主は、門を通らずに棚のロックの中で置く・外す (file::fast_open、fast_close)
             let _s = t.shelf.hold();
-            f(&t.cwd, None);
-            f(&t.root, None);
+            f(ns, Held::Spot(&t.cwd));
+            f(ns, Held::Spot(&t.root));
             for fd in t.fds.iter().flatten() {
-                if let Ok(of) = fd.file.try_borrow()
-                    && let Some((ino, path)) = of.node()
-                {
-                    f(path, Some(ino.id()));
-                }
+                open(&fd.file, f);
             }
         }
-        if p.mm.is_some() {
-            let pt = &p.mm().pt as *const crate::vm::PageTable;
-            if pts.contains(&pt) {
-                continue;
+        if let Some(mm) = &p.mm
+            && !spaces.contains(&mm.id())
+        {
+            spaces.push(mm.id());
+            let m = mm.get();
+            for of in &m.files {
+                open(of, f);
             }
-            pts.push(pt);
-            // SAFETY: shm.rs の nattch と同じ。大きなロックの中で、生きているプロセスのアドレス空間を読むだけ。ロックなしの
-            // mmap / munmap が領域の木を変えている途中でないように hold で止める
-            let t = unsafe { &*pt };
-            let _h = t.hold();
-            for (_, v) in t.vmas_iter() {
-                if let (crate::vm::Backing::File { ino, .. }, Some(n)) = (&v.back, &v.name) {
-                    f(n, Some(ino.id()));
+            // ロックなしの mmap / munmap が領域の木を変えている途中でないように hold で止める
+            let _h = m.pt.hold();
+            for (_, v) in m.pt.vmas_iter() {
+                match (&v.file, &v.back, &v.name) {
+                    (Some(of), ..) => open(of, f),
+                    (_, crate::vm::Backing::File { ino, .. }, Some(n)) => f(ns, Held::Name(n, ino.id())),
+                    _ => {}
                 }
             }
         }
@@ -1613,74 +1746,68 @@ pub fn each_path_in_mnt(mnt: u64, mut f: impl FnMut(&str, Option<(usize, u64)>))
 /// 最後の名前が name のディレクトリを cwd か根にしているプロセスがいるか (vfs::removed の前に。ほかの namespace や chroot でも、
 /// 最後の名前は同じ)
 pub fn cwd_named(name: &str) -> bool {
-    let is = |p: &str| p.ends_with(name) && p.rsplit('/').next() == Some(name);
+    let is = |s: &Spot| s.text().rsplit('/').next() == Some(name);
     live().filter(|p| p.state != State::Zombie).any(|p| p.files.as_ref().is_some_and(|f| is(&f.get().cwd) || is(&f.get().root)))
 }
 
-/// マウントの namespace mnt の、cwd が path (先頭 / なし) で、まだ inode を持っていないプロセスに、ino を持たせる
-pub fn pin_cwd(mnt: u64, path: &str, ino: &crate::vfs::InodeRef) {
-    for p in live().filter(|p| p.state != State::Zombie && p.cred.ns.mnt_id() == mnt) {
-        if let Some(files) = &p.files {
-            let t = files.get();
-            if t.cwd_ino.is_none() && t.cwd.trim_start_matches('/') == path {
-                t.cwd_ino = Some(ino.clone());
-            }
-        }
-    }
+/// 覚えているところの書きかえ (vfs の renamed、removed、pivot_root、move_mount)
+pub struct Turn<'a> {
+    /// 開いたもの、cwd、根の、新しいところ (変わらなければ None): (見る人のマウントの namespace, cwd か根か, いまのところ, わかれば inode の id)
+    #[allow(clippy::type_complexity)]
+    pub spot: &'a dyn Fn(u64, bool, &Spot, Option<(usize, u64)>) -> Option<Spot>,
+    /// 動かしているプログラムと、写したファイルの新しい名前: (そのプロセスのマウントの namespace, いまの名前, inode の id)
+    #[allow(clippy::type_complexity)]
+    pub name: &'a dyn Fn(u64, &str, (usize, u64)) -> Option<String>,
+    /// 名前の変わるもののあるディレクトリの印 (vm::dir_bit。空なら写したものはみな見る)
+    pub dirs: &'a [u8],
 }
 
-/// パスの書きかえ (rename_paths): いまのパスと、わかればその inode の id と、cwd か root かから、変わるなら新しいパス。cwd に同じ
-/// パスを返したら、そこにあるものが変わった (cwd_ino を引きなおす)
-pub type Rename<'a> = &'a dyn Fn(&str, Option<(usize, u64)>, bool) -> Option<String>;
-
-/// マウントの namespace mnt のプロセスが覚えているパスを f で書きかえる (vfs::renamed、pivot_root、move_mount): cwd と root、開いた
-/// ファイル、写したファイル、動かしているプログラム。dirs は、変わるもののあるディレクトリの印 (vm::dir_bit。空なら写したものは
-/// みな見る)。apply がなければ何も変えずに、変わるものがあるかだけを答える (1 つ見つけたら終わる)。apply は
-/// membarrier::stopped の中で: 大きなロックなしの道は、分けていない表の cwd とパスを、門を通らずに読む。もう使わない inode は
-/// apply に入れる (捨てると眠るかもしれないので、stopped を出てから)
-pub fn rename_paths(mnt: u64, dirs: &[u8], f: Rename, apply: Option<&mut Vec<crate::vfs::InodeRef>>) -> bool {
+/// どのプロセスの覚えているところも、t で書きかえる。apply がなければ何も変えずに、変わるものがあるかだけを答える (1 つ見つけたら
+/// 終わる)。apply は membarrier::stopped の中で: 大きなロックなしの道は、分けていない表の cwd とパスを、門を通らずに読む。もう使わない
+/// inode は apply に入れる (捨てると眠るかもしれないので、stopped を出てから)
+pub fn turn(t: &Turn, apply: Option<&mut Vec<crate::vfs::InodeRef>>) -> bool {
     let mut unused = Vec::new();
     let (apply, old) = (apply.is_some(), apply.unwrap_or(&mut unused));
     let (mut tables, mut spaces): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
     // 同じ OpenFile がいくつもの表にある (fork、dup): 入れかえのとき、2 度変えるともどってしまう
     let mut done: Vec<*const u8> = Vec::new();
     let mut hit = false;
-    let mut open = |of: &FileRef| {
-        let key = Rc::as_ptr(of) as *const u8;
-        if done.contains(&key) || !crate::file::rename_path(of, f, apply) {
-            return false;
-        }
-        done.push(key);
-        true
-    };
     for p in live() {
-        if p.state == State::Zombie || p.cred.ns.mnt_id() != mnt {
+        if p.state == State::Zombie {
             continue;
         }
+        let ns = p.cred.ns.mnt_id();
+        let mut open = |of: &FileRef| {
+            let key = Rc::as_ptr(of) as *const u8;
+            if done.contains(&key) || !crate::file::turn(of, &|s, id| (t.spot)(ns, false, s, Some(id)), apply) {
+                return false;
+            }
+            done.push(key);
+            true
+        };
         if let Some(files) = &p.files
             && !tables.contains(&files.id())
         {
             tables.push(files.id());
-            let t = files.get();
-            let _w = t.gate.write();
-            let _s = t.shelf.hold();
-            if let Some(n) = f(&t.cwd, t.cwd_ino.as_ref().map(|i| i.id()), true) {
-                hit = true;
-                if apply {
-                    if n == t.cwd {
-                        old.extend(t.cwd_ino.take());
+            let f = files.get();
+            let _w = f.gate.write();
+            let _s = f.shelf.hold();
+            // ほかのマウントへ行ったら、そこにあるものも変わった (inode は引きなおす)
+            for (s, ino) in [(&mut f.cwd, &mut f.cwd_ino), (&mut f.root, &mut f.root_ino)] {
+                if let Some(n) = (t.spot)(ns, true, s, ino.as_ref().map(|i| i.id())) {
+                    hit = true;
+                    if apply {
+                        if n.mnt() != s.mnt() {
+                            old.extend(ino.take());
+                        }
+                        *s = n;
                     }
-                    t.cwd = n;
-                    t.cwd_seen.set(0);
                 }
             }
-            if let Some(n) = f(&t.root, None, true) {
-                hit = true;
-                if apply {
-                    t.root = n;
-                }
+            if apply {
+                f.cwd_seen.set(0);
             }
-            for fd in t.fds.iter().flatten() {
+            for fd in f.fds.iter().flatten() {
                 hit |= open(&fd.file);
             }
         }
@@ -1689,7 +1816,7 @@ pub fn rename_paths(mnt: u64, dirs: &[u8], f: Rename, apply: Option<&mut Vec<cra
         {
             spaces.push(mm.id());
             let m = mm.get();
-            if let Some(n) = f(&m.exe, Some(m.exe_id), false) {
+            if let Some(n) = (t.name)(ns, &m.exe, m.exe_id) {
                 hit = true;
                 if apply {
                     m.exe = n;
@@ -1698,7 +1825,7 @@ pub fn rename_paths(mnt: u64, dirs: &[u8], f: Rename, apply: Option<&mut Vec<cra
             for of in &m.files {
                 hit |= open(of);
             }
-            hit |= m.pt.rename_vmas(dirs, f, &mut open, apply);
+            hit |= m.pt.rename_vmas(t.dirs, &|n, id| (t.name)(ns, n, id), &mut open, apply);
         }
         if hit && !apply {
             return true;
@@ -1720,7 +1847,7 @@ pub fn each_open_file(mut f: impl FnMut(&crate::file::OpenFile)) {
         {
             tables.push(files.id());
             let t = files.get();
-            // each_path_in_mnt と同じ
+            // each_held と同じ
             let _w = t.gate.write();
             let _s = t.shelf.hold();
             for fd in t.fds.iter().flatten() {
@@ -1744,7 +1871,8 @@ pub fn each_vma(mut f: impl FnMut(&crate::vm::Vma)) {
             continue;
         }
         pts.push(pt);
-        // SAFETY: each_path_in_mnt と同じ
+        // SAFETY: shm.rs の nattch と同じ。大きなロックの中で、生きているプロセスのアドレス空間を読むだけ。ロックなしの mmap / munmap が
+        // 領域の木を変えている途中でないように hold で止める
         let t = unsafe { &*pt };
         let _h = t.hold();
         for (_, v) in t.vmas_iter() {
@@ -1844,8 +1972,10 @@ fn free_slot(p: &mut Proc) {
     while l.top > 0 && l.bits[l.top - 1] == 0 {
         l.top -= 1;
     }
+    let off = p.off;
     *p = Proc::UNUSED;
-    p.idx = i as u16;
+    (p.idx, p.off) = (i as u16, off);
+    p.hand(false);
     kstack::trim(&l.bits, l.n);
 }
 
@@ -1891,14 +2021,12 @@ impl Link {
     const NONE: Link = Link { head: NONE, next: NONE, prev: NONE };
 }
 
-/// chan のハッシュごとの、そこで眠っているものの並び (Proc::wq でつなぐ)。そのあとの TIMED は期限つきで眠っている
-/// ものの並び (Proc::tm でつなぐ。タイマの wake_expired が見る)、RUNQ は走れるもの (Runnable) の並び (Proc::rq で
+/// chan のハッシュごとの、そこで眠っているものの並び (Proc::wq でつなぐ)。そのあとの RUNQ は走れるもの (Runnable) の並び (Proc::rq で
 /// つなぐ。pick が見る: Linux の runqueue。前は pick も、生きている Proc をみな見ていた)、PIDS から NPIDS こは pid の
 /// ハッシュごとの並び (Proc::ph でつなぐ。by_pid が見る: 前は、番号からさがすたびに、生きている Proc をみな見ていた)
 const NWQ: usize = 256;
-const TIMED: usize = NWQ;
-const RUNQ: usize = NWQ + 1;
-const PIDS: usize = NWQ + 2;
+const RUNQ: usize = NWQ;
+const PIDS: usize = NWQ + 1;
 const NPIDS: usize = 1024;
 static HEADS: Bkl<[u16; PIDS + NPIDS]> = Bkl::new([NONE; PIDS + NPIDS]);
 
@@ -2086,12 +2214,13 @@ fn sigchld(c: &Proc, parent: &Proc, sig: i32) {
     crate::signal::send_chld(parent, sig, info);
 }
 
-/// いまのスレッドを、chan (と期限があれば TIMED) の並びに入れる (Sleeping にしてから、sched の前に)
+/// いまのスレッドを chan の並びに入れて、期限 (wake_ns) があればそれも待つ (Sleeping にしてから、sched の前に)
 fn wq_enter() {
     let Some(i) = cur() else { return };
-    link(i, wq_of(procs()[i].chan), |p| &mut p.wq);
-    if procs()[i].wake_at != 0 {
-        link(i, TIMED, |p| &mut p.tm);
+    let p = &mut procs()[i];
+    link(i, wq_of(p.chan), |p| &mut p.wq);
+    if p.wake_ns != 0 {
+        p.wake_hr.set(Clock::Mono, p.wake_ns, nap_over, i);
     }
 }
 
@@ -2105,7 +2234,16 @@ fn wq_exit() {
 /// i を並びから出る (wq_exit と、片づけるスロット)
 fn wq_leave(i: usize) {
     unlink(i, |p| &mut p.wq);
-    unlink(i, |p| &mut p.tm);
+    procs()[i].wake_hr.cancel();
+}
+
+/// 眠っている i の期限が来た (timer::Hr から)
+fn nap_over(i: usize) {
+    let p = &mut procs()[i];
+    if p.state == State::Sleeping {
+        rouse(p);
+        make_way(1, p.recent, p.affinity);
+    }
 }
 
 /// 走れるようにする (Runnable にして RUNQ に入れる)。Runnable にするのは、みなここから
@@ -2303,9 +2441,14 @@ pub fn current_cred() -> crate::cred::Cred {
 /// exec が使う cwd。user_init のときはまだ current がないのでルート
 pub fn current_cwd() -> String {
     match cur().and_then(|i| procs()[i].files.as_ref()) {
-        Some(f) => f.get().cwd.clone(),
+        Some(f) => f.get().cwd(),
         None => String::new(),
     }
+}
+
+/// いまのプロセスのマウントの namespace の番号 (起動中ははじめのもの)
+pub fn mnt_id() -> u64 {
+    current_cred_ref().ns.mnt_id()
 }
 
 /// いまのプロセスのマウントの namespace (はじめのものなら None。起動中も)
@@ -2318,45 +2461,63 @@ pub fn current_mnt() -> Option<Rc<crate::vfs::MountNs>> {
 pub fn exe_file(p: &Proc) -> Option<(String, crate::vfs::InodeRef)> {
     let m = p.mm.as_ref().filter(|_| !p.kthread)?.get();
     // はじめの 1 つがプログラム、つぎが ld.so (exec::Image::held)
-    let ino = m.files.first()?.borrow().node().map(|(i, _)| i.clone())?;
-    Some((m.exe.clone(), ino))
+    m.files.first()?.borrow().node().map(|(i, s)| (s.here().into_owned(), i.clone()))
 }
 
 /// p のいまのディレクトリ: パスと inode (消されていても)。/proc/PID/cwd と PIDFD_GET_CWD
 pub fn cwd_dir(p: &Proc) -> Option<(String, crate::vfs::InodeRef)> {
     let f = p.files.as_ref()?.get();
-    let ino = f.cwd_ino.clone().or_else(|| crate::vfs::dir_in(p.cred.ns.mnt.as_deref(), &f.cwd).ok())?;
-    Some((f.cwd.clone(), ino))
+    seat_of(p, &f.cwd, &f.cwd_ino)
 }
 
-/// p の根 (chroot、pivot_root): パスと inode。/proc/PID/root と PIDFD_GET_ROOT。p のマウントの namespace で引く。failfs の根
-/// (inode のないもの) は None
+/// p の根 (chroot、pivot_root): パスと inode。/proc/PID/root と PIDFD_GET_ROOT。failfs の根 (inode のないもの) は None
 pub fn root_dir(p: &Proc) -> Option<(String, crate::vfs::InodeRef)> {
-    let root = p.files.as_ref()?.get().root.clone();
-    if root == crate::vfs::FAILFS {
+    let f = p.files.as_ref()?.get();
+    if f.root.text() == crate::vfs::FAILFS {
         return None;
     }
-    let ino = crate::vfs::dir_in(p.cred.ns.mnt.as_deref(), &root).ok()?;
-    Some((root, ino))
+    seat_of(p, &f.root, &f.root_ino)
+}
+
+/// p の cwd か根 s の、いまのプロセスの文字でのパスと inode
+fn seat_of(p: &Proc, s: &Spot, ino: &Option<crate::vfs::InodeRef>) -> Option<(String, crate::vfs::InodeRef)> {
+    let name = seat_name(p, s);
+    let ino = ino.clone().or_else(|| crate::vfs::inode_noperm(&name).ok())?;
+    Some((name, ino))
+}
+
+fn seat_name(p: &Proc, s: &Spot) -> String {
+    if s.is_root() { crate::vfs::from_ns(&p.cred.ns.mnt, "") } else { s.here().into_owned() }
+}
+
+/// p の cwd と根の、いまのプロセスの文字でのパス (/proc/PID/cwd と root の名前)
+pub fn seats(p: &Proc) -> Option<(String, String)> {
+    let f = p.files.as_ref()?.get();
+    Some((seat_name(p, &f.cwd), seat_name(p, &f.root)))
 }
 
 /// chroot のルート。current がないとき、終わりかけて fd の表を捨てたあと (exit で前のプログラムを閉じる知らせが、
 /// 入っているディレクトリを引く: Mm::files) は本当のルート
 pub fn current_root() -> String {
     match cur().and_then(|i| procs()[i].files.as_ref()) {
-        Some(f) => f.get().root.clone(),
+        Some(f) => f.get().root(),
         None => String::new(),
     }
 }
 
 /// chroot しているか (根が本当のルートでない。current_root のように写さずに)
 pub fn chrooted() -> bool {
-    cur().and_then(|i| procs()[i].files.as_ref()).is_some_and(|f| !f.get().root.is_empty())
+    cur().and_then(|i| procs()[i].files.as_ref()).is_some_and(|f| !f.get().at_root())
+}
+
+/// 根が、名前で見えないところ (印つき: home.rs) か failfs か
+pub fn far_root() -> bool {
+    cur().and_then(|i| procs()[i].files.as_ref()).is_some_and(|f| f.get().root().starts_with('\0'))
 }
 
 /// 根が failfs (fchroot の FD_FAILFS_ROOT: vfs::FAILFS) か
 pub fn failfs_root() -> bool {
-    cur().and_then(|i| procs()[i].files.as_ref()).is_some_and(|f| f.get().root == crate::vfs::FAILFS)
+    cur().and_then(|i| procs()[i].files.as_ref()).is_some_and(|f| f.get().root.text() == crate::vfs::FAILFS)
 }
 
 pub fn nprocs() -> usize {
@@ -2422,6 +2583,7 @@ fn alloc_proc() -> Result<&'static mut Proc, i64> {
         return Err(-ENOMEM);
     }
     let p = &mut procs()[i];
+    p.hand(true);
     crate::debug::prof_thread_start(i);
     l.bits[i / 64] |= 1u64 << (i % 64);
     l.n += 1;
@@ -2450,10 +2612,10 @@ pub fn user_init() {
     }
     let p = alloc_proc().expect("user_init: no proc slot");
     p.load_image(img);
-    let mut files = Files { fds: Vec::new(), low: Seen::default(), cwd: String::new(), cwd_ino: None, cwd_seen: Seen::default(), root: String::new(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false };
+    let mut files = Files { fds: Vec::new(), low: Seen::default(), cwd: Spot::root(), root_ino: None, cwd_ino: None, cwd_seen: Seen::default(), root: Spot::root(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false };
     let console = file::new(Kind::Tty(crate::tty::console()), 2);
     for _ in 0..3 {
-        files.add(console.clone(), false, 0);
+        let _ = files.add(console.clone(), false, 0);
     }
     p.files = Some(Shared::new(files));
     p.sigacts = Some(crate::signal::new_table());
@@ -2668,6 +2830,7 @@ pub fn scheduler() -> ! {
             }
             p.cpu = crate::smp::id();
             crate::rseq::switch_in(p);
+            crate::heap::run_as(Some(p), p.heap_common);
             unsafe {
                 set_cur(Some(i));
                 ON_CPU[crate::smp::id()].store(i + 1, Relaxed);
@@ -2704,6 +2867,7 @@ pub fn scheduler() -> ! {
                 p.pcount += 1;
                 let sys0 = p.sys_ns;
                 swtch(sched_ctx(), &p.context);
+                p.heap_common = crate::heap::run_as(None, 0);
                 crate::rseq::switch_out(p);
                 // 止まった: PMU のカウンタを読む (Linux の perf_event_task_sched_out)
                 if hw && let Some(h) = perf() {
@@ -2857,20 +3021,25 @@ pub fn affinity_changed(t: &Proc) {
     }
 }
 
-/// chan で起こされるまで眠る。killed なら Err(-EINTR)
-pub fn sleep(chan: usize) -> Result<(), i64> {
-    sleep_until(chan, 0).map(|_| ())
+/// 眠りかた (Linux の TASK_*): 何で起きるか
+#[derive(Clone, Copy, PartialEq)]
+enum Nap {
+    /// どのシグナルでも (TASK_INTERRUPTIBLE)
+    Signal,
+    /// SIGKILL (killed) だけで (TASK_KILLABLE)
+    Kill,
+    /// シグナルでは起きない (TASK_UNINTERRUPTIBLE)
+    Never,
 }
 
-/// chan で起こされるまで眠る。シグナルでは起きない (Linux の TASK_UNINTERRUPTIBLE)。出したディスクの要求の終わりを
-/// 待つところ (virtio_blk): シグナルで戻ると、終わりを見とどける人がいなくなる (前は sleep が EINTR ですぐ戻り、
-/// 大きなロックを持ったまま回りつづけ、終わりを受ける割り込みもタイマもロックを待って、機械ごと止まった)。
-/// 届いたシグナルは、システムコールから戻るときに受ける。起きたあとも、待っていたものがまだなら呼ぶ側がまた眠る
-pub fn sleep_nointr(chan: usize) {
+/// chan で起こされるか、起動からの at ns (0 なら無し) まで眠る。tick の境めでなく、その時刻に起きる (Linux の hrtimer)。
+/// 時間切れなら false
+fn nap(chan: usize, at: u64, how: Nap) -> bool {
     let p = current();
     p.chan = chan;
-    p.wake_at = 0;
-    p.nointr = true;
+    p.wake_ns = at;
+    p.nointr = how == Nap::Never;
+    p.killable = how == Nap::Kill;
     p.state = State::Sleeping;
     p.slept_at = crate::timer::ticks();
     crate::debug::trace_sleep(chan);
@@ -2879,59 +3048,43 @@ pub fn sleep_nointr(chan: usize) {
     wq_exit();
     let p = current();
     p.chan = 0;
-    p.nointr = false;
+    (p.nointr, p.killable) = (false, false);
+    // (時計を合わせられて、期限が動いていることがある: clock_was_set)
+    let at = core::mem::take(&mut p.wake_ns);
+    at == 0 || crate::timer::uptime_ns() < at
+}
+
+/// 期限 (tick、0 なら無し) の、起動からの ns
+fn tick_ns(deadline: u64) -> u64 {
+    deadline.saturating_mul(crate::timer::TICK_NS)
+}
+
+/// chan で起こされるまで眠る。killed なら Err(-EINTR)
+pub fn sleep(chan: usize) -> Result<(), i64> {
+    sleep_until_ns(chan, 0).map(|_| ())
+}
+
+/// chan で起こされるまで眠る。シグナルでは起きない。出したディスクの要求の終わりを
+/// 待つところ (virtio_blk): シグナルで戻ると、終わりを見とどける人がいなくなる (前は sleep が EINTR ですぐ戻り、
+/// 大きなロックを持ったまま回りつづけ、終わりを受ける割り込みもタイマもロックを待って、機械ごと止まった)。
+/// 届いたシグナルは、システムコールから戻るときに受ける。起きたあとも、待っていたものがまだなら呼ぶ側がまた眠る
+pub fn sleep_nointr(chan: usize) {
+    nap(chan, 0, Nap::Never);
 }
 
 /// sleep_nointr の、deadline (tick、0 なら無し) にも起きるもの。時間切れなら false (USB のストレージの転送を待つ
 /// ところ: Linux の SCSI の時間切れ)
 pub fn sleep_nointr_until(chan: usize, deadline: u64) -> bool {
-    let p = current();
-    p.chan = chan;
-    p.wake_at = deadline;
-    p.nointr = true;
-    p.state = State::Sleeping;
-    p.slept_at = crate::timer::ticks();
-    crate::debug::trace_sleep(chan);
-    wq_enter();
-    sched();
-    wq_exit();
-    let p = current();
-    p.chan = 0;
-    p.nointr = false;
-    let timed_out = p.wake_at != 0 && crate::timer::ticks() >= p.wake_at;
-    p.wake_at = 0;
-    !timed_out
+    nap(chan, tick_ns(deadline), Nap::Never)
 }
 
-/// sleep_nointr_until の、期限が起動からの ns で、tick の境めでなくても起きるもの (USB のストレージの書きが、次の読みを
-/// 何 ms か待つところ)
+/// sleep_nointr_until の、期限が起動からの ns のもの (USB のストレージの書きが、次の読みを何 ms か待つところ)
 pub fn sleep_nointr_until_ns(chan: usize, deadline: u64) {
-    let p = current();
-    p.chan = chan;
-    p.wake_at = deadline.div_ceil(crate::timer::TICK_NS).max(1);
-    p.wake_ns = deadline;
-    p.nointr = true;
-    p.state = State::Sleeping;
-    p.slept_at = crate::timer::ticks();
-    crate::debug::trace_sleep(chan);
-    wq_enter();
-    HR_SLEEPERS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let now = crate::timer::uptime_ns();
-    if deadline > now {
-        crate::timer::hr_arm(deadline - now);
-    }
-    sched();
-    wq_exit();
-    HR_SLEEPERS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
-    let p = current();
-    p.chan = 0;
-    p.nointr = false;
-    (p.wake_at, p.wake_ns) = (0, 0);
+    nap(chan, deadline, Nap::Never);
 }
 
-/// chan で起こされるか deadline (tick, 0 なら無し) まで眠る。時間切れなら Ok(false)
-/// chan で起こされるまで眠る。ふつうのシグナルでは起きず、SIGKILL (killed) でだけ EINTR で起きる (Linux の
-/// TASK_KILLABLE: seccomp の WAIT_KILLABLE_RECV)
+/// chan で起こされるまで眠る。ふつうのシグナルでは起きず、SIGKILL (killed) でだけ EINTR で起きる (seccomp の
+/// WAIT_KILLABLE_RECV)
 pub fn sleep_killable(chan: usize) -> Result<(), i64> {
     sleep_killable_until(chan, 0).map(|_| ())
 }
@@ -2939,115 +3092,42 @@ pub fn sleep_killable(chan: usize) -> Result<(), i64> {
 /// sleep_killable の、deadline (tick、0 なら無し) にも起きるもの。時間切れなら Ok(false) (cgroup v1 の
 /// oom_kill_disable で待たせるところ)
 pub fn sleep_killable_until(chan: usize, deadline: u64) -> Result<bool, i64> {
-    let p = current();
-    if p.killed {
+    if current().killed {
         return Err(-EINTR);
     }
-    p.chan = chan;
-    p.wake_at = deadline;
-    p.killable = true;
-    p.state = State::Sleeping;
-    p.slept_at = crate::timer::ticks();
-    crate::debug::trace_sleep(chan);
-    wq_enter();
-    sched();
-    wq_exit();
-    let p = current();
-    p.chan = 0;
-    p.killable = false;
-    let timed_out = p.wake_at != 0 && crate::timer::ticks() >= p.wake_at;
-    p.wake_at = 0;
-    if p.killed { Err(-EINTR) } else { Ok(!timed_out) }
-}
-
-pub fn sleep_until(chan: usize, deadline: u64) -> Result<bool, i64> {
-    let p = current();
-    if p.killed || crate::signal::deliverable(p) {
-        return Err(-EINTR);
-    }
-    p.chan = chan;
-    p.wake_at = deadline;
-    p.state = State::Sleeping;
-    p.slept_at = crate::timer::ticks();
-    crate::debug::trace_sleep(chan);
-    wq_enter();
-    sched();
-    wq_exit();
-    let p = current();
-    p.chan = 0;
-    let timed_out = p.wake_at != 0 && crate::timer::ticks() >= p.wake_at;
-    p.wake_at = 0;
-    if p.killed || crate::signal::deliverable(p) {
-        return Err(-EINTR);
-    }
-    Ok(!timed_out)
+    let woken = nap(chan, tick_ns(deadline), Nap::Kill);
+    if current().killed { Err(-EINTR) } else { Ok(woken) }
 }
 
 /// 起動からの deadline ns まで眠る。ふつうのシグナルでは起きず、SIGKILL (killed) でだけ起きる (Linux の
 /// schedule_timeout_killable: cgroup の io.max で待たせるところ)
 pub fn sleep_killable_until_ns(deadline: u64) {
-    loop {
-        let p = current();
-        if p.killed || crate::timer::uptime_ns() >= deadline {
-            return;
-        }
-        p.chan = 0;
-        p.wake_at = deadline.div_ceil(crate::timer::TICK_NS).max(1);
-        p.killable = true;
-        p.state = State::Sleeping;
-        p.slept_at = crate::timer::ticks();
-        crate::debug::trace_sleep(0);
-        wq_enter();
-        sched();
-        wq_exit();
-        let p = current();
-        p.killable = false;
-        p.wake_at = 0;
+    while !current().killed && crate::timer::uptime_ns() < deadline {
+        nap(0, deadline, Nap::Kill);
     }
 }
 
-/// 精しい期限で眠っているものの数 (0 ならタイマの割り込みで見ない)
-pub static HR_SLEEPERS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// chan で起こされるか deadline (tick, 0 なら無し) まで眠る。時間切れなら Ok(false)
+pub fn sleep_until(chan: usize, deadline: u64) -> Result<bool, i64> {
+    sleep_until_ns(chan, tick_ns(deadline))
+}
 
-/// chan で起こされるか、起動からの deadline ns (0 なら無し) まで眠る。時間切れなら Ok(false)。tick の境めでなく、
-/// この CPU のタイマを期限にも鳴らして起きる (Linux の hrtimer: nanosleep、poll、select、epoll、futex、sigtimedwait)
+/// chan で起こされるか、起動からの deadline ns (0 なら無し) まで眠る。時間切れなら Ok(false)
 pub fn sleep_until_ns(chan: usize, deadline: u64) -> Result<bool, i64> {
-    if deadline == 0 {
-        return sleep_until(chan, 0);
-    }
-    let p = current();
-    if p.killed || crate::signal::deliverable(p) {
+    let stop = || {
+        let p = current();
+        p.killed || crate::signal::deliverable(p)
+    };
+    if stop() {
         return Err(-EINTR);
     }
-    p.chan = chan;
-    p.wake_at = deadline.div_ceil(crate::timer::TICK_NS).max(1);
-    p.wake_ns = deadline;
-    p.state = State::Sleeping;
-    p.slept_at = crate::timer::ticks();
-    crate::debug::trace_sleep(chan);
-    wq_enter();
-    HR_SLEEPERS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let now = crate::timer::uptime_ns();
-    if deadline > now {
-        crate::timer::hr_arm(deadline - now);
-    }
-    sched();
-    wq_exit();
-    HR_SLEEPERS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
-    let p = current();
-    p.chan = 0;
-    let timed_out = crate::timer::uptime_ns() >= p.wake_ns;
-    (p.wake_at, p.wake_ns) = (0, 0);
-    if p.killed || crate::signal::deliverable(p) {
-        return Err(-EINTR);
-    }
-    Ok(!timed_out)
+    let woken = nap(chan, deadline, Nap::Signal);
+    if stop() { Err(-EINTR) } else { Ok(woken) }
 }
 
 /// sleep_until_ns と同じで、期限は時計 due の時刻 (None は無し): 眠っているあいだに壁の時計を合わせられたら、合わせた時計で
 /// 待つ (Linux の hrtimer の CLOCK_REALTIME と CLOCK_TAI: clock_nanosleep と futex)
 pub fn sleep_due(chan: usize, due: Option<crate::timer::Due>) -> Result<bool, i64> {
-    use crate::timer::Clock;
     let at = due.and_then(|d| crate::timer::mono_of(d.clock, d.at)).unwrap_or(0);
     current().wake_due = due.filter(|d| matches!(d.clock, Clock::Real | Clock::Tai));
     let r = sleep_until_ns(chan, at);
@@ -3055,46 +3135,69 @@ pub fn sleep_due(chan: usize, due: Option<crate::timer::Due>) -> Result<bool, i6
     r
 }
 
-/// 壁の時計か TAI を合わせたとき (timer::was_set): その時刻まで眠っているもの (sleep_due) の期限を直し、過ぎたものを起こす
+/// 壁の時計か TAI を合わせたとき (timer::was_set): その時刻まで眠っているもの (sleep_due) の期限を直す
 pub fn clock_was_set() {
-    for p in live() {
-        if p.state == State::Sleeping
-            && p.wake_ns != 0
-            && let Some(at) = p.wake_due.and_then(|d| crate::timer::mono_of(d.clock, d.at))
-        {
-            (p.wake_ns, p.wake_at) = (at, at.div_ceil(crate::timer::TICK_NS).max(1));
+    for p in live().filter(|p| p.state == State::Sleeping && p.wake_ns != 0) {
+        if let Some(at) = p.wake_due.and_then(|d| crate::timer::mono_of(d.clock, d.at)) {
+            p.wake_ns = at;
+            p.wake_hr.set(Clock::Mono, at, nap_over, slot_of(p));
         }
     }
-    wake_expired_ns(crate::timer::uptime_ns());
 }
 
-/// poll / select / epoll で眠る: keys (見張っているものの印) のどれかが poll_wake されるか、何でも起こす
-/// wakeup(poll_chan) か、起動からの deadline ns (0 は無し) まで
-pub fn poll_sleep_ns(keys: Option<Vec<usize>>, deadline: u64) -> Result<bool, i64> {
-    current().poll_keys = keys;
-    let r = sleep_until_ns(poll_chan(), deadline);
-    current().poll_keys = None;
-    r
+/// poll / select / epoll で待つ人 (Linux の poll_wqueues)
+pub struct Polling {
+    /// 見張っているものの印 (小さい順)。None なら、だれの poll_wake でも起きる
+    pub keys: Option<Vec<usize>>,
+    /// POLLING にいる (見て回るとちゅうで、大きなロックをゆずった) と、いるあいだに起こされたか (Linux の triggered)
+    listed: core::cell::Cell<bool>,
+    hit: core::cell::Cell<bool>,
 }
 
-/// タイマの割り込みから (どの CPU でも): 精しい期限の来たものを起こし、まだのもののいちばん近いものでこの CPU の
-/// タイマを鳴らす (tick より前なら)
-pub fn wake_expired_ns(now: u64) {
-    if HR_SLEEPERS.load(core::sync::atomic::Ordering::Relaxed) == 0 {
-        return;
+impl Polling {
+    pub fn has(&self, key: usize) -> bool {
+        self.keys.as_ref().is_none_or(|k| k.binary_search(&key).is_ok())
     }
-    wake_list(TIMED, |p| &mut p.tm, |p| p.wake_ns != 0 && p.wake_ns <= now);
-    let mut next = u64::MAX;
-    let mut i = HEADS.get()[TIMED];
-    while i != NONE {
-        let p = &procs()[i as usize];
-        if p.state == State::Sleeping && p.wake_ns > now {
-            next = next.min(p.wake_ns);
+}
+
+static POLLING: Bkl<Vec<Rc<Polling>>> = Bkl::new(Vec::new());
+
+pub struct Poller(Rc<Polling>);
+
+impl Poller {
+    pub fn new(mut keys: Option<Vec<usize>>) -> Poller {
+        if let Some(k) = &mut keys {
+            k.sort_unstable();
         }
-        i = p.tm.next;
+        Poller(Rc::new(Polling { keys, listed: core::cell::Cell::new(false), hit: core::cell::Cell::new(false) }))
     }
-    if next != u64::MAX && next - now < crate::timer::TICK_NS {
-        crate::timer::hr_arm(next - now);
+
+    /// たくさんのものを見て回るとちゅうで: 長ければ大きなロックをゆずる (give_way)。もう見たものが、そのあいだに起こせば、
+    /// つぎの sleep は眠らない
+    pub fn give_way(&self) {
+        if !self.0.listed.replace(true) {
+            POLLING.get().push(self.0.clone());
+        }
+        give_way();
+    }
+
+    /// 印のどれかが poll_wake されるか、起動からの deadline ns (0 は無し) まで眠る。時間切れなら Ok(false)
+    pub fn sleep(&self, deadline: u64) -> Result<bool, i64> {
+        let p = current();
+        let hit = self.0.hit.get() && !p.killed && !crate::signal::deliverable(p);
+        p.poll_keys = Some(self.0.clone());
+        let r = if hit { Ok(true) } else { sleep_until_ns(poll_chan(), deadline) };
+        current().poll_keys = None;
+        self.0.hit.set(false);
+        r
+    }
+}
+
+impl Drop for Poller {
+    fn drop(&mut self) {
+        if self.0.listed.get() {
+            POLLING.get().retain(|p| !Rc::ptr_eq(p, &self.0));
+        }
     }
 }
 
@@ -3138,49 +3241,71 @@ pub fn wakeup(chan: usize) -> usize {
     wake_chan(chan, |_| true)
 }
 
-/// chan で眠っているもののうち f に合うものを起こす (chan の並びだけを見る)
-fn wake_chan(chan: usize, f: impl Fn(&Proc) -> bool) -> usize {
-    wake_list(wq_of(chan), |p| &mut p.wq, |p| p.chan == chan && f(p))
+/// chan で眠っているものを 1 つだけ起こす (さいごに眠ったもの。Linux の __add_wait_queue_exclusive と wake_up)。起こしたか
+pub fn wakeup_one(chan: usize) -> bool {
+    let first = core::cell::Cell::new(true);
+    wake_chan(chan, |_| first.replace(false)) > 0
 }
 
-/// 並び head で眠っているもののうち f に合うものを起こす。眠っている CPU があれば起こし、なければ
-/// 走っているもののうち一番 CPU を使っている (recent) ものにゆずらせる (preempt)
-fn wake_list(head: usize, l: fn(&mut Proc) -> &mut Link, f: impl Fn(&Proc) -> bool) -> usize {
+/// 1 つだけ起こされる (wakeup_one) ところで眠った答え r: シグナルや時間切れでも、いっしょに起こされているかもしれないので、もう
+/// 1 度見てからもどるように、そのエラーを Ok(Some) で返す。殺されたなら、次の人を起こす
+pub fn one_of(chan: usize, r: Result<(), i64>) -> Result<Option<i64>, i64> {
+    if r.is_err() && current().killed {
+        wakeup_one(chan);
+        return r.map(|_| None);
+    }
+    Ok(r.err())
+}
+
+/// chan で眠っているもののうち f に合うものを起こす (chan の並びだけを見る)
+fn wake_chan(chan: usize, f: impl Fn(&Proc) -> bool) -> usize {
     let mut n = 0;
     let mut woken = u32::MAX;
     // 起こしたものが走ってよい CPU (sched_setaffinity)
     let mut cpus = 0u64;
-    let mut i = HEADS.get()[head];
+    let mut i = HEADS.get()[wq_of(chan)];
     while i != NONE {
         let p = &mut procs()[i as usize];
         // 起こしても並びは変えない (出るのは起きたほう) ので、次はいつでも読める
-        i = l(p).next;
-        if p.state == State::Sleeping && f(p) {
-            make_runnable(p);
-            p.woken_ns = crate::timer::uptime_ns();
-            crate::debug::trace_wake(p.pid, p.chan);
+        i = p.wq.next;
+        if p.state == State::Sleeping && p.chan == chan && f(p) {
+            rouse(p);
             woken = woken.min(p.recent);
             cpus |= p.affinity;
             n += 1;
         }
     }
-    if n > 0 && !crate::smp::wake_idle_in(n, cpus) {
-        // 走っているもの (CPU ごとに 1 つ) のうち一番 CPU を使っているもの
-        let mut busiest: Option<(u32, usize)> = None;
-        for (cpu, on) in ON_CPU.iter().enumerate().take(crate::smp::online()) {
-            let k = on.load(core::sync::atomic::Ordering::Relaxed);
-            if k != 0 && cpus >> cpu & 1 != 0 {
-                let p = &procs()[k - 1];
-                if p.state == State::Running && busiest.is_none_or(|(r, _)| p.recent > r) {
-                    busiest = Some((p.recent, cpu));
-                }
+    make_way(n, woken, cpus);
+    n
+}
+
+/// 眠っている p を走れるように
+fn rouse(p: &mut Proc) {
+    make_runnable(p);
+    p.woken_ns = crate::timer::uptime_ns();
+    crate::debug::trace_wake(p.pid, p.chan);
+}
+
+/// n こ起こした (いちばん CPU を使っていないものの recent が woken、走ってよい CPU が cpus): 眠っている CPU があれば起こし、
+/// なければ、走っているもののうち一番 CPU を使っている (recent) ものにゆずらせる (preempt)
+fn make_way(n: usize, woken: u32, cpus: u64) {
+    if n == 0 || crate::smp::wake_idle_in(n, cpus) {
+        return;
+    }
+    // 走っているもの (CPU ごとに 1 つ) のうち一番 CPU を使っているもの
+    let mut busiest: Option<(u32, usize)> = None;
+    for (cpu, on) in ON_CPU.iter().enumerate().take(crate::smp::online()) {
+        let k = on.load(core::sync::atomic::Ordering::Relaxed);
+        if k != 0 && cpus >> cpu & 1 != 0 {
+            let p = &procs()[k - 1];
+            if p.state == State::Running && busiest.is_none_or(|(r, _)| p.recent > r) {
+                busiest = Some((p.recent, cpu));
             }
         }
-        if let Some((r, cpu)) = busiest {
-            preempt(woken, r, cpu);
-        }
     }
-    n
+    if let Some((r, cpu)) = busiest {
+        preempt(woken, r, cpu);
+    }
 }
 
 /// タイムスライス (tick)。走りはじめてからタイマの割り込みがこれだけ来たら、ほかに順番をゆずる (/proc/sys は sysctl.rs)
@@ -3237,15 +3362,17 @@ pub fn poll_woken_at(key: usize) -> u64 {
     WAKE_SEQ[wake_slot(key)].load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// key (パイプや端末など) が変わった: それを見張って poll で眠っているものだけを起こす
-pub fn poll_wake(key: usize) {
+/// key (パイプや端末など) が変わった: それを見張って poll で眠っているものだけを起こす。poll で眠るものがいたか
+pub fn poll_wake(key: usize) -> bool {
     let n = WAKE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
     WAKE_SEQ[wake_slot(key)].store(n, core::sync::atomic::Ordering::Relaxed);
     let chan = poll_chan();
-    wake_chan(chan, |p| p.poll_keys.as_ref().is_none_or(|k| k.contains(&key)));
+    let woke = wake_chan(chan, |p| p.poll_keys.as_ref().is_none_or(|k| k.has(key))) > 0;
+    POLLING.get().iter().filter(|p| p.has(key)).for_each(|p| p.hit.set(true));
     if let Some(f) = POLL_HOOK.val() {
         f(key, n);
     }
+    woke
 }
 
 /// poll_wake を聞くもの (epoll の見張り: main.rs が epoll.rs の rang を置く)。key と、その順の数
@@ -3258,11 +3385,6 @@ pub fn register_poll_hook(f: fn(usize, u64)) {
 /// tid のスレッドが chan で眠っていれば起こす (futex: 待つものはみな同じ chan で眠り、起こすものを選ぶ)
 pub fn wake_tid(tid: u32, chan: usize) -> bool {
     wake_chan(chan, |p| p.pid == tid) > 0
-}
-
-/// タイマから: 期限の来た Proc を起こす
-pub fn wake_expired(now: u64) {
-    wake_list(TIMED, |p| &mut p.tm, |p| p.wake_at != 0 && p.wake_at <= now);
 }
 
 fn kill_proc(p: &mut Proc) {
@@ -3315,8 +3437,7 @@ fn park(status: i32) -> Result<(), i64> {
     let p = current();
     exit_mm_release(p);
     // fd の表は手放す (Linux の exit_files。/proc/PID/fd は空)。ディレクトリは残す
-    let mut empty = p.files().clone();
-    empty.fds.clear();
+    let empty = p.files().bare();
     empty.freed(0);
     exit_files(p);
     let empty = Shared::new(empty);
@@ -3347,9 +3468,10 @@ fn park_chan(leader: &Proc) -> usize {
 /// filp_close の f_op->flush。FUSE。答えは見ない)
 fn exit_files(p: &mut Proc) {
     if p.files.as_ref().is_some_and(|f| f.private()) {
-        let open: Vec<crate::file::FileRef> = p.files().fds.iter().flatten().map(|e| e.file.clone()).collect();
-        for f in &open {
-            let _ = crate::sysfile::flush_closed(Some(f));
+        // (写しは 1 つずつ: 終わるときに、大きなものは取らない)
+        for i in 0..p.files().fds.len() {
+            let f = p.files().fds.get(i).cloned().flatten().map(|e| e.file);
+            let _ = crate::sysfile::flush_closed(f.as_ref());
         }
     }
     p.files = None;
@@ -3720,7 +3842,7 @@ fn empty_mm() -> Option<Shared<Mm>> {
 
 /// 空の fd の表
 fn empty_files() -> Shared<Files> {
-    Shared::new(Files { fds: Vec::new(), low: Seen::default(), cwd: String::new(), cwd_ino: None, cwd_seen: Seen::default(), root: String::new(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false })
+    Shared::new(Files { fds: Vec::new(), low: Seen::default(), cwd: Spot::root(), root_ino: None, cwd_ino: None, cwd_seen: Seen::default(), root: Spot::root(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false })
 }
 
 /// tgid のプロセスに、まだ終わっていない (ゾンビでない) スレッドが代表のほかにいるか (Linux の !thread_group_empty)。
@@ -3780,7 +3902,13 @@ fn notify_exit(p: &mut Proc) {
 
 /// p の tracer (の代表スレッド)。終わるところなら None
 fn tracer_of(p: &Proc) -> Option<&'static mut Proc> {
-    find_leader(p.ptracer).filter(|t| !t.exiting || parked(t))
+    find_leader(p.ptracer).filter(|t| may_trace(t))
+}
+
+/// 代表 t のプロセスは、まだ tracer になれるか。終わるところ (tracee を離した ptrace_exit のあと) なら、つないでも離す人が
+/// いないので、だれも wait できないゾンビが残る
+pub fn may_trace(t: &Proc) -> bool {
+    !t.exiting || parked(t)
 }
 
 /// 終わった tracee t (ゾンビ) から tracer が離れた (終わりを受けとったか、tracer が終わる)。代表なら本当の親に知らせ、
@@ -3922,13 +4050,18 @@ pub fn unshare(flags: u64) -> Result<i64, i64> {
     p.cred = cred;
     p.sync_cred_work();
     if flags & CLONE_FILES != 0 {
-        let f = Shared::new(p.files().clone());
+        let f = Shared::new(p.files().copy()?);
         crate::smp::set_user_files(f.id());
         p.files = Some(f);
     }
     if empty {
-        p.files().set_root(String::new());
+        p.files().set_root(String::new(), None);
         p.files().set_cwd(String::new());
+    } else if flags & crate::ns::CLONE_NEWNS != 0
+        && p.files.as_ref().is_some_and(|f| f.private())
+        && let Some(ns) = &p.cred.ns.mnt
+    {
+        p.files().follow(ns);
     }
     Ok(0)
 }
@@ -4030,10 +4163,14 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         parent.files.clone().unwrap()
     } else {
         let _p = crate::debug::span("proc:fork_files");
-        let mut f = parent.files().clone();
+        let mut f = parent.files().copy()?;
         if has(CLONE_EMPTY_MNTNS) {
-            (f.root, f.cwd, f.cwd_ino) = (String::new(), String::new(), None);
+            (f.root, f.root_ino, f.cwd, f.cwd_ino) = (Spot::root(), None, Spot::root(), None);
             f.cwd_seen.set(0);
+        } else if has(crate::ns::CLONE_NEWNS)
+            && let Some(ns) = &cred.ns.mnt
+        {
+            f.follow(ns);
         }
         Shared::new(f)
     };
@@ -4043,7 +4180,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     let pidfd = match pidfd {
         Some(at) => {
             let f = crate::file::new(crate::file::Kind::PidFd(0), crate::file::O_RDWR | if thread { crate::file::PIDFD_THREAD } else { 0 } | if has(CLONE_PIDFD_AUTOKILL) { crate::file::PIDFD_AUTOKILL } else { 0 });
-            let fd = parent.files().add(f.clone(), true, 0).ok_or(-24)?;
+            let fd = parent.files().add(f.clone(), true, 0)?;
             if parent.pt().copy_out(at, &(fd as i32).to_le_bytes()).is_none() {
                 parent.files().set(fd, None);
                 return Err(-14);
@@ -4435,22 +4572,29 @@ fn finish_exec(p: &mut Proc, mut img: Image, comm: &str) {
     // vfork の子: 親のメモリを離れたので、親は動ける
     p.vfork_child = false;
     vfork_done(p);
-    // files を他と共有していたなら切り離す
-    let files = Shared::new(p.files().clone());
-    crate::smp::set_user_files(files.id());
-    p.files = Some(files);
+    // files を他と共有していたなら切り離す (Linux の unshare_files。表が取れなければ、戻れないところの先なので SIGSEGV)。していなければ
+    // そのまま使う (fcntl のレコードロックの持ち主はこの表なので、exec のあとも持ったまま: fcntl_locking(2))
+    let own = if p.files.as_ref().is_some_and(|f| f.private()) {
+        p.files().shelf = Default::default();
+        true
+    } else if let Ok(f) = p.files().copy() {
+        let files = Shared::new(f);
+        crate::smp::set_user_files(files.id());
+        p.files = Some(files);
+        true
+    } else {
+        crate::signal::send_thread(p, crate::signal::SIGSEGV, crate::signal::SigInfo::from(crate::signal::SI_KERNEL));
+        false
+    };
     // 大きい番号から閉じる (Linux 7.4 の close_cloexec_files。filp_close の f_op->flush: FUSE の FLUSH)
-    let mut closed = Vec::new();
     p.files().freed(0);
-    for f in p.files().fds.iter_mut().rev() {
-        if f.as_ref().is_some_and(|f| f.cloexec) {
-            closed.extend(f.take());
+    for i in (0..p.files().fds.len()).rev().take_while(|_| own) {
+        if p.files().fds[i].as_ref().is_some_and(|f| f.cloexec)
+            && let Some(f) = p.files().set(i, None)
+        {
+            let _ = crate::sysfile::flush_closed(Some(&f.file));
         }
     }
-    for f in &closed {
-        let _ = crate::sysfile::flush_closed(Some(&f.file));
-    }
-    drop(closed);
     // 前のアドレス空間 (持っていた前のプログラム)、それから #! のスクリプトを閉じる (Linux はどれも fput の task_work で、
     // execve から戻るときに積んだのと逆の順: O_CLOEXEC の口、exec_mmap の mmput、exec_binprm のスクリプト)
     drop(old);
@@ -5049,6 +5193,11 @@ pub fn find_any(pid: u32) -> Option<&'static mut Proc> {
 
 pub fn find_where(f: impl Fn(&Proc) -> bool) -> Option<&'static mut Proc> {
     live().find(|p| p.state != State::Unused && p.state != State::Zombie && f(p))
+}
+
+/// いま CPU で走っているもの
+pub fn running() -> impl Iterator<Item = &'static mut Proc> {
+    ON_CPU.iter().filter_map(|on| on.load(core::sync::atomic::Ordering::Relaxed).checked_sub(1)).map(|i| &mut procs()[i])
 }
 
 pub fn find_thread(tid: u32) -> Option<&'static mut Proc> {

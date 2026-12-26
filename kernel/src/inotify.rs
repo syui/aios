@@ -7,6 +7,7 @@
 // 見張っている人がいなければ、知らせるところはすぐ戻る
 use crate::cell::{Bkl, RefCell};
 use crate::file::{self, Kind};
+use crate::ns::Count;
 use crate::proc;
 use crate::vfs::{self, InodeRef};
 use alloc::collections::VecDeque;
@@ -16,7 +17,7 @@ use alloc::vec::Vec;
 const EAGAIN: i64 = 11;
 const EEXIST: i64 = 17;
 const ENOTDIR: i64 = 20;
-const ENOSPC: i64 = 28;
+const EMFILE: i64 = 24;
 
 // できごとの番号と見張りの数は core の入り口 (vfs::notify。Linux の fsnotify) のもの
 pub use crate::vfs::notify::{ACCESS_WATCHED, IN_ACCESS, IN_ATTRIB, IN_CLOSE_NOWRITE, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_ISDIR, IN_MODIFY, IN_MOVED_FROM, IN_MOVED_TO, IN_OPEN, NAME_WATCHED};
@@ -33,8 +34,8 @@ const IN_ONESHOT: u32 = 0x8000_0000;
 const IN_NONBLOCK: u64 = 0o4000;
 const IN_CLOEXEC: u64 = 0o2000000;
 
-// ためておくできごとの数 (こえたら IN_Q_OVERFLOW) と 1 つの inotify の watch の数は
-// /proc/sys/fs/inotify/max_queued_events と max_user_watches (sysctl.rs)
+// ためておくできごとの数 (こえたら IN_Q_OVERFLOW) と、1 人の inotify と見張りの数は
+// /proc/sys/fs/inotify/max_queued_events、max_user_instances、max_user_watches (sysctl.rs)
 
 struct Watch {
     wd: i32,
@@ -50,26 +51,36 @@ pub struct Inotify {
     next_wd: i32,
     /// ためたできごとの数 (epoll の EPOLLET が新しいできごとを知るため)
     generation: u64,
+    /// 作った人の、inotify と見張りの数 (fs.inotify.max_user_instances と max_user_watches)
+    _one: Count,
+    marks: Count,
+    /// 作った人の札: できごとをためるのは、起こした人でなく、読まずにいる人のもの
+    stamp: crate::heap::Stamp,
+}
+
+impl Inotify {
+    /// 見張りを外した: 数を合わせる
+    fn unmark(&mut self) {
+        self.marks.put(self.watches.len() as u32);
+    }
 }
 
 pub type InotifyRef = Rc<RefCell<Inotify>>;
 
 /// /proc/PID/fdinfo の行 (Linux の inotify_show_fdinfo): 見張りごとに wd、inode、dev、待つできごと。file handle (Linux の
 /// CONFIG_EXPORTFS の fhandle-bytes など) は、aios に name_to_handle_at がないので出さない
-pub fn fdinfo(n: &InotifyRef) -> alloc::string::String {
+pub fn fdinfo(n: &InotifyRef) -> Result<alloc::string::String, i64> {
     const USER_MASK: u32 = 0xfff | 0x0400_0000 | 0x8000_0000;
     let mut s = alloc::string::String::new();
     for w in n.borrow().watches.iter() {
         let (ma, mi) = crate::vfs::fs_dev(w.id.0);
-        s.push_str(&alloc::format!("inotify wd:{:x} ino:{:x} sdev:{:x} mask:{:x} ignored_mask:0 \n", w.wd, w.id.1, ma << 20 | mi, w.mask & USER_MASK));
+        crate::heap::line(&mut s, format_args!("inotify wd:{:x} ino:{:x} sdev:{:x} mask:{:x} ignored_mask:0 \n", w.wd, w.id.1, ma << 20 | mi, w.mask & USER_MASK))?;
     }
-    s
+    Ok(s)
 }
 
 /// ためておくできごとの数。こえたら IN_Q_OVERFLOW (/proc/sys は sysctl.rs)
 pub static INOTIFY_MAX_QUEUED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(16384);
-/// 1 つの inotify の watch の数
-pub static INOTIFY_MAX_WATCHES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(8192);
 
 const NAME_BITS: u32 = IN_CREATE | IN_DELETE | IN_ATTRIB | IN_DELETE_SELF;
 const OPEN_BITS: u32 = IN_OPEN | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE;
@@ -122,12 +133,15 @@ pub fn init1(flags: u64) -> Result<i64, i64> {
     if flags & !(IN_NONBLOCK | IN_CLOEXEC) != 0 {
         return Err(crate::why::inval());
     }
-    let n = Rc::new(RefCell::new(Inotify { watches: Vec::new(), queue: VecDeque::new(), next_wd: 1, generation: 0 }));
+    let c = crate::cred::current();
+    let mut one = Count::of(c, crate::ns::INOTIFY);
+    one.resize(1).map_err(|_| -EMFILE)?;
+    let n = Rc::new(RefCell::new(Inotify { watches: Vec::new(), queue: VecDeque::new(), next_wd: 1, generation: 0, _one: one, marks: Count::of(c, crate::ns::WATCHES), stamp: crate::heap::Stamp::new() }));
     let l = list();
     l.retain(|w| w.strong_count() > 0);
     l.push(Rc::downgrade(&n));
     let fl = file::O_RDONLY | if flags & IN_NONBLOCK != 0 { file::O_NONBLOCK } else { 0 };
-    let fd = proc::current().files().add(file::new(Kind::Ops(Rc::new(InotifyFile(n))), fl), flags & IN_CLOEXEC != 0, 0).ok_or(-24)?;
+    let fd = proc::current().files().add(file::new(Kind::Ops(Rc::new(InotifyFile(n))), fl), flags & IN_CLOEXEC != 0, 0)?;
     Ok(fd as i64)
 }
 
@@ -165,7 +179,7 @@ pub fn add_watch(fd: u64, path: &str, mask: u32) -> Result<i64, i64> {
         return Err(crate::why::inval());
     }
     let n = f.borrow().kind.ops::<InotifyFile>().map(|n| n.0.clone()).ok_or_else(crate::why::inval)?;
-    let cwd = proc::current().files().cwd.clone();
+    let cwd = proc::current().files().cwd();
     let (_, ino) = vfs::lookup(&cwd, path, mask & IN_DONT_FOLLOW == 0)?;
     if mask & IN_ONLYDIR != 0 && !ino.meta().is_dir() {
         return Err(-ENOTDIR);
@@ -183,8 +197,10 @@ pub fn add_watch(fd: u64, path: &str, mask: u32) -> Result<i64, i64> {
     if old.is_some() && mask & IN_MASK_CREATE != 0 {
         return Err(-EEXIST);
     }
-    if old.is_none() && n.borrow().watches.len() >= INOTIFY_MAX_WATCHES.load(core::sync::atomic::Ordering::Relaxed) {
-        return Err(-ENOSPC);
+    if old.is_none() {
+        let mut n = n.borrow_mut();
+        let more = n.watches.len() as u32 + 1;
+        n.marks.resize(more)?;
     }
     let new = match old {
         Some(m) if mask & IN_MASK_ADD != 0 => m | keep,
@@ -222,6 +238,7 @@ pub fn rm_watch(fd: u64, wd: i32) -> Result<i64, i64> {
         let mut b = n.borrow_mut();
         let i = b.watches.iter().position(|w| w.wd == wd).ok_or_else(|| crate::why::inval())?;
         let w = b.watches.remove(i);
+        b.unmark();
         count(w.mask, false);
         true
     };
@@ -233,6 +250,7 @@ pub fn rm_watch(fd: u64, wd: i32) -> Result<i64, i64> {
 
 /// できごとを 1 つためる (直前と同じなら、まとめる)
 fn push(n: &InotifyRef, wd: i32, mask: u32, cookie: u32, name: Option<&str>) {
+    let _tag = crate::heap::as_tag(n.borrow().stamp.tag());
     let mut ev = Vec::with_capacity(16);
     ev.extend_from_slice(&wd.to_le_bytes());
     ev.extend_from_slice(&mask.to_le_bytes());
@@ -248,7 +266,12 @@ fn push(n: &InotifyRef, wd: i32, mask: u32, cookie: u32, name: Option<&str>) {
         if b.queue.back() == Some(&ev) {
             return;
         }
-        if b.queue.len() >= INOTIFY_MAX_QUEUED.load(core::sync::atomic::Ordering::Relaxed) {
+        // (置く所が取れないときも、あふれたことに: Linux の fsnotify_queue_overflow)
+        let room = b.queue.len() < b.queue.capacity() || {
+            let _f = crate::heap::fallible();
+            b.queue.try_reserve(1).is_ok()
+        };
+        if !room || b.queue.len() >= INOTIFY_MAX_QUEUED.load(core::sync::atomic::Ordering::Relaxed) {
             // あふれた: 最後に 1 つだけ IN_Q_OVERFLOW (wd は -1)
             let mut o = Vec::with_capacity(16);
             o.extend_from_slice(&(-1i32).to_le_bytes());
@@ -256,6 +279,9 @@ fn push(n: &InotifyRef, wd: i32, mask: u32, cookie: u32, name: Option<&str>) {
             o.extend_from_slice(&[0; 8]);
             if b.queue.back() == Some(&o) {
                 return;
+            }
+            if !room {
+                b.queue.pop_back();
             }
             b.queue.push_back(o);
         } else {
@@ -307,13 +333,16 @@ fn deliver(id: (usize, u64), mask: u32, cookie: u32, name: Option<&str>) {
         for (wd, oneshot) in hits {
             push(&n, wd, mask, cookie, name);
             if oneshot {
-                n.borrow_mut().watches.retain(|w| {
+                let mut b = n.borrow_mut();
+                b.watches.retain(|w| {
                     let keep = w.wd != wd;
                     if !keep {
                         count(w.mask, false);
                     }
                     keep
                 });
+                b.unmark();
+                drop(b);
                 push(&n, wd, IN_IGNORED, 0, None);
             }
         }
@@ -364,13 +393,16 @@ pub fn gone(ino: &InodeRef) {
     for w in list().clone() {
         let Some(n) = w.upgrade() else { continue };
         let wds: Vec<i32> = n.borrow().watches.iter().filter(|w| w.id == id).map(|w| w.wd).collect();
-        n.borrow_mut().watches.retain(|w| {
+        let mut b = n.borrow_mut();
+        b.watches.retain(|w| {
             let keep = w.id != id;
             if !keep {
                 count(w.mask, false);
             }
             keep
         });
+        b.unmark();
+        drop(b);
         for wd in wds {
             push(&n, wd, IN_IGNORED, 0, None);
         }
@@ -469,7 +501,7 @@ impl file::FileOps for InotifyFile {
     fn rw_iter(&self, _write: bool) -> Option<bool> {
         Some(false)
     }
-    fn fdinfo(&self) -> alloc::string::String {
+    fn fdinfo(&self) -> Result<alloc::string::String, i64> {
         fdinfo(&self.0)
     }
     fn event_gen(&self) -> u64 {

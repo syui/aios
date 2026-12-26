@@ -11,6 +11,7 @@
 // たしかめの順と答えは Linux 7.4 と同じに (test/newmount.c)。aios のマウントはいつも private なので、伝わり方
 // (propagation、MOVE_MOUNT_SET_GROUP) は受けるだけ。idmap のマウント、MOVE_MOUNT_BENEATH、FSMOUNT_NAMESPACE はない (EINVAL)
 use crate::file::{FileOps, Kind};
+use crate::home::Spot;
 use crate::sysfile::{at_full, file_of, may_mount, path_fd, user_str};
 use crate::vfs::{self, InodeRef};
 use alloc::collections::VecDeque;
@@ -61,6 +62,8 @@ struct Params {
     ro: Option<bool>,
     /// tmpfs のオプション (mode、uid、gid、size、nr_inodes ...)
     tmpfs: crate::tmpfs::Options,
+    /// proc のオプション (hidepid、gid、subset、pidns)
+    proc: crate::procfs::Options,
     /// ほかの種類のオプション ("," でつないだもの: cgroup2 の nsdelegate など)
     data: String,
 }
@@ -93,12 +96,12 @@ impl FsCtx {
 
     /// 1 つの値 (Linux の vfs_parse_fs_param: 共通の印、ファイルシステムのもの、source の順。知らなければ
     /// "<種類>: Unknown parameter '<名前>'")
-    fn param(&self, key: &str, val: Option<&str>) -> Result<(), i64> {
+    fn param(&self, key: &str, val: Option<&str>, file: Option<&InodeRef>) -> Result<(), i64> {
         let mut p = self.p.borrow_mut();
         match key {
             "ro" => p.ro = Some(true),
             "rw" => p.ro = Some(false),
-            "sync" | "async" | "dirsync" | "lazytime" | "nolazytime" | "mand" | "nomand" => {}
+            _ if vfs::generic_opt(key) && key != "source" => {}
             _ => {
                 let t = self.fstype.as_str();
                 if t == "tmpfs" && key != "source" {
@@ -108,8 +111,17 @@ impl FsCtx {
                         Ok(false) => {}
                     }
                 }
+                if t == "proc" && key != "source" {
+                    match p.proc.param(key, val, file) {
+                        Ok(true) => return Ok(()),
+                        Err((e, why)) => {
+                            self.invalf(why);
+                            return Err(e);
+                        }
+                        Ok(false) => {}
+                    }
+                }
                 match (t, key) {
-                    ("proc", "hidepid" | "gid" | "subset" | "pidns") => {}
                     // cgroup2 のオプション (FSCONFIG_CREATE で cgroup.rs に渡す)
                     ("cgroup2", "nsdelegate" | "favordynmods" | "memory_localevents" | "memory_recursiveprot" | "memory_hugetlb_accounting" | "pids_localevents") => {
                         if !p.data.is_empty() {
@@ -152,10 +164,12 @@ impl FsCtx {
             return Err(-EBUSY);
         }
         may_mount()?;
-        let p = self.p.borrow();
+        let mut p = self.p.borrow_mut();
         let made = (|| -> Result<InodeRef, i64> {
             if self.fstype == "tmpfs" {
                 p.tmpfs.new_root()
+            } else if self.fstype == "proc" {
+                core::mem::take(&mut p.proc).new_root()
             } else {
                 vfs::mount_fs(&self.fstype, p.source.as_deref(), &p.data, p.ro == Some(true))
             }
@@ -189,6 +203,7 @@ impl FsCtx {
         let p = core::mem::take(&mut *self.p.borrow_mut());
         if let Some(r) = self.root.borrow().as_ref() {
             crate::tmpfs::reconfigure(r, &p.tmpfs)?;
+            p.proc.change(r)?;
             if let Some(ro) = p.ro {
                 vfs::remount_sb(r, ro)?;
             }
@@ -226,7 +241,7 @@ impl FileOps for FsCtx {
 /// fs のコンテキストの口を置く
 fn ctx_fd(c: Rc<FsCtx>, cloexec: bool) -> Result<i64, i64> {
     let f = crate::file::new(Kind::Ops(c), crate::file::O_RDWR);
-    crate::proc::current().files().add(f, cloexec, 0).map(|fd| fd as i64).ok_or(-24)
+    crate::proc::current().files().add(f, cloexec, 0).map(|fd| fd as i64)
 }
 
 /// fsopen(fs_name, flags) (Linux の順: マウントしてよいか EPERM、flags は FSOPEN_CLOEXEC だけ EINVAL、名前 EFAULT、
@@ -276,12 +291,9 @@ fn fsconfig(fd: i64, cmd: u64, keyp: usize, valp: usize, aux: i64) -> Result<i64
     let key = if k { Some(user_str(keyp)?) } else { None };
     let val = match cmd {
         SET_STRING | SET_PATH | SET_PATH_EMPTY => Some(user_str(valp)?),
-        SET_FD => {
-            file_of(aux as u64).map_err(|_| -EBADF)?;
-            None
-        }
         _ => None,
     };
+    let file = if cmd == SET_FD { file_of(aux as u64).map_err(|_| -EBADF)?.borrow().node().map(|(i, _)| i.clone()) } else { None };
     match cmd {
         CMD_CREATE | CMD_CREATE_EXCL => c.create(),
         CMD_RECONFIGURE => c.reconfigure(),
@@ -289,7 +301,7 @@ fn fsconfig(fd: i64, cmd: u64, keyp: usize, valp: usize, aux: i64) -> Result<i64
             if !matches!(c.phase.get(), Phase::Create | Phase::Reconf) {
                 return Err(-EBUSY);
             }
-            c.param(&key.unwrap_or_default(), val.as_deref()).map(|_| 0)
+            c.param(&key.unwrap_or_default(), val.as_deref(), file.as_ref()).map(|_| 0)
         }
     }
 }
@@ -310,32 +322,32 @@ fn fsmount(fd: i64, flags: u64, attrs: u64) -> Result<i64, i64> {
         return Err(-EBUSY);
     }
     let source = core::mem::take(&mut *c.p.borrow_mut()).source.unwrap_or_else(|| String::from("none"));
-    let id = vfs::detached_new(root.clone(), &source, &c.fstype, attrs & vfs::ATTR_RDONLY != 0, attrs & !vfs::ATTR_RDONLY);
+    let id = vfs::detached_new(root.clone(), &source, &c.fstype, attrs & vfs::ATTR_RDONLY != 0, attrs & !vfs::ATTR_RDONLY)?;
     c.phase.set(Phase::Reconf);
-    let (fd, file) = path_fd(root, vfs::detached_path(id), flags & 1 != 0)?;
+    let (fd, file) = path_fd(root, Spot::new(vfs::detached_path(id)), flags & 1 != 0)?;
     vfs::detached_file(id, &file);
     Ok(fd)
 }
 
-/// dfd と path から (たどったパス, inode, 空のパスなら dfd の口)。empty (AT_EMPTY_PATH) でなければ空は ENOENT
-fn path_of(dfd: i64, path: &str, follow: bool, empty: bool) -> Result<(String, InodeRef, Option<crate::file::FileRef>), i64> {
+/// dfd と path から (たどったところ, inode)。empty (AT_EMPTY_PATH) でなければ空は ENOENT
+fn path_of(dfd: i64, path: &str, follow: bool, empty: bool) -> Result<(Spot, InodeRef), i64> {
     if path.is_empty() {
         if !empty {
             return Err(-ENOENT);
         }
         if dfd == AT_FDCWD {
-            let (p, i) = vfs::lookup("", &crate::proc::current().files().cwd.clone(), true)?;
-            return Ok((p, i, None));
+            let cwd = crate::proc::current().files().cwd();
+            let i = vfs::cwd_inode(&cwd)?;
+            return Ok((Spot::new(cwd), i));
         }
         let f = file_of(dfd as u64)?;
-        let (p, i) = match &f.borrow().kind {
-            Kind::Inode(i, p) => (String::from(p.trim_start_matches('/')), i.clone()),
-            _ => return Err(crate::why::inval()),
+        let f = f.borrow();
+        return match &f.kind {
+            Kind::Inode(i, p) => Ok((p.clone(), i.clone())),
+            _ => Err(crate::why::inval()),
         };
-        return Ok((p, i, Some(f)));
     }
-    let (p, i) = at_full(dfd, path, if follow { 0 } else { AT_SYMLINK_NOFOLLOW })?;
-    Ok((p, i, None))
+    at_full(dfd, path, if follow { 0 } else { AT_SYMLINK_NOFOLLOW }).map(|(p, i)| (Spot::new(p), i))
 }
 
 /// fspick(dfd, path, flags) (Linux の順: EPERM、flags EINVAL、たどる、マウントの根でなければ EINVAL)。答えは付けなおしの
@@ -349,8 +361,8 @@ fn fspick(dfd: i64, pathp: usize, flags: u64) -> Result<i64, i64> {
     if flags & !(CLOEXEC | NOFOLLOW | NO_AUTOMOUNT | EMPTY) != 0 {
         return Err(crate::why::inval());
     }
-    let (full, ino, _) = path_of(dfd, &user_str(pathp)?, flags & NOFOLLOW == 0, flags & EMPTY != 0)?;
-    let (root, fstype) = vfs::mount_root(&full).filter(|(r, _)| r.id() == ino.id()).ok_or_else(crate::why::inval)?;
+    let (full, ino) = path_of(dfd, &user_str(pathp)?, flags & NOFOLLOW == 0, flags & EMPTY != 0)?;
+    let (root, fstype) = vfs::mount_root(&full.here()).filter(|(r, _)| r.id() == ino.id()).ok_or_else(crate::why::inval)?;
     ctx_fd(FsCtx::new(fstype, Phase::Reconf, Some(root)), flags & CLOEXEC != 0)
 }
 
@@ -375,31 +387,31 @@ fn open_tree_attr(dfd: i64, pathp: usize, flags: u64, attrp: usize, size: usize)
     if clone {
         may_mount()?;
     }
-    let (full, ino, _) = path_of(dfd, &user_str(pathp)?, flags & AT_SYMLINK_NOFOLLOW == 0, flags & AT_EMPTY_PATH != 0)?;
+    let (full, ino) = path_of(dfd, &user_str(pathp)?, flags & AT_SYMLINK_NOFOLLOW == 0, flags & AT_EMPTY_PATH != 0)?;
     let attr = if attrp != 0 { read_attr(attrp, size)? } else { None };
     let cloexec = flags & O_CLOEXEC != 0;
     if !clone {
         if let Some((set, clr)) = attr {
-            if !vfs::mount_root(&full).is_some_and(|(r, _)| r.id() == ino.id()) {
+            if !vfs::mount_root(&full.here()).is_some_and(|(r, _)| r.id() == ino.id()) {
                 return Err(crate::why::inval());
             }
-            vfs::set_mount_attrs(&full, set, clr, false)?;
+            vfs::set_mount_attrs(&full.here(), set, clr, false)?;
         }
         return path_fd(ino, full, cloexec).map(|(fd, _)| fd);
     }
     let recursive = flags & AT_RECURSIVE != 0;
-    let id = vfs::detached_clone(&full, ino.clone(), recursive)?;
+    let id = vfs::detached_clone(&full.here(), ino.clone(), recursive)?;
     if let Some((set, clr)) = attr {
         vfs::set_mount_attrs(&vfs::detached_path(id), set, clr, recursive)?;
     }
-    let (fd, file) = path_fd(ino, vfs::detached_path(id), cloexec)?;
+    let (fd, file) = path_fd(ino, Spot::new(vfs::detached_path(id)), cloexec)?;
     vfs::detached_file(id, &file);
     Ok(fd)
 }
 
 /// move_mount(from_dfd, from_path, to_dfd, to_path, flags) (Linux の順: EPERM、flags EINVAL、from と to をたどる
 /// (F_ / T_SYMLINKS でたどり、F_ / T_EMPTY_PATH で空)、それから do_move_mount: はなれたマウントなら置き、ほかはマウントの
-/// 根を移す。置いたら、from の口のパスも置いたところに
+/// 根を移す
 fn move_mount(fdfd: i64, fpathp: usize, tdfd: i64, tpathp: usize, flags: u64) -> Result<i64, i64> {
     const F_SYMLINKS: u64 = 1;
     const F_EMPTY_PATH: u64 = 4;
@@ -411,8 +423,9 @@ fn move_mount(fdfd: i64, fpathp: usize, tdfd: i64, tpathp: usize, flags: u64) ->
     if flags & !0x377 != 0 || flags & (SET_GROUP | BENEATH) == SET_GROUP | BENEATH {
         return Err(crate::why::inval());
     }
-    let (from, _, ffile) = path_of(fdfd, &user_str(fpathp)?, flags & F_SYMLINKS != 0, flags & F_EMPTY_PATH != 0)?;
-    let (to, _, _) = path_of(tdfd, &user_str(tpathp)?, flags & T_SYMLINKS != 0, flags & T_EMPTY_PATH != 0)?;
+    let (from, _) = path_of(fdfd, &user_str(fpathp)?, flags & F_SYMLINKS != 0, flags & F_EMPTY_PATH != 0)?;
+    let (to, _) = path_of(tdfd, &user_str(tpathp)?, flags & T_SYMLINKS != 0, flags & T_EMPTY_PATH != 0)?;
+    let (from, to) = (from.here(), to.here());
     if flags & SET_GROUP != 0 {
         // 伝わり方のなかま: aios のマウントはいつも private なので、どちらもマウントの根であればよい
         return if vfs::mount_root(&from).is_some() && vfs::mount_root(&to).is_some() { Ok(0) } else { Err(crate::why::inval()) };
@@ -426,11 +439,6 @@ fn move_mount(fdfd: i64, fpathp: usize, tdfd: i64, tpathp: usize, flags: u64) ->
                 return Err(crate::why::inval());
             }
             vfs::detached_attach(id, &to)?;
-            if let Some(f) = ffile
-                && let Kind::Inode(_, p) = &mut f.borrow_mut().kind
-            {
-                *p = to;
-            }
         }
         None => vfs::move_mount(&from, &to)?,
     }
@@ -484,11 +492,11 @@ fn mount_setattr(dfd: i64, pathp: usize, flags: u64, attrp: usize, size: usize) 
         return Err(crate::why::inval());
     }
     let Some((set, clr)) = read_attr(attrp, size)? else { return Ok(0) };
-    let (full, ino, _) = path_of(dfd, &user_str(pathp)?, flags & AT_SYMLINK_NOFOLLOW == 0, flags & AT_EMPTY_PATH != 0)?;
-    if !vfs::mount_root(&full).is_some_and(|(r, _)| r.id() == ino.id()) {
+    let (full, ino) = path_of(dfd, &user_str(pathp)?, flags & AT_SYMLINK_NOFOLLOW == 0, flags & AT_EMPTY_PATH != 0)?;
+    if !vfs::mount_root(&full.here()).is_some_and(|(r, _)| r.id() == ino.id()) {
         return Err(crate::why::inval());
     }
-    vfs::set_mount_attrs(&full, set, clr, flags & AT_RECURSIVE != 0)?;
+    vfs::set_mount_attrs(&full.here(), set, clr, flags & AT_RECURSIVE != 0)?;
     Ok(0)
 }
 
@@ -590,25 +598,8 @@ fn under(path: &str, t: &str) -> bool {
 
 /// 見るときの根 (Linux の grab_requested_root): いまの namespace ならプロセスの root (chroot の根)、ほかなら その根
 fn view_root(ns: &Rc<vfs::MountNs>) -> String {
-    if Rc::ptr_eq(ns, &vfs::this_mnt_ns()) { crate::proc::current().files().root.clone() } else { String::new() }
-}
-
-/// i が o か、o の下 (親をたどって o に着く) のマウントか
-fn descends(v: &[vfs::MountView], mut i: usize, o: usize) -> bool {
-    for _ in 0..=v.len() {
-        if i == o {
-            return true;
-        }
-        let p = v[i].parent;
-        if p == v[i].id {
-            return false;
-        }
-        match v.iter().position(|m| m.id == p) {
-            Some(j) => i = j,
-            None => return false,
-        }
-    }
-    false
+    // 根が namespace の外なら、見えるマウントはない
+    if Rc::ptr_eq(ns, &vfs::this_mnt_ns()) { vfs::ours(&crate::proc::current().files().root()).unwrap_or_else(|| "\0".into()) } else { String::new() }
 }
 
 /// 文字を 1 つ足す (Linux の statmount_string): はじめに空の文字を 1 つ置き、空ならなにもしない (印もつけない)。入れ物に
@@ -648,7 +639,7 @@ fn statmount(reqp: usize, bufp: usize, bufsize: usize, flags: u64) -> Result<i64
         let f = file_of(r.fd as u64)?;
         let b = f.borrow();
         match &b.kind {
-            Kind::Inode(_, p) => Some(String::from(p.trim_start_matches('/'))),
+            Kind::Inode(_, p) => Some(String::from(p.here().trim_start_matches('/'))),
             _ => return Err(crate::why::inval()),
         }
     } else {
@@ -671,7 +662,7 @@ fn statmount(reqp: usize, bufp: usize, bufsize: usize, flags: u64) -> Result<i64
         Some(id) => {
             let (v, ns) = vfs::detached_views(id);
             // 根のすぐ下のはじめのもの (なければ根) から見る (grab_requested_root)
-            let at = v.iter().skip(1).filter(|m| m.parent == id).min_by_key(|m| m.id).map_or(String::new(), |m| m.target.clone());
+            let at = v.iter().skip(1).filter(|m| m.parent == id).min_by_key(|m| m.id).map_or(String::new(), |m| String::from(&*m.target));
             (v, at, ns)
         }
         None => (vfs::mount_views(&ns), view_root(&ns), ns.id),
@@ -719,20 +710,20 @@ fn statmount(reqp: usize, bufp: usize, bufsize: usize, flags: u64) -> Result<i64
     let mut strs = alloc::vec::Vec::new();
     let opts = vfs::fs_opts(fs);
     let point = if under(&m.target, &root) {
-        let rel = if root.is_empty() { m.target.as_str() } else { m.target[root.len()..].trim_start_matches('/') };
+        let rel = if root.is_empty() { &*m.target } else { m.target[root.len()..].trim_start_matches('/') };
         alloc::format!("/{}", rel)
     } else {
         String::new()
     };
     let opt_list: alloc::vec::Vec<&str> = opts.split(',').filter(|s| !s.is_empty()).collect();
     let strings: [(u64, usize, alloc::vec::Vec<u8>); 7] = [
-        (SM_FS_TYPE, 36, m.fstype.clone().into_bytes()),
-        (SM_MNT_ROOT, 104, m.root_path.clone().into_bytes()),
+        (SM_FS_TYPE, 36, m.fstype.as_bytes().to_vec()),
+        (SM_MNT_ROOT, 104, m.root_path.as_bytes().to_vec()),
         (SM_MNT_POINT, 108, point.into_bytes()),
         (SM_MNT_OPTS, 4, String::from(opts.trim_start_matches(',')).into_bytes()),
         (SM_OPT_ARRAY, 132, opt_list.join("\0").into_bytes()),
         (SM_FS_SUBTYPE, 120, alloc::vec::Vec::new()),
-        (SM_SB_SOURCE, 124, m.source.clone().into_bytes()),
+        (SM_SB_SOURCE, 124, m.source.as_bytes().to_vec()),
     ];
     for (bit, at, s) in strings.iter() {
         if mask & bit != 0 {
@@ -803,8 +794,15 @@ fn listmount(reqp: usize, idsp: usize, nr: usize, flags: u64) -> Result<i64, i64
         if !under(&views[i].target, &root) && !ns_admin(&ns) {
             return Err(-EPERM);
         }
-        (i, views[i].target.clone())
+        (i, String::from(&*views[i].target))
     };
+    // orig と、その下のもの (親はいつも前)
+    let mut below = alloc::collections::BTreeSet::from([views[orig].id]);
+    for m in &views {
+        if below.contains(&m.parent) {
+            below.insert(m.id);
+        }
+    }
     let mut order: alloc::vec::Vec<usize> = (0..views.len()).collect();
     order.sort_by_key(|&i| views[i].id);
     if flags & REVERSE != 0 {
@@ -821,7 +819,7 @@ fn listmount(reqp: usize, idsp: usize, nr: usize, flags: u64) -> Result<i64, i64
             (_, false) => last != u64::MAX && uid > last,
             (_, true) => uid < last,
         };
-        if !after || uid == r.mnt_id || !descends(&views, i, orig) || !under(&views[i].target, &orig_path) {
+        if !after || uid == r.mnt_id || !below.contains(&views[i].id) || !under(&views[i].target, &orig_path) {
             continue;
         }
         out.extend_from_slice(&uid.to_le_bytes());

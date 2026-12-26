@@ -404,7 +404,7 @@ fn addfd(f: &Rc<Filter>, arg: usize, size: usize) -> Result<i64, i64> {
     let t = proc::find_thread(tid).ok_or(-ENOENT)?;
     let cloexec = newfd_flags & O_CLOEXEC != 0;
     let files = t.files();
-    let fd = if flags & ADDFD_FLAG_SETFD != 0 { files.put_at(newfd as usize, file, cloexec)? } else { files.add(file, cloexec, 0).ok_or(-24)? };
+    let fd = if flags & ADDFD_FLAG_SETFD != 0 { files.put_at(newfd as usize, file, cloexec)? } else { files.add(file, cloexec, 0)? };
     if flags & ADDFD_FLAG_SEND != 0 {
         if let Some(n) = f.notif.borrow_mut().as_mut()
             && let Some(k) = n.list.iter_mut().find(|k| k.id == id)
@@ -693,7 +693,7 @@ fn install(strict: bool, prog: Option<Vec<Insn>>, flags: u64) -> Result<i64, i64
     let mut fd = 0;
     if let Some(f) = prog.as_ref().filter(|_| listener) {
         let file = crate::file::new(crate::file::Kind::SeccompNotify(Rc::new(Listener(f.clone()))), crate::file::O_RDWR);
-        fd = p.files().add(file, true, 0).ok_or(-24)? as i64;
+        fd = p.files().add(file, true, 0)? as i64;
     }
     let p = proc::current();
     p.cred.seccomp = Some(new as crate::security::Blob);

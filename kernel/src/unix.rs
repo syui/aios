@@ -31,7 +31,9 @@ use alloc::rc::Rc;
 use alloc::sync::{Arc, Weak};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
+const ENOBUFS: i64 = 105;
 const EPERM: i64 = 1;
 const ESRCH: i64 = 3;
 const EAGAIN: i64 = 11;
@@ -49,6 +51,7 @@ const EADDRINUSE: i64 = 98;
 const ECONNRESET: i64 = 104;
 const EISCONN: i64 = 106;
 const ENOTCONN: i64 = 107;
+const ETOOMANYREFS: i64 = 109;
 const ECONNREFUSED: i64 = 111;
 
 pub const SOCK_STREAM: u8 = 1;
@@ -129,24 +132,35 @@ struct Msg {
     truesize: usize,
     /// MSG_PEEK で見た長さ 0 のもの (SO_PEEK_OFF で次は飛ばす: Linux の skb->peeked)
     peeked: bool,
-    /// fds のうち AF_UNIX のソケットの数 (INFLIGHT に足したもの)
-    unix: usize,
+    /// fds を送った人の uid (FLYING に足したもの)
+    user: u32,
     /// 送ったときの時刻 (受ける口が SO_TIMESTAMP* のとき: Linux の __net_timestamp。0 は受けるときの時刻)
     tstamp: u64,
 }
 
 impl Msg {
-    fn new(data: Vec<u8>, fds: Vec<FileRef>, cred: Option<Cred>, sender: &UnixRef, truesize: usize) -> Msg {
-        let unix = fds.iter().filter(|f| f.borrow().kind.ops_ref::<UnixFile>().is_some()).count();
-        *INFLIGHT.get() += unix;
-        Msg { id: next_id(), data, used: 0, fds, cred, sender: Some(sender.clone()), truesize, peeked: false, unix, tstamp: 0 }
+    /// to は受ける口 (このあと、その行列に入れる)
+    fn new(data: Vec<u8>, fds: Vec<FileRef>, cred: Option<Cred>, sender: &UnixRef, to: &UnixRef, truesize: usize) -> Msg {
+        let user = crate::cred::current().uid;
+        if !fds.is_empty() {
+            *FLYING.get().entry(user).or_insert(0) += fds.len();
+            let mut unix = false;
+            each_unix(&fds, |_, t| {
+                t.flying.fetch_add(1, Ordering::Relaxed);
+                unix = true;
+            });
+            if unix {
+                sent_to(to);
+            }
+        }
+        Msg { id: next_id(), data, used: 0, fds, cred, sender: Some(sender.clone()), truesize, peeked: false, user, tstamp: 0 }
     }
 
-    /// fd も資格情報もない stream のバイト (fast_rw)。INFLIGHT にさわらない
+    /// fd も資格情報もない stream のバイト (fast_rw)。大きなロックの中のものにさわらない
     // [lockless]
     fn plain(data: Vec<u8>, sender: &UnixRef, truesize: usize) -> Msg {
         // lockless-ok: UnixRef は Arc (数は atomic)。fd も cred も持たない
-        Msg { id: next_id(), data, used: 0, fds: Vec::new(), cred: None, sender: Some(sender.clone()), truesize, peeked: false, unix: 0, tstamp: 0 }
+        Msg { id: next_id(), data, used: 0, fds: Vec::new(), cred: None, sender: Some(sender.clone()), truesize, peeked: false, user: 0, tstamp: 0 }
     }
 
     fn len(&self) -> usize {
@@ -155,20 +169,28 @@ impl Msg {
 
     /// 受けた fd を取りだす (もう送られている途中ではない)
     fn take_fds(&mut self) -> Vec<FileRef> {
-        *INFLIGHT.get() -= self.unix;
-        self.unix = 0;
-        core::mem::take(&mut self.fds)
+        let fds = core::mem::take(&mut self.fds);
+        if !fds.is_empty() {
+            each_unix(&fds, |_, t| {
+                t.flying.fetch_sub(1, Ordering::Relaxed);
+            });
+            let all = FLYING.get();
+            if let Some(n) = all.get_mut(&self.user) {
+                *n -= fds.len();
+                if *n == 0 {
+                    all.remove(&self.user);
+                }
+            }
+        }
+        fds
     }
 }
 
 impl Drop for Msg {
     fn drop(&mut self) {
-        // 大きなロックなしで落とすもの (fast_rw: fd はない) は INFLIGHT にさわらない (0 を引くのも書きもどしになる)
-        if self.unix > 0 {
-            *INFLIGHT.get() -= self.unix;
-        }
+        // 大きなロックなしで落とすもの (fast_rw) には fd がない
         if !self.fds.is_empty() {
-            put_fds(core::mem::take(&mut self.fds));
+            put_fds(self.take_fds());
         }
     }
 }
@@ -243,6 +265,8 @@ pub struct Unix {
     /// ソケットの fd がある (accept されるまでの、つないできた口にはない: Linux の sk_socket)。ないものに送るものには
     /// いつも資格情報をつける
     has_file: bool,
+    /// accept を待っている口なら、listen しているもの (行列の中の fd は、それが持っているのと同じ: Linux の unix_sock の listener)
+    listener: Option<Weak<UnixCell>>,
     /// 抽象名前空間を分ける NET (作ったときの)
     net: u64,
     /// SO_BINDTODEVICE / SO_BINDTOIFINDEX でむすんだ口 (sk_bound_dev_if: AF_UNIX では使わず、読み書きだけ)
@@ -295,6 +319,8 @@ pub struct UnixCell {
     inner: crate::spinlock::SpinLock<Unix>,
     /// O_ASYNC の表にいる (fasync.rs): 知らせるのはふつうの道で (ロックなしの道は、相手のロックを取らずにこれを見る)
     pub fasync: core::sync::atomic::AtomicBool,
+    /// この口の fd が、まだ受けとられていないメッセージの中にいくつあるか (大きなロックの中で変える)
+    flying: AtomicUsize,
 }
 
 pub struct UnixGuard<'a> {
@@ -304,7 +330,7 @@ pub struct UnixGuard<'a> {
 
 impl UnixCell {
     fn new(u: Unix) -> Self {
-        Self { owner: core::sync::atomic::AtomicUsize::new(0), inner: crate::spinlock::SpinLock::new(u), fasync: core::sync::atomic::AtomicBool::new(false) }
+        Self { owner: core::sync::atomic::AtomicUsize::new(0), inner: crate::spinlock::SpinLock::new(u), fasync: core::sync::atomic::AtomicBool::new(false), flying: AtomicUsize::new(0) }
     }
 
     pub fn borrow_mut(&self) -> UnixGuard<'_> {
@@ -350,13 +376,28 @@ static ABSTRACT: Bkl<BTreeMap<(u64, u8, Vec<u8>), Weak<UnixCell>>> = Bkl::new(BT
 static BSD: Bkl<BTreeMap<(usize, u64), Weak<UnixCell>>> = Bkl::new(BTreeMap::new());
 static NEXT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 static NEXT_INO: Bkl<u64> = Bkl::new(1);
-/// メッセージの中にある (送られている途中の) AF_UNIX のソケットの fd の数。0 なら gc はしない
-static INFLIGHT: Bkl<usize> = Bkl::new(0);
+/// 送った人 (uid) ごとの、まだ受けとられていない fd の数 (Linux の user->unix_inflight)
+static FLYING: Bkl<BTreeMap<u32, usize>> = Bkl::new(BTreeMap::new());
+/// メッセージの中のソケットに、輪があるかもしれない (Linux の unix_graph_state)。なければ gc はしない
+static CYCLIC: Bkl<bool> = Bkl::new(false);
+/// 次に gc をしてよい時刻 (gc_check)
+static GC_AFTER: Bkl<u64> = Bkl::new(0);
 /// ソケットの fd が閉じた・ソケットを閉じた (システムコールの終わりに gc を見る)
 static GC_WANTED: Bkl<bool> = Bkl::new(false);
-/// すべてのソケット (gc がメッセージの中の fd をたどる)。消えたものは gc と new_sock で掃く
+/// すべてのソケット (gc がメッセージの中の fd をたどる)
 static ALL: Bkl<Vec<Weak<UnixCell>>> = Bkl::new(Vec::new());
-static ALL_LIVE: Bkl<usize> = Bkl::new(0);
+/// 前に掃いてから、消えたものの数 (sweep。大きなロックの外で消えるものもある)
+static GONE: AtomicUsize = AtomicUsize::new(0);
+
+impl Drop for UnixCell {
+    fn drop(&mut self) {
+        GONE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn sweep() {
+    crate::heap::sweep(ALL.get(), &GONE, |w| w.strong_count() > 0);
+}
 
 /// いま生きている AF_UNIX のソケットの数 (/proc/net/sockstat の sockets: used)
 pub fn live() -> usize {
@@ -403,6 +444,19 @@ fn notify(u: &UnixRef) {
     u.borrow_mut().generation += 1;
     proc::wakeup(key(u));
     proc::poll_wake(key(u));
+}
+
+/// listen しているもの l につながりが 1 つ来た: accept で眠るものを 1 つ (Linux の accept は exclusive に待つ) と、poll で見張る
+/// ものを起こす
+fn arrived(l: &UnixRef) {
+    l.borrow_mut().generation += 1;
+    proc::wakeup_one(key(l));
+    proc::poll_wake(key(l));
+}
+
+/// listen しているもの l の行列が空くのを、connect が待つところ (Linux の peer_wait)
+fn room(l: &UnixRef) -> usize {
+    key(l) + 1
 }
 
 /// いまのプロセスの (pid, euid, egid, tid) (SO_PEERCRED: Linux の cred_to_ucred は euid)
@@ -477,6 +531,7 @@ fn new_sock(typ: u8) -> UnixRef {
         rcvtimeo: 0,
         sndtimeo: 0,
         has_file: true,
+        listener: None,
         net: crate::ns::net().unwrap_or(0),
         dev_if: 0,
         sk: crate::socket::SkOpts::new(),
@@ -500,12 +555,8 @@ fn new_sock(typ: u8) -> UnixRef {
         protocol: 0,
         fs_path: None,
     }));
-    let all = ALL.get();
-    if all.len() >= 64 && all.len() >= 2 * *ALL_LIVE.get() {
-        all.retain(|w| w.strong_count() > 0);
-        *ALL_LIVE.get() = all.len();
-    }
-    all.push(Arc::downgrade(&u));
+    sweep();
+    ALL.get().push(Arc::downgrade(&u));
     u
 }
 
@@ -736,6 +787,7 @@ pub fn create(typ: u64, protocol: u64) -> Result<UnixRef, i64> {
         5 => SOCK_SEQPACKET,
         _ => return Err(-ESOCKTNOSUPPORT),
     };
+    crate::heap::room_in(ALL.get(), 1)?;
     let u = new_sock(t);
     u.borrow_mut().protocol = protocol as u8;
     Ok(u)
@@ -818,6 +870,7 @@ pub fn listen(u: &UnixRef, backlog: u32) -> R {
         s.peergroups = my_groups();
     }
     notify(u);
+    proc::wakeup(room(u));
     Ok(0)
 }
 
@@ -859,7 +912,7 @@ pub fn connect(f: &FileRef, u: &UnixRef, a: &[u8]) -> R {
                 return Err(-EAGAIN);
             }
             let timeo = u.borrow().sndtimeo;
-            wait(key(&other), timeo, &mut end)?;
+            wait(room(&other), timeo, &mut end)?;
             continue;
         }
         match u.borrow().state {
@@ -895,6 +948,7 @@ fn join(u: &UnixRef, other: &UnixRef, typ: u8) {
         es.passcred_thread = o.passcred_thread;
         es.passrights = o.passrights;
         es.has_file = false;
+        es.listener = Some(Arc::downgrade(other));
         es.ll = None;
         es.net = o.net;
         es.label = o.label.clone();
@@ -909,7 +963,7 @@ fn join(u: &UnixRef, other: &UnixRef, typ: u8) {
         s.peer = Some(e.clone());
     }
     other.borrow_mut().embryos.push_back(e);
-    notify(other);
+    arrived(other);
     notify(u);
 }
 
@@ -957,7 +1011,7 @@ fn dgram_connect(u: &UnixRef, a: &[u8]) -> R {
 /// dgram の相手が変わった・いなくなった (Linux の unix_dgram_disconnected): 行列を捨て、前の相手がこちらにつないで
 /// いれば ECONNRESET を知らせる
 fn disconnected(u: &UnixRef, old: &UnixRef) {
-    let msgs: Vec<Msg> = u.borrow_mut().q.drain(..).collect();
+    let msgs = core::mem::take(&mut u.borrow_mut().q);
     if msgs.is_empty() {
         return;
     }
@@ -978,7 +1032,7 @@ fn disconnected(u: &UnixRef, old: &UnixRef) {
 /// 待たないなら EAGAIN、読むのをやめていれば EINVAL)
 pub fn accept(f: &FileRef, u: &UnixRef) -> Result<UnixRef, i64> {
     let nonblock = f.borrow().flags & file::O_NONBLOCK != 0;
-    let mut end = None;
+    let (mut end, mut stop) = (None, None);
     loop {
         {
             let mut s = u.borrow_mut();
@@ -998,10 +1052,14 @@ pub fn accept(f: &FileRef, u: &UnixRef) -> Result<UnixRef, i64> {
                 {
                     let mut es = e.borrow_mut();
                     es.has_file = true;
+                    es.listener = None;
                     es.ll = crate::cred::current().sandbox.clone();
                 }
-                notify(u);
+                proc::wakeup(room(u));
                 return Ok(e);
+            }
+            if let Some(e) = stop {
+                return Err(e);
             }
             if nonblock {
                 return Err(-EAGAIN);
@@ -1011,7 +1069,7 @@ pub fn accept(f: &FileRef, u: &UnixRef) -> Result<UnixRef, i64> {
             }
         }
         let timeo = u.borrow().rcvtimeo;
-        wait(key(u), timeo, &mut end)?;
+        stop = proc::one_of(key(u), wait(key(u), timeo, &mut end))?;
     }
 }
 
@@ -1263,7 +1321,7 @@ fn stream_send(u: &UnixRef, it: &mut Iter, len: usize, to: Option<&[u8]>, scm: S
         }
         let size = stream_chunk(u.borrow().sndbuf, len - sent);
         let c = add_creds(cred, u, &other);
-        let r = it.take(size).and_then(|data| deliver(u, &other, data, core::mem::take(&mut fds), c, stream_truesize(size), false));
+        let r = may_fly(&fds).and_then(|_| it.take(size)).and_then(|data| deliver(u, &other, data, core::mem::take(&mut fds), c, stream_truesize(size), false));
         if let Err(e) = r {
             if e == -EPIPE && sent == 0 {
                 sigpipe(flags);
@@ -1277,6 +1335,7 @@ fn stream_send(u: &UnixRef, it: &mut Iter, len: usize, to: Option<&[u8]>, scm: S
         // 終わりの 1 バイトは MSG_OOB (Linux の queue_oob。こちらの EPIPE は SIGPIPE なし)
         let r = wait_wmem(u, nonblock).and_then(|_| {
             let c = add_creds(cred, u, &other);
+            may_fly(&fds)?;
             let data = it.take(1)?;
             deliver(u, &other, data, core::mem::take(&mut fds), c, stream_truesize(1), true)
         });
@@ -1289,6 +1348,17 @@ fn stream_send(u: &UnixRef, it: &mut Iter, len: usize, to: Option<&[u8]>, scm: S
         Some(e) if sent == 0 => Err(e),
         _ => Ok(sent as i64),
     }
+}
+
+/// 列にあと 1 つ入れる所を取る (小さいメッセージを何万もためた列は、のばすときのひとかたまりが大きい)。取れなければ ENOBUFS (Linux の
+/// sock_alloc_send_pskb と同じ)
+// [lockless]
+fn room_for(q: &mut VecDeque<Msg>) -> Result<(), i64> {
+    if q.len() < q.capacity() {
+        return Ok(());
+    }
+    let _f = crate::heap::fallible();
+    q.try_reserve(1).map_err(|_| -ENOBUFS)
 }
 
 /// 相手 (other) の行列にメッセージを入れる (stream)。相手が閉じたか読むのをやめていれば EPIPE、fd を受けないなら EPERM
@@ -1308,8 +1378,9 @@ fn deliver(u: &UnixRef, other: &UnixRef, data: Vec<u8>, fds: Vec<FileRef>, cred:
         drop(fds);
         return Err(e);
     }
+    room_for(&mut other.borrow_mut().q)?;
     let n = data.len();
-    let m = Msg::new(data, fds, cred, u, truesize);
+    let m = Msg::new(data, fds, cred, u, other, truesize);
     let id = m.id;
     {
         let mut o = other.borrow_mut();
@@ -1343,8 +1414,9 @@ fn dgram_send(u: &UnixRef, it: &mut Iter, len: usize, to: Option<&[u8]>, scm: Sc
         return Err(-EMSGSIZE);
     }
     wait_wmem(u, nonblock)?;
-    let mut data = it.take(len)?;
     let Scm { fds, cred } = scm;
+    may_fly(&fds)?;
+    let mut data = it.take(len)?;
     let (typ, net) = {
         let s = u.borrow();
         (s.typ, s.net)
@@ -1416,8 +1488,9 @@ fn dgram_send(u: &UnixRef, it: &mut Iter, len: usize, to: Option<&[u8]>, scm: Sc
         }
         break;
     }
+    room_for(&mut other.borrow_mut().q)?;
     let ts = dgram_truesize(len);
-    let mut m = Msg::new(data, fds, cred, u, ts);
+    let mut m = Msg::new(data, fds, cred, u, &other, ts);
     {
         let mut o = other.borrow_mut();
         // 受ける口が SO_TIMESTAMP* なら、送ったときの時刻 (Linux の unix_dgram_sendmsg の __net_timestamp)
@@ -1984,7 +2057,7 @@ fn fast_send(me: &proc::Proc, u: &UnixRef, buf: usize, len: usize) -> Option<i64
     // 相手: 受けられるか (deliver と add_creds の見るもの)。こちらにつないでいる相手だけ (行列のものの送り手は相手の peer)
     let wake = {
         let mut o = peer.borrow_mut();
-        if o.dead || o.shutdown & RCV != 0 || o.passcred || !o.has_file || !same(&o.peer, u) || peer.fasync.load(core::sync::atomic::Ordering::Relaxed) {
+        if o.dead || o.shutdown & RCV != 0 || o.passcred || !o.has_file || !same(&o.peer, u) || peer.fasync.load(core::sync::atomic::Ordering::Relaxed) || room_for(&mut o.q).is_err() {
             None
         } else {
             o.q.push_back(Msg::plain(data, u, ts));
@@ -2108,6 +2181,7 @@ pub fn shutdown(u: &UnixRef, how: u64) -> R {
         (s.peer.clone(), s.typ)
     };
     notify(u);
+    proc::wakeup(room(u));
     if let Some(p) = peer {
         if typ == SOCK_STREAM || typ == SOCK_SEQPACKET {
             let mut pm = 0;
@@ -2134,6 +2208,7 @@ pub fn shutdown(u: &UnixRef, how: u64) -> R {
 
 /// 最後の fd が閉じた: Linux の unix_release_sock
 pub fn release(u: &UnixRef) {
+    sweep();
     release_sock(u, false);
     *GC_WANTED.get() = true;
 }
@@ -2145,112 +2220,180 @@ pub fn closed() {
     *GC_WANTED.get() = true;
 }
 
-/// システムコールの終わり (と、プロセスが終わって fd の表を落としたとき: force) に: 送られている途中のソケットが
-/// あれば gc
+/// fds を送ってよいか: その人の送った、まだ受けとられていない fd が RLIMIT_NOFILE をこえていれば、力のある人のほかは
+/// ETOOMANYREFS (Linux の too_many_unix_fds)
+fn may_fly(fds: &[FileRef]) -> Result<(), i64> {
+    if fds.is_empty() {
+        return Ok(());
+    }
+    let c = crate::cred::current();
+    let n = FLYING.get().get(&c.uid).copied().unwrap_or(0);
+    if n > proc::current().files().nofile && !c.capable(crate::cred::CAP_SYS_RESOURCE) && !c.capable(crate::cred::CAP_SYS_ADMIN) {
+        return Err(-ETOOMANYREFS);
+    }
+    Ok(())
+}
+
+/// fds のうち AF_UNIX のソケットを f に
+fn each_unix(fds: &[FileRef], mut f: impl FnMut(&FileRef, &UnixRef)) {
+    for x in fds {
+        let t = x.borrow().kind.ops_ref::<UnixFile>().map(|t| t.0.clone());
+        if let Some(t) = t {
+            f(x, &t);
+        }
+    }
+}
+
+/// ソケットの fd を to へ送る (Linux の unix_update_graph): 輪ができるのは、受ける口 (accept を待っている口なら、listen して
+/// いるもの) も、送られている途中のときだけ
+fn sent_to(to: &UnixRef) {
+    let l = to.borrow().listener.as_ref().and_then(|l| l.upgrade());
+    if l.as_ref().unwrap_or(to).flying.load(Ordering::Relaxed) > 0 {
+        *CYCLIC.get() = true;
+    }
+}
+
+/// これより多くのソケットを見る gc は、続けてはしない
+const GC_MANY: usize = 1024;
+
+/// システムコールの終わり (と、プロセスが終わって fd の表を落としたとき: force) に: ソケットを閉じていて、メッセージの中の
+/// ソケットに輪があるかもしれなければ gc。前は、送られている途中のソケットが 1 つでもあれば、閉じるたびにぜんぶの
+/// ソケットを見た (口を口で送ってつないだ 3000 この鎖で、大きなロックを 50 秒)
 #[inline]
 pub fn gc_check(force: bool) {
     let wanted = GC_WANTED.get();
     if !(*wanted || force) {
         return;
     }
-    *wanted = false;
-    if *INFLIGHT.get() == 0 {
+    if !*CYCLIC.get() {
+        *wanted = false;
         return;
     }
-    gc();
+    gc_due();
+}
+
+/// 生きている輪があるあいだは、閉じるたびに見ることになる。ソケットが多ければ、かかった時間の 8 倍あけてから (それまでは、
+/// あとのシステムコールの終わりにまた見る)
+#[cold]
+fn gc_due() {
+    *GC_WANTED.get() = true;
+    let t0 = crate::timer::uptime_ns();
+    if t0 < *GC_AFTER.get() {
+        return;
+    }
+    *GC_WANTED.get() = false;
+    let n = gc();
+    *CYCLIC.get() = cyclic();
+    if n > GC_MANY {
+        let t1 = crate::timer::uptime_ns();
+        *GC_AFTER.get() = t1 + (t1 - t0) * 8;
+    }
+}
+
+/// s の行列 (listen しているものなら、まだ accept されていない口の行列も: Linux の scan_children) にある AF_UNIX の fd
+fn held(s: &UnixRef, mut f: impl FnMut(&FileRef, &UnixRef)) {
+    let b = s.borrow();
+    for m in &b.q {
+        each_unix(&m.fds, &mut f);
+    }
+    for e in &b.embryos {
+        for m in &e.borrow().q {
+            each_unix(&m.fds, &mut f);
+        }
+    }
+}
+
+/// どのソケットの行列にあるファイルも f に (file::each_sent)
+pub fn each_sent(f: &mut dyn FnMut(&FileRef)) {
+    for s in ALL.get().iter().filter_map(|w| w.upgrade()) {
+        let b = s.borrow();
+        b.q.iter().for_each(|m| m.fds.iter().for_each(&mut *f));
+        for e in &b.embryos {
+            e.borrow().q.iter().for_each(|m| m.fds.iter().for_each(&mut *f));
+        }
+    }
+}
+
+/// メッセージの中のソケットに、輪がのこっているか: だれの行列にもないものから順に外していって、外れないものがあるか
+fn cyclic() -> bool {
+    let socks: BTreeMap<usize, UnixRef> = ALL.get().iter().filter_map(|w| w.upgrade()).filter(|s| s.flying.load(Ordering::Relaxed) > 0).map(|s| (key(&s), s)).collect();
+    let mut from: BTreeMap<usize, usize> = socks.keys().map(|&k| (k, 0)).collect();
+    for s in socks.values() {
+        held(s, |_, t| *from.entry(key(t)).or_insert(0) += 1);
+    }
+    let mut free: Vec<usize> = from.iter().filter(|(_, n)| **n == 0).map(|(&k, _)| k).collect();
+    let mut left = from.len();
+    while let Some(k) = free.pop() {
+        left -= 1;
+        let Some(s) = socks.get(&k) else { continue };
+        held(s, |_, t| {
+            if let Some(n) = from.get_mut(&key(t)) {
+                *n -= 1;
+                if *n == 0 {
+                    free.push(key(t));
+                }
+            }
+        });
+    }
+    left > 0
 }
 
 /// aios がえらんだちがい (unix-gc-now): ソケットの fd を閉じたシステムコールの終わりに、すぐ見る (gc_check)。Linux は
 /// ほかの AF_UNIX のソケットが閉じたときに、うしろ (kworker) で片づけるので、それまで輪の中のソケットは生きている。
 /// メッセージの中にしかない (どの fd の表からもたどれない) ソケットの輪を片づける: 自分の fd を自分の行列に入れた
 /// ソケットや、たがいの fd を持ちあうもの。ソケットの fd (OpenFile) の参照がみなメッセージの中のもの (候補) で、
-/// 候補でないソケットの行列からも、そこからたどれる候補の行列からも持たれていないものの行列を捨てる。listen している
-/// ものの行列には、まだ accept されていない口の行列も入れる (Linux の scan_children)
-fn gc() {
+/// 候補でないソケットの行列からも、そこからたどれる候補の行列からも持たれていないものの行列を捨てる。見たソケットの数を返す
+fn gc() -> usize {
     let all = ALL.get();
-    all.retain(|w| w.strong_count() > 0);
-    *ALL_LIVE.get() = all.len();
     let socks: Vec<UnixRef> = all.iter().filter_map(|w| w.upgrade()).collect();
-    // ソケット s の行列 (と accept 待ちの口の行列) にある AF_UNIX の fd: (OpenFile の場所, その中のソケット)
-    let held = |s: &UnixRef| -> Vec<(usize, UnixRef)> {
-        let b = s.borrow();
-        let mut v = Vec::new();
-        let mut scan = |q: &VecDeque<Msg>| {
-            for m in q {
-                for f in &m.fds {
-                    if let Some(UnixFile(t)) = f.borrow().kind.ops_ref::<UnixFile>() {
-                        v.push((Rc::as_ptr(f) as usize, t.clone()));
-                    }
-                }
-            }
-        };
-        scan(&b.q);
-        for e in &b.embryos {
-            scan(&e.borrow().q);
-        }
-        v
-    };
-    // fd ごとの、メッセージの中の数と、ぜんぶの参照の数
+    // fd (OpenFile の場所) ごとの、メッセージの中の数と、ぜんぶの参照の数
     let mut refs: BTreeMap<usize, (usize, usize, UnixRef)> = BTreeMap::new();
     for s in &socks {
         if !s.borrow().has_file {
             continue;
         }
-        let b = s.borrow();
-        let mut scan = |q: &VecDeque<Msg>| {
-            for m in q {
-                for f in &m.fds {
-                    if let Some(UnixFile(t)) = f.borrow().kind.ops_ref::<UnixFile>() {
-                        let e = refs.entry(Rc::as_ptr(f) as usize).or_insert((0, Rc::strong_count(f), t.clone()));
-                        e.0 += 1;
-                    }
-                }
-            }
-        };
-        scan(&b.q);
-        for e in &b.embryos {
-            scan(&e.borrow().q);
-        }
+        held(s, |f, t| refs.entry(Rc::as_ptr(f) as usize).or_insert_with(|| (0, Rc::strong_count(f), t.clone())).0 += 1);
     }
     // 候補: 参照がみなメッセージの中のもの
     let cand: BTreeMap<usize, UnixRef> = refs.iter().filter(|(_, (n, all, _))| n == all).map(|(&k, (_, _, t))| (k, t.clone())).collect();
     if cand.is_empty() {
-        return;
+        return socks.len();
     }
     let mut from_cand: BTreeMap<usize, usize> = BTreeMap::new();
     for t in cand.values() {
-        for (k, _) in held(t) {
-            *from_cand.entry(k).or_insert(0) += 1;
-        }
+        held(t, |f, _| *from_cand.entry(Rc::as_ptr(f) as usize).or_insert(0) += 1);
     }
     // 候補でないものから持たれている候補と、そこからたどれる候補は生きている
     let mut live: Vec<usize> = cand.keys().copied().filter(|k| refs[k].0 > from_cand.get(k).copied().unwrap_or(0)).collect();
     let mut seen: alloc::collections::BTreeSet<usize> = live.iter().copied().collect();
     while let Some(k) = live.pop() {
-        for (c, _) in held(&cand[&k]) {
+        held(&cand[&k], |f, _| {
+            let c = Rc::as_ptr(f) as usize;
             if cand.contains_key(&c) && seen.insert(c) {
                 live.push(c);
             }
-        }
+        });
     }
     // のこりの候補の行列を捨てる (fd が落ち、そのソケットが閉じる)
-    let mut drop_msgs: Vec<Msg> = Vec::new();
+    let mut drop_msgs: Vec<VecDeque<Msg>> = Vec::new();
     for (k, t) in &cand {
         if seen.contains(k) {
             continue;
         }
         let mut b = t.borrow_mut();
-        drop_msgs.extend(b.q.drain(..));
+        drop_msgs.push(core::mem::take(&mut b.q));
         b.inq = 0;
         b.oob = None;
         let es: Vec<UnixRef> = b.embryos.iter().cloned().collect();
         drop(b);
         for e in es {
-            drop_msgs.extend(e.borrow_mut().q.drain(..));
+            drop_msgs.push(core::mem::take(&mut e.borrow_mut().q));
         }
     }
+    let n = socks.len();
     drop(socks);
-    free(drop_msgs);
+    free(drop_msgs.into_iter().flatten());
+    n
 }
 
 /// embryo: accept されずに、listen しているものが閉じた口 (相手には ECONNRESET)
@@ -2288,8 +2431,8 @@ fn release_sock(u: &UnixRef, embryo: bool) {
             Some(m) if m.len() == 0 => s.q.len() > 1,
             Some(_) => true,
         };
-        let msgs: Vec<Msg> = s.q.drain(..).collect();
-        let embryos: Vec<UnixRef> = s.embryos.drain(..).collect();
+        let msgs = core::mem::take(&mut s.q);
+        let embryos = core::mem::take(&mut s.embryos);
         s.inq = 0;
         (peer.map(|p| (p, unread)), msgs, embryos, was, s.typ)
     };
@@ -2313,6 +2456,7 @@ fn release_sock(u: &UnixRef, embryo: bool) {
         for e in embryos {
             release_sock(&e, true);
         }
+        proc::wakeup(room(u));
     }
     notify(u);
 }
@@ -2504,7 +2648,7 @@ pub fn debug(u: &UnixRef) -> String {
 /// ふつうの人には 0 (kptr_restrict)。Flags の 00010000 は listen しているもの、St は 01 がつながっていない、03 が
 /// つながっている。抽象名前空間の名前は @ から (NUL は @)。accept されていない口も出す (名前は listen しているもの)。
 /// 出すのは、読む人の NET の namespace のものだけ
-pub fn proc_net() -> String {
+pub fn proc_net() -> Result<String, i64> {
     let net = crate::ns::net().unwrap_or(0);
     let mut out = String::from("Num       RefCount Protocol Flags    Type St Inode Path\n");
     let all = ALL.get();
@@ -2521,9 +2665,9 @@ pub fn proc_net() -> String {
             Some(a) if a.len() > 2 => alloc::format!(" {}", String::from_utf8_lossy(&a[2..a.len() - 1])),
             _ => String::new(),
         };
-        out.push_str(&alloc::format!("{:016x}: {:08X} {:08X} {:08X} {:04X} {:02X} {:5}{}\n", 0, w.strong_count() + 1, 0, flags, s.typ, st, s.ino, path));
+        crate::heap::line(&mut out, format_args!("{:016x}: {:08X} {:08X} {:08X} {:04X} {:02X} {:5}{}\n", 0, w.strong_count() + 1, 0, flags, s.typ, st, s.ino, path))?;
     }
-    out
+    Ok(out)
 }
 
 // ---- getsockopt / setsockopt ----
@@ -2890,8 +3034,8 @@ pub fn scm_out(r: &mut Recv, opts: ScmOpts, space: Option<usize>, cloexec: bool)
         let files = proc::current().files();
         for f in fds.iter().take(fdmax) {
             match files.add(f.clone(), cloexec, 0) {
-                Some(fd) => b.extend_from_slice(&(fd as i32).to_le_bytes()),
-                None => break,
+                Ok(fd) => b.extend_from_slice(&(fd as i32).to_le_bytes()),
+                Err(_) => break,
             }
         }
         let n = (b.len() - 16) / 4;
@@ -3022,8 +3166,8 @@ impl file::FileOps for UnixFile {
     fn mount(&self) -> (u64, bool) {
         (crate::vfs::SOCK_MNT, false)
     }
-    fn fdinfo(&self) -> alloc::string::String {
-        alloc::format!("scm_fds: {}\n", scm_fds(&self.0))
+    fn fdinfo(&self) -> Result<alloc::string::String, i64> {
+        Ok(alloc::format!("scm_fds: {}\n", scm_fds(&self.0)))
     }
     fn event_gen(&self) -> u64 {
         self.0.borrow().generation

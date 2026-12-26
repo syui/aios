@@ -17,8 +17,8 @@ sum() { md5sum < "$1" | cut -d' ' -f1; }
 till() { n=0; until eval "$1"; do n=$((n + 1)); [ $n -gt 100 ] && return 1; sleep 0.05; done; }
 echo "player cat > $D/out" > "$C"
 
-# 0.5 秒の音 (48000 バイト) を 3 つの形で
-head -c 48000 /dev/urandom > "$D/a"
+# 0.5 秒の音 (48000 バイト) を 3 つの形で。はじめのバイトは { (生の音を JSON とまちがえないか)
+{ printf '{\377'; head -c 47998 /dev/urandom; } > "$D/a"
 { printf 'RIFF\0\0\0\0WAVEfmt \020\0\0\0\001\0\001\0\200\273\0\0\0\167\001\0\002\0\020\0data\0\0\0\0'; cat "$D/a"; } > "$D/a.wav"
 for i in 0 1 2 3; do
   printf '{"audio_base64":"%s","alignment":{"characters":["%s"],"character_start_times_seconds":[0.%s],"character_end_times_seconds":[0.%s5]},"normalized_alignment":null}\n' \

@@ -30,7 +30,6 @@ const EACCES: i64 = 13;
 const EBUSY: i64 = 16;
 const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
-const EMFILE: i64 = 24;
 const ENOTTY: i64 = 25;
 const EOPNOTSUPP: i64 = 95;
 
@@ -613,7 +612,7 @@ impl DrmFile {
         let gem = self.gem(le32(a, 0)).ok_or(-ENOENT)?;
         let fl = if flags & RDWR != 0 { file::O_RDWR } else { file::O_RDONLY };
         let f = file::new(Kind::Ops(Rc::new(DmaBuf { gem, name: RefCell::new(String::new()) })), fl);
-        let fd = crate::proc::current().files().add(f, flags & CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+        let fd = crate::proc::current().files().add(f, flags & CLOEXEC != 0, 0)?;
         set32(a, 8, fd as u32);
         Ok(())
     }
@@ -772,8 +771,8 @@ impl FileOps for DmaBuf {
     fn write_at(&self, _pos: usize, _src: &[u8]) -> Result<usize, i64> {
         Err(-EINVAL)
     }
-    fn fdinfo(&self) -> String {
-        format!("size:\t{}\ncount:\t1\nexp_name:\t{}\nname:\t{}\n", self.gem.size, self.gem.dev.drv.version().0, self.name.borrow())
+    fn fdinfo(&self) -> Result<String, i64> {
+        Ok(format!("size:\t{}\ncount:\t1\nexp_name:\t{}\nname:\t{}\n", self.gem.size, self.gem.dev.drv.version().0, self.name.borrow()))
     }
     fn pollable(&self) -> bool {
         true
@@ -839,7 +838,7 @@ pub fn sync_file_fence(fd: i32) -> Option<Fence> {
 /// fence の sync_file を開いて fd を返す (O_CLOEXEC: Linux の sync_file_create と get_unused_fd_flags)
 pub fn sync_file_fd(fence: Fence) -> Result<usize, i64> {
     let f = file::new(Kind::Ops(Rc::new(SyncFile { fence, name: String::new() })), file::O_RDONLY);
-    crate::proc::current().files().add(f, true, 0).ok_or(-EMFILE)
+    crate::proc::current().files().add(f, true, 0)
 }
 
 impl SyncFile {
@@ -861,7 +860,7 @@ impl SyncFile {
                 let merged = Fence::merged(&[self.fence.clone(), other.fence.clone()]);
                 let n = m[..32].iter().position(|&c| c == 0).unwrap_or(31).min(31);
                 let sf = SyncFile { fence: merged, name: String::from_utf8_lossy(&m[..n]).into_owned() };
-                let fd = me.files().add(file::new(Kind::Ops(Rc::new(sf)), file::O_RDONLY), true, 0).ok_or(-EMFILE)?;
+                let fd = me.files().add(file::new(Kind::Ops(Rc::new(sf)), file::O_RDONLY), true, 0)?;
                 set32(&mut m, 36, fd as u32);
                 if me.pt().copy_out(arg, &m).is_none() {
                     drop(me.files().set(fd, None));

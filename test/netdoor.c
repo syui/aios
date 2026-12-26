@@ -7,7 +7,8 @@
 //   Q 終わる、A IPv6 の番地の数、O 孤児の数、K SYN cookies を出した・受けた・ちがっていた、M いまの空きメモリ、C と番号 10.0.9.1 のその番号へ TCP でつなぎはじめる、
 //   R と番号 自分の 6000 からそこへつなぎ、閉じて、すぐ同じ組でもう 1 度
 //   aios では UDP 7053 を、分けた NET の中の 53 にわたす (kernel/src/gate.rs): 中にも、10.0.9.1:7101 につないだもの (10053 と
-//   言う) と、どこからでものもの (53) の 2 つ。来たものをそのまま返す
+//   言う) と、どこからでものもの (53) の 2 つ。来たものをそのまま返す。C と番号、U と番号: 中から 10.0.9.1 のその番号へ TCP でつなぐ、
+//   UDP で送る (1 秒待つ)
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -123,14 +124,28 @@ static int udp(int port, int from) {
     return s;
 }
 
+// 分けた NET の中から 10.0.9.1:to へ: TCP でつなぐか、UDP で送って、来たエラーを出す
+static void say(int type, int to) {
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(to)};
+    inet_pton(AF_INET, "10.0.9.1", &a.sin_addr);
+    int s = socket(AF_INET, type | SOCK_NONBLOCK, 0), e = 0;
+    socklen_t n = sizeof e;
+    if (connect(s, (void *)&a, sizeof a) && errno != EINPROGRESS) printf("box: connect: %s\n", ename(errno));
+    if (type == SOCK_DGRAM && send(s, "xy", 2, 0) != 2) printf("box: send: %s\n", ename(errno));
+    struct pollfd p = {s, type == SOCK_DGRAM ? POLLIN : POLLOUT};
+    if (poll(&p, 1, 1000) > 0 && !getsockopt(s, SOL_SOCKET, SO_ERROR, &e, &n)) printf("end %d %s\n", to, e ? ename(e) : "connected");
+    close(s);
+}
+
 static void box(void) {
     int out = udp(7053, 0), t = socket(AF_INET, SOCK_STREAM, 0), inner = 53;
     if (fork()) { close(out); close(t); return; }
-    // GATE_OUT: 出てよいのは 10.0.9.1/32 の 7101 だけ (つなぐために)
-    struct { unsigned kind, addr; unsigned short port, inner; unsigned char prefix, pad[3]; } rule = {2, 0x0a000901, 7101, 0, 32};
+    // GATE_OUT: 出てよいのは 10.0.9.1/32 の 7101 (つなぐために) と 7110 から 7119 (say) だけ
+    struct { unsigned kind, addr; unsigned short port, inner; unsigned char prefix, pad[3]; } rule[11];
+    for (int i = 0; i < 11; i++) rule[i] = (__typeof__(rule[0])){2, 0x0a000901, i ? 7109 + i : 7101, 0, 32};
     struct ifreq lo = {.ifr_name = "lo", .ifr_flags = IFF_UP};
     int s, e = unshare(CLONE_NEWNET) || (s = socket(AF_INET, SOCK_DGRAM, 0)) < 0 || ioctl(s, SIOCSIFFLAGS, &lo);
-    const char *what = e ? "lo" : setsockopt(t, 0xa105, 2, &rule, sizeof rule) ? "GATE_OUT" : setsockopt(out, 0xa105, 1, &inner, 4) ? "GATE_PORT" : 0;
+    const char *what = e ? "lo" : setsockopt(t, 0xa105, 2, rule, sizeof rule) ? "GATE_OUT" : setsockopt(out, 0xa105, 1, &inner, 4) ? "GATE_PORT" : 0;
     if (what) { printf("box: no %s: %s\n", what, ename(errno)); _exit(0); }
     struct pollfd p[2] = {{udp(53, 7101), POLLIN}, {udp(53, 0), POLLIN}};
     printf("box: ready\n");
@@ -140,8 +155,16 @@ static void box(void) {
             struct sockaddr_in f;
             socklen_t n = sizeof f;
             char b[100];
-            int r = p[i].revents ? recvfrom(p[i].fd, b, sizeof b, 0, (void *)&f, &n) : -1;
-            if (r < 0) continue;
+            int r = p[i].revents ? recvfrom(p[i].fd, b, sizeof b - 1, 0, (void *)&f, &n) : -1;
+            if (r < 0) {
+                if (p[i].revents && errno != EAGAIN) printf("end %d %s\n", i ? 53 : 10053, ename(errno));
+                continue;
+            }
+            b[r] = 0;
+            if (*b == 'C' || *b == 'U') {
+                say(*b == 'C' ? SOCK_STREAM : SOCK_DGRAM, atoi(b + 1));
+                continue;
+            }
             printf("got udp %d %d from %s\n", ntohs(f.sin_port), i ? 53 : 10053, inet_ntoa(f.sin_addr));
             if (sendto(p[i].fd, b, r, 0, (void *)&f, n) != r) printf("box: answer: %s\n", ename(errno));
         }

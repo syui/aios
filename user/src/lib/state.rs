@@ -17,6 +17,9 @@ pub mod events;
 mod initctl;
 #[path = "klog.rs"]
 pub mod klog;
+#[path = "netlook.rs"]
+#[allow(dead_code)]
+pub mod netlook;
 #[path = "pkglog.rs"]
 #[allow(dead_code)]
 pub mod pkglog;
@@ -341,25 +344,25 @@ fn pkg() -> Value {
 // ---- net ----
 
 fn net() -> Value {
-    let mut ifs = Vec::new();
-    for name in crate::netif::names().unwrap_or_default() {
-        let Ok(i) = crate::netif::get(&name) else { continue };
-        ifs.push(json!({
-            "name": name,
-            "addr": i.addr.map(|a| format!("{}/{}", crate::netif::fmt(a), i.prefix)),
-            "dhcp": i.dhcp,
-        }));
-    }
-    let routes: Vec<Value> = crate::netif::routes()
+    let look = netlook::look();
+    // netlink のない砂場では、前からの口 (ioctl) だけで
+    let ifs = look.as_ref().map_or_else(netlook::plain_interfaces, |l| l.interfaces());
+    let mut routes: Vec<Value> = crate::netif::routes()
         .into_iter()
         .map(|(dev, dst, gw, prefix)| json!({ "dev": dev, "dst": format!("{}/{}", crate::netif::fmt(dst), prefix), "gw": gw.map(crate::netif::fmt) }))
         .collect();
+    if let Some(l) = &look {
+        use netlook::rtnl;
+        let v6 = l.routes.iter().filter(|r| r.family == rtnl::INET6 && r.typ == rtnl::UNICAST);
+        routes.extend(v6.map(|r| json!({ "dev": rtnl::name_of(&l.links, r.oif.unwrap_or(0)), "dst": format!("{}/{}", r.dst.map_or("::".into(), |d| d.to_string()), r.dst_len), "gw": r.gw.map(|g| g.to_string()) })));
+    }
     let dns: Vec<Value> = read("/etc/resolv.conf")
         .unwrap_or_default()
         .lines()
         .filter_map(|l| l.strip_prefix("nameserver").map(|s| json!(s.trim())))
         .collect();
-    json!({ "interfaces": ifs, "routes": routes, "dns": dns, "firewall": firewall() })
+    let listen: Vec<Value> = netlook::listening().iter().map(|l| l.json()).collect();
+    json!({ "interfaces": ifs, "routes": routes, "dns": dns, "listen": listen, "firewall": firewall() })
 }
 
 /// net.firewall: nftables のいまの様子 (/proc/ai/fw のまとめ: root と wheel の人だけ読める)、aios が入れた決まり
@@ -509,8 +512,8 @@ fn log() -> Value {
 //
 // いまの見たて (aios get health): ほかの根と /proc/ai から「どこがおかしいか」を集め、1 つずつ status (ok / info / warn /
 // crit)、what (何が)、hint (次に使う道具: aios get、aish のツール、コマンド) を出す。いちばん悪いものが全体の status。
-// AI がまず見るところ。読めないもの (/proc/ai は root と wheel) は見ずに、そう書く。ネットは見ない (ap -Qu は
-// いちばん新しい ap -Sy の同期データベースとくらべる)
+// AI がまず見るところ。読めないもの (/proc/ai は root と wheel) は見ずに、そう書く。ネットへは出ない (net は口や道の
+// 姿だけ: 出てためすのは aios net。ap -Qu はいちばん新しい ap -Sy の同期データベースとくらべる)
 
 /// 1 つの見たて
 fn check(name: &str, status: &str, what: String, hint: &str) -> Value {
@@ -562,6 +565,26 @@ fn gpu(kmsg: &str, now: f64) -> Option<(&'static str, String)> {
         return Some(("crit", format!("the GPU did not start properly: {}", l.1)));
     }
     xids.last().map(|x| ("info", format!("{} GPU error(s) of programs, last: {}", xids.len(), x.1)))
+}
+
+/// カーネルのログの行の、起動してからの秒と中身
+fn stamped(l: &str) -> (f64, &str) {
+    let t = l.strip_prefix('[').and_then(|r| r.split(']').next()?.trim().parse().ok()).unwrap_or(0.0);
+    (t, l.split_once("] ").map_or(l, |x| x.1))
+}
+
+/// ディスクの読み書きのしくじり (kernel/src/block.rs の failed の行)。マウントしているディスクのものなら crit
+fn io_errors(kmsg: &str, mounts: &str, up: f64) -> Option<(&'static str, String)> {
+    let hits: Vec<(f64, &str)> = kmsg.lines().map(stamped).filter(|l| l.1.starts_with("I/O error, dev ")).collect();
+    let last = hits.last()?;
+    let used = hits.iter().filter_map(|h| h.1.strip_prefix("I/O error, dev ")?.split(',').next()).any(|d| mounts.lines().any(|m| m.strip_prefix("/dev/").is_some_and(|m| m.starts_with(d))));
+    Some((if used { "crit" } else { "warn" }, format!("{} failed disk requests in the kernel log, the last {} min ago: {}", hits.len(), ((up - last.0).max(0.0) / 60.0) as u64, last.1)))
+}
+
+/// こわれているところの見つかったファイルシステム (kernel/src/extfs.rs の broken と、マウントしたときの行)
+fn fs_errors(kmsg: &str) -> Option<String> {
+    let hits: Vec<&str> = kmsg.lines().map(|l| stamped(l).1).filter(|l| l.starts_with("extfs: error: corrupted") || l.starts_with("extfs: the file system has errors")).collect();
+    Some(format!("the root file system is damaged ({} times in the kernel log): {}", hits.len(), hits.last()?.trim_start_matches("extfs: ")))
 }
 
 fn health() -> Value {
@@ -627,6 +650,16 @@ fn health() -> Value {
         check("disk", if worst >= 98 { "crit" } else { "warn" }, what, "aios get disk; du -sh /var/cache/* ~/.cache/*; ap -Sc")
     });
 
+    // ディスクの読み書きのしくじりと、こわれているところの見つかったファイルシステム (カーネルのログから)
+    let kmsg = read("/proc/kmsg").unwrap_or_default();
+    let up: f64 = read("/proc/uptime").and_then(|t| t.split(' ').next()?.parse().ok()).unwrap_or(0.0);
+    if let Some((st, what)) = io_errors(&kmsg, &read("/proc/mounts").unwrap_or_default(), up) {
+        cs.push(check("io", st, what, "copy what matters off that disk first; dmesg | grep -E 'I/O error|nvme|ata'; the cable, the port, then the disk itself"));
+    }
+    if let Some(what) = fs_errors(&kmsg) {
+        cs.push(check("fs", "crit", what, "copy what matters off it first; then e2fsck -f on it, unmounted (from another system)"));
+    }
+
     // メモリ: 使えるものが 1 割を切ったら warn、3% で crit。スワップが半分をこえたら warn
     let m = meminfo();
     let g = |k: &str| m.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
@@ -653,19 +686,20 @@ fn health() -> Value {
             Some(h) => {
                 let n = |k: &str| h[k].as_u64().unwrap_or(0);
                 let (fails, kills, emerg) = (n("fails"), n("oom_kills"), n("emergencies"));
-                let st = if kills > 0 || emerg > 0 { "warn" } else if fails > 0 { "info" } else { "ok" };
-                cs.push(check("heap", st, format!("kernel heap {} used of {} (peak {}), {} failed allocations, {} oom kills, {} emergencies", kib(n("used") / 1024), kib(n("size") / 1024), kib(n("peak") / 1024), fails, kills, emerg), "cat /proc/ai/heap; dmesg | grep oom; aish: mem"));
+                // 入れもの (箱) が自分の上限をこえたもの: 機械のメモリは足りている
+                let boxed = n("memcg_oom_kills");
+                let st = if kills > 0 || emerg > 0 { "warn" } else if fails + boxed > 0 { "info" } else { "ok" };
+                cs.push(check("heap", st, format!("kernel heap {} used of {} (peak {}), {} failed allocations, {} oom kills, {} emergencies{}", kib(n("used") / 1024), kib(n("size") / 1024), kib(n("peak") / 1024), fails, kills, emerg, if boxed > 0 { format!("; {} killed in a box over its own memory limit", boxed) } else { String::new() }), "cat /proc/ai/heap; dmesg | grep oom; aish: mem"));
             }
             None => cs.push(check("heap", "info", "/proc/ai/heap: not readable (root or wheel)".into(), "sudo aios get health")),
         }
         // oom で殺したもの (kmsg の終わり)
-        let kills: Vec<String> = read("/proc/kmsg").unwrap_or_default().lines().filter(|l| l.contains("oom: killed")).map(|l| l.trim().to_string()).collect();
+        let kills: Vec<String> = kmsg.lines().filter(|l| l.contains("oom: killed")).map(|l| l.trim().to_string()).collect();
         if let Some(last) = kills.last() {
             cs.push(check("oom", "warn", format!("{} oom kill(s) in the kernel log, last: {}", kills.len(), last), "dmesg | grep oom; aios get proc"));
         }
         // NVIDIA の GPU
-        let up: f64 = read("/proc/uptime").and_then(|t| t.split(' ').next()?.parse().ok()).unwrap_or(0.0);
-        if let Some((st, what)) = gpu(&read("/proc/kmsg").unwrap_or_default(), up) {
+        if let Some((st, what)) = gpu(&kmsg, up) {
             cs.push(check("gpu", st, what, "dmesg | grep -E 'NVRM|nvidia'; nvidia-smi; a reboot resets the GPU"));
         } else if fs::metadata("/proc/driver/nvidia/version").is_ok() {
             cs.push(check("gpu", "ok", "no GPU errors in the kernel log".into(), ""));
@@ -719,7 +753,15 @@ fn health() -> Value {
     } else if fw["changed_outside_aios"] == true {
         cs.push(check("firewall", "info", "the ruleset was changed outside aios apply".into(), "aios diff; aios config (to keep it) or aios apply (to restore)"));
     } else {
-        cs.push(check("firewall", "ok", format!("{} rules", fw["rules"].as_u64().unwrap_or(0)), ""));
+        // 入ってくるものを見る鎖があるか。なければ、外にひらいている口 (127.0.0.1 と ::1 のほか) がそのまま届く
+        let guarded = fw["base_chains"].as_array().is_some_and(|a| a.iter().any(|c| c["hook"] == "input"));
+        let open: Vec<String> = netlook::listening().iter().filter(|l| !l.addr.to_canonical().is_loopback()).map(|l| l.brief()).collect();
+        let rules = fw["rules"].as_u64().unwrap_or(0);
+        cs.push(if guarded || open.is_empty() {
+            check("firewall", "ok", format!("{} rules{}", rules, if guarded { "" } else { ", nothing is open to the network" }), "")
+        } else {
+            check("firewall", "info", format!("no rule for what comes in; open to the network: {}", netlook::some(&open)), "aios get net.listen; the firewall of aios.json (doc/tools.md)")
+        });
     }
 
     // apply: いちばん新しい記録がしくじった
@@ -750,6 +792,12 @@ fn health() -> Value {
         });
     }
 
+    // ネット (パケットは出さずに、いまの姿から: 口、番地、既定の道、ゲートウェイ、DNS)
+    if let Some(l) = netlook::look() {
+        let c = netlook::health(&l);
+        cs.push(check(c.name, c.status, c.what, &c.hint));
+    }
+
     let worst = cs.iter().map(|c| c["status"].as_str().unwrap_or("ok")).max_by_key(|s| rank(s)).unwrap_or("ok").to_string();
     let bad: Vec<String> = cs.iter().filter(|c| rank(c["status"].as_str().unwrap_or("ok")) >= 2).map(|c| format!("{}: {}", c["name"].as_str().unwrap_or(""), c["what"].as_str().unwrap_or(""))).collect();
     json!({
@@ -761,7 +809,7 @@ fn health() -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::gpu;
+    use super::{fs_errors, gpu, io_errors};
 
     const LOCKED: &str = "\
 [   31.017501] nvidia-modeset: ERROR: GPU:0: Failed to initialize DMA.
@@ -803,5 +851,22 @@ mod tests {
         assert!(gpu("[   31.095739] nvidia: 0000:05:00.0 10de:2803 is running, RM 620.85.02 (2092 ms)\n", 60.0).is_none());
         // ほかのものの記録
         assert!(gpu("[   31.0] eth0: does not start: no link\n", 60.0).is_none());
+    }
+
+    #[test]
+    fn disk() {
+        let log = "[    1.000000] vda: vda1 vda2\n[   60.000000] I/O error, dev vda, sector 2048 op 0x0:(READ)\n[   61.000000] I/O error, dev vda, sector 4096 op 0x1:(WRITE)\n";
+        let on = |m: &str| io_errors(log, m, 181.0).unwrap();
+        assert_eq!(on("/dev/vda2 / ext4 rw 0 0\n"), ("crit", "2 failed disk requests in the kernel log, the last 2 min ago: I/O error, dev vda, sector 4096 op 0x1:(WRITE)".to_string()));
+        // 使っていないディスク (抜いた USB など)
+        assert_eq!(on("/dev/sda1 / ext4 rw 0 0\n").0, "warn");
+        assert!(io_errors("[    1.0] vda: vda1 vda2\n", "/dev/vda2 / ext4 rw 0 0\n", 9.0).is_none());
+    }
+
+    #[test]
+    fn damaged() {
+        assert!(fs_errors("[    1.0] extfs: journal on\n").is_none());
+        let what = fs_errors("[    1.0] extfs: the file system has errors (3 since the last fsck, the last at extfs.rs:12): run e2fsck\n[    2.0] extfs: error: corrupted file system (kernel/src/extfs.rs:12)\n").unwrap();
+        assert!(what.contains("(2 times in the kernel log): error: corrupted"), "{what}");
     }
 }

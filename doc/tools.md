@@ -17,7 +17,7 @@ aios tune、自分のファイルの場所、砂場 (aibox) と MCP のサーバ
 | `mem` `disk` | メモリとスワップ (KiB)、マウントごとの使った量と大きさ |
 | `proc` | プロセス (pid ppid 状態 スレッド CPU 秒 メモリ コマンド) |
 | `service` `pkg` `user` | ユニット (動いているか、enable か、説明)、入っているパッケージと版とリポジトリ、ユーザー (uid、ホーム、シェル) |
-| `net` | インターフェイスとアドレス、経路、DNS、`firewall` (下の「ファイアウォールと戻せる apply」) |
+| `net` | `interfaces` (番地 (v4 と v6)、DHCP か、上がっているか、MAC、mtu、送り受けの数)、`routes`、`dns`、`listen` (聞いているソケットと、だれのものか。ほかの人のものは root でないとプログラムの名前が出ない)、`firewall` (下の「ファイアウォールと戻せる apply」)。外へ出られるかは `aios net` (下の「つながらないわけ」) |
 | `boot` | ESP のカーネルとローダーのエントリ、`new` (試している新しいカーネルの entry)、`try` (その残りの回数)、`prev` (`/boot/Image.prev` があるか)、`last` (最後の起動の結果と、新しいカーネルで起動しなかったわけ `why`) |
 | `log` | `events` (いつ、何が起きたか、新しい 20: 下の「いつ、何が起きたか」)、`aiosd` (`/var/log/aiosd.log` の新しい 20 件)、`apply` (apply と rollback の記録: 番号、時刻、うまくいったか)、`pkg` (ap がしたこと、新しい 20 回: 下の「パッケージを戻す」)、`crash` (落ちたプログラム、新しい 20: 下の「落ちたプログラム」) |
 
@@ -38,13 +38,16 @@ aios tune、自分のファイルの場所、砂場 (aibox) と MCP のサーバ
 | `panic` | 1 日のうちにカーネルが落ちたか、固まって起きなおした (warn): いつ、なぜ。hint は、残した記録を見るコマンド |
 | `crash` | 1 日のうちに落ちたプログラム: サービスなら warn、ほかは info。hint は `aios crash N` |
 | `disk` | 9 割で warn、98% で crit |
+| `io` | 装置がしくじった読み書き (kmsg の `I/O error, dev`): 数と、さいごのもののディスクとセクタ。マウントしているディスクなら crit、ほかは warn |
+| `fs` | root の ext4 に、こわれているところが見つかった (crit): いま見つけたものと、前に見つけて e2fsck がまだのもの |
 | `mem` | 使えるものが 1 割を切る・3% を切る、スワップが半分をこえる |
 | `bkl` | 大きなロックなしでさわったところ (カーネルのまちがいなので crit) |
 | `heap` `oom` | カーネルのヒープ、取りそこね、oom で殺した数。kmsg の oom: killed |
 | `hung` | ディスクを待つ (ps の D) スレッドが 60 秒より長い |
 | `gpu` | NVIDIA のドライバーがカーネルの記録に書いたもの: GPU が止まっている (見はりの知らせが 30 秒より新しい)・消えた (Xid 79、119、120)・始まらなかった (crit)、止まったことがある (warn)、プログラムのしくじり (ほかの Xid。info)。GPU がなければ出ない |
 | `boot` | 試している新しいカーネル |
-| `firewall` | aios confirm 待ち、aios の外で変えた決まり |
+| `firewall` | aios confirm 待ち、aios の外で変えた決まり。入ってくるものを見る決まりがないのに外へひらいている口があれば、info でその口を並べる |
+| `net` | 口が下がっている・番地がない・既定の道がない・ゲートウェイが答えない・DNS がない (warn)。いまの姿から見るだけで、パケットは出さない (出してためすのは `aios net`) |
 | `apply` | いちばん新しい apply がしくじった |
 | `pkg` | `ap -Qu`: 同期データベースに新しい版があるもの (ネットは見ない。同期したことがなければ info) |
 
@@ -220,6 +223,50 @@ doc/debug.md の「カーネルが落ちたとき・止まったとき」)。`ai
 ファイルは、その人が作ったものなので、root では読まない)。文は user/src/lib/crash.rs、並びは unwind.rs (aish-sys の `stack` と同じもの)。
 たしかめるのは test/crash.c (カーネル) と test/crash.sh (ぜんぶ通して)。
 
+## つながらないわけ (aios net)
+
+「つながらない」とき、どこで止まっているかを、下から順にためして言う。はじめにだめだったところがわけで、`→` がつぎに打つもの。
+
+```sh
+aios net                        # この機械は外へ出られるか: 口 → 番地 → 道 → ゲートウェイ → DNS → 外 (ap のサーバー)
+aios net git.syui.ai            # 名前、道、443 か 80 か 22 が答えるか
+aios net 192.168.1.5:22         # そのポート
+aios net https://git.syui.ai/   # 証明書と HTTP の返事まで
+aios net :3000                  # この機械の 3000 番を、だれが聞いているか、ほかの機械からもつながるか
+```
+
+```
+ok    link      eth0 is up, 52:54:00:12:34:56, mtu 1500, received 18.7 MiB, sent 256 KiB
+crit  address   eth0 has no IPv4 address: none is set, and DHCP is off
+                → sudo networkctl reconfigure eth0 asks DHCP again; by hand: sudo ip addr add ADDR/LEN dev eth0
+cannot reach the internet: eth0 has no IPv4 address: none is set, and DHCP is off
+```
+
+- 終わりの番号は、つながる 0 (言っておくことがあっても)、つながらない 1、打ちまちがい 2。`--json` は health と同じ形
+  (`status`、`summary`、`checks`) に、わけの `step`、`why`、`hint` と、1 つずつの `ms`。`-t SEC` は待つ長さ (5 秒)
+- つなぐところは、しくじりを分けて言う: ことわられた (機械はいるが、だれも聞いていない)、だまっている (その機械か途中の
+  ファイアウォール)、だれもいない (ARP に答えない)、道がない、この機械のファイアウォールが落とした (`/proc/ai/fw`。root と wheel)、
+  砂場がゆるさない (`aibox -n`、`--no-net`)。相手のせいでなければ、この側のわけ (番地がない、など) を先に
+- 名前は、プログラムと同じ引きかた (`/etc/hosts` も) と、DNS のサーバーごとの問いをいっしょに: そんな名前はない・サーバーが
+  引けない・だまっている、を分ける。答えないサーバーがまざっていれば、つながっても warn (新しい名前のたびに遅くなる)。IPv6 の
+  番地だけが答えないときも
+- 証明書は、期限切れ・まだ・ほかの名前のもの・知らない認証局・自分で作ったもの・この機械の時計ちがい、を分ける
+- URL は `https_proxy` などがあれば、それを通って (ap、curl、git と同じ)。ap と fetch は、つながらなかったら打つものを
+  (`why: aios net https://...`) 言う
+- AI は aish-sys の `net` (`target`、`timeout`) で
+- たしかめるのは test/netcmds.sh (番地、道、DNS、ファイアウォールをわざとこわす) と、netcheck.rs、netlook.rs の単体テスト
+
+### ip と networkctl
+
+`ip` は、iproute2 の ip と同じ打ちかたと同じ出しかた (カーネルとは rtnetlink で話す。user/src/lib/rtnl.rs)。`addr` `link` `route` `neigh`
+`maddr` `monitor` と、`-4 -6 -br -j -p -s -d -o -h -b`。aios にないもの (bridge、veth、netns、rule、トンネル) は、だまって何もしないのでなく、
+ないと言って、かわりのもの (`aibox --no-net` など) を出す。
+
+- 変えられるのは eth0 の番地と、ゲートウェイを通る道 (doc/net.md の「道の表」)。再起動で消えるので、残すなら `/etc/aios.json` の `net` に
+- IPv4 の番地をみな消すと、DHCP も止まる (そのときもどしかたを言う)。もどすのは `networkctl reconfigure eth0`
+- `networkctl` は systemd の networkctl と同じ打ちかた: `list`、`status [IF]`、`reload`、`reconfigure IF` (.network のファイルを読んで決めなおす。
+  なければ DHCP)、`renew IF`、`cat`。番地がつくまで待って (10 秒まで)、ついた番地を言う
+
 ## 設定ファイル (/etc/aios.json)
 
 望む状態だけを書く。書いていないものは aios が触らない。
@@ -347,6 +394,8 @@ Linux と同じ場所と形。書けるのは root。値の表は kernel/src/sys
 | `kernel.random.boot_id` `kernel.random.uuid` | 読むだけ。この起動の UUID と、読むたびに新しい UUID |
 | `fs.inotify.max_queued_events` `fs.inotify.max_user_watches` | inotify にためておくできごとの数 (こえたら IN_Q_OVERFLOW)、1 つの inotify の watch の数 |
 | `fs.nr_open` | 読むだけ (開けるファイルの数の上限) |
+| `fs.file-max` | みなで開けるものの数 (はじめは RAM の 10 KiB に 1 つ。こえると ENFILE、CAP_SYS_ADMIN は開ける)。`fs.file-nr` は、いまの数、0、上限 |
+| `fs.mount-max` | 1 つの namespace のマウントの数 (100000。こえると ENOSPC) |
 | `fs.protected_symlinks` `fs.protected_hardlinks` `fs.protected_fifos` `fs.protected_regular` | /tmp のような、だれでも書けて sticky なところで、ほかの人のリンクをたどらない、ほかの人のファイルにハードリンクを作らない、ほかの人の FIFO とファイルを O_CREAT で開かない (Linux の Documentation/admin-guide/sysctl/fs.rst)。既定はどれも 1 (Linux のカーネルは 0 で、systemd が 1 にする) |
 | `kernel.dmesg_restrict` | 1 (既定) なら、カーネルのメッセージを読めるのは root と wheel だけ |
 | `net.ipv4.tcp_syncookies` | 外からの TCP のつながりかけがいっぱいになったら、何も覚えずに答える (SYN cookies: doc/net.md)。1 (既定) はいっぱいのときだけ、2 はいつも、0 は使わない (SYN を捨てる) |

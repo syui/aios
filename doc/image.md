@@ -278,6 +278,7 @@ docker/compose.yml に書いてある守りが、`aibox --image` では何も言
 | `cap_drop: [ALL]` | いつも | cap は 5 つの組ともみな空 (prctl の CAPBSET_DROP も) |
 | `no-new-privileges:true` | いつも | |
 | `ipc: private`、PID、UTS、マウント | いつも | 分ける |
+| Docker が /proc と /sys でかくすもの (masked paths) | いつも | /proc は中のプロセスだけで、aios だけのもの (/proc/ai など) とカーネルの記録、音の装置は見えない。/sys は自分の cgroup だけ |
 | 既定の seccomp | いつも | Docker の既定 (moby/profiles の default.json) が止めるもののうち、aikernel にあるものをみな止める |
 | `tmpfs: /tmp:size=…,mode=…,noexec` | `--tmpfs PATH[:size=,mode=,exec]` | /tmp、/dev、家は空の tmpfs で、置いたファイルは動かせない |
 | `mem_limit`、`memswap_limit` | `-m 256m` | RAM の 3/4。スワップは使わない |

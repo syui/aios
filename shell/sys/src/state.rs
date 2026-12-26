@@ -50,6 +50,39 @@ pub(crate) fn no_aios(e: std::io::Error) -> Value {
     error(format!("aios: {}", e))
 }
 
+/// health と net の答え (status、summary、checks) を 1 つ 1 行に
+pub(crate) fn checks(args: &[&str]) -> Value {
+    match Command::new("aios").args(args).stdin(Stdio::null()).output() {
+        // 終わりの番号は見たて (health は warn 1、crit 2。net はつながらない 1) なので、しくじりにしない
+        Ok(o) => {
+            let Ok(v) = serde_json::from_slice::<Value>(&o.stdout) else { return error(String::from_utf8_lossy(&o.stderr).trim()) };
+            let line = |c: &Value| {
+                let hint = c["hint"].as_str().map_or(String::new(), |h| format!("  → {}", h));
+                let ms = c["ms"].as_f64().map_or(String::new(), |m| format!(" ({} ms)", m));
+                format!("{:<5} {:<9} {}{}{}\n", s(c, "status"), s(c, "name"), s(c, "what"), ms, hint)
+            };
+            let text: String = v["checks"].as_array().into_iter().flatten().map(line).collect();
+            json!({ "text": text, "status": v["status"], "summary": v["summary"], "checks": v["checks"] })
+        }
+        Err(e) => no_aios(e),
+    }
+}
+
+/// net: つながるか、だめならどこで止まっているか (aios net)
+pub(crate) fn net(a: &Value) -> Value {
+    let t = s(a, "target");
+    // 選択肢 (-) に見えるものは、わたさない
+    if t.starts_with('-') {
+        return error(format!("{}: not HOST[:PORT], URL or :PORT", t));
+    }
+    let wait = a["timeout"].as_u64().unwrap_or(5).clamp(1, 60).to_string();
+    let mut args = vec!["net", "--json", "-t", &wait];
+    if !t.is_empty() {
+        args.push(t);
+    }
+    checks(&args)
+}
+
 pub(crate) fn get(a: &Value) -> Value {
     let path = a["path"].as_str().unwrap_or("");
     let mut c = Command::new("aios");

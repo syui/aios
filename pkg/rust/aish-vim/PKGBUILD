@@ -9,7 +9,10 @@ url='https://github.com/syui/aios'
 depends=('base>=0.0.1.r1461' 'vim')
 optdepends=('aiwm: demo の光るわくと字幕'
             'aivoice: demo の声'
-            'aivideo: demo の章を、録画に')
+            'ainotify: demo の質問のカード'
+            'aivideo: demo の章を、録画に'
+            'cargo: 台本 planet'
+            'base-devel: 台本 planet')
 makedepends=('rustup')
 backup=(etc/aishrc.d/aish-vim.rc)
 _plugins=(vim)
@@ -20,4 +23,6 @@ package() {
   . "$startdir/../aish-plugin.sh"
   plugin_package
   install -Dm644 "$startdir/../../../shell/vim/plugin/aish.vim" "$pkgdir/opt/c/share/vim/vimfiles/pack/aish/start/aish/plugin/aish.vim"
+  # demo の台本
+  install -Dm644 -t "$pkgdir/usr/share/aish/demo" "$startdir/../../../shell/vim/demo/"*.json
 }

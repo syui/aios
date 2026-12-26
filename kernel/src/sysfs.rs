@@ -779,8 +779,10 @@ pub struct SysInode {
     node: Node,
 }
 
-pub fn new_root() -> InodeRef {
-    Rc::new(SysInode { fs: new_fs_id(), node: Node::Root })
+/// マウント (data は見ない)
+pub fn mount(_data: &str) -> Result<InodeRef, i64> {
+    crate::ns::may_mount(crate::proc::try_current().and_then(|p| p.cred.ns.net.as_ref()).map(|n| &n.own))?;
+    Ok(Rc::new(SysInode { fs: new_fs_id(), node: Node::Root }))
 }
 
 /// ディスクがあるか (区画の表かディスク全体の大きさが読めたとき)
@@ -1946,6 +1948,10 @@ impl SysInode {
 }
 
 impl Inode for SysInode {
+    fn reveals(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> (usize, u64) {
         (self.fs, self.ino())
     }
@@ -1958,7 +1964,7 @@ impl Inode for SysInode {
         let link = self.link();
         let mode = match self.node {
             // マウントするための空のディレクトリは 0555 (Linux の sysfs_create_mount_point)
-            Node::FsFuseConns => S_IFDIR | 0o555,
+            Node::FsCgroup | Node::FsFuseConns | Node::Security | Node::EfiVars => S_IFDIR | 0o555,
             // Linux の /sys のディレクトリは 0755 (kobject のディレクトリ。/proc は 0555)
             _ if self.is_dir() => S_IFDIR | 0o755,
             _ if link.is_some() => S_IFLNK | 0o777,

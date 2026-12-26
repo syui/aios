@@ -636,8 +636,8 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
     // seccomp のフィルタが引数によらずいつも許す番号でなければ、フィルタを通すためにふつうの道へ (番号は呼んだままのもの)。
     // LSM のラベルのついたもの (AppArmor のプロファイル) も (決まりを見るのはふつうの道だけ)
     // 監査のシステムコールのルールがあれば、入れもののあるスレッドも (入口と出口でルールを見る)
-    // PR_SET_SYSCALL_USER_DISPATCH で横取りするもの (か、するかもしれないもの) も
-    if (p.has_cred_work(proc::CRED_PTRACE | proc::CRED_SUD) && (p.has_cred_work(proc::CRED_PTRACE) || !crate::sud::allows(p, tf))) || !p.seccomp_allows(tf.sysno()) || p.cred.label.is_some() || (p.audit.is_some() && crate::security::AUDIT_N_RULES.load(core::sync::atomic::Ordering::Relaxed) != 0) {
+    // PR_SET_SYSCALL_USER_DISPATCH で横取りするもの (か、するかもしれないもの) も。ヒープが足りないあいだは、みな入り口で待つ (oom::check)
+    if crate::heap::EMERGENCY.load(core::sync::atomic::Ordering::Relaxed) || (p.has_cred_work(proc::CRED_PTRACE | proc::CRED_SUD) && (p.has_cred_work(proc::CRED_PTRACE) || !crate::sud::allows(p, tf))) || !p.seccomp_allows(tf.sysno()) || p.cred.label.is_some() || (p.audit.is_some() && crate::security::AUDIT_N_RULES.load(core::sync::atomic::Ordering::Relaxed) != 0) {
         return false;
     }
     let r = match nr {
@@ -1960,12 +1960,13 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
                     return Err(-EACCES);
                 }
                 // LSM (AppArmor): 実行して写すなら m (security_mmap_file)
-                crate::security::mmap_file(p, prot, flags & MAP_SHARED == 0, ino.meta().uid)?;
+                let p = p.here();
+                crate::security::mmap_file(&p, prot, flags & MAP_SHARED == 0, ino.meta().uid)?;
                 // noexec のマウントのものは実行できるように写せない (Linux の do_mmap の path_noexec: EPERM)
-                if prot & crate::vm::PROT_EXEC as u64 != 0 && crate::vfs::mount_flags(p) & crate::vfs::ATTR_NOEXEC != 0 {
+                if prot & crate::vm::PROT_EXEC as u64 != 0 && crate::vfs::mount_flags(&p) & crate::vfs::ATTR_NOEXEC != 0 {
                     return Err(-EPERM);
                 }
-                path = Some(p.clone());
+                path = Some(p.into_owned());
                 pre = Some(fr.clone());
                 // 写したファイルの atime (Linux の generic_file_mmap と shmem_mmap の file_accessed)。開いたファイルを
                 // 借りたまま書かない (ext4 は書き出しで眠ることがある) ので、あとで
@@ -3158,7 +3159,7 @@ pub fn pidfd_install(pid: u32, thread: bool, nonblock: bool) -> Result<i32, i64>
     let fl = crate::file::O_RDWR | if thread { crate::file::PIDFD_THREAD } else { 0 } | if nonblock { crate::file::O_NONBLOCK } else { 0 };
     let f = crate::file::new(crate::file::Kind::PidFd(pid), fl);
     crate::pidfd::opened(pid);
-    let fd = proc::current().files().add(f, true, 0).ok_or(-24)?;
+    let fd = proc::current().files().add(f, true, 0)?;
     Ok(fd as i32)
 }
 
