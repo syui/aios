@@ -56,8 +56,8 @@ static int got(int sig, long ms, siginfo_t *i) {
 
 static volatile sig_atomic_t hits, over;
 static void on(int s, siginfo_t *i, void *u) {
-  hits++;
-  over = i->si_overrun;
+  // はじめの 1 回のもの (遅い機械では、見る前に次も来る)
+  if (!hits++) over = i->si_overrun;
 }
 
 static void act(int sig, int ignore) {
@@ -123,7 +123,7 @@ int main(void) {
   timer_gettime(c, &s);
   ck(s.it_value.tv_nsec > 0 && s.it_value.tv_nsec <= 5 * MS, "an ignored repeating timer still counts down", s.it_value.tv_nsec);
   act(SIGUSR2, 0);
-  ck(hits == 1 && over >= 4, "it comes when the signal is no longer ignored", over);
+  ck(hits >= 1 && over >= 4, "it comes when the signal is no longer ignored", over);
   nap(30 * MS);
   ck(hits >= 3, "and goes on", hits);
   set(c, 0, 0, 0);
