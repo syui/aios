@@ -986,19 +986,22 @@ impl Cache {
     }
 
     /// 入れもの s (memcg.rs の番号) と子孫が charge したブロックで、書いていなくて、だれも写していないものを、古いものから
-    /// n こまで捨てる (Linux の入れものの LRU の回収: groups)。捨てた数。order に残ったものは、あとでまとめて片づける
+    /// n こまで捨てる (Linux の入れものの LRU の回収: groups)。先読みしたものは 1 度だけ見のがす (evict_within と同じ: これから
+    /// 使う。見のがさないと、写しているページは捨てられないので、読んだばかりのものから捨てては、また読んだ)。捨てた数。order に
+    /// 残ったものは、あとでまとめて片づける
     fn evict_memcg(&mut self, s: u16, n: usize) -> usize {
         use crate::memcg::Next;
         let mut groups = core::mem::replace(&mut self.groups, crate::memcg::Lists::new());
         let mut freed = 0;
-        groups.walk(s, |c, x| {
+        groups.walk(s, |c, o| {
             if freed >= n {
                 return Next::Stop;
             }
+            let x = o & !AHEAD;
             // 外したあとにほかの入れものが読みなおしたものは、そちらの列にある
             let Some(&p) = self.map.get(&x).filter(|p| crate::memcg::owner(**p) == c) else { return Next::Drop };
-            if kalloc::refs(p) > 1 || self.busy(x) {
-                return Next::Keep;
+            if o != x || kalloc::refs(p) > 1 || self.busy(x) {
+                return Next::Again(x);
             }
             self.map.remove(&x);
             self.unread(x, x + 1);
@@ -1016,7 +1019,7 @@ impl Cache {
     // [lockless]
     fn enlist(&mut self, b: u64, p: *mut u8, mark: u64) {
         self.order.push_back(b | mark);
-        self.enlist_group(b, p);
+        self.enlist_group(b | mark, p);
     }
 
     // [lockless]
@@ -1024,7 +1027,7 @@ impl Cache {
         self.groups.add(p, b);
         if self.groups.crowded(self.map.len()) {
             let map = &self.map;
-            self.groups.tidy(|b| map.get(b).copied());
+            self.groups.tidy(|b| map.get(&(b & !AHEAD)).copied());
         }
     }
 

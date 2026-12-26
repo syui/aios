@@ -1386,7 +1386,7 @@ fn file_page_or_hole(ino: &InodeRef, foff: usize, ra: &FaultRa) -> Option<Option
         Ok(Some(p)) => (p, true),
         Ok(None) => return Some(None),
         Err(e) if e == -crate::vfs::ENODEV => {
-            let page = kalloc::alloc()?;
+            let page = alloc_file()?;
             let size = ver.1 as usize;
             if foff < size {
                 let buf = unsafe { core::slice::from_raw_parts_mut(page, (size - foff).min(PGSIZE)) };
@@ -1452,6 +1452,15 @@ fn keep_page(key: FileKey, ver: (u64, u64), page: *mut u8, owned: bool, exec: bo
     page
 }
 
+/// 写しのためのページ (穴の 0 のページと、ページで持たないファイルの読んだ写し): ファイルのページとして、いまのタスクの memory の
+/// 入れものに (extfs.rs の charge_file と同じ)。前は数えていなかったので、すかすかのファイルを写して読むだけで、memory.max の
+/// 何十倍も持てた
+fn alloc_file() -> Option<*mut u8> {
+    let page = kalloc::alloc()?;
+    crate::memcg::charge(page, crate::memcg::FILE, crate::memcg::Limit::None);
+    Some(page)
+}
+
 /// 穴 (ブロックのないところ) の写しの 0 のページ: 写しの表が持つ (なければ作る)。参照をひとつ足して。
 /// ファイルシステムがそこにブロックをとるとき、このページをそのまま使う (adopt_hole) ので、書いたものが写しに映る
 fn hole_page(ino: &InodeRef, foff: usize, exec: bool) -> Option<*mut u8> {
@@ -1459,7 +1468,7 @@ fn hole_page(ino: &InodeRef, foff: usize, exec: bool) -> Option<*mut u8> {
     let page = match shared_file().get(&key) {
         Some(c) => c.page,
         None => {
-            let page = kalloc::alloc()?;
+            let page = alloc_file()?;
             shared_file().insert(key, Cached { page, dirty: false, hole: true, own: false, ino: ino.clone(), dirtied: 0 });
             page
         }
@@ -1486,9 +1495,9 @@ fn shared_page(ino: &InodeRef, key: &FileKey, foff: usize, ra: &FaultRa) -> Resu
     }
     let (page, hole, own) = match ino.page_frame(foff, false, ra) {
         Ok(Some(p)) => (p, false, false),
-        Ok(None) => (kalloc::alloc().ok_or(FaultErr::NoMem)?, true, false),
+        Ok(None) => (alloc_file().ok_or(FaultErr::NoMem)?, true, false),
         Err(e) if e == -crate::vfs::ENODEV => {
-            let page = kalloc::alloc().ok_or(FaultErr::NoMem)?;
+            let page = alloc_file().ok_or(FaultErr::NoMem)?;
             let size = ino.meta().size as usize;
             if foff < size {
                 let buf = unsafe { core::slice::from_raw_parts_mut(page, (size - foff).min(PGSIZE)) };
@@ -1945,7 +1954,7 @@ impl Sleepy {
         let ver = file_ver(&ino);
         self.ver = Some((ino.id(), ver));
         let Some((foff, ra)) = page else { return Ok(()) };
-        let got = SleepyPage { key: (ino.id(), foff), changes, page: kalloc::alloc().ok_or(FaultErr::NoMem)? };
+        let got = SleepyPage { key: (ino.id(), foff), changes, page: alloc_file().ok_or(FaultErr::NoMem)? };
         let size = ver.1 as usize;
         if foff < size {
             let buf = unsafe { core::slice::from_raw_parts_mut(got.page, (size - foff).min(PGSIZE)) };
@@ -2388,13 +2397,20 @@ pub fn reclaim_memcg(s: u16, want: usize, anon: bool) -> usize {
         },
     );
     if pts.is_empty() {
-        return freed;
+        // 先読みしたばかりのものは、はじめは見のがす (extfs.rs の evict_memcg)
+        return freed + shrink_memcg(s, want - freed);
     }
     for _ in 0..3 {
         for &p in &pts {
             // SAFETY: 大きなロックを持って (each_pagetable_of が集めた、生きているプロセスの表)
             let pt = unsafe { &mut *p };
+            let had = crate::memcg::usage(s);
             pt.reclaim_file_all((want - freed).min(RECLAIM_BATCH));
+            // 写しの表だけが持っていたもの (穴、読んだ写し) は、もう空いた
+            freed += had.saturating_sub(crate::memcg::usage(s)) as usize;
+            if freed >= want {
+                return freed;
+            }
         }
         freed += shrink_cache_memcg(s, want - freed);
         freed += shrink_memcg(s, want.saturating_sub(freed));
@@ -4653,14 +4669,26 @@ impl PageTable {
     }
 
     /// memory.max をこえたフォルトの回収のうち、この表の分 (Linux の try_charge の回収は入れものの LRU 全体から: aios は
-    /// 表ごとに)。入れもの over の写していないキャッシュのページを捨て、足りなければこの表の over のページをスワップへ
-    /// 追い出す (32 ページまで。memory.stat の pgscan_direct と pgsteal_direct)。スワップに空きはあるのに memory.swap.max
+    /// 表ごとに)。入れもの over の写していないキャッシュのページを捨て、足りなければこの表が写しているファイルのページ、それでも
+    /// 足りなければこの表の over のページをスワップへ追い出す (32 ページまで。memory.stat の pgscan_direct と pgsteal_direct)。スワップに空きはあるのに memory.swap.max
     /// で追い出せなければ、memory.swap.events の max と fail を数える (Linux は 32 ページずつ追い出しにかかって、こえた
     /// ところで charge がしくじる)
     fn reclaim_own(&mut self, over: u16) {
         const WANT: usize = 32;
         let mut got = shrink_cache_memcg(over, WANT);
         got += shrink_memcg(over, WANT.saturating_sub(got));
+        // 前は、ここを見なかった: 写したファイルで上限までいった 1 つのプロセスが、ほかのページを触ると、捨てられるものがあるのに
+        // 殺された
+        for _ in 0..3 {
+            if got >= WANT {
+                break;
+            }
+            let had = crate::memcg::usage(over);
+            self.reclaim_file_all(WANT - got);
+            got += had.saturating_sub(crate::memcg::usage(over)) as usize;
+            got += shrink_cache_memcg(over, WANT.saturating_sub(got));
+            got += shrink_memcg(over, WANT.saturating_sub(got));
+        }
         if got < WANT && swap::has_room() && crate::memcg::may_swap(over) {
             if crate::memcg::swap_room(over) == 0 {
                 crate::memcg::notify(over, crate::memcg::E_SWAP_MAX);
@@ -6376,8 +6404,8 @@ impl PageTable {
     /// 見たページの AF が立っていれば落とすだけ (次に回ってきたときまで触れられなければ追い出す)
     /// 写しているファイルのページで、しばらく触れていないものを外す (Linux もメモリが足りなければファイルのページから
     /// 捨てる: ディスクにあるので、書いていなければ書き出さずに捨てられる)。選ぶのは swap_out と同じ clock: AF の
-    /// 立っているものは落とすだけ、次に見てまだ落ちていれば外す。外すのは、MAP_SHARED で写しの表にあって書いていない
-    /// ページと、MAP_PRIVATE で書きこみ禁止のまま写したページキャッシュのページ (同じ鍵の同じページ) だけ。
+    /// 立っているものは落とすだけ、次に見てまだ落ちていれば外す。外すのは、写しの表にあって書いていないページ (穴の 0 の
+    /// ページも) と、MAP_PRIVATE で書きこみ禁止のまま写したページキャッシュのページ (同じ鍵の同じページ) だけ。
     /// 外したページは、ほかに写しているものがなければ表からも捨てる (写しの表は release_shared、ページキャッシュは
     /// 続けて shrink_cache)。次に触れればフォルトで読みなおす。前は写しているあいだ捨てなかったので、3.4 GB の
     /// モデルを写した llama-server が RAM を使いきり、init のスタックのページも取れずにカーネルが止まった。
@@ -6399,7 +6427,7 @@ impl PageTable {
                 ranges.push((s, s, v.end.min(hand)));
             }
         }
-        // (PTE, 外す前の PTE, 写しの表の鍵 (MAP_SHARED のとき))
+        // (PTE, 外す前の PTE, 写しの表の鍵 (そのページのとき))
         let mut victims: Vec<(*mut u64, u64, Option<FileKey>)> = Vec::new();
         let (mut aged, mut next, mut seen) = (false, 0, 0);
         let budget = want * 64;
@@ -6419,19 +6447,16 @@ impl PageTable {
                 }
                 let page = page_of(ent);
                 let key = file_key(ino, off + (va - vs));
-                let clean = if shared {
-                    shared_file().get(&key).is_some_and(|c| c.page == page && !c.dirty && !c.hole)
-                } else {
-                    PRIV.lock().pages.get(&key).is_some_and(|p| p.page == page)
-                };
-                if !clean {
+                // 穴の 0 のページは、MAP_PRIVATE でも写しの表のもの (hole_page)
+                let table = shared_file().get(&key).is_some_and(|c| c.page == page && !c.dirty);
+                if !table && (shared || PRIV.lock().pages.get(&key).is_none_or(|p| p.page != page)) {
                     return;
                 }
                 if ent & PTE_AF != 0 {
                     *pte = ent & !PTE_AF;
                     aged = true;
                 } else {
-                    victims.push((pte, ent, shared.then_some(key)));
+                    victims.push((pte, ent, table.then_some(key)));
                 }
             });
             if victims.len() >= want || seen >= budget {

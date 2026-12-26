@@ -715,6 +715,11 @@ pub fn over_limit(s: u16) -> bool {
     chain(s).any(|(_, m)| m.over() > 0)
 }
 
+/// s と子孫が使っているページの数
+pub fn usage(s: u16) -> u64 {
+    get(s).map_or(0, |m| m.usage.load(Relaxed))
+}
+
 /// s から根の手前までの、いちばん小さい memory.max か memory.high (ページの数。入れもののないタスクは u64::MAX)
 pub fn cap(s: u16) -> u64 {
     chain(s).map(|(_, m)| m.max.load(Relaxed).min(m.high.load(Relaxed))).min().unwrap_or(u64::MAX)
@@ -730,9 +735,11 @@ pub struct Lists<K> {
 }
 
 /// Lists::walk の答え
-pub enum Next {
+pub enum Next<K> {
     /// まだ捨てられない: 列の後ろへ
     Keep,
+    /// 列の後ろへ、この鍵で
+    Again(K),
     /// 列から外す (捨てたか、もう表にないか、ほかの入れもののもの)
     Drop,
     /// ここまで (この鍵は列に残す)
@@ -744,7 +751,7 @@ impl<K: Copy + Ord> Lists<K> {
         Lists { by: BTreeMap::new(), n: 0 }
     }
 
-    /// 表に足したページ page の鍵 k を、その持ち主の入れものの列に
+    /// 表に足したページ page の鍵 k (印つきでよい) を、その持ち主の入れものの列に
     // [lockless]
     pub fn add(&mut self, page: *mut u8, k: K) {
         let s = owner(page);
@@ -772,12 +779,13 @@ impl<K: Copy + Ord> Lists<K> {
     }
 
     /// 入れもの s とその子孫の列を、古いものから 1 周まで見る。f に (列の入れもの, 鍵)
-    pub fn walk(&mut self, s: u16, mut f: impl FnMut(u16, K) -> Next) {
+    pub fn walk(&mut self, s: u16, mut f: impl FnMut(u16, K) -> Next<K>) {
         for (&c, q) in self.by.iter_mut().filter(|(c, _)| descends(**c, s)) {
             for _ in 0..q.len() {
                 let Some(k) = q.pop_front() else { break };
                 match f(c, k) {
                     Next::Keep => q.push_back(k),
+                    Next::Again(k) => q.push_back(k),
                     Next::Drop => self.n -= 1,
                     Next::Stop => {
                         q.push_front(k);
@@ -920,14 +928,15 @@ pub fn handle_high() {
 }
 
 /// いまのタスクが、これから bytes ずつ読み書きしたい (何も借りていないところから。vm::free_room): 入れものに入るように先に回収して、
-/// 1 度に使ってよいバイト数を返す (入れものの 1/4 まで: 写すバッファとキャッシュの両方を持つ)
+/// 1 度に使ってよいバイト数を返す (入れものの 1/16 まで: 写すバッファと、キャッシュの両方を持つ。ext4 のキャッシュは 1 ブロックに
+/// 1 ページなので、1 KiB のブロックなら 4 倍)
 pub fn free_room(bytes: usize) -> usize {
     let s = crate::proc::try_current().map_or(0, |p| p.memcg);
     if s == 0 {
         return bytes;
     }
     const PG: usize = crate::memlayout::PGSIZE;
-    let bytes = bytes.min((cap(s) as usize).saturating_mul(PG / 4).max(64 << 10));
+    let bytes = bytes.min((cap(s) as usize).saturating_mul(PG / 16).max(64 << 10));
     let n = (2 * bytes).div_ceil(PG) as u64;
     if chain(s).any(|(_, m)| !m.fits(n))
         && let Some(h) = HOOKS.get()
