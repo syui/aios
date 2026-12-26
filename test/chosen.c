@@ -1578,7 +1578,8 @@ static void user_share(void) {
     for (int i = 0; i < 9; i++)
         if (!(kid[i] = fork())) {
             cpu_set_t s;
-            CPU_ZERO(&s), CPU_SET(0, &s);
+            CPU_ZERO(&s);
+            CPU_SET(0, &s);
             sched_setaffinity(0, sizeof s, &s);
             prctl(PR_SET_PDEATHSIG, SIGKILL);
             if (setsid() < 0 || setuid(i ? 1000 : 1001)) _exit(1);
