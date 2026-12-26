@@ -661,17 +661,16 @@ fn count(p: &Part, write: bool, sector: u64, sectors: u64, t0: u64, r: &Result<(
     if let Err(e) = r {
         failed(p, write as u32, sector, *e);
     }
-    // cgroup の io.stat と io.max (読み書きしたタスクの入れものに。1 つの要求で 1 回)
-    crate::blkcg::account(write, sector, sectors * SECTOR as u64, 1);
+    charge(p, write, sector, sectors, 1);
     stat_add(p, if write { ST_WRITE } else { ST_READ }, 1, sectors, t0);
 }
 
-/// 足したディスクの区画 p の読み書きの数 (ディスク全体にも)
-fn gd_count(p: &Part, write: bool, sector: u64, sectors: u64, t0: u64, r: &Result<(), i64>) {
-    if let Err(e) = r {
-        failed(p, write as u32, sector, *e);
+/// cgroup の io.stat と io.max に (読み書きしたタスクの入れものに。1 つの要求で 1 回)。root のディスクのものだけ: io.stat の行も、
+/// io.max で決められるのも、そのディスク (disk_dev)。root が足したディスク (SATA や USB) でも
+fn charge(p: &Part, write: bool, sector: u64, sectors: u64, ios: u64) {
+    if p.disk == root().disk {
+        crate::blkcg::account(write, sector, sectors * SECTOR as u64, ios);
     }
-    stat_add(p, if write { ST_WRITE } else { ST_READ }, 1, sectors, t0);
 }
 
 /// 区画 p (とディスク全体) に、種類 op (ST_*) を ios 回、sectors セクタ、t0 から今までの ms 足す (Linux の
@@ -719,8 +718,8 @@ fn count_hw(p: &Part, zero: bool, sector: u64, sectors: u64, ios: u64, t0: u64) 
         return;
     }
     if zero {
-        crate::blkcg::account(true, sector, sectors * SECTOR as u64, ios);
-    } else {
+        charge(p, true, sector, sectors, ios);
+    } else if p.disk == root().disk {
         crate::blkcg::account_discard(sectors * SECTOR as u64, ios);
     }
     stat_add(p, if zero { ST_WRITE } else { ST_DISCARD }, ios, sectors, t0);
@@ -756,7 +755,7 @@ fn gd_read(p: &Part, sector: u64, buf: &mut [u8], sleep: bool) -> Result<(), i64
     let g = gendisk(p.disk).filter(|g| !g.dead).ok_or(-5)?;
     let t0 = crate::timer::uptime_ns();
     let r = (g.read)(g.key, p.start + sector, buf, sleep);
-    gd_count(p, false, p.start + sector, (buf.len() / SECTOR) as u64, t0, &r);
+    count(p, false, p.start + sector, (buf.len() / SECTOR) as u64, t0, &r);
     r
 }
 
@@ -767,7 +766,7 @@ fn gd_write(p: &Part, sector: u64, buf: &[u8], sleep: bool) -> Result<(), i64> {
     }
     let t0 = crate::timer::uptime_ns();
     let r = (g.write)(g.key, p.start + sector, buf, sleep);
-    gd_count(p, true, p.start + sector, (buf.len() / SECTOR) as u64, t0, &r);
+    count(p, true, p.start + sector, (buf.len() / SECTOR) as u64, t0, &r);
     r
 }
 
@@ -1084,7 +1083,7 @@ fn rw_pages(p: &Part, sector: u64, pages: &[*mut u8], each: usize, write: bool, 
         }
         let t0 = crate::timer::uptime_ns();
         let r = (g.pages)(g.key, p.start + sector, pages, each, write, sleep);
-        gd_count(p, write, p.start + sector, all, t0, &r);
+        count(p, write, p.start + sector, all, t0, &r);
         return r;
     }
     let d = dev()?;
@@ -1194,7 +1193,7 @@ pub fn flush_part(p: &Part, sleep: bool) -> Result<(), i64> {
     };
     if disk_write_cache(p.disk) {
         // cgroup の io.stat の wios にも (Linux の blk_cgroup_bio_start: 中身のない書きこみの bio)
-        crate::blkcg::account(true, 0, 0, 1);
+        charge(p, true, 0, 0, 1);
         stat_add(p, ST_WRITE, 1, 0, t0);
     }
     if issued {
