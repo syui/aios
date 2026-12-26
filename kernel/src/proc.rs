@@ -283,6 +283,8 @@ pub struct Files {
     /// この表 (POSIX のロックの持ち主) が fcntl のレコードロックを置いたことがある: 閉じるたびに外すものがあるかもしれない
     /// ので、大きなロックなしの close (file::fast_close) はしない
     pub posix_locked: bool,
+    /// さいごに見て回った人の印 (first_seen)
+    walked: u64,
 }
 
 impl Drop for Files {
@@ -612,7 +614,7 @@ impl Files {
 
     /// fd のない写し
     fn bare(&self) -> Files {
-        let Files { fds: _, low, cwd, cwd_ino, cwd_seen, root, root_ino, nofile, umask, gate, shelf, posix_locked } = self;
+        let Files { fds: _, low, cwd, cwd_ino, cwd_seen, root, root_ino, nofile, umask, gate, shelf, posix_locked, walked: _ } = self;
         Files {
             fds: Vec::new(),
             low: low.clone(),
@@ -626,6 +628,7 @@ impl Files {
             gate: gate.clone(),
             shelf: shelf.clone(),
             posix_locked: *posix_locked,
+            walked: 0,
         }
     }
 
@@ -817,7 +820,7 @@ pub fn usage(p: &Proc, who: Who) -> Usage {
             u.ru.add(&l.ru_dead);
         }
         // 終わったスレッド (ゾンビ) の分は、もう代表の ru_dead に
-        for q in live().filter(|q| q.state != State::Unused && q.tgid == p.tgid && !(q.thread && q.state == State::Zombie)) {
+        for q in group(p.tgid).filter(|q| !(q.thread && q.state == State::Zombie)) {
             u.ru.add(&thread_ru(q));
         }
     }
@@ -845,7 +848,7 @@ pub fn io_counts(p: &Proc, thread: bool) -> [u64; 7] {
         return p.ioac.get();
     }
     let mut v = find_leader_any(p.tgid).map_or([0; 7], |l| l.ioac_dead);
-    for q in live().filter(|q| q.state != State::Unused && q.tgid == p.tgid) {
+    for q in group(p.tgid) {
         let t = q.ioac.get();
         for k in 0..7 {
             v[k] += t[k];
@@ -1226,6 +1229,14 @@ pub struct Proc {
     wq: Link,
     /// pid のハッシュごとの並びのつなぎ (PIDS)
     ph: Link,
+    /// スレッドグループの並び (group) と、代表なら、プロセスグループの並び (pgrp)
+    tg: Link,
+    pg: Link,
+    /// いる cgroup の並び (in_cgroup) と、cgroup の pids の数に入っているか (recount)
+    cg: Link,
+    pid_in: bool,
+    /// この代表のスレッドグループが、だれかを ptrace したことがある (tracee をさがすのは、そのときだけ)
+    pub tracer: bool,
     /// 子 (fork したプロセス。スレッドは入らない) の並びの先頭と末尾のスロット。代表スレッドが持つ (Linux の
     /// children)。wait4 と、終わるときに子を init にわたすのは、これだけを見る (前は生きているものをみな見ていた)
     kids: (u16, u16),
@@ -1429,6 +1440,11 @@ impl Proc {
         resume_at: 0,
         wq: Link::NONE,
         ph: Link::NONE,
+        tg: Link::NONE,
+        pg: Link::NONE,
+        cg: Link::NONE,
+        pid_in: false,
+        tracer: false,
         kids: (NONE, NONE),
         sib: Sib::NONE,
         poll_keys: None,
@@ -1578,8 +1594,8 @@ impl Proc {
     }
 
     pub fn siblings(&self) -> impl Iterator<Item = &'static mut Proc> {
-        let (tgid, pid) = (self.tgid, self.pid);
-        live().filter(move |p| p.state != State::Unused && p.tgid == tgid && p.pid != pid)
+        let pid = self.pid;
+        group(self.tgid).filter(move |p| p.pid != pid)
     }
 }
 
@@ -1715,11 +1731,16 @@ pub enum Held<'a> {
     Name(&'a str, (usize, u64)),
 }
 
+/// 見て回る人 walk (mm_id の番号) が、分けて持たれているもの (fd の表、アドレス空間) を見るのは、はじめてか。前は、見たものを Vec に
+/// ためて、はじめから探していた (4000 プロセスで umount が 5 ms)
+fn first_seen(walked: &mut u64, walk: u64) -> bool {
+    core::mem::replace(walked, walk) != walk
+}
+
 /// 生きているプロセスが使っているところを、みな f に (そのプロセスのマウントの namespace の番号と)。Linux でマウントの数を増やして
 /// いるもの (vfs::users)。/dev/null などの装置と bind したソケットはパスを持たない (名前つきのパイプ (FIFO) は持つ: node)
 pub fn each_held(f: &mut dyn FnMut(u64, Held)) {
-    let mut tables: Vec<usize> = Vec::new();
-    let mut spaces: Vec<usize> = Vec::new();
+    let walk = mm_id();
     for p in live() {
         if p.state == State::Zombie {
             continue;
@@ -1733,9 +1754,8 @@ pub fn each_held(f: &mut dyn FnMut(u64, Held)) {
             }
         };
         if let Some(files) = &p.files
-            && !tables.contains(&files.id())
+            && first_seen(&mut files.get().walked, walk)
         {
-            tables.push(files.id());
             let t = files.get();
             // 大きなロックなしの close (file::fast_close_shared) が表を変えている途中でないように
             let _w = t.gate.write();
@@ -1748,9 +1768,8 @@ pub fn each_held(f: &mut dyn FnMut(u64, Held)) {
             }
         }
         if let Some(mm) = &p.mm
-            && !spaces.contains(&mm.id())
+            && first_seen(&mut mm.get().walked, walk)
         {
-            spaces.push(mm.id());
             let m = mm.get();
             for of in &m.files {
                 open(of, f);
@@ -1793,9 +1812,9 @@ pub struct Turn<'a> {
 pub fn turn(t: &Turn, apply: Option<&mut Vec<crate::vfs::InodeRef>>) -> bool {
     let mut unused = Vec::new();
     let (apply, old) = (apply.is_some(), apply.unwrap_or(&mut unused));
-    let (mut tables, mut spaces): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+    let walk = mm_id();
     // 同じ OpenFile がいくつもの表にある (fork、dup): 入れかえのとき、2 度変えるともどってしまう
-    let mut done: Vec<*const u8> = Vec::new();
+    let mut done = alloc::collections::BTreeSet::new();
     let mut hit = false;
     for p in live() {
         if p.state == State::Zombie {
@@ -1807,13 +1826,12 @@ pub fn turn(t: &Turn, apply: Option<&mut Vec<crate::vfs::InodeRef>>) -> bool {
             if done.contains(&key) || !crate::file::turn(of, &|s, id| (t.spot)(ns, false, s, Some(id)), apply) {
                 return false;
             }
-            done.push(key);
+            done.insert(key);
             true
         };
         if let Some(files) = &p.files
-            && !tables.contains(&files.id())
+            && first_seen(&mut files.get().walked, walk)
         {
-            tables.push(files.id());
             let f = files.get();
             let _w = f.gate.write();
             let _s = f.shelf.hold();
@@ -1837,9 +1855,8 @@ pub fn turn(t: &Turn, apply: Option<&mut Vec<crate::vfs::InodeRef>>) -> bool {
             }
         }
         if let Some(mm) = &p.mm
-            && !spaces.contains(&mm.id())
+            && first_seen(&mut mm.get().walked, walk)
         {
-            spaces.push(mm.id());
             let m = mm.get();
             if let Some(n) = (t.name)(ns, &m.exe, m.exe_id) {
                 hit = true;
@@ -1862,15 +1879,14 @@ pub fn turn(t: &Turn, apply: Option<&mut Vec<crate::vfs::InodeRef>>) -> bool {
 /// 生きているプロセスの fd の表にある開いたファイルをみな f に (表ごとに 1 度。listns が nsfs の口を数える)。借りられない
 /// もの (いま使っている途中) はとばす。f は門と棚のロックの中で動く (get_other と同じ): fd の表にはさわらない
 pub fn each_open_file(mut f: impl FnMut(&crate::file::OpenFile)) {
-    let mut tables: Vec<usize> = Vec::new();
+    let walk = mm_id();
     for p in live() {
         if p.state == State::Zombie {
             continue;
         }
         if let Some(files) = &p.files
-            && !tables.contains(&files.id())
+            && first_seen(&mut files.get().walked, walk)
         {
-            tables.push(files.id());
             let t = files.get();
             // each_held と同じ
             let _w = t.gate.write();
@@ -1886,24 +1902,14 @@ pub fn each_open_file(mut f: impl FnMut(&crate::file::OpenFile)) {
 
 /// 生きているプロセスの写し (mmap) をみな f に (アドレス空間ごとに 1 度)
 pub fn each_vma(mut f: impl FnMut(&crate::vm::Vma)) {
-    let mut pts: Vec<*const crate::vm::PageTable> = Vec::new();
-    for p in live() {
-        if p.state == State::Zombie || p.mm.is_none() {
-            continue;
-        }
-        let pt = &p.mm().pt as *const crate::vm::PageTable;
-        if pts.contains(&pt) {
-            continue;
-        }
-        pts.push(pt);
-        // SAFETY: shm.rs の nattch と同じ。大きなロックの中で、生きているプロセスのアドレス空間を読むだけ。ロックなしの mmap / munmap が
-        // 領域の木を変えている途中でないように hold で止める
-        let t = unsafe { &*pt };
-        let _h = t.hold();
-        for (_, v) in t.vmas_iter() {
-            f(v);
-        }
-    }
+    each_pagetable_of(
+        |p| p.state != State::Zombie,
+        |pt| {
+            // ロックなしの mmap / munmap が領域の木を変えている途中でないように hold で止める
+            let _h = pt.hold();
+            pt.vmas_iter().for_each(|(_, v)| f(v));
+        },
+    );
 }
 
 pub fn each_leader(mut f: impl FnMut(&mut Proc)) {
@@ -1936,12 +1942,13 @@ pub fn procs() -> &'static mut Procs {
 // 見ないように。alloc_proc でつけ、free_slot で消す (つけたまま Unused のものは、見るときに state でとばす)
 struct Live {
     bits: [u64; kstack::WORDS],
-    /// 印の数
+    /// 印の数と、そのうちのプロセス (代表のスレッド。ゾンビも) の数
     n: usize,
+    leaders: usize,
     /// 印のある語は、みなこれより前 (NPROC を大きくしても、見て回る語は使っている分だけ)
     top: usize,
 }
-static LIVE: Bkl<Live> = Bkl::new(Live { bits: [0; kstack::WORDS], n: 0, top: 0 });
+static LIVE: Bkl<Live> = Bkl::new(Live { bits: [0; kstack::WORDS], n: 0, leaders: 0, top: 0 });
 
 fn slot_of(p: &Proc) -> usize {
     p.slot()
@@ -1992,9 +1999,15 @@ fn free_slot(p: &mut Proc) {
     sched::forget(i);
     rt::forget(i);
     unlink(i, |p| &mut p.ph);
+    unlink(i, |p| &mut p.tg);
+    unlink(i, |p| &mut p.pg);
+    unlink(i, |p| &mut p.cg);
+    p.state = State::Unused;
+    recount(p);
     let l = LIVE.get();
     l.bits[i / 64] &= !(1u64 << (i % 64));
     l.n -= 1;
+    l.leaders -= !p.thread as usize;
     while l.top > 0 && l.bits[l.top - 1] == 0 {
         l.top -= 1;
     }
@@ -2049,44 +2062,155 @@ impl Link {
 
 /// chan のハッシュごとの、そこで眠っているものの並び (Proc::wq でつなぐ)。そのあとの PIDS から NPIDS こは pid の
 /// ハッシュごとの並び (Proc::ph でつなぐ。by_pid が見る: 前は、番号からさがすたびに、生きている Proc をみな見ていた)
-const NWQ: usize = 256;
+const NWQ: usize = 1024;
 const PIDS: usize = NWQ;
 const NPIDS: usize = 1024;
-static HEADS: Bkl<[u16; PIDS + NPIDS]> = Bkl::new([NONE; PIDS + NPIDS]);
+/// そのあとは、tgid のハッシュごとの、スレッドの並び (Proc::tg。Linux の signal_struct の thread_head) と、pgid のハッシュごとの、代表の並び
+/// (Proc::pg。Linux の struct pid の tasks[PIDTYPE_PGID])。前は、シグナルを送る、子が終わる、getrusage のたびに、生きている Proc を
+/// みな見ていた
+const GROUPS: usize = PIDS + NPIDS;
+const PGRPS: usize = GROUPS + NPIDS;
+/// さいごは、cgroup の番号のハッシュごとの、そこにいるスレッドの並び (Proc::cg。Linux の css_set の tasks)
+const CGROUPS: usize = PGRPS + NPIDS;
+const NHEADS: usize = CGROUPS + NPIDS;
+/// (はじめ, おわり)
+static HEADS: Bkl<[(u16, u16); NHEADS]> = Bkl::new([(NONE, NONE); NHEADS]);
 
 fn wq_of(chan: usize) -> usize {
-    ((chan as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize
+    ((chan as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize
 }
 
+/// i を head の並びのはじめに
 fn link(i: usize, head: usize, l: fn(&mut Proc) -> &mut Link) {
-    let heads = HEADS.get();
-    let first = heads[head];
-    *l(&mut procs()[i]) = Link { head: head as u16, next: first, prev: NONE };
-    if first != NONE {
-        l(&mut procs()[first as usize]).prev = i as u16;
+    let h = &mut HEADS.get()[head];
+    *l(&mut procs()[i]) = Link { head: head as u16, next: h.0, prev: NONE };
+    match h.0 {
+        NONE => h.1 = i as u16,
+        n => l(&mut procs()[n as usize]).prev = i as u16,
     }
-    heads[head] = i as u16;
+    h.0 = i as u16;
+}
+
+/// i を head の並びのおわりに
+fn link_last(i: usize, head: usize, l: fn(&mut Proc) -> &mut Link) {
+    let h = &mut HEADS.get()[head];
+    *l(&mut procs()[i]) = Link { head: head as u16, next: NONE, prev: h.1 };
+    match h.1 {
+        NONE => h.0 = i as u16,
+        n => l(&mut procs()[n as usize]).next = i as u16,
+    }
+    h.1 = i as u16;
 }
 
 fn unlink(i: usize, l: fn(&mut Proc) -> &mut Link) {
-    let me = *l(&mut procs()[i]);
+    let me = core::mem::replace(l(&mut procs()[i]), Link::NONE);
     if me.head == NONE {
         return;
     }
-    if me.prev != NONE {
-        l(&mut procs()[me.prev as usize]).next = me.next;
-    } else {
-        HEADS.get()[me.head as usize] = me.next;
+    let h = &mut HEADS.get()[me.head as usize];
+    match me.prev {
+        NONE => h.0 = me.next,
+        n => l(&mut procs()[n as usize]).next = me.next,
     }
-    if me.next != NONE {
-        l(&mut procs()[me.next as usize]).prev = me.prev;
+    match me.next {
+        NONE => h.1 = me.prev,
+        n => l(&mut procs()[n as usize]).prev = me.prev,
     }
-    *l(&mut procs()[i]) = Link::NONE;
+}
+
+/// head の並びのもの (Unused でないもの) を順に。見ているあいだに、並びから外さないこと
+fn chain(head: usize, l: fn(&mut Proc) -> &mut Link) -> impl Iterator<Item = &'static mut Proc> {
+    let mut i = HEADS.get()[head].0;
+    core::iter::from_fn(move || {
+        let at = i;
+        (at != NONE).then(|| {
+            i = l(&mut procs()[at as usize]).next;
+            &mut procs()[at as usize]
+        })
+    })
+    .filter(|p| p.state != State::Unused)
+}
+
+/// スレッドグループ tgid のみな (代表も、ゾンビも。古い順)
+pub fn group(tgid: u32) -> impl Iterator<Item = &'static mut Proc> {
+    chain(GROUPS + tgid as usize % NPIDS, |p| &mut p.tg).filter(move |p| p.tgid == tgid)
+}
+
+/// プロセスグループ pgid の代表のスレッドみな (ゾンビも。グループに入った順)
+fn pgrp(pgid: u32) -> impl Iterator<Item = &'static mut Proc> {
+    chain(PGRPS + pgid as usize % NPIDS, |p| &mut p.pg).filter(move |p| p.pgid == pgid)
+}
+
+/// プロセスグループ pgid のスレッドみな (ゾンビはのぞく)
+pub fn pgrp_threads(pgid: u32) -> impl Iterator<Item = &'static mut Proc> {
+    pgrp(pgid).flat_map(|l| group(l.tgid)).filter(|p| p.state != State::Zombie)
+}
+
+/// cgroup id そのものにいるもの (子孫のものはふくまない。カーネルのスレッドも、ゾンビも。入った順)
+pub fn in_cgroup(id: u64) -> impl Iterator<Item = &'static mut Proc> {
+    chain(CGROUPS + id as usize % NPIDS, |p| &mut p.cg).filter(move |p| p.cgroup == id)
+}
+
+/// cgroup そのものにいるタスクの数 (pids_counted。いなければ、ここにもない)
+static CG_PIDS: Bkl<alloc::collections::BTreeMap<u64, i64>> = Bkl::new(alloc::collections::BTreeMap::new());
+
+/// cgroup id そのものにいるタスクの数 (子孫のものはふくまない)
+pub fn cgroup_pids(id: u64) -> i64 {
+    CG_PIDS.get().get(&id).copied().unwrap_or(0)
+}
+
+/// p が pids に数えるものになった・ならなくなった (state、thread、autoreap が変わったあと)
+fn recount(p: &mut Proc) {
+    let on = pids_counted(p);
+    if core::mem::replace(&mut p.pid_in, on) != on {
+        pid_add(p.cgroup, if on { 1 } else { -1 });
+    }
+}
+
+fn pid_add(cg: u64, n: i64) {
+    let m = CG_PIDS.get();
+    let v = m.entry(cg).or_insert(0);
+    *v += n;
+    if *v == 0 {
+        m.remove(&cg);
+    }
+}
+
+impl Proc {
+    /// cgroup id に入る
+    pub fn join_cgroup(&mut self, id: u64) {
+        let i = slot_of(self);
+        unlink(i, |p| &mut p.cg);
+        if self.pid_in {
+            pid_add(self.cgroup, -1);
+            pid_add(id, 1);
+        }
+        self.cgroup = id;
+        link_last(i, CGROUPS + id as usize % NPIDS, |p| &mut p.cg);
+    }
+
+    /// スレッドグループ tgid の人になる (代表なら tgid は自分の番号)
+    fn join_group(&mut self, tgid: u32) {
+        let i = slot_of(self);
+        unlink(i, |p| &mut p.tg);
+        self.tgid = tgid;
+        link_last(i, GROUPS + tgid as usize % NPIDS, |p| &mut p.tg);
+    }
+
+    /// プロセスグループ pgid に入る
+    pub fn join_pgrp(&mut self, pgid: u32) {
+        let i = slot_of(self);
+        unlink(i, |p| &mut p.pg);
+        self.pgid = pgid;
+        if !self.thread {
+            link_last(i, PGRPS + pgid as usize % NPIDS, |p| &mut p.pg);
+        }
+    }
 }
 
 /// 番号 pid のスレッド (ゾンビも。番号は使いまわさないので 1 つだけ)
 fn by_pid(pid: u32) -> Option<&'static mut Proc> {
-    let mut i = HEADS.get()[PIDS + pid as usize % NPIDS];
+    let mut i = HEADS.get()[PIDS + pid as usize % NPIDS].0;
     while i != NONE {
         let p = &mut procs()[i as usize];
         if p.pid == pid && p.state != State::Unused {
@@ -2183,13 +2307,16 @@ fn reparent_kids(me: usize) {
     let reaper = new_reaper(&ps[me]);
     let (me_uid, me_tgid) = (ps[me].cred.uid, tgid);
     let mut deaths = Vec::new();
-    for c in live() {
-        if c.ppid == tgid && c.tgid != tgid {
+    let mut i = first;
+    while i != NONE {
+        let kid = &ps[i as usize];
+        for c in group(kid.tgid) {
             c.ppid = reaper;
             if c.pdeath_signal != 0 && c.state != State::Zombie {
                 deaths.push((c.tgid, c.pdeath_signal as i32));
             }
         }
+        i = kid.sib.next;
     }
     for (t, sig) in deaths {
         let info = SigInfo { pid: me_tgid, uid: me_uid, ..SigInfo::from(crate::signal::SI_USER) };
@@ -2238,11 +2365,14 @@ fn sigchld(c: &Proc, parent: &Proc, sig: i32) {
     crate::signal::send_chld(parent, sig, info);
 }
 
-/// いまのスレッドを chan の並びに入れて、期限 (wake_ns) があればそれも待つ (Sleeping にしてから、sched の前に)
+/// いまのスレッドを chan の並びに入れて、期限 (wake_ns) があればそれも待つ (Sleeping にしてから、sched の前に)。時間だけを待つもの
+/// (0) と poll (POLLING が覚えている) は入れない: たくさんいるので、同じ並びになったほかの channel を起こすのが重くなる
 fn wq_enter() {
     let Some(i) = cur() else { return };
     let p = &mut procs()[i];
-    link(i, wq_of(p.chan), |p| &mut p.wq);
+    if p.chan != 0 && p.chan != poll_chan() {
+        link(i, wq_of(p.chan), |p| &mut p.wq);
+    }
     if p.wake_ns != 0 {
         p.wake_hr.set(Clock::Mono, p.wake_ns, nap_over, i);
     }
@@ -2422,7 +2552,7 @@ pub fn set_rlimit(p: &mut Proc, r: usize, v: [u64; 2]) {
     if matches!(r, RLIMIT_FSIZE | RLIMIT_AS | RLIMIT_DATA) {
         let (tgid, t) = (l.tgid, l.rlim.as_deref().copied().unwrap_or_else(default_rlimits));
         let mem = t[RLIMIT_AS][0] != RLIM_INFINITY || t[RLIMIT_DATA][0] != RLIM_INFINITY;
-        for th in live().filter(|th| th.tgid == tgid) {
+        for th in group(tgid) {
             (th.fsize_max, th.mem_limited) = (t[RLIMIT_FSIZE][0], mem);
         }
     }
@@ -2549,14 +2679,20 @@ pub fn failfs_root() -> bool {
     cur().and_then(|i| procs()[i].files.as_ref()).is_some_and(|f| f.get().root.text() == crate::vfs::FAILFS)
 }
 
+/// プロセスとスレッドの数 (Linux の nr_threads)
 pub fn nprocs() -> usize {
-    live().filter(|p| p.state != State::Unused).count()
+    LIVE.get().n
+}
+
+/// プロセスの数 (ゾンビも。Linux の nr_processes)
+pub fn nr_processes() -> usize {
+    LIVE.get().leaders
 }
 
 /// ファイル id をプログラムとして動かしているプロセスがあるか (書くために開く、切りつめるのは ETXTBSY: Linux の
 /// deny_write_access。ファイルのページは 1 枚なので、書けば動いているコードが変わる)
 pub fn executing(id: (usize, u64)) -> bool {
-    live().any(|p| p.state != State::Unused && p.state != State::Zombie && p.mm.as_ref().is_some_and(|m| m.get().exe_id == id))
+    maybe_executing(id) && live().any(|p| p.state != State::Unused && p.state != State::Zombie && p.mm.as_ref().is_some_and(|m| m.get().exe_id == id))
 }
 
 /// 動かしているプログラムの inode の数を、id のハッシュで 256 の箱に分けたもの (アドレス空間 Mm を作るときに足し、
@@ -2584,7 +2720,7 @@ pub fn each_pagetable_of(keep: impl Fn(&Proc) -> bool, mut f: impl FnMut(&mut Pa
     let walk = mm_id();
     for p in live() {
         let Some(mm) = p.mm.as_ref().filter(|_| p.state != State::Unused && keep(p)) else { continue };
-        if core::mem::replace(&mut mm.get().walked, walk) != walk {
+        if first_seen(&mut mm.get().walked, walk) {
             f(&mut mm.get().pt);
         }
     }
@@ -2614,11 +2750,13 @@ fn alloc_proc() -> Result<&'static mut Proc, i64> {
     crate::debug::prof_thread_start(i);
     l.bits[i / 64] |= 1u64 << (i % 64);
     l.n += 1;
+    l.leaders += 1;
     l.top = l.top.max(i / 64 + 1);
     p.pid = *NEXT_PID.get();
     *NEXT_PID.get() += 1;
     link(i, PIDS + p.pid as usize % NPIDS, |p| &mut p.ph);
-    p.tgid = p.pid;
+    p.join_group(p.pid);
+    p.join_cgroup(p.cgroup);
     p.start = crate::timer::ticks();
     let sp = p.kstack_top() - size_of::<TrapFrame>();
     p.context.start(forkret as *const () as usize, sp);
@@ -2639,7 +2777,7 @@ pub fn user_init() {
     }
     let p = alloc_proc().expect("user_init: no proc slot");
     p.load_image(img);
-    let mut files = Files { fds: Vec::new(), low: Seen::default(), cwd: Spot::root(), root_ino: None, cwd_ino: None, cwd_seen: Seen::default(), root: Spot::root(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false };
+    let mut files = Files { fds: Vec::new(), low: Seen::default(), cwd: Spot::root(), root_ino: None, cwd_ino: None, cwd_seen: Seen::default(), root: Spot::root(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false, walked: 0 };
     let console = file::new(Kind::Tty(crate::tty::console()), 2);
     for _ in 0..3 {
         let _ = files.add(console.clone(), false, 0);
@@ -2647,9 +2785,10 @@ pub fn user_init() {
     p.files = Some(Shared::new(files));
     p.sigacts = Some(crate::signal::new_table());
     p.set_comm(init.rsplit('/').next().unwrap_or("init").as_bytes());
-    p.pgid = p.pid;
+    p.join_pgrp(p.pid);
     p.sid = p.pid;
     make_runnable(p);
+    recount(p);
 }
 
 /// カーネルの中だけで動くスレッドを作る (Linux の kthread_run)。main は swtch の ret からそのまま (forkret を通らない)、
@@ -2758,11 +2897,6 @@ pub fn children_of(leader: &Proc) -> Vec<u32> {
 
 pub fn last_pid() -> u32 {
     *NEXT_PID.get() - 1
-}
-
-/// スレッドの数 (/proc/loadavg)
-pub fn nr_threads() -> usize {
-    live().filter(|p| p.state != State::Unused).count()
 }
 
 /// 走っているか、走れるスレッドの数
@@ -3142,7 +3276,7 @@ pub fn clock_was_set() {
 pub struct Polling {
     /// 見張っているものの印 (小さい順)。None なら、だれの poll_wake でも起きる
     pub keys: Option<Vec<usize>>,
-    /// POLLING にいる (見て回るとちゅうで、大きなロックをゆずった) と、いるあいだに起こされたか (Linux の triggered)
+    /// POLLING にいる (眠ったか、見て回るとちゅうで大きなロックをゆずった) と、いるあいだに起こされたか (Linux の triggered)
     listed: core::cell::Cell<bool>,
     hit: core::cell::Cell<bool>,
 }
@@ -3151,10 +3285,24 @@ impl Polling {
     pub fn has(&self, key: usize) -> bool {
         self.keys.as_ref().is_none_or(|k| k.binary_search(&key).is_ok())
     }
+
+    /// 印のそれぞれ (何でもなら ANY) を f に
+    fn each(&self, mut f: impl FnMut(usize)) {
+        match &self.keys {
+            Some(k) => k.iter().for_each(|&k| f(k)),
+            None => f(ANY),
+        }
+    }
 }
 
-static POLLING: Bkl<Vec<Rc<Polling>>> = Bkl::new(Vec::new());
+/// poll で待つ人を、見張っている印からさがすもの: (印, スロット)。Linux では、見張られるものごとの wait queue。前は poll で眠っている
+/// ものを 1 本の並びでみな見ていたので、眠っているだけのデーモンが 4000 いると、だれかがパイプに 1 バイト書くたびに 28 µs かかった
+static POLLING: Bkl<alloc::collections::BTreeSet<(usize, u16)>> = Bkl::new(alloc::collections::BTreeSet::new());
 
+/// POLLING の印のうち、だれの poll_wake でも起きるもの (印はどれも番地なので、0 はない)
+const ANY: usize = 0;
+
+/// いまのスレッドが poll で待つあいだ (1 つのスレッドに 1 つだけ)
 pub struct Poller(Rc<Polling>);
 
 impl Poller {
@@ -3165,12 +3313,20 @@ impl Poller {
         Poller(Rc::new(Polling { keys, listed: core::cell::Cell::new(false), hit: core::cell::Cell::new(false) }))
     }
 
-    /// たくさんのものを見て回るとちゅうで: 長ければ大きなロックをゆずる (give_way)。もう見たものが、そのあいだに起こせば、
-    /// つぎの sleep は眠らない
-    pub fn give_way(&self) {
-        if !self.0.listed.replace(true) {
-            POLLING.get().push(self.0.clone());
+    /// 見て回るとちゅうで大きなロックを放す前に: このあと印のどれかが起こせば、つぎの sleep は眠らない (Linux の poll_wait は、
+    /// はじめに見るときにいつも並ぶ。aios は、とちゅうで放さなければ並ばずにすむ)
+    pub fn watch(&self) {
+        if let Some(i) = cur()
+            && !self.0.listed.replace(true)
+        {
+            self.0.each(|k| _ = POLLING.get().insert((k, i as u16)));
+            procs()[i].poll_keys = Some(self.0.clone());
         }
+    }
+
+    /// たくさんのものを見て回るとちゅうで: 長ければ大きなロックをゆずる (give_way)
+    pub fn give_way(&self) {
+        self.watch();
         give_way();
     }
 
@@ -3178,9 +3334,8 @@ impl Poller {
     pub fn sleep(&self, deadline: u64) -> Result<bool, i64> {
         let p = current();
         let hit = self.0.hit.get() && !p.killed && !crate::signal::deliverable(p);
-        p.poll_keys = Some(self.0.clone());
+        self.watch();
         let r = if hit { Ok(true) } else { sleep_until_ns(poll_chan(), deadline) };
-        current().poll_keys = None;
         self.0.hit.set(false);
         r
     }
@@ -3188,8 +3343,11 @@ impl Poller {
 
 impl Drop for Poller {
     fn drop(&mut self) {
-        if self.0.listed.get() {
-            POLLING.get().retain(|p| !Rc::ptr_eq(p, &self.0));
+        if let Some(i) = cur()
+            && self.0.listed.get()
+        {
+            self.0.each(|k| _ = POLLING.get().remove(&(k, i as u16)));
+            procs()[i].poll_keys = None;
         }
     }
 }
@@ -3252,32 +3410,54 @@ pub fn one_of(chan: usize, r: Result<(), i64>) -> Result<Option<i64>, i64> {
 
 /// chan で眠っているもののうち f に合うものを起こす (chan の並びだけを見る)
 fn wake_chan(chan: usize, f: impl Fn(&Proc) -> bool) -> usize {
-    let mut n = 0;
-    let mut woken = 0;
-    // 起こしたもののうち、FIFO / RR でないものの数と、それが走ってよい CPU (sched_setaffinity)。used は FIFO / RR にわたした CPU
-    let (mut fair, mut cpus, mut used) = (0, 0u64, 0u64);
-    let mut i = HEADS.get()[wq_of(chan)];
+    let mut w = Waking::default();
+    let mut i = HEADS.get()[wq_of(chan)].0;
     while i != NONE {
         let at = i as usize;
         let p = &mut procs()[at];
         // 起こしても並びは変えない (出るのは起きたほう) ので、次はいつでも読める
         i = p.wq.next;
         if p.state == State::Sleeping && p.chan == chan && f(p) {
-            rouse(p);
-            n += 1;
-            if rt::prio(p) != 0 {
-                rt::place(p, &mut used);
-                continue;
-            }
-            if fair == 0 {
-                woken = at;
-            }
-            cpus |= p.affinity;
-            fair += 1;
+            w.wake(at);
         }
     }
-    make_way(fair, woken, cpus & !used);
-    n
+    w.done()
+}
+
+/// 何人かを、いちどに起こす: みなを wake で起こしてから、done で、走る CPU をわたす
+#[derive(Default)]
+struct Waking {
+    n: usize,
+    /// 起こしたもののうち、FIFO / RR でないものの、はじめのものと、数と、それが走ってよい CPU (sched_setaffinity)
+    woken: usize,
+    fair: usize,
+    cpus: u64,
+    /// FIFO / RR にわたした CPU
+    used: u64,
+}
+
+impl Waking {
+    /// 眠っている at (スロット) を起こす
+    fn wake(&mut self, at: usize) {
+        let p = &mut procs()[at];
+        rouse(p);
+        self.n += 1;
+        if rt::prio(p) != 0 {
+            rt::place(p, &mut self.used);
+            return;
+        }
+        if self.fair == 0 {
+            self.woken = at;
+        }
+        self.cpus |= p.affinity;
+        self.fair += 1;
+    }
+
+    /// 起こした数
+    fn done(self) -> usize {
+        make_way(self.fair, self.woken, self.cpus & !self.used);
+        self.n
+    }
 }
 
 /// 眠っている p を走れるように
@@ -3389,9 +3569,19 @@ pub fn poll_woken_at(key: usize) -> u64 {
 pub fn poll_wake(key: usize) -> bool {
     let n = WAKE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
     WAKE_SEQ[wake_slot(key)].store(n, core::sync::atomic::Ordering::Relaxed);
-    let chan = poll_chan();
-    let woke = wake_chan(chan, |p| p.poll_keys.as_ref().is_none_or(|k| k.has(key))) > 0;
-    POLLING.get().iter().filter(|p| p.has(key)).for_each(|p| p.hit.set(true));
+    let mut w = Waking::default();
+    for k in [ANY, key] {
+        for &(_, i) in POLLING.get().range((k, 0)..=(k, NONE)) {
+            let p = &procs()[i as usize];
+            if let Some(k) = &p.poll_keys {
+                k.hit.set(true);
+            }
+            if p.state == State::Sleeping && p.chan == poll_chan() {
+                w.wake(i as usize);
+            }
+        }
+    }
+    let woke = w.done() > 0;
     if let Some(f) = POLL_HOOK.val() {
         f(key, n);
     }
@@ -3755,6 +3945,7 @@ fn exit_status(status: i32) -> ! {
             drop_mm(p);
         }
         p.state = State::Zombie;
+        recount(p);
         // cgroup から出た (最後の 1 つなら cgroup.events の populated が 0 に)
         cgroup_changed(p.cgroup);
         thread_gone(p.tgid);
@@ -3899,7 +4090,7 @@ fn empty_mm() -> Option<Shared<Mm>> {
 
 /// 空の fd の表
 fn empty_files() -> Shared<Files> {
-    Shared::new(Files { fds: Vec::new(), low: Seen::default(), cwd: Spot::root(), root_ino: None, cwd_ino: None, cwd_seen: Seen::default(), root: Spot::root(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false })
+    Shared::new(Files { fds: Vec::new(), low: Seen::default(), cwd: Spot::root(), root_ino: None, cwd_ino: None, cwd_seen: Seen::default(), root: Spot::root(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false, walked: 0 })
 }
 
 /// tgid のプロセスに、まだ終わっていない (ゾンビでない) スレッドが代表のほかにいるか (Linux の !thread_group_empty)。
@@ -3910,7 +4101,7 @@ fn empty_files() -> Shared<Files> {
 ///
 /// 終わりを tracer がまだ受けとっていないスレッドも、いるものとして数える (Linux と同じ: release_task まで)
 fn threads_alive(tgid: u32) -> bool {
-    live().any(|q| q.thread && q.tgid == tgid && (!matches!(q.state, State::Unused | State::Zombie) || q.state == State::Zombie && q.ptracer != 0))
+    group(tgid).any(|q| q.thread && (q.state != State::Zombie || q.ptracer != 0))
 }
 
 /// tgid のスレッドが 1 つ終わった (tracer が受けとった): 代表が先に終わっていて、これが最後のスレッドなら、代表の終わりを
@@ -3950,6 +4141,7 @@ fn notify_exit(p: &mut Proc) {
         let sig = exit_signal(p, parent);
         if p.ptracer == 0 && (p.self_reap || sig == crate::signal::SIGCHLD && crate::signal::parent_reaps_automatically(parent)) {
             p.autoreap = true;
+            recount(p);
         } else {
             sigchld(p, parent, sig);
         }
@@ -4282,13 +4474,14 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         parent.sigacts.as_ref().map(|t| if has(CLONE_CLEAR_SIGHAND) { crate::signal::flushed_table(t) } else { crate::signal::copy_table(t) })
     };
     child.sig_mask = parent.sig_mask;
-    child.pgid = parent.pgid;
     child.sid = parent.sid;
     if !thread {
         child.altstack = parent.altstack;
     }
     // PID の namespace: 親がこれから作る子のもの (unshare / CLONE_NEWPID。スレッドなら自分のと同じ)
     child.thread = thread;
+    LIVE.get().leaders -= thread as usize;
+    child.join_pgrp(parent.pgid);
     crate::ns::number(child, cred.ns.pid.clone());
     child.cred = cred;
     child.cred.no_new_privs |= has(CLONE_NNP);
@@ -4297,7 +4490,9 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     child.comm = parent.comm;
     child.spec_ssb = parent.spec_ssb;
     // 凍っている cgroup で生まれた子は、はじめから凍る (Linux の cgroup_post_fork の CGRP_FREEZE)
-    (child.cgroup, child.freezing) = cgroup.unwrap_or((parent.cgroup, parent.freezing));
+    let (cg, freezing) = cgroup.unwrap_or((parent.cgroup, parent.freezing));
+    child.join_cgroup(cg);
+    child.freezing = freezing;
     child.frozen = false;
     child.cg1 = parent.cg1.clone();
     // memory の入れものは親のもの (CLONE_INTO_CGROUP ならそこのもの)
@@ -4345,7 +4540,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     child.exec_id = parent.exec_id;
     (child.parent_exec, child.exit_signal) = if sibling { (parent.parent_exec, leader_exit_signal(parent)) } else { (parent.exec_id, (flags & 0xff) as u8) };
     if thread {
-        child.tgid = parent.tgid;
+        child.join_group(parent.tgid);
         child.ppid = parent.ppid;
     } else {
         child.ppid = if sibling { parent.ppid } else { parent.tgid };
@@ -4432,6 +4627,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     make_runnable(child);
     rt::place(child, &mut 0);
     // 空だった cgroup に入った (cgroup.events の populated)
+    recount(child);
     cgroup_changed(child.cgroup);
     drop(_p);
     if vfork {
@@ -4789,7 +4985,7 @@ pub fn wait(pid: i64, options: u64) -> Result<(u32, i32), i64> {
             }
         }
         // 子でない tracee (ATTACH したものと、子のスレッド: Linux の ptraced の並び)
-        for t in live().filter(|t| t.state != State::Unused && t.ptracer == my_tgid && (t.thread || t.ppid != my_tgid)) {
+        for t in tracees(my_tgid).filter(|t| t.thread || t.ppid != my_tgid) {
             let wanted = match pid {
                 p if p > 0 => t.pid as i64 == p,
                 0 => t.pgid == my_pgid,
@@ -5039,7 +5235,7 @@ pub fn cpu_ns(p: &Proc) -> u64 {
 /// プロセス (スレッドグループ) が CPU で走った時間 (ns): 生きているスレッドと、終わったスレッドの分
 pub fn group_cpu_ns(tgid: u32) -> u64 {
     let dead = find_leader_any(tgid).map_or(0, |l| l.cpu_dead_ns);
-    dead + live().filter(|p| p.state != State::Unused && p.tgid == tgid).map(|p| cpu_ns(p)).sum::<u64>()
+    dead + group(tgid).map(|p| cpu_ns(p)).sum::<u64>()
 }
 
 /// EL0 からの例外 (大きなロックの道と割り込み) の入口: ここからカーネルの時間 (sys_ns)。大きなロックなしの速い道
@@ -5079,7 +5275,7 @@ pub fn user_sys_ns(p: &Proc, thread: bool) -> (u64, u64) {
         let tgid = p.tgid;
         let l = find_leader_any(tgid);
         let (dc, ds) = l.map_or((0, 0), |l| (l.cpu_dead_ns, l.sys_dead_ns));
-        let (c, s) = live().filter(|q| q.state != State::Unused && q.tgid == tgid).fold((0, 0), |(c, s), q| (c + cpu_ns(q), s + sys_ns(q)));
+        let (c, s) = group(tgid).fold((0, 0), |(c, s), q| (c + cpu_ns(q), s + sys_ns(q)));
         (dc + c, ds + s)
     };
     let sys = sys.min(cpu);
@@ -5090,7 +5286,7 @@ pub fn user_sys_ns(p: &Proc, thread: bool) -> (u64, u64) {
 /// 番号 (スレッドは終わるとすぐ片づくので、両方とも true になる)。プロセスのものは代表がゾンビなら終わった、もういなければ
 /// 片づけられた
 pub fn pidfd_state(pid: u32, thread: bool) -> (bool, bool) {
-    let p = live().find(|p| p.pid == pid && p.state != State::Unused && (thread || !p.thread));
+    let p = by_pid(pid).filter(|p| thread || !p.thread);
     match p {
         None => (true, true),
         // プロセスの pidfd は、スレッドがみな終わってから読める (Linux の pidfd_poll の thread_group_exited)
@@ -5257,10 +5453,23 @@ pub fn pt_chan(p: &Proc) -> usize {
     p as *const Proc as usize + 2
 }
 
+/// スレッドグループ tgid が ptrace しているもの (ゾンビも)
+fn tracees(tgid: u32) -> impl Iterator<Item = &'static mut Proc> {
+    find_leader_any(tgid).is_some_and(|l| l.tracer).then(live).into_iter().flatten().filter(move |t| t.ptracer == tgid)
+}
+
+/// t の tracer を、スレッドグループ tgid に
+pub fn trace_by(t: &mut Proc, tgid: u32) {
+    t.ptracer = tgid;
+    if let Some(l) = find_leader_any(tgid) {
+        l.tracer = true;
+    }
+}
+
 /// tracer のスレッドグループが終わる: その tracee を離す (PTRACE_O_EXITKILL なら殺す。Linux の exit_ptrace)
 fn ptrace_exit(tgid: u32) {
     // もう終わっていて、終わりを受けとっていないもの (tracer が親でもある代表は、このあと reparent_kids がわたす)
-    let dead: Vec<u32> = live().filter(|t| t.state == State::Zombie && t.ptracer == tgid).map(|t| t.pid).collect();
+    let dead: Vec<u32> = tracees(tgid).filter(|t| t.state == State::Zombie).map(|t| t.pid).collect();
     for pid in dead {
         let Some(t) = by_pid(pid) else { continue };
         if !t.thread && t.ppid == tgid {
@@ -5269,7 +5478,7 @@ fn ptrace_exit(tgid: u32) {
             untrace_zombie(t);
         }
     }
-    for t in live().filter(|t| t.state != State::Unused && t.state != State::Zombie && t.ptracer == tgid) {
+    for t in tracees(tgid).filter(|t| t.state != State::Zombie) {
         if t.pt_opts & crate::signal::PTRACE_O_EXITKILL != 0 {
             kill_proc(t);
         }
@@ -5305,13 +5514,13 @@ pub fn kill_group(tgid: u32, sig: i32) {
     if let Some(leader) = find(tgid) {
         leader.group_exit.get_or_insert(sig & 0x7f);
     }
-    for t in live().filter(|p| p.state != State::Unused && p.state != State::Zombie && p.tgid == tgid) {
+    for t in group(tgid).filter(|p| p.state != State::Zombie) {
         kill_proc(t);
     }
 }
 
 pub fn threads_of(tgid: u32) -> Vec<&'static mut Proc> {
-    live().filter(|p| p.state != State::Unused && p.state != State::Zombie && p.tgid == tgid).collect()
+    group(tgid).filter(|p| p.state != State::Zombie).collect()
 }
 
 /// 資格情報が f に合う Proc (スレッドも、回収されるまでのゾンビも) の数 (seccomp の listener: フィルタを使う人)
@@ -5353,21 +5562,20 @@ pub fn find_leader_any(tgid: u32) -> Option<&'static mut Proc> {
 
 /// leaders_in_pgrp と同じだが、ゾンビも
 pub fn leaders_in_pgrp_any(pgid: u32) -> Vec<u32> {
-    live().filter(|p| p.state != State::Unused && !p.thread && p.pgid == pgid).map(|p| p.tgid).collect()
+    pgrp(pgid).map(|p| p.tgid).collect()
 }
 
 /// グループ pgid のセッション (Linux の session_of_pgrp: グループにだれもいなければ、その番号のプロセスの)。どちらもなければ None
 pub fn session_of_pgrp(pgid: u32) -> Option<u32> {
-    let all = || live().filter(|p| p.state != State::Unused && !p.thread);
-    all().find(|p| p.pgid == pgid).or_else(|| all().find(|p| p.tgid == pgid)).map(|p| p.sid)
+    pgrp(pgid).next().or_else(|| find_leader_any(pgid)).map(|p| p.sid)
 }
 
 /// プロセスグループ pgid が孤児か (Linux の will_become_orphaned_pgrp): グループの中に、親がちがうグループで同じセッションの
 /// ものが 1 つもない。終わったもの (ゾンビ) と、親が init のものは数えない。孤児のグループには、端末からの止めるシグナル
 /// (SIGTSTP、SIGTTIN、SIGTTOU) の既定の動作をしない (だれも続けさせられないので)
 pub fn pgrp_orphaned(pgid: u32) -> bool {
-    for p in live() {
-        if p.state == State::Unused || p.state == State::Zombie || p.thread || p.pgid != pgid || p.ppid <= 1 {
+    for p in pgrp(pgid) {
+        if p.state == State::Zombie || p.ppid <= 1 {
             continue;
         }
         if let Some(parent) = find_leader_any(p.ppid)
@@ -5381,7 +5589,7 @@ pub fn pgrp_orphaned(pgid: u32) -> bool {
 }
 
 pub fn leaders_in_pgrp(pgid: u32) -> Vec<u32> {
-    live().filter(|p| p.state != State::Unused && p.state != State::Zombie && !p.thread && p.pgid == pgid).map(|p| p.tgid).collect()
+    pgrp(pgid).filter(|p| p.state != State::Zombie).map(|p| p.tgid).collect()
 }
 
 pub fn current_leader() -> &'static mut Proc {

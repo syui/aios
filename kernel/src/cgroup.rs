@@ -487,6 +487,20 @@ fn subtree(id: u64) -> Vec<u64> {
     v
 }
 
+/// id と子孫の中にいるもの (カーネルのスレッドはのぞく。ゾンビも)。中のものだけを見る (前は、cgroup.procs や cgroup.events を読むたび、
+/// タスクを移すたびに、生きているものをみな見ていた)
+fn inside(id: u64) -> impl Iterator<Item = &'static mut proc::Proc> {
+    subtree(id).into_iter().flat_map(proc::in_cgroup).filter(|p| !p.kthread)
+}
+
+/// controller c の入れものが id かその子孫になるもの (走る順番の組を直すときなど)。v1 の木の cgroup なら、みな
+fn under(id: u64, c: u8) -> alloc::boxed::Box<dyn Iterator<Item = &'static mut proc::Proc>> {
+    if V1_MASK.load(Ordering::Relaxed) & c != 0 {
+        return alloc::boxed::Box::new(proc::live());
+    }
+    alloc::boxed::Box::new(subtree(id).into_iter().flat_map(proc::in_cgroup))
+}
+
 /// 消した cgroup で、もうだれも指していないものを片づける (時間は親へ)。使わなくなった memory の入れものは、ページが
 /// なくなっていれば空ける (rmdir した cgroup はそれまで残す: Linux の css の参照)
 fn sweep() {
@@ -496,16 +510,16 @@ fn sweep() {
         g.mem_dying.retain(|&s| !crate::memcg::release(s));
     }
     V1_MEM_DYING.get().retain(|&s| !crate::memcg::release(s));
-    let used: Vec<u64> = proc::live().filter(|p| p.state != State::Unused).map(|p| p.cgroup).collect();
     let gone: Vec<(u64, u64)> = tree()
         .iter()
-        .filter(|(id, g)| g.dead && g.mem_dying.is_empty() && !used.contains(id) && !tree().values().any(|k| k.parent == **id))
+        .filter(|(id, g)| g.dead && g.mem_dying.is_empty() && proc::in_cgroup(**id).next().is_none() && !tree().values().any(|k| k.parent == **id))
         .map(|(&id, g)| (id, g.parent))
         .collect();
     for (id, parent) in gone {
         if let Some(c) = tree().remove(&id).and_then(|g| g.cpu) {
-            cpu_gone(c);
+            cpu_gone(id, c);
         }
+        DEAD.get().retain(|&d| d != id);
         proc::cgroup_forget(id, parent);
     }
     cpu_flags();
@@ -518,14 +532,12 @@ fn freezing(id: u64) -> bool {
 
 /// 凍らせていて、中と子孫のスレッドがみな凍って眠っている (Linux の CGRP_FROZEN。中が空でも)
 fn frozen(id: u64) -> bool {
-    let ids = subtree(id);
-    freezing(id) && proc::live().filter(|p| p.state != State::Unused && p.state != State::Zombie && !p.kthread && ids.contains(&p.cgroup)).all(|p| p.frozen)
+    freezing(id) && inside(id).filter(|p| p.state != State::Zombie).all(|p| p.frozen)
 }
 
 /// id の中と子孫のスレッドを、それぞれのいる cgroup のとおりに凍らせる・とかす
 fn apply_freeze(id: u64) {
-    let ids = subtree(id);
-    for p in proc::live().filter(|p| p.state != State::Unused && p.state != State::Zombie && !p.kthread && ids.contains(&p.cgroup)) {
+    for p in inside(id).filter(|p| p.state != State::Zombie) {
         let on = freezing(p.cgroup);
         proc::set_freezing(p, on);
     }
@@ -533,8 +545,7 @@ fn apply_freeze(id: u64) {
 
 /// 中のプロセス (ゾンビでないスレッドがいる) があるか
 fn populated(id: u64) -> bool {
-    let ids = subtree(id);
-    proc::live().any(|p| p.state != State::Unused && p.state != State::Zombie && !p.kthread && ids.contains(&p.cgroup))
+    inside(id).any(|p| p.state != State::Zombie)
 }
 
 // ---- ファイルの知らせ (Linux の cgroup_file_notify と kernfs_notify) ----
@@ -623,7 +634,7 @@ fn dom(id: u64) -> u64 {
 
 /// id そのものに (ゾンビでない) タスクがいる (Linux の cgroup_has_tasks)
 fn has_tasks(id: u64) -> bool {
-    proc::live().any(|p| p.state != State::Unused && p.state != State::Zombie && !p.kthread && p.cgroup == id)
+    proc::in_cgroup(id).any(|p| p.state != State::Zombie && !p.kthread)
 }
 
 /// 中のものがいる domain の子 (threaded でない子) がある (Linux の nr_populated_domain_children)
@@ -734,9 +745,16 @@ fn pids_chain(e: u64) -> Vec<u64> {
     v
 }
 
+/// 消したが、まだ木に残っている cgroup (ゾンビがいるか、memory の入れものが残っている)。親の kids にはもういない
+static DEAD: Bkl<Vec<u64>> = Bkl::new(Vec::new());
+
 /// q と子孫 (消したものもふくむ: ゾンビが残っていれば数える) のタスクの数 (pids.current)
 fn count(q: u64) -> i64 {
-    proc::live().filter(|p| proc::pids_counted(p) && descends(at(p, C_PIDS), q)).count() as i64
+    if V1_MASK.load(Ordering::Relaxed) & C_PIDS != 0 {
+        return proc::live().filter(|p| proc::pids_counted(p) && descends(at(p, C_PIDS), q)).count() as i64;
+    }
+    let dead = DEAD.get().iter().filter(|&&d| descends(d, q));
+    subtree(q).iter().chain(dead).map(|&c| proc::cgroup_pids(c)).sum()
 }
 
 fn pids_of(id: u64) -> Option<&'static mut Pids> {
@@ -986,21 +1004,21 @@ fn cpu_create(id: u64) {
     }
     g.cpu = Some(CpuCg { g: sched::group_new(cpu_of(eff_cpu(g.parent)).map_or(sched::ROOT, |c| c.g), 1024), ..NEW_CPU });
     // もう中にいるタスクも
-    proc::regroup_all();
+    under(id, C_CPU).for_each(proc::regroup);
 }
 
 /// id の cpu の入れものを捨てる (親が -cpu した。中のタスクは親の入れものへ)
 fn cpu_destroy(id: u64) {
     let Some(g) = get(id) else { return };
     if let Some(c) = g.cpu.take() {
-        cpu_gone(c);
+        cpu_gone(id, c);
         proc::kick_runnable();
     }
 }
 
-/// 木から外した入れもの c の組を捨てる
-fn cpu_gone(c: CpuCg) {
-    proc::regroup_all();
+/// id の木から外した入れもの c の組を捨てる (中のものは、上の入れものの組へ)
+fn cpu_gone(id: u64, c: CpuCg) {
+    under(id, C_CPU).for_each(proc::regroup);
     sched::group_free(c.g);
     cpu_flags();
 }
@@ -1082,7 +1100,7 @@ fn throttle(id: u64, now: u64) {
 
 /// x と子孫に走れるタスクがいる (Linux の cfs_rq の nr_queued)
 fn runnable_in(x: u64) -> bool {
-    proc::live().any(|p| matches!(p.state, State::Running | State::Runnable) && descends(at(p, C_CPU), x))
+    under(x, C_CPU).any(|p| matches!(p.state, State::Running | State::Runnable) && descends(at(p, C_CPU), x))
 }
 
 /// 止めていたものをとく (Linux の unthrottle_cfs_rq): 止めていた時間を throttled_usec に、子孫の cpu.stat.local にも
@@ -1733,11 +1751,13 @@ fn eff_mem(id: u64) -> u16 {
 
 /// タスクの入れもの (Proc の memcg と iocg) をなおす (移した、+memory / -memory、+io / -io、threaded にした)
 fn task_refresh() {
-    for p in proc::live().filter(|p| p.state != State::Unused) {
-        p.memcg = eff_mem(at(p, C_MEMORY));
-        p.iocg = eff_io(at(p, C_IO));
-    }
+    proc::live().for_each(refresh);
     crate::heap::renamed();
+}
+
+fn refresh(p: &mut proc::Proc) {
+    p.memcg = eff_mem(at(p, C_MEMORY));
+    p.iocg = eff_io(at(p, C_IO));
 }
 
 /// memcg.rs の of_cgroup (clone3 の CLONE_INTO_CGROUP: 子の入れもの。memory を v1 の木へ移していれば、子は親の v1 の
@@ -2734,7 +2754,7 @@ pub fn v1_unbind(hid: u32) {
         mem_v1_destroy(id);
         ACCT.get().remove(&id);
         if let Some(c) = V1MAP.get().remove(&id).and_then(|g| g.cpu) {
-            cpu_gone(c);
+            cpu_gone(id, c);
         }
     }
     if mask & C_CPUACCT != 0 {
@@ -2781,7 +2801,7 @@ pub fn v1_destroy(id: u64) {
     mem_v1_destroy(s);
     ACCT.get().remove(&s);
     if let Some(c) = V1MAP.get().remove(&s).and_then(|g| g.cpu) {
-        cpu_gone(c);
+        cpu_gone(s, c);
     }
     if let Some(p) = get(parent) {
         p.kids.retain(|&k| k != s);
@@ -3788,7 +3808,7 @@ fn procs_write(dst: u64, text: &str, threadgroup: bool) -> Result<(), i64> {
     // pids の数は移るものについていく (上限は見ない。peak は Linux の pids_can_attach のとおり)。スレッドは threaded の
     // subtree の中で、ちがう cgroup にいることがある。もう行き先にいるものは移らない
     // Linux はリーダーからスレッドの順にたどり、もとの cgroup (css_set) が出てきた順のまとまりごとに数える
-    let mut ts: Vec<(bool, u32, u64)> = proc::live().filter(|p| pick(p) && p.cgroup != dst).map(|p| (!p.is_leader(), p.pid, p.cgroup)).collect();
+    let mut ts: Vec<(bool, u32, u64)> = proc::group(tgid).filter(|p| pick(p) && p.cgroup != dst).map(|p| (!p.is_leader(), p.pid, p.cgroup)).collect();
     ts.sort_unstable();
     let mut from: Vec<u64> = Vec::new();
     for &(_, _, c) in &ts {
@@ -3798,14 +3818,16 @@ fn procs_write(dst: u64, text: &str, threadgroup: bool) -> Result<(), i64> {
     }
     let srcs: Vec<u64> = from.iter().flat_map(|&c| core::iter::repeat_n(eff(c), ts.iter().filter(|t| t.2 == c).count())).collect();
     migrate_peaks(&srcs, eff(dst));
-    for p in proc::live() {
+    for p in proc::group(tgid) {
         if pick(p) {
-            p.cgroup = dst;
+            p.join_cgroup(dst);
             proc::set_freezing(p, on);
+            // memory の入れものも行き先のものに (charge したページはもとの入れもののまま: Linux の v2 と同じ)。走る順番の組も
+            refresh(p);
+            proc::regroup(p);
         }
     }
-    // memory の入れものも行き先のものに (charge したページはもとの入れもののまま: Linux の v2 と同じ)
-    task_refresh();
+    crate::heap::renamed();
     sweep();
     changed(src);
     for c in from {
@@ -3813,7 +3835,6 @@ fn procs_write(dst: u64, text: &str, threadgroup: bool) -> Result<(), i64> {
     }
     changed(dst);
     // cpu.max で止めているところへ入った・出た
-    proc::regroup_all();
     if THROTTLED.load(Ordering::Relaxed) {
         proc::resched_running(cpu_throttled_task);
         proc::kick_runnable();
@@ -3823,8 +3844,7 @@ fn procs_write(dst: u64, text: &str, threadgroup: bool) -> Result<(), i64> {
 
 /// cgroup.kill に 1 (Linux の cgroup_kill): 中と子孫のプロセスみなに SIGKILL
 fn kill(id: u64) {
-    let ids = subtree(id);
-    let tgids: Vec<u32> = proc::live().filter(|p| p.state != State::Unused && p.state != State::Zombie && !p.kthread && p.is_leader() && ids.contains(&p.cgroup)).map(|p| p.tgid).collect();
+    let tgids: Vec<u32> = inside(id).filter(|p| p.state != State::Zombie && p.is_leader()).map(|p| p.tgid).collect();
     for t in tgids {
         let _ = crate::signal::send_group(t, crate::signal::SIGKILL, crate::signal::SigInfo::from(crate::signal::SI_USER));
     }
@@ -3866,7 +3886,7 @@ fn cputime(id: u64) -> (u64, u64, u64) {
         s += d[1];
         n += d[2];
     }
-    for p in proc::live().filter(|p| p.state != State::Unused && p.is_leader() && !p.kthread && ids.contains(&p.cgroup)) {
+    for p in inside(id).filter(|p| p.is_leader()) {
         let (pu, ps) = proc::user_sys_ns(p, false);
         u += pu;
         s += ps;
@@ -3966,8 +3986,8 @@ fn content(id: u64, f: u8) -> Result<String, i64> {
         // cgroup.procs は threaded の子孫にいるプロセスも (Linux の CSS_TASK_ITER_THREADED)
         F_PROCS if g.dom != 0 => return Err(-EOPNOTSUPP),
         F_PROCS | F_THREADS => {
-            let mut v: Vec<u32> = proc::live()
-                .filter(|p| p.state != State::Unused && !p.kthread && (if f == F_PROCS { dom(p.cgroup) == id } else { p.cgroup == id }))
+            let mut v: Vec<u32> = inside(id)
+                .filter(|p| if f == F_PROCS { dom(p.cgroup) == id } else { p.cgroup == id })
                 .filter(|p| if f == F_PROCS { p.is_leader() && (p.state != State::Zombie || proc::threads_of(p.tgid).iter().any(|t| t.state != State::Zombie)) } else { p.state != State::Zombie })
                 .map(|p| crate::ns::local_or_0(p.pid))
                 .collect();
@@ -4450,6 +4470,7 @@ impl Inode for CgInode {
             p.dir.mtime = now;
             p.dir.ctime = now;
         }
+        DEAD.get().push(k);
         let mut a = parent;
         while let Some(g) = get(a) {
             g.nr_desc = g.nr_desc.saturating_sub(1);

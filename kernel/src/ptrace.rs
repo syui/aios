@@ -153,7 +153,7 @@ fn attach(t: &'static mut Proc, seize: bool, addr: usize, data: usize) -> R {
     if !proc::find_leader(me.tgid).is_some_and(|l| proc::may_trace(l)) {
         return Err(-ESRCH);
     }
-    t.ptracer = me.tgid;
+    proc::trace_by(t, me.tgid);
     t.pt_seized = seize;
     t.pt_opts = if seize { data as u32 } else { 0 };
     t.sync_cred_work();
@@ -177,7 +177,7 @@ pub fn ptrace(req: u64, pid: i32, addr: usize, data: usize) -> R {
         if !proc::may_trace(parent) {
             return Ok(0);
         }
-        me.ptracer = parent.tgid;
+        proc::trace_by(me, parent.tgid);
         me.pt_seized = false;
         me.sync_cred_work();
         return Ok(0);
