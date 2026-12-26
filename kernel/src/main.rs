@@ -390,6 +390,7 @@ pub extern "C" fn kmain() -> ! {
         of_cgroup: cgroup::mem_of,
         oom: cgroup::mem_oom,
         high: cgroup::mem_high,
+        room: cgroup::mem_room,
         event: cgroup::mem_event,
         thresholds: cgroup::mem_thresholds,
     });

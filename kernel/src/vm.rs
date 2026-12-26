@@ -2425,8 +2425,9 @@ fn reclaim_from(want: usize, exclude: usize, hard: bool) -> usize {
 
 /// ファイルを bytes 読み書きする前に、何も借りていないところから (眠る): 使うページが取れるように、空きを min と使うぶんまで
 /// 空けておく (Linux は、ページを 1 枚取るたびにその場で回収して待つ。aios の ext4 は、とちゅうでは待てない)。答えは、いちどに
-/// 使ってよいバイト数: ぜんぶが入らないほど足りなければ、分けて
+/// 使ってよいバイト数: ぜんぶが入らないほど足りなければ、分けて。cgroup の memory.max にも入るように (memcg::free_room)
 pub fn free_room(bytes: usize) -> usize {
+    let bytes = crate::memcg::free_room(bytes);
     let (min, need) = (kalloc::wmark_min(), bytes.div_ceil(PGSIZE) + 1);
     if kalloc::nfree_near() >= min + need || crate::proc::try_current().is_none_or(|p| p.kthread) || !crate::smp::holding() {
         return bytes;
@@ -5991,7 +5992,7 @@ impl PageTable {
     /// 実行として) 写す。写せなければ (PROT_NONE など) false (ignore_errors ならその領域を飛ばして続ける)
     pub fn populate_locked(&mut self, start: usize, end: usize, ignore_errors: bool) -> bool {
         let mut va = start;
-        while va < end {
+        while va < end && !crate::proc::current().killed {
             let Some((_, v)) = self.find(va) else {
                 match self.vmas.range(va..end).next() {
                     Some((&s, _)) => {
@@ -6009,7 +6010,7 @@ impl PageTable {
             let write = v.prot & PROT_WRITE != 0 && !v.shared;
             let exec = v.prot & PROT_READ == 0 && v.prot & PROT_EXEC != 0;
             let none = v.prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
-            while va < vend {
+            while va < vend && !crate::proc::current().killed {
                 let ok = !none && {
                     let e = self.entry(va);
                     (e & PTE_VALID != 0 && e & PTE_USER != 0 && (!write || writable(e))) || self.fault(va, write, exec).is_ok()
@@ -6092,6 +6093,7 @@ impl PageTable {
     /// [start, end) のページを写しておく (MADV_POPULATE_READ / WRITE。Linux の madvise_populate)。写していないところか
     /// メモリが足りなければ ENOMEM、ファイルの終わりより先など SIGBUS になるところは EFAULT (そこまでは写す)
     pub fn populate(&mut self, start: usize, end: usize, write: bool) -> Result<(), i64> {
+        const EINTR: i64 = 4;
         const ENOMEM: i64 = 12;
         const EFAULT: i64 = 14;
         for va in (start..end).step_by(PGSIZE) {
@@ -6103,6 +6105,9 @@ impl PageTable {
                 }
             }
             crate::proc::copied_page();
+            if crate::proc::current().killed {
+                return Err(-EINTR);
+            }
         }
         Ok(())
     }

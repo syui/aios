@@ -830,9 +830,6 @@ impl TmpInode {
             crate::vm::free_room(STEP * PGSIZE);
             let mut r = with(&mut |p| p.reserve(at, last, STEP));
             let me = crate::proc::current();
-            if me.memcg_high != 0 {
-                crate::memcg::handle_high();
-            }
             crate::proc::give_way();
             if me.killed || crate::signal::fatal_pending(me) {
                 r = Err(-EINTR);

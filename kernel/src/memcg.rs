@@ -258,14 +258,19 @@ impl Memcg {
     /// memory.max と v1 の memsw の上限を、こえているページの数 (大きいほう)
     // [lockless]
     pub fn over(&self) -> u64 {
-        let u = self.usage.load(Relaxed);
+        self.short(0)
+    }
+
+    /// あと n ページ足すと、memory.max と v1 の memsw の上限をこえるページの数
+    // [lockless]
+    pub fn short(&self, n: u64) -> u64 {
+        let u = self.usage.load(Relaxed) + n;
         u.saturating_sub(self.max.load(Relaxed)).max((u + self.swap.load(Relaxed)).saturating_sub(self.memsw_max.load(Relaxed)))
     }
 
     /// あと n ページ足しても memory.max と v1 の memsw の上限をこえない
     pub fn fits(&self, n: u64) -> bool {
-        let u = self.usage.load(Relaxed) + n;
-        u <= self.max.load(Relaxed) && u + self.swap.load(Relaxed) <= self.memsw_max.load(Relaxed)
+        self.short(n) == 0
     }
 
     /// v1 の memsw の上限に当たっている (スワップへ追い出しても空かない: Linux の MEMCG_RECLAIM_MAY_SWAP を落とす)
@@ -853,6 +858,8 @@ pub struct Hooks {
     /// ユーザーへ戻る前: memory.high をこえて charge したぶん (Proc の memcg_high) を回収して待たせる。上限を見ない
     /// charge (ファイルのページ) で memory.max をこえたものも回収する
     pub high: fn(),
+    /// これから n ページ足す: memory.max に入るように、先に回収する (空かなければ、そのまま)
+    pub room: fn(u64),
     /// memory.events / memory.swap.events のできごとを数えて、そのファイルを見張っているものに知らせる
     pub event: fn(u16, usize),
     /// v1 のしきい値の窓を出た入れもの (thr_due) の、こえたしきい値の eventfd に知らせる (大きなロックを持って)
@@ -897,12 +904,37 @@ pub fn oom(over: u16) -> bool {
     HOOKS.get().is_some_and(|h| (h.oom)(over))
 }
 
-/// ユーザーへ戻る前に (Proc の memcg_high があるとき)
+/// これより多くのページを上限をこえて足したら、1 回の呼び出しのとちゅうでも払う (Linux の MEMCG_CHARGE_BATCH)
+pub const OVER_BATCH: u32 = 64;
+
+/// ユーザーへ戻る前と、長い呼び出しのとちゅうで (proc::give_way): Proc の memcg_high があるとき
 pub fn handle_high() {
+    if core::mem::replace(&mut crate::proc::current().memcg_paying, true) {
+        return;
+    }
     if let Some(h) = HOOKS.get() {
         (h.high)();
     }
-    crate::proc::current().memcg_high = 0;
+    let p = crate::proc::current();
+    (p.memcg_high, p.memcg_paying) = (0, false);
+}
+
+/// いまのタスクが、これから bytes ずつ読み書きしたい (何も借りていないところから。vm::free_room): 入れものに入るように先に回収して、
+/// 1 度に使ってよいバイト数を返す (入れものの 1/4 まで: 写すバッファとキャッシュの両方を持つ)
+pub fn free_room(bytes: usize) -> usize {
+    let s = crate::proc::try_current().map_or(0, |p| p.memcg);
+    if s == 0 {
+        return bytes;
+    }
+    const PG: usize = crate::memlayout::PGSIZE;
+    let bytes = bytes.min((cap(s) as usize).saturating_mul(PG / 4).max(64 << 10));
+    let n = (2 * bytes).div_ceil(PG) as u64;
+    if chain(s).any(|(_, m)| !m.fits(n))
+        && let Some(h) = HOOKS.get()
+    {
+        (h.room)(n);
+    }
+    bytes
 }
 
 /// いまのタスクの入れもので、memory.max (か v1 の memsw の上限) をこえるところ (いまこえているもの: なければ 0)。

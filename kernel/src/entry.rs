@@ -255,8 +255,8 @@ fn system_call(tf: &mut TrapFrame) {
 }
 
 /// ユーザーへ戻る前に、使いすぎた人を待たせる (システムコールからも、フォルトからも: 写したところに書くだけのプログラムにも効く)。
-/// 1 つのシステムコールでたくさん読むもの (ExtFs の WILLNEED) は、とちゅうでも
-pub fn pay() {
+/// 1 回の呼び出しがたくさん使うなら、とちゅうでも (proc::give_way)
+fn pay() {
     // 書き出しが追いつかないほど書いた: 待つ
     crate::vfs::balance_dirty();
     // cgroup の memory.high をこえた: 回収して待つ (Linux の mem_cgroup_handle_over_high)
