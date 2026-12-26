@@ -670,6 +670,10 @@ pub trait Inode {
     /// これからすること (Soon) が読むブロックを、先にキャッシュへ。眠る (proc::io_restart)。何も変えない
     fn ready(&self, _what: Soon) {}
     // ---- 呼ぶと眠るもの (FUSE: 答えはサーバーから。fuse.rs) ----
+    /// 書けないファイルシステムか (ntfs3): 書けるように付けなおしても、読むだけのまま (Linux の squashfs_reconfigure)
+    fn always_ro(&self) -> bool {
+        false
+    }
     /// 読み書きで眠る (BKL を持ったまま RefCell を借りない道で: file::read_opt、sysfile::pread)
     fn sleeps(&self) -> bool {
         false
@@ -1796,7 +1800,7 @@ pub fn mount_nodev_data(name: &str, data: &str) -> Result<InodeRef, i64> {
 /// 種類が name のファイルシステムの根を新しく作る (mount(2) と fsconfig の FSCONFIG_CMD_CREATE): 装置のないものは
 /// data から、ブロック装置の上のものは、もと (source) と読むだけかも
 /// 特権のない人 (global_admin でない) がマウントできないものは EPERM (Linux の mount_capable: FS_USERNS_MOUNT のないもの)。
-/// ブロック装置の上のもの (vfat、fuseblk) は、装置を開く許しを見ずに開くので、みな
+/// ブロック装置の上のもの (vfat、ntfs3、fuseblk) は、装置を開く許しを見ずに開くので、みな
 pub fn mount_fs(name: &str, source: Option<&str>, data: &str, ro: bool) -> Result<InodeRef, i64> {
     let f = find_fs(name)?;
     if (matches!(f, FsMount::Dev(_)) || matches!(fs_base(name), "fusectl" | "securityfs" | "efivarfs")) && !global_admin() {
@@ -2266,6 +2270,7 @@ pub fn remount(path: &str, attrs: u32, keep_atime: bool, sb: bool, data: &str) -
 pub fn remount_sb(root: &InodeRef, ro: bool) -> Result<(), i64> {
     const EBUSY: i64 = 16;
     let fs = root.id().0;
+    let ro = ro || root.always_ro();
     if ro && !sb_ro(fs) {
         shed_later(|_| true, u64::MAX);
         if in_use_to_write(fs) {
@@ -3476,6 +3481,11 @@ fn all_roots() -> Vec<InodeRef> {
         roots.extend(t.list.borrow().iter().map(|m| m.root.clone()));
     }
     roots
+}
+
+/// ファイルシステム fs が、どこかにマウントしてあるか
+pub fn fs_mounted(fs: usize) -> bool {
+    all_roots().iter().any(|r| r.id().0 == fs)
 }
 
 /// まだディスクに書いていないものと、いま書いているもの (バイト。/proc/meminfo の Dirty と Writeback): マウントして
