@@ -51,9 +51,9 @@ const SHM_LOCKED: u32 = 0o2000;
 const CAP_IPC_LOCK: u32 = 14;
 
 /// Linux の既定 (ipc_namespace の shm_ctlmax、shm_ctlall、shm_ctlmni と SHMMIN)
-const SHMMAX: u64 = u64::MAX - (1 << 24);
-const SHMALL: u64 = u64::MAX - (1 << 24);
-const SHMMNI: usize = 4096;
+pub const SHMMAX: u64 = u64::MAX - (1 << 24);
+pub const SHMALL: u64 = u64::MAX - (1 << 24);
+pub const SHMMNI: usize = 4096;
 const SHMMIN: usize = 1;
 /// arm64 の SHMLBA (asm-generic: ページの大きさ)
 const SHMLBA: usize = 4096;
@@ -126,24 +126,7 @@ fn table() -> &'static mut Table {
 /// ino を写した領域の数 (アドレス空間ごとに 1 度: スレッドは同じ空間を持つ)。ファイルの参照の数ではない (触れた
 /// ページもファイルを持つ)
 fn attaches(ino: &InodeRef) -> usize {
-    let mut seen: alloc::vec::Vec<*const crate::vm::PageTable> = alloc::vec::Vec::new();
-    let mut n = 0;
-    for p in proc::live() {
-        if p.mm.is_none() {
-            continue;
-        }
-        let pt = &p.mm().pt as *const crate::vm::PageTable;
-        if seen.contains(&pt) {
-            continue;
-        }
-        seen.push(pt);
-        // SAFETY: 大きなロックの中で、生きているプロセスのアドレス空間を読むだけ (/proc/PID/maps と同じ)。そのプロセスの
-        // ロックなしの mmap / munmap (vm::PageTable::fast_unmap) が領域の木を変えている途中でないように hold で止める
-        let t = unsafe { &*pt };
-        let _h = t.hold();
-        n += t.vmas_iter().filter(|(_, v)| matches!(&v.back, crate::vm::Backing::File { ino: i, .. } if same(i, ino))).count();
-    }
-    n
+    crate::vm::file_maps(|i, _| same(i, ino))
 }
 
 fn now() -> i64 {

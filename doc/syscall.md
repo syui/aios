@@ -107,7 +107,7 @@ Linux 7.4-rc5 と、えらんだちがいの 1 行のほか 6 行同じ。
 
 ### prctl と personality
 
-prctl の知らないもの (手本の設定にないものも) は EINVAL。
+PR_GET_AUXV は exec で積んだ auxv (/proc/self/auxv と同じ)。prctl の知らないもの (手本の設定にないものも) は EINVAL。
 
 - PDEATHSIG: 親のプロセスが終わり、みなし子をわたすときに送る (aios がえらんだちがい pdeathsig-thread: Linux は子を作った
   スレッドが終わったとき)
@@ -135,7 +135,8 @@ test/prctl.c は Linux 7.4 と 13 行同じ。
 
 getpriority / setpriority と sched_set* / sched_get* は Linux の set_one_prio と __sched_setscheduler と同じたしかめ
 (RLIMIT_NICE、RLIMIT_RTPRIO、CAP_SYS_NICE、SCHED_RESET_ON_FORK、sched_attr の大きさ)。Proc::nice、policy、slice_ns などは
-スレッドごと。FIFO / RR / DEADLINE は覚えて答えるだけで、回し方は SCHED_OTHER のまま。test/nice.c は Linux と 11 行同じ。
+スレッドごと。test/nice.c は Linux と 11 行同じ。
+SCHED_FLAG_KEEP_PARAMS でほかの決まりにするのは EINVAL (7.5)。
 
 ### だれをつぎに走らせるか (kernel/src/sched.rs)
 
@@ -152,6 +153,25 @@ getpriority / setpriority と sched_set* / sched_get* は Linux の set_one_prio
   `kernel.sched_autogroup_enabled` は Linux と同じ
 - ちがい: Linux (7.x) は、組の重みを、中で同時に走れる数だけ (CPU の数まで) ふやす。aios は、どの組も同じ
 - test/fair.c は Linux と 22 行同じ
+
+### 実時間 (SCHED_FIFO と SCHED_RR)
+
+音 (PipeWire、JACK、ゲーム) のスレッドが「いつもほかより先に」と頼むもの。Linux の rt_sched_class と同じ順で走る (kernel/src/rt.rs):
+
+- 優先度の高いものから。同じなら列の順: 起きたもの、sched_yield、100 ms (kernel.sched_rr_timeslice_ms) を使いきった RR はうしろへ、
+  割りこまれたものは前へ。sched_setscheduler で優先度を上げると列のうしろ、下げると前。FIFO は自分からゆずるまで走る
+- 起きたものは、何もしていない CPU へ、なければ、いちばん低いものを走らせている CPU にすぐ割りこむ (rt::place: push_rt_task)。
+  割りこまれた FIFO / RR も、もっと低いものの CPU があればそこへ。長いシステムコールの途中でも、give_way が 100 us ごとに見る
+- ふつうのものが待っていて、CPU ごとに 950 ms のあいだに 50 ms 走れていなければ、のこりを渡す (Share: Linux の fair server)。
+  まちがって回りつづける FIFO があっても、シェルから止められる
+- cgroup の cpu.max と cpu.weight は、ふつうのものだけ
+- PI の futex: 待つもののいちばん高い優先度まで、持ち主を上げる (futex.rs の adjust: rt_mutex_adjust_prio_chain)。持ち主も
+  ほかの PI の futex を待っていれば、その持ち主も。放さずに exec しても、待つものにゆずる (語に OWNER_DIED)。/proc/PID/stat の
+  priority は上げた値。futex は優先度の高いものから起こす
+- RLIMIT_RTTIME: 眠らずに走りつづけた時間で SIGXCPU と SIGKILL (rtkit がこれを求める)
+- DEADLINE は覚えて答えるだけで、ふつうのもののように回す (doc/todo.json の sched-deadline)
+
+test/rtsched.c は Linux 7.4 と同じ。
 
 ### CPU の割りあて (sched_setaffinity)
 
@@ -325,6 +345,11 @@ ATTACH ができる人。pagemap の PFN は CAP_SYS_ADMIN だけ。map_files �
 ちがい: aios の tmpfs のページは、ファイルシステムと写しの両方が参照を持つので、pagemap の exclusive がずれることがある。
 test/procmem.c は Linux 7.4 と 12 行同じ。
 
+pagemap の ioctl の PAGEMAP_SCAN (procfs.rs の pagemap_scan、vm.rs の scan_pages): 見たい様子 (PAGE_IS_PRESENT、SWAPPED、FILE、GUARD) の
+ページを、続きごとに {はじめ, 終わり, 様子} でまとめて返す。広くて空の領域は飛ばすので、1 TiB の中の 1 ページもすぐに見つかる。
+大きなページ、ゼロのページ、soft-dirty、userfaultfd の書きこみの見張りは aios にないので、その様子は出ない (PM_SCAN_CHECK_WPASYNC は
+EPERM)。ちがい: Linux 7.4 は 512 個をこえて返すと walk_end が古いまま残る。aios は見終わったところ。test/pagemapscan.c
+
 ### io、schedstat、wchan、coredump_filter
 
 - io (proc.rs の IoAc: スレッドごと。ptrace で読める人だけ): rchar / wchar と syscr / syscw は read と write の仲間が運んだ
@@ -369,9 +394,27 @@ syscall.rs の sys_madvise、vm.rs の advise。Linux の do_madvise と同じ�
 (aios は捨てずに中身を残す: Linux もメモリが足りるうちは)、DONTFORK / DOFORK (Vma::dontcopy)、WIPEONFORK / KEEPONFORK
 (Vma::wipe)、POPULATE_READ / WRITE は先に写す、NORMAL / RANDOM / SEQUENTIAL は写しのフォルトの先読みの知らせ (Vma::ra:
 VM_RAND_READ と VM_SEQ_READ。smaps の VmFlags に rr と sr。先読みを自分でする FUSE が見る)、WILLNEED は写したファイルの
-そこを fadvise の WILLNEED (Inode::fadvise)、COLD、PAGEOUT などは何もしない。まだないもの: REMOVE の
-穴あけ (EOPNOTSUPP)、GUARD_INSTALL / REMOVE (Linux 6.13 の見張りのページ。EINVAL: glibc は mprotect で作る)。HUGEPAGE、
-MERGEABLE、HWPOISON などは手本の設定にもないので EINVAL。test/madvise.c は Linux 7.4 と 8 行同じ。
+そこを fadvise の WILLNEED (Inode::fadvise)、REMOVE は共有で写したファイルのそこに穴をあける (sysfile::punch)、COLD、PAGEOUT
+などは何もしない。HUGEPAGE、MERGEABLE、HWPOISON などは手本の設定にもないので EINVAL。test/madvise.c は Linux 7.4 と 8 行同じ。
+
+mlock をかけたところは捨てない (DONTNEED、FREE、COLD、PAGEOUT は EINVAL。DONTNEED_LOCKED なら捨てる)。装置のページの写し
+(Backing::Pages: VM_PFNMAP) も。vDSO と [vvar] (Vma::special: Linux の special mapping) は DONTNEED でも中身がなくならない (前は
+0 のページになり、つぎの clock_gettime で落ちた)。FREE、DOFORK、DODUMP、見張りは EINVAL。mremap で vDSO を動かせば、シグナル
+から戻る番地 (Mm::vdso) も移る。
+
+#### 見張り (MADV_GUARD_INSTALL / REMOVE)
+
+Linux 6.13 から (ファイルの写しは 6.15 から)。glibc 2.42 がスレッドのスタックの端に使う。領域を分けずに、さわれば SIGSEGV
+(SEGV_MAPERR。システムコールは EFAULT) のところをおく。Linux は PTE に印 (PTE_MARKER_GUARD) を置く。aios は領域が覚え
+(Vma::guard の Guards: はじめ → 終わりの表)、ページを作るところが見る: フォルト (大きなロックの道も速い道も)、fault-around
+(見張りのある領域では、まわりを写さない)。置くときにページを捨てるので、そこに PTE はない。
+
+- DONTNEED、FREE、切りつめ、mprotect では外れない。munmap すればなくなる。領域を分ければいっしょに分かれ、mremap ではいっしょに
+  移り、fork の子にもある (WIPEONFORK の子にはない)
+- mlock をかけたところ (外すのはよい)、カーネルか装置のページには置けない (EINVAL)。封じた読むだけの無名の領域には EPERM
+- 見張りの数と領域の数の和は vm.max_map_count まで (guard_room。Linux はページ表の分だけ)。こえれば ENOMEM
+- pagemap の 58 ビットめ、smaps の VmFlags の gu (1 度置いた領域には、外しても残る)
+- test/guard.c は Linux 7.4 と同じ
 
 ### mlock
 
@@ -386,10 +429,20 @@ vm.rs の Vma::nowrite。読むだけで開いたファイルの MAP_SHARED、�
 MAP_SHARED、SHM_RDONLY の shmat は、あとから mprotect で書けるようにするのも EACCES (fd を閉じたあとも、fork した子でも。前の
 領域までは変わる)。封じた memfd を書けるように写すのは EPERM。test/maywrite.c は Linux 7.3 と同じ
 
+memfd の封 (tmpfs.rs の add_seals、Linux の mm/memfd.c): 書ける (mprotect で書けるようにできる) 共有の写しが、どのプロセスにでも
+残っているあいだ、F_SEAL_WRITE は EBUSY (F_SEAL_FUTURE_WRITE はよい)。F_SEAL_EXEC のあとは実行のビットを変えられず (EPERM)、
+実行できるものにかければほかの封もつく。F_SEAL_GROW のものへの write は、伸びないところまでのページは書く。memfd でない tmpfs の
+ファイルは F_SEAL_SEAL だけ。test/seals.c は Linux 7.4 と同じ
+
 ### mincore、mseal、process_madvise、remap_file_pages
 
 - mincore: PTE にページのあるものと、ファイルの写しでページキャッシュにあるもの (Inode::resident) が 1。書けないほかの人の
   ファイルの写しはみな 1 (can_do_mincore)。test/mincore.c は Linux と 7 行同じ
+- cachestat (sysfile.rs、vm.rs の cache_step): ファイルの範囲のページのうち、メモリにあるもの、まだ書いていないもの、書いている
+  ものの数。1024 ページのまど (vfs.rs の CacheBits) ごとに、ファイルシステム (Inode::cache_bits。ext4 はブロックのキャッシュを
+  extent ごとに、tmpfs と FUSE は自分のページの表) と写しの表が印をつけて数え、穴は飛ばす。見てよいのは、書けるように開いた口か、
+  持ち主か、書いてよい人 (ほかの人が何を読んだかがわかるので)。捨てたもの (nr_evicted) は覚えていないので 0。test/cachestat.c
+  (手本の Linux は CONFIG_CACHESTAT_SYSCALL がない: x86_64 の Linux 6.18 で通る)
 - mseal (Linux 6.10): Vma::sealed。封じた領域は munmap、mprotect、mremap、MAP_FIXED の mmap、brk で縮めるのが EPERM、読む
   だけの私有の無名の領域は捨てる madvise も EPERM。smaps の VmFlags に sl。test/mseal.c は Linux と 8 行同じ
 - process_madvise と process_mrelease (Linux 5.10 と 5.15): ほかのプロセスには、こわさない知らせ (WILLNEED、COLD、PAGEOUT、

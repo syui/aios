@@ -96,10 +96,10 @@ const BOTH: u8 = 3;
 
 /// TCP の入れ物の既定 (Linux の net.ipv4.tcp_rmem[1] / tcp_wmem[1])、UDP の (net.core.rmem_default / wmem_default)、
 /// setsockopt で決められる上限 (net.core.rmem_max / wmem_max) と下限 (SOCK_MIN_SNDBUF / SOCK_MIN_RCVBUF)
-const TCP_RCVBUF: usize = 131072;
-const TCP_SNDBUF: usize = 16384;
-const UDP_BUF: usize = 212992;
-const BUF_MAX: usize = 4 << 20;
+pub const TCP_RCVBUF: usize = 131072;
+pub const TCP_SNDBUF: usize = 16384;
+pub const UDP_BUF: usize = 212992;
+pub const BUF_MAX: usize = 4 << 20;
 const MIN_SNDBUF: usize = 4608;
 const MIN_RCVBUF: usize = 2304;
 /// TCP_MAXSEG: つなぐ前 (TCP_MSS_DEFAULT)。ループバックで知らせる MSS (IPv4 の 65535 から IP と TCP の頭)。つないだ
@@ -115,21 +115,11 @@ const HALF_WND_SERVER: i32 = 32768;
 /// TCP の受ける行列にためておける大きさ (送る側はこれより多くは書けない: 待つ / EAGAIN)。SO_RCVBUF を決めたものは
 /// その大きさ
 const TCP_QUEUE: usize = 4 << 20;
-/// ポート 0 のときに選ぶところ (net.ipv4.ip_local_port_range) と、root でなければ bind できないもの
-/// (net.ipv4.ip_unprivileged_port_start)
-const PORT_LO: u16 = 32768;
-const PORT_HI: u16 = 60999;
-const PRIV_PORT: u16 = 1024;
-pub const SOMAXCONN: u32 = 4096;
 /// SYN をやりなおす数 (net.ipv4.tcp_syn_retries)、FIN_WAIT2 と TIME_WAIT の長さ (tcp_fin_timeout、TCP_TIMEWAIT_LEN)
-const SYN_RETRIES: i32 = 6;
+pub const SYN_RETRIES: i32 = 6;
 /// つながったあとの再送をあきらめるまで (net.ipv4.tcp_retries2: 924.6 秒)
-const TCP_RETRIES2: u8 = 15;
-const FIN_TIMEOUT: u64 = 60;
-/// TCP_KEEPIDLE / TCP_KEEPINTVL / TCP_KEEPCNT の既定 (net.ipv4.tcp_keepalive_*)
-const KEEPIDLE: i32 = 7200;
-const KEEPINTVL: i32 = 75;
-const KEEPCNT: i32 = 9;
+pub const TCP_RETRIES2: u8 = 15;
+pub const FIN_TIMEOUT: u64 = 60;
 
 /// urgent のバイトの状態 (Linux の TCP_URG_VALID / NOTYET / READ)
 const URG_VALID: u16 = 0x100;
@@ -433,6 +423,8 @@ pub struct Inet {
     freebind: bool,
     pmtudisc: u8,
     bind_no_port: bool,
+    /// IP_LOCAL_PORT_RANGE (下の 16 ビットが下の端、上が上の端。0 は決めていない)
+    port_range: u32,
     minttl: u8,
     /// 外 (eth0 の向こう) とのもの: smoltcp のソケット (TCP のつながり、UDP の口) と、外からつないでくるものを待つ口
     ext: Option<SocketHandle>,
@@ -826,6 +818,7 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         freebind: false,
         pmtudisc: 1,
         bind_no_port: false,
+        port_range: 0,
         minttl: 0,
         ext: None,
         out: None,
@@ -850,7 +843,7 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         fw_next: 0,
         fw_tries: 0,
         fw_fin: false,
-        ti: crate::tcpinfo::Stats::default(),
+        ti: crate::tcpinfo::Stats::new(crate::netconf::get(netns).cong),
         gone: false,
     }))
 }
@@ -1259,10 +1252,6 @@ struct OutPort {
 /// (NET、TCP か) ごとの、取っている外のポートの数
 static OUT_COUNT: Bkl<BTreeMap<(u64, bool), usize>> = Bkl::new(BTreeMap::new());
 
-/// 外のポートは、この機械のものみなで分けて使う。1 つの NET は 4 分の 1 (7058) まで、分けた NET みなで 4 分の 3 まで (閉じて、
-/// 送り終わりを待っているものも数える): 1 つの箱が使いきって、この機械やほかの箱が外へつなげなくならないように
-const OUT_PART: usize = (PORT_HI - PORT_LO + 1) as usize / 4;
-
 impl Drop for OutPort {
     fn drop(&mut self) {
         OUT_PORTS.get().remove(&(self.tcp, self.port));
@@ -1277,19 +1266,24 @@ impl Drop for OutPort {
     }
 }
 
-/// u のために外のポートを 1 つ (なければ EADDRNOTAVAIL)。閉じたあと送り終わりを待っているもの (net::orphan) のポートも避ける
+/// u のために外のポートを 1 つ (なければ EADDRNOTAVAIL)。外のポートは、この機械のものみなで分けて使う: 1 つの NET は 4 分の 1
+/// (ふつうは 7058) まで、分けた NET みなで 4 分の 3 まで (閉じて、送り終わりを待っているものも数える): 1 つの箱が使いきって、
+/// この機械やほかの箱が外へつなげなくならないように。閉じたあと送り終わりを待っているもの (net::orphan) のポートも避ける
 fn out_port(u: &InetRef, tcp: bool) -> Result<u16, i64> {
     let net = u.borrow().net;
+    // 外のポートは、この機械の NET の ip_local_port_range から
+    let (lo, hi) = crate::netconf::get(0).ports;
+    let range = (hi - lo) as u32 + 1;
+    let part = (range as usize).div_ceil(4);
     let m = OUT_COUNT.get();
     let (left, all_left) = if tcp { net::orphans_of(net) } else { (0, 0) };
     let mine = m.get(&(net, tcp)).copied().unwrap_or(0) + left;
     let all = m.iter().filter(|(k, _)| k.1 == tcp).map(|(_, n)| *n).sum::<usize>() + all_left;
-    if mine >= OUT_PART || all >= OUT_PART * 3 {
+    if mine >= part || all >= part * 3 {
         return Err(-EADDRNOTAVAIL);
     }
-    let range = (PORT_HI - PORT_LO) as u32 + 1;
     let start = crate::rand::u32() % range;
-    let port = (0..range).map(|i| PORT_LO + ((start + i) % range) as u16).find(|&p| port_free(0, tcp, p) && !(tcp && net::closing(p, None, None))).ok_or(-EADDRNOTAVAIL)?;
+    let port = (0..range).map(|i| lo + ((start + i) % range) as u16).find(|&p| port_free(0, tcp, p) && !(tcp && net::closing(p, None, None))).ok_or(-EADDRNOTAVAIL)?;
     OUT_PORTS.get().insert((tcp, port), Rc::downgrade(u));
     *m.entry((net, tcp)).or_insert(0) += 1;
     u.borrow_mut().out = Some(OutPort { net, tcp, port });
@@ -1754,6 +1748,23 @@ fn get_port(u: &InetRef, snum: u16) -> Result<(), i64> {
     get_port_for(u, snum, None)
 }
 
+/// ポート 0 のときに選ぶところ: 下の端と数、そのソケットが IP_LOCAL_PORT_RANGE で決めたか (Linux の
+/// inet_sk_get_local_port_range: ソケットの端は、NET の ip_local_port_range の中にあるものだけ効く)
+fn port_range(s: &Inet) -> (u32, u32, bool) {
+    let (mut lo, mut hi) = crate::netconf::get(s.net).ports;
+    let (a, b) = (s.port_range as u16, (s.port_range >> 16) as u16);
+    if s.port_range != 0 {
+        let net = lo..=hi;
+        if net.contains(&a) {
+            lo = a;
+        }
+        if net.contains(&b) {
+            hi = b;
+        }
+    }
+    (lo as u32, hi as u32 - lo as u32 + 1, s.port_range != 0)
+}
+
 /// 空いているポートを選ぶ。Linux と同じく TCP は bind (と listen) が奇数を先に (inet_csk_find_open_port)、connect が
 /// 偶数を先に (__inet_hash_connect: ip_local_port_range の下の端 32768 と同じ偶奇) 見る。でないと、bind(0) で取って閉じた
 /// ばかりのポートへの connect が、たまたま同じポートを自分に選んで自分につながる (self-connect: CI の test/inetsock.c の
@@ -1771,21 +1782,27 @@ fn get_port_for(u: &InetRef, snum: u16, connect: Option<u16>) -> Result<(), i64>
         }
         return Ok(());
     }
-    let range = (PORT_HI - PORT_LO) as u32 + 1;
+    let (lo, range, own) = port_range(&u.borrow());
     let mut r = [0u8; 4];
     crate::rand::fill(&mut r);
     let start = u32::from_le_bytes(r) % range;
     let found = if me.tcp {
-        // PORT_LO は偶数、range も偶数: 半分ずつ。はじめの偶奇 (connect は偶数、bind は奇数)、それからもう一方
+        // はじめの偶奇 (connect は下の端と同じ、bind はちがうほう) の半分、それからもう一方。数が奇数でも、どれも見る (7.5 の
+        // c7d11f97e8。7.4 までは、さいごの 1 つが空いていても EADDRINUSE になった)。IP_LOCAL_PORT_RANGE を決めたものの
+        // connect は、偶奇を見ないで順に
         // (外とのつながりを閉じたのこりが、同じ相手のポートへ使っているものも選ばない)
         let free = |p: u16| Some(p) != connect && port_free(me.net, true, p) && !(me.net == 0 && net::closing(p, None, connect));
-        let half = range / 2;
-        let first = if connect.is_some() { 0 } else { 1 };
-        [first, first ^ 1].into_iter().find_map(|par| {
-            (0..half).map(|i| PORT_LO + (((start / 2 + i) % half) * 2 + par) as u16).find(|&p| free(p))
-        })
+        if own && connect.is_some() {
+            (0..range).map(|i| (lo + (start + i) % range) as u16).find(|&p| free(p))
+        } else {
+            let first = if connect.is_some() { 0 } else { 1 };
+            [first, first ^ 1].into_iter().find_map(|par| {
+                let half = (range - par).div_ceil(2);
+                (0..half).map(|i| (lo + ((start / 2 + i) % half) * 2 + par) as u16).find(|&p| free(p))
+            })
+        }
     } else {
-        (0..range).map(|i| PORT_LO + ((start + i) % range) as u16).find(|&p| port_free(me.net, false, p))
+        (0..range).map(|i| (lo + (start + i) % range) as u16).find(|&p| port_free(me.net, false, p))
     };
     match found {
         Some(p) => {
@@ -1829,7 +1846,7 @@ pub fn bind(u: &InetRef, a: &[u8]) -> R {
     if !(addr == 0 || is_local(addr, netns) || special || freebind) {
         return Err(-EADDRNOTAVAIL);
     }
-    if port != 0 && port < PRIV_PORT && !crate::gate::low_ports(netns) && !proc::current_cred_ref().capable(crate::cred::CAP_NET_BIND_SERVICE) {
+    if port != 0 && (port as u32) < crate::netconf::get(netns).prot_sock && !crate::gate::low_ports(netns) && !proc::current_cred_ref().capable(crate::cred::CAP_NET_BIND_SERVICE) {
         return Err(-EACCES);
     }
     {
@@ -1887,7 +1904,7 @@ fn bind6(u: &InetRef, a: &[u8]) -> R {
     if v6_multicast(addr) && tcp {
         return Err(crate::why::inval());
     }
-    if port != 0 && port < PRIV_PORT && !crate::gate::low_ports(netns) && !proc::current_cred_ref().capable(crate::cred::CAP_NET_BIND_SERVICE) {
+    if port != 0 && (port as u32) < crate::netconf::get(netns).prot_sock && !crate::gate::low_ports(netns) && !proc::current_cred_ref().capable(crate::cred::CAP_NET_BIND_SERVICE) {
         return Err(-EACCES);
     }
     {
@@ -1969,7 +1986,7 @@ fn bind6(u: &InetRef, a: &[u8]) -> R {
 /// listen (Linux の inet_listen と inet_csk_listen_start): TCP だけ、つないでいないもの。はじめての listen は
 /// ポートを取りなおす (listen するものとして、ぶつかりをしらべる。bind していなければ空いているものを)
 pub fn listen(u: &InetRef, backlog: u64) -> R {
-    let backlog = if (backlog as u32) > SOMAXCONN { SOMAXCONN } else { backlog as u32 };
+    let backlog = (backlog as u32).min(crate::netconf::get(u.borrow().net).somaxconn);
     {
         let s = u.borrow();
         if !s.tcp {
@@ -2397,6 +2414,7 @@ fn syn(u: &InetRef, in_call: bool) {
             x.mc_loop = l.mc_loop;
             x.mc_all = l.mc_all;
             x.bind_no_port = l.bind_no_port;
+            x.port_range = l.port_range;
             x.priority = l.priority;
             x.linger_secs = l.linger_secs;
             x.rcvlowat = l.rcvlowat;
@@ -5000,6 +5018,10 @@ fn mc6_source(u: &InetRef, add: bool, mode: usize, g: u128, src: u128, ifindex: 
     let dev = mc6_dev(u.borrow().net, g, ifindex).ok_or(-ENODEV)?;
     let mut s = u.borrow_mut();
     let Some(m) = s.mc6.iter_mut().find(|m| m.g == g && (ifindex == 0 || m.dev == ifindex)) else { return Err(crate::why::inval()) };
+    // 外すものがなければ、しぼりかたを変える前に (変えると、しくじったのに組のものが届かなくなる: 7.5 の 2f14be6c9b)
+    if !add && m.sl.is_none() {
+        return Err(-EADDRNOTAVAIL);
+    }
     if m.sl.is_some() {
         if m.mode != mode {
             return Err(crate::why::inval());
@@ -5157,6 +5179,10 @@ fn mc4_source(u: &InetRef, add: bool, mode: usize, g: u32, iaddr: u32, src: u32,
     let dev = mc4_dev(u.borrow().net, g, iaddr, ifindex).ok_or(-ENODEV)?;
     let mut s = u.borrow_mut();
     let Some(m) = s.mc4.iter_mut().find(|m| m.g == g && m.dev == dev) else { return Err(crate::why::inval()) };
+    // 外すものがなければ、しぼりかたを変える前に (変えると、しくじったのに組のものが届かなくなる: 7.5 の 2f14be6c9b)
+    if !add && m.sl.is_none() {
+        return Err(-EADDRNOTAVAIL);
+    }
     if m.sl.is_some() {
         if m.mode != mode {
             return Err(crate::why::inval());
@@ -7164,7 +7190,7 @@ fn timeval(ns: u64) -> Vec<u8> {
 }
 
 /// tcp_rmem[2] (SO_RCVLOWAT の上限は、その半分。Linux 7.3 で 2 GiB のマシン)
-const TCP_RMEM_MAX: usize = 16282880;
+pub const TCP_RMEM_MAX: usize = 16282880;
 
 /// getsockopt。len は入れ物の長さ (返すものはそこまでに切る)
 pub fn getsockopt(u: &InetRef, level: i32, opt: i32, len: i32) -> Result<Vec<u8>, i64> {
@@ -7294,9 +7320,9 @@ pub fn getsockopt(u: &InetRef, level: i32, opt: i32, len: i32) -> Result<Vec<u8>
                 }
                 1 => s.nodelay as i32,
                 3 => s.cork as i32,
-                4 => if s.keepidle != 0 { s.keepidle } else { KEEPIDLE },
-                5 => if s.keepintvl != 0 { s.keepintvl } else { KEEPINTVL },
-                6 => if s.keepcnt != 0 { s.keepcnt } else { KEEPCNT },
+                4 => if s.keepidle != 0 { s.keepidle } else { crate::netconf::get(s.net).keepalive[0] },
+                5 => if s.keepintvl != 0 { s.keepintvl } else { crate::netconf::get(s.net).keepalive[1] },
+                6 => if s.keepcnt != 0 { s.keepcnt } else { crate::netconf::get(s.net).keepalive[2] },
                 7 => if s.syncnt != 0 { s.syncnt } else { SYN_RETRIES },
                 8 => {
                     if s.linger2 < 0 {
@@ -7352,6 +7378,7 @@ pub fn getsockopt(u: &InetRef, level: i32, opt: i32, len: i32) -> Result<Vec<u8>
                 15 => s.freebind as i32,
                 21 => s.minttl as i32,
                 24 => s.bind_no_port as i32,
+                51 => s.port_range as i32,
                 33 => s.mc_ttl as i32,
                 34 => s.mc_loop as i32,
                 49 => s.mc_all as i32,
@@ -8086,6 +8113,14 @@ fn ip_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
             s.mc_all = v != 0;
         }
         24 => s.bind_no_port = v != 0,
+        // IP_LOCAL_PORT_RANGE: 4 バイトだけ。両方あれば、下の端は上の端まで
+        51 => {
+            let (lo, hi) = (v as u16, (v as u32 >> 16) as u16);
+            if val.len() != 4 || lo != 0 && hi != 0 && lo > hi {
+                return Err(crate::why::inval());
+            }
+            s.port_range = v as u32;
+        }
         2 => {
             if val.is_empty() {
                 return Err(crate::why::inval());
@@ -9054,8 +9089,9 @@ fn ext_give_up(s: &Inet) {
     let syn_retries = if s.syncnt != 0 { s.syncnt } else { SYN_RETRIES } as u8;
     let user_timeout = (s.user_timeout != 0).then(|| smoltcp::time::Duration::from_millis(s.user_timeout as u64));
     let keepalive = s.keepalive.then(|| {
+        let [idle, intvl, cnt] = crate::netconf::get(s.net).keepalive;
         let secs = |v: i32, d: i32| smoltcp::time::Duration::from_secs(if v != 0 { v } else { d } as u64);
-        (secs(s.keepidle, KEEPIDLE), secs(s.keepintvl, KEEPINTVL), if s.keepcnt != 0 { s.keepcnt } else { KEEPCNT } as u8)
+        (secs(s.keepidle, idle), secs(s.keepintvl, intvl), if s.keepcnt != 0 { s.keepcnt } else { cnt } as u8)
     });
     tcp_sock(h).set_give_up(Some(tcp::AiosGiveUp { syn_retries, retries: TCP_RETRIES2, orphan: false, user_timeout, keepalive }));
 }

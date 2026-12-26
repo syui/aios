@@ -102,6 +102,9 @@ pub fn enter(tf: &mut TrapFrame, ev: Event, info: u64) {
         crate::memcg::events_due();
     }
     let sw = crate::smp::SWITCHES.load(Ordering::Relaxed);
+    if from_user && !matches!(ev, Event::Syscall) {
+        crate::futex::fixup_unlock(tf);
+    }
     match ev {
         Event::Irq { user } => interrupt(tf, claimed, user),
         _ => {

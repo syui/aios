@@ -21,7 +21,8 @@ const DEVPTS_MAGIC: u64 = 0x1cd1;
 const MAX: usize = 256;
 const NR_UNIX98_PTY_MAX: usize = 1 << 20;
 /// みなの組をあわせた数 (Linux の pty.max 4096 から、はじめの namespace のための 1024 を引いたもの)。機械の /dev/pts は別に数える
-const ALL_MAX: usize = 3072;
+pub const ALL_MAX: usize = 3072;
+pub const RESERVE: usize = 1024;
 
 #[derive(Clone, Copy)]
 struct Attr {

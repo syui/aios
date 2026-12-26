@@ -99,9 +99,6 @@ const BUF_DEFAULT: usize = 212992;
 const BUF_MAX: usize = 4 << 20;
 const MIN_SNDBUF: usize = 4608;
 const MIN_RCVBUF: usize = 2304;
-/// SOCK_DGRAM の行列の長さ (net.unix.max_dgram_qlen) と、listen の backlog の上限 (net.core.somaxconn)
-const DGRAM_QLEN: usize = 10;
-pub const SOMAXCONN: u32 = 4096;
 /// 資格情報のないメッセージを SO_PASSCRED で受けたときの uid / gid (Linux の overflowuid: INVALID_UID を見せるもの)
 const OVERFLOW_ID: u32 = 65534;
 
@@ -506,7 +503,7 @@ fn new_sock(typ: u8) -> UnixRef {
         inode: None,
         q: VecDeque::new(),
         embryos: VecDeque::new(),
-        backlog: DGRAM_QLEN,
+        backlog: crate::netconf::mine().dgram_qlen as usize,
         oob: None,
         inq: 0,
         wmem: 0,

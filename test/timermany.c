@@ -48,7 +48,10 @@ int main(void) {
   ck(seen == 1, "a repeating timer nobody reads: one event", seen);
   long n = take(t);
   ck(n >= 195 && n < 1000, "  and the read tells every time it was due", n);
-  ck(take(t) == -EAGAIN || take(t) > 0, "  then nothing until the next", 0);
+  // (おそい機械では、読んだすぐあとにもう次が来ていることもある)
+  int none = 0;
+  for (int i = 0; i < 50 && !none; i++) none = take(t) == -EAGAIN;
+  ck(none, "  then nothing until the next", 0);
 
   // 読むたびに、次を知らせる
   end = now() + 0.1;
@@ -77,7 +80,7 @@ int main(void) {
   ck(!s.it_value.tv_sec && !s.it_value.tv_nsec, "  and is over", s.it_value.tv_nsec);
   ck(take(t) == 1 && take(t) == -EAGAIN, "  once", 0);
 
-  // たくさん: 期限はみなちがう。みな来て、早いものから、おくれずに
+  // たくさん: 期限はみなちがう。みな来て、早いものから、おくれずに (用意が終わってから鳴るように、0.4 秒あとから)
   struct rlimit l;
   getrlimit(RLIMIT_NOFILE, &l);
   l.rlim_cur = l.rlim_max;
@@ -90,7 +93,7 @@ int main(void) {
     if ((f[made] = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK)) < 0) break;
     struct epoll_event w = {EPOLLIN, {.u32 = made}};
     epoll_ctl(e2, EPOLL_CTL_ADD, f[made], &w);
-    long ns = 50000000 + (made * 7919 % N) * 200000L;
+    long ns = 400000000 + (made * 7919 % N) * 200000L;
     due[made] = now() + ns / 1e9;
     set(f[made], ns, 0);
   }

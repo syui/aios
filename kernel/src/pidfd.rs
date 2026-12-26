@@ -97,6 +97,36 @@ pub fn reaped(pid: u32, status: i32, cgroup: u64) {
     }
 }
 
+/// pidfd のハンドルの種類 (name_to_handle_at。中身は番号の 8 バイト)
+pub const FILEID_KERNFS: i32 = 0xfe;
+const O_CLOEXEC: u32 = 0o2000000;
+
+/// open_by_handle_at で pidfd を開く flags (Linux の pidfs_export_permission): 読み書き、O_NONBLOCK、O_CLOEXEC、
+/// PIDFD_THREAD (O_EXCL) だけ
+pub fn handle_flags(flags: u32) -> Result<(), i64> {
+    use crate::file::{O_ACCMODE, O_NONBLOCK, PIDFD_THREAD};
+    match flags & !(O_ACCMODE | O_NONBLOCK | O_CLOEXEC | PIDFD_THREAD | crate::arch::abi::O_LARGEFILE) {
+        0 => Ok(()),
+        _ => Err(crate::why::inval()),
+    }
+}
+
+/// ハンドルのプロセス (スレッド) を指す pidfd を開く (Linux の pidfs_fh_to_dentry)。もう片づけられたものと、いまの PID の
+/// namespace から見えないものは ESTALE。close-on-exec は O_CLOEXEC のときだけ
+pub fn from_handle(ty: i32, fh: &[u8], flags: u32) -> Result<i64, i64> {
+    use crate::file::{Kind, O_NONBLOCK, O_RDWR, PIDFD_THREAD};
+    const ESTALE: i64 = 116;
+    let pid = match fh.first_chunk() {
+        Some(b) if ty == FILEID_KERNFS => u32::try_from(u64::from_le_bytes(*b)).map_err(|_| -ESTALE)?,
+        _ => return Err(-ESTALE),
+    };
+    let me = crate::proc::current();
+    crate::proc::find_any(pid).filter(|t| pid != 0 && crate::ns::nr_in(t, &me.pid_ns).is_some()).ok_or(-ESTALE)?;
+    let f = crate::file::new(Kind::PidFd(pid), O_RDWR | flags & (O_NONBLOCK | PIDFD_THREAD));
+    opened(pid);
+    Ok(me.files().add(f, flags & O_CLOEXEC != 0, 0)? as i64)
+}
+
 const ENODATA: i64 = 61;
 const EEXIST: i64 = 17;
 const EINVAL: i64 = 22;

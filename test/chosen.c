@@ -686,7 +686,8 @@ static void lock_clone_files(void) {
         memset(&sa, 0, sizeof sa);
         sa.sa_handler = lcf_alarm;
         sigaction(SIGALRM, &sa, NULL);
-        struct itimerval it = {{0, 0}, {0, 300000}};
+        // くり返し鳴らす: 混んでいて、待つ前に鳴ってしまうと、1 度きりではいつまでも待つ
+        struct itimerval it = {{0, 100000}, {0, 300000}};
         setitimer(ITIMER_REAL, &it, NULL);
         int r = lcf_lock(fd, F_SETLKW, F_WRLCK, 1);
         _exit(r == 0 ? 0 : errno == EDEADLK ? 2 : errno == EINTR ? 3 : 4);

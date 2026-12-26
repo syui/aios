@@ -11,6 +11,7 @@ use crate::exec::{self, Image};
 use crate::file::{self, FileRef, Kind};
 use crate::home::Spot;
 use crate::kstack;
+use crate::rt::{self, Rt};
 use crate::sched;
 use crate::smp::MAXCPU;
 use crate::timer::{Clock, Hr};
@@ -35,6 +36,7 @@ pub const NOFILE_SOFT: usize = 1024;
 pub const RLIM_NLIMITS: usize = 16;
 pub const RLIM_INFINITY: u64 = u64::MAX;
 pub const RLIMIT_CPU: usize = 0;
+pub const RLIMIT_RTTIME: usize = 15;
 pub const RLIMIT_FSIZE: usize = 1;
 pub const RLIMIT_DATA: usize = 2;
 pub const RLIMIT_NPROC: usize = 6;
@@ -968,8 +970,8 @@ pub struct Proc {
     pub freezing: bool,
     pub frozen: bool,
     /// nice (-20..19) とスケジューラの決まり (Linux の task の static_prio と policy: スレッドごと。fork とスレッドで
-    /// 受けつぐ)。policy は 0 SCHED_OTHER、1 FIFO、2 RR、3 BATCH、5 IDLE、6 DEADLINE。aios は FIFO / RR / DEADLINE も
-    /// CFS のように回す (覚えて答えるだけ)。rt_priority は FIFO / RR の優先度。reset_on_fork は SCHED_RESET_ON_FORK、
+    /// 受けつぐ)。policy は 0 SCHED_OTHER、1 FIFO、2 RR、3 BATCH、5 IDLE、6 DEADLINE。FIFO と RR は、いつもほかより先に
+    /// 走る (rt.rs。DEADLINE は覚えるだけで、CFS のように回す)。rt_priority は FIFO / RR の優先度。reset_on_fork は SCHED_RESET_ON_FORK、
     /// slice_ns は sched_setattr の sched_runtime (0 は既定: /proc/PID/sched の se.slice)
     pub nice: i8,
     /// 走ってよい CPU (sched_setaffinity。ビットごと。fork とスレッドと exec で受けつぐ: Linux の cpus_mask)
@@ -978,6 +980,9 @@ pub struct Proc {
     pub rt_priority: u8,
     pub reset_on_fork: bool,
     pub slice_ns: u64,
+    pub rt: Rt,
+    /// 待っている PI の futex (futex.rs の lock_pi)
+    pub pi_wait: Option<crate::futex::Key>,
     /// CPU をゆずった数: 眠った (自分から) と、走れるままゆずった (Linux の nvcsw と nivcsw: /proc/PID/sched)
     pub nvcsw: u64,
     pub nivcsw: u64,
@@ -1285,6 +1290,8 @@ impl Proc {
         rt_priority: 0,
         reset_on_fork: false,
         slice_ns: 0,
+        rt: Rt::NEW,
+        pi_wait: None,
         timer_slack_ns: 50_000,
         default_slack_ns: 50_000,
         sysno: -1,
@@ -1970,6 +1977,7 @@ fn free_slot(p: &mut Proc) {
     reparent_kids(i);
     wq_leave(i);
     sched::forget(i);
+    rt::forget(i);
     unlink(i, |p| &mut p.ph);
     let l = LIVE.get();
     l.bits[i / 64] &= !(1u64 << (i % 64));
@@ -2245,7 +2253,11 @@ fn nap_over(i: usize) {
     let p = &mut procs()[i];
     if p.state == State::Sleeping {
         rouse(p);
-        make_way(1, i, p.affinity);
+        if rt::prio(p) != 0 {
+            rt::place(p, &mut 0);
+        } else {
+            make_way(1, i, p.affinity);
+        }
     }
 }
 
@@ -2257,7 +2269,7 @@ fn make_runnable(p: &mut Proc) {
     // いま走っているもの (yield_now) は、CPU からおりるときに並ぶ
     let running = core::mem::replace(&mut p.state, State::Runnable) == State::Running;
     if !running {
-        sched::ready(slot_of(p));
+        rt::ready(slot_of(p));
     }
 }
 
@@ -2778,7 +2790,7 @@ pub fn scheduler() -> ! {
             open_air(false);
         }
         let t0 = crate::timer::uptime_ns();
-        if let Some(i) = sched::pick(crate::smp::id()) {
+        if let Some(i) = rt::pick(crate::smp::id()) {
             let p = &mut procs()[i];
             p.state = State::Running;
             p.nrun += 1;
@@ -2860,7 +2872,7 @@ pub fn scheduler() -> ! {
                 // 順番と cpu.max に。まだ走れるものは、また並ぶ
                 let rest = now.saturating_sub(q.charged_at);
                 let gave = core::mem::take(&mut q.yielded);
-                sched::off(i, rest, q.state == State::Runnable, gave);
+                rt::off(i, rest, q.state == State::Runnable, gave);
                 spend(q, rest);
                 if q.state == State::Zombie
                     && let Some(up) = if q.thread { find_leader_any(q.tgid) } else { find_thread(q.ppid) }
@@ -2895,7 +2907,7 @@ pub fn scheduler() -> ! {
             }
             // 眠ると印をつけてから確かめる (そのあとに起こす CPU は、印を見て割り込みを送る)
             crate::smp::set_idle(true);
-            if sched::waiting(crate::smp::id()) {
+            if rt::waiting(crate::smp::id()) {
                 crate::smp::set_idle(false);
                 continue;
             }
@@ -2968,9 +2980,10 @@ fn sched() {
 pub fn yield_now() {
     let p = current();
     make_runnable(p);
-    // この CPU で走ってはいけなくなった (sched_setaffinity): 走ってよい CPU を起こす
-    if p.affinity >> crate::smp::id() & 1 == 0 {
-        crate::smp::wake_idle_in(1, p.affinity);
+    // この CPU で走ってはいけなくなった (sched_setaffinity): 走ってよい CPU を起こす。割りこまれた FIFO / RR は、もっと低いものを
+    // 走らせている CPU へ (Linux の push_rt_task)
+    if rt::prio(p) != 0 || p.affinity >> crate::smp::id() & 1 == 0 {
+        rt::place(p, &mut (1 << crate::smp::id()));
     }
     sched();
 }
@@ -2980,8 +2993,10 @@ pub fn yield_now() {
 pub fn affinity_changed(t: &Proc) {
     sched::moved(slot_of(t));
     if t.state == State::Running && t.affinity >> t.cpu & 1 == 0 && t.cpu != crate::smp::id() {
-        RESCHED.fetch_or(1 << t.cpu, core::sync::atomic::Ordering::AcqRel);
-        crate::smp::kick(t.cpu);
+        resched(t.cpu);
+    } else if t.state == State::Runnable {
+        // 待っている: 新しく走ってよくなった CPU が眠っているかもしれない
+        rt::place(t, &mut 0);
     }
 }
 
@@ -3225,8 +3240,8 @@ pub fn one_of(chan: usize, r: Result<(), i64>) -> Result<Option<i64>, i64> {
 fn wake_chan(chan: usize, f: impl Fn(&Proc) -> bool) -> usize {
     let mut n = 0;
     let mut woken = 0;
-    // 起こしたものが走ってよい CPU (sched_setaffinity)
-    let mut cpus = 0u64;
+    // 起こしたもののうち、FIFO / RR でないものの数と、それが走ってよい CPU (sched_setaffinity)。used は FIFO / RR にわたした CPU
+    let (mut fair, mut cpus, mut used) = (0, 0u64, 0u64);
     let mut i = HEADS.get()[wq_of(chan)];
     while i != NONE {
         let at = i as usize;
@@ -3235,14 +3250,19 @@ fn wake_chan(chan: usize, f: impl Fn(&Proc) -> bool) -> usize {
         i = p.wq.next;
         if p.state == State::Sleeping && p.chan == chan && f(p) {
             rouse(p);
-            if n == 0 {
+            n += 1;
+            if rt::prio(p) != 0 {
+                rt::place(p, &mut used);
+                continue;
+            }
+            if fair == 0 {
                 woken = at;
             }
             cpus |= p.affinity;
-            n += 1;
+            fair += 1;
         }
     }
-    make_way(n, woken, cpus);
+    make_way(fair, woken, cpus & !used);
     n
 }
 
@@ -3255,7 +3275,7 @@ fn rouse(p: &mut Proc) {
 
 /// n こ起こした (はじめのものが woken、走ってよい CPU が cpus): 眠っている CPU があれば起こす。なければ、走っているもののうち
 /// いちばん先に進んでいるものに、ゆずらせる (Linux の check_preempt_wakeup_fair)。ふだん眠っているもの (音、入力、aiwm) が、計算しつづける
-/// ものに割りこめる。sysctl kernel.sched_wakeup_preempt で止められる
+/// ものに割りこめる。sysctl kernel.sched_wakeup_preempt で止められる。FIFO / RR のものは、ゆずらない
 fn make_way(n: usize, woken: usize, cpus: u64) {
     use core::sync::atomic::Ordering;
     if n == 0 || crate::smp::wake_idle_in(n, cpus) || SCHED_WAKEUP_PREEMPT.load(Ordering::Relaxed) == 0 {
@@ -3272,6 +3292,7 @@ fn make_way(n: usize, woken: usize, cpus: u64) {
         let p = &procs()[k];
         if cpus >> cpu & 1 != 0
             && p.state == State::Running
+            && rt::prio(p) == 0
             && let Some(d) = sched::ahead(k, now.saturating_sub(p.charged_at), woken)
             && last.is_none_or(|(m, _)| d > m)
         {
@@ -3279,8 +3300,7 @@ fn make_way(n: usize, woken: usize, cpus: u64) {
         }
     }
     if let Some((_, cpu)) = last {
-        RESCHED.fetch_or(1 << cpu, Ordering::AcqRel);
-        crate::smp::kick(cpu);
+        resched(cpu);
         crate::smp::PREEMPTS.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -3292,6 +3312,17 @@ pub static SCHED_WAKEUP_PREEMPT: core::sync::atomic::AtomicUsize = core::sync::a
 
 /// CPU ごとの「EL0 へ戻るときにゆずる」印 (起こされたものを、タイムスライスの終わりまで待たせない)
 static RESCHED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// cpu で走っているものに、EL0 へ戻るときにゆずらせる
+pub fn resched(cpu: usize) {
+    RESCHED.fetch_or(1 << cpu, core::sync::atomic::Ordering::AcqRel);
+    crate::smp::kick(cpu);
+}
+
+/// cpu で走っているもの
+pub fn on_cpu(cpu: usize) -> Option<&'static Proc> {
+    ON_CPU[cpu].load(core::sync::atomic::Ordering::Relaxed).checked_sub(1).map(at_slot)
+}
 
 /// この CPU にゆずる印がついていたら消して true (EL0 へ戻る前に見る)
 pub fn take_resched() -> bool {
@@ -3549,6 +3580,10 @@ pub fn weight_changed(p: &Proc) {
     sched::moved(slot_of(p));
 }
 
+pub fn rt_ent(i: usize) -> &'static mut Rt {
+    &mut procs()[i].rt
+}
+
 pub fn sched_cpus(i: usize) -> u64 {
     procs()[i].affinity
 }
@@ -3559,12 +3594,9 @@ pub fn at_slot(i: usize) -> &'static Proc {
 
 /// f に合うスレッドを走らせている CPU に、ゆずらせる (cpu.max で止めた cgroup のもの: EL0 へ戻るときに)
 pub fn resched_running(f: impl Fn(&Proc) -> bool) {
-    use core::sync::atomic::Ordering;
-    for (cpu, on) in ON_CPU.iter().enumerate().take(crate::smp::online()) {
-        let k = on.load(Ordering::Relaxed);
-        if k != 0 && f(&procs()[k - 1]) {
-            RESCHED.fetch_or(1 << cpu, Ordering::AcqRel);
-            crate::smp::kick(cpu);
+    for cpu in 0..crate::smp::online() {
+        if on_cpu(cpu).is_some_and(&f) {
+            resched(cpu);
         }
     }
 }
@@ -3963,7 +3995,10 @@ fn killed_now() {
         p.sig_more.retain(|e| e.0);
         p.sig_more.extend(t.sig_more);
         p.cred = t.cred;
+        let old = rt::prio(p);
         (p.nice, p.affinity, p.policy, p.rt_priority) = (t.nice, t.affinity, t.policy, t.rt_priority);
+        rt::changed(p, old);
+        weight_changed(p);
         (p.slice_ns, p.reset_on_fork) = (t.slice_ns, t.reset_on_fork);
         (p.personality, p.timer_slack_ns, p.default_slack_ns, p.mce_kill) = (t.personality, t.timer_slack_ns, t.default_slack_ns, t.mce_kill);
         (p.ptracer, p.pt_opts, p.pt_seized, p.pt_syscall) = (t.ptracer, t.pt_opts, t.pt_seized, t.pt_syscall);
@@ -4349,7 +4384,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         regroup(child);
     }
     make_runnable(child);
-    crate::smp::wake_idle_in(1, child.affinity);
+    rt::place(child, &mut 0);
     // 空だった cgroup に入った (cgroup.events の populated)
     cgroup_changed(child.cgroup);
     drop(_p);
@@ -4501,8 +4536,9 @@ fn finish_exec(p: &mut Proc, mut img: Image, comm: &str) {
     p.cred.label = img.bprm.label.clone();
     crate::security::bprm_committed_creds(&mut p.cred);
     let mut fatal = img.bprm.fatal;
-    // 前のプログラムの robust futex (Linux の futex_exec_release: 前のアドレス空間で、外す前に)
+    // 前のプログラムの robust futex と PI の futex (Linux の futex_exec_release: 前のアドレス空間で、外す前に)
     crate::futex::exit_robust_list();
+    crate::futex::exit(p.pid);
     crate::rseq::reset(p);
     // PR_SET_SYSCALL_USER_DISPATCH ははずれる
     if core::mem::take(&mut p.sud.on) {
@@ -4762,13 +4798,23 @@ pub fn account_tick() {
 fn account(p: &mut Proc) {
     let now = crate::timer::uptime_ns();
     let ns = now.saturating_sub(core::mem::replace(&mut p.charged_at, now));
-    sched::ran(slot_of(p), ns);
+    rt::ran(slot_of(p), ns);
     spend(p, ns);
 }
 
-/// p が ns 使った: 入れものの cpu.max に
+/// ふつうのものと FIFO / RR とが入れかわる p (優先度はもう変えてある) の、まだ数えていない時間を、ふつうのものとして
+pub fn charge_fair(p: &mut Proc, fair: bool) {
+    let now = crate::timer::uptime_ns();
+    let ns = now.saturating_sub(core::mem::replace(&mut p.charged_at, now));
+    if fair && p.state == State::Running {
+        sched::ran(slot_of(p), ns);
+    }
+}
+
+/// p が ns 使った: 入れものの cpu.max に (FIFO / RR には効かない: Linux の CFS_BANDWIDTH)
 fn spend(p: &Proc, ns: u64) {
     if CPU_MAX.load(core::sync::atomic::Ordering::Relaxed)
+        && rt::prio(p) == 0
         && let Some(h) = CPU_HOOKS.get()
     {
         (h.spend)(p, ns);
@@ -4835,6 +4881,10 @@ pub fn give_way() {
         account(current());
         s.air.store(true, Relaxed);
         yield_now();
+    } else if ns >= LEND_NS && RESCHED.load(Relaxed) >> crate::smp::id() & 1 != 0 && rt::top(crate::smp::id()) > rt::prio(current()) {
+        // FIFO / RR のものが起きて、この CPU を待っている
+        account(current());
+        yield_now();
     } else if ns >= LEND_NS && crate::smp::waited() {
         account(current());
         crate::smp::unlocked(|| {});
@@ -4854,12 +4904,20 @@ pub fn weight(p: &Proc) -> u32 {
     if p.policy == 5 { 3 } else { NICE_WEIGHT[(p.nice as i32 + 20).clamp(0, 39) as usize] }
 }
 
-/// Linux の task_prio の元 (p->prio): SCHED_OTHER などは 120 + nice、FIFO / RR は 99 - rt_priority、DEADLINE は -1
-pub fn kprio(p: &Proc) -> i32 {
+/// Linux の normal_prio: SCHED_OTHER などは 120 + nice、FIFO / RR は 99 - rt_priority、DEADLINE は -1
+pub fn normal_prio(p: &Proc) -> i32 {
     match p.policy {
         1 | 2 => 99 - p.rt_priority as i32,
         6 => -1,
         _ => 120 + p.nice as i32,
+    }
+}
+
+/// Linux の p->prio: normal_prio か、PI で上げられていれば、それ
+pub fn kprio(p: &Proc) -> i32 {
+    match p.rt.boost {
+        0 => normal_prio(p),
+        b => normal_prio(p).min(99 - b as i32),
     }
 }
 
@@ -4874,13 +4932,19 @@ pub fn slice_ns(p: &Proc) -> u64 {
 
 /// タイマの割り込みから: いま動いているものがタイムスライスを使いきって、この CPU で走れるものが待っているか (ゆずるか)
 pub fn slice_expired() -> bool {
-    let ticks = SCHED_TIMESLICE_TICKS.load(core::sync::atomic::Ordering::Relaxed) as u32;
-    cur().is_some_and(|i| procs()[i].slice >= ticks) && sched::waiting(crate::smp::id())
+    let (ticks, cpu) = (SCHED_TIMESLICE_TICKS.load(core::sync::atomic::Ordering::Relaxed) as u32, crate::smp::id());
+    let Some(p) = cur().map(|i| &mut procs()[i]) else { return false };
+    if rt::prio(p) != 0 {
+        return rt::tick(p);
+    }
+    p.slice >= ticks && sched::waiting(cpu) || rt::over_fair(cpu)
 }
 
-/// sched_yield: 順番をゆずる (1 スライスぶん後ろに)。この CPU で待っているものがいなければ、そのまま
+/// sched_yield: 順番をゆずる (1 スライスぶん後ろに。FIFO / RR は、同じ優先度のもののうしろに)。この CPU で待っているものがいなければ、
+/// そのまま
 pub fn yield_voluntary() {
-    if sched::waiting(crate::smp::id()) {
+    let cpu = crate::smp::id();
+    if rt::top(cpu) != 0 || rt::prio(current()) == 0 && sched::waiting(cpu) {
         current().yielded = true;
         yield_now();
     }
@@ -5150,7 +5214,7 @@ pub fn interrupt(t: &mut Proc) {
     match t.state {
         State::Sleeping if !t.nointr && (!t.killable || t.killed) => {
             make_runnable(t);
-            crate::smp::wake_idle_in(1, t.affinity);
+            rt::place(t, &mut 0);
         }
         // ほかの CPU のユーザーモードで走っている: すぐに戻ってきてもらう
         State::Running => crate::smp::kick(t.cpu),

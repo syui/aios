@@ -43,6 +43,7 @@ httpd -p 80 -h /www
 # 読まない相手: 90 はずっと、91 は 1 秒でおわる (読んでいないものをのこして)
 nc -l -p 90 -e sleep 1000 &
 nc -l -p 91 -e sleep 1 &
+nc -l -p 92 -e sleep 1000 &
 for f in far lossy; do echo "$f: $(wget -q -O - http://10.0.9.1/$f | md5sum)"; done
 for e in /sys/class/input/input*; do echo "input: $(cat $e/name) $(readlink -f $e | sed 's,.*/devices/,,; s,input/input.*,input,')"; done
 echo "x86-net: ready"
@@ -242,6 +243,26 @@ class Peer:
             self.tcp(sport, dport, 1001 + at, a[3] + 1, ACK, b"y" * 1000)
         g = self.wait(sport, lambda g: g[4] > 1001 + 60000, 5)
         return None if g else "stuck at %s" % max(g[4] for g in self.got if g[2] == sport)
+
+    def after_fin(self, sport, dport):
+        """終わり (FIN) のあとに、もっと送る (だめならなぜか): 受けとられない (確認の番号は FIN まで)"""
+        self.tcp(sport, dport, 1000, 0, SYN)
+        a = self.wait(sport, lambda g: g[5] & SYN, 5)
+        if not a:
+            return "no SYN-ACK"
+        self.tcp(sport, dport, 1001, a[3] + 1, ACK | PSH | FIN, b"abc")
+        if not self.wait(sport, lambda g: g[4] == 1005, 5):
+            return "no ACK of the FIN"
+        # 番号のつづいたものと、FIN の前からまたぐもの
+        for k in range(5):
+            self.tcp(sport, dport, 1005, a[3] + 1, ACK | PSH, b"z" * 10)
+            self.tcp(sport, dport, 1004, a[3] + 1, ACK | PSH, b"z" * 10)
+        # 知らせた窓の外 (古い番号) には、いまの番号で答える
+        time.sleep(0.3)
+        self.tcp(sport, dport, 1001, a[3] + 1, ACK | PSH, b"a")
+        time.sleep(0.5)
+        acks = sorted({g[4] for g in self.got if g[2] == sport and not g[5] & SYN})
+        return None if acks == [1005] else "acknowledged up to %s" % acks
 
     def far_get(self, sport, path, lose=(), rtt=RTT, stall=0):
         """rtt 秒はなれた相手として aios の httpd から落とす (aios が送る側): 届いたものを rtt 秒あとに見て、2 つに 1 つ
@@ -518,6 +539,8 @@ def main():
         # 知らせた窓 (wscale のぶん切りすてたもの) の先まで、読まれないまま送る。相手の箱には入るので受けとる
         r = peer.overrun(5200, 90)
         check("data past the edge of the window that fits the buffer", r is None, r)
+        r = peer.after_fin(5220, 92)
+        check("data after the FIN is not taken", r is None, r)
         r = peer.fetch(5210, 0.02)
         check("and the kernel lives on", r == "hello", r)
         # 読んでいないものをのこして閉じたら、FIN でなく RST

@@ -575,6 +575,38 @@ impl TmpInode {
         self.touch();
         Ok(())
     }
+
+    /// rename の中身。mark (RENAME_WHITEOUT) は、動かしたあとの元の名前に置くもの
+    fn rename_in(&self, old: &str, newdir: &InodeRef, new: &str, mark: Option<Rc<TmpInode>>) -> Result<(), i64> {
+        crate::vfs::name_changed(self.id(), old);
+        crate::vfs::name_changed(newdir.id(), new);
+        let nd = TmpInode::downcast(newdir, &self.sb)?;
+        let child = self.with_dir(|m| m.get(old).cloned().ok_or(-ENOENT))?;
+        let is_dir = matches!(*child.node.borrow(), Node::Dir(_));
+        if is_dir && contains(&child, nd.ino) {
+            return Err(crate::why::inval());
+        }
+        // 上書きするなら、その名前の読む位置を引きつぐ (Linux の simple_offset_rename)
+        let mut keep = None;
+        if let Ok(existing) = nd.with_dir(|m| m.get(new).cloned().ok_or(-ENOENT)) {
+            if existing.ino == child.ino {
+                return Ok(());
+            }
+            keep = nd.pos.borrow().names.get(new).map(|e| e.0);
+            nd.unlink(new, is_dir)?;
+        }
+        self.with_dir(|m| Ok(m.remove(old)))?;
+        self.pos.borrow_mut().remove(old);
+        if is_dir {
+            self.attr.borrow_mut().nlink -= 1;
+        }
+        if let Some(w) = mark {
+            self.insert(old, w)?;
+        }
+        nd.insert_at(new, child, keep)?;
+        self.touch();
+        Ok(())
+    }
 }
 
 /// どのディレクトリにも入っていないファイル (memfd_create)。みんな同じ見えない tmpfs のもの。
@@ -932,6 +964,24 @@ impl Inode for TmpInode {
         }
     }
 
+    // Linux の tmpfs と同じく、書いたページも DIRTY にはしない (noop_dirty_folio: 書き出すところがない)
+    fn cache_bits(&self, w: &mut crate::vfs::CacheBits) -> u64 {
+        let have = crate::vfs::CacheBits::HAVE;
+        match &*self.node.borrow() {
+            Node::File(Data::Static(b)) => {
+                let n = b.len().div_ceil(PGSIZE) as u64;
+                (w.from..w.end().min(n)).for_each(|p| w.set(have, p));
+                if n > w.end() { w.end() } else { u64::MAX }
+            }
+            Node::File(Data::Owned(d)) => {
+                let end = w.end() as usize;
+                d.pages.range(w.from as usize..end).filter(|(_, f)| !f.blank()).for_each(|(&p, _)| w.set(have, p as u64));
+                d.pages.range(end..).next().map_or(u64::MAX, |(&p, _)| p as u64)
+            }
+            _ => u64::MAX,
+        }
+    }
+
     /// ファイルの foff のページそのもの (参照をひとつ足して)。Linux の tmpfs (shmem_fault) と同じく、読むだけでも
     /// ページをとる (穴は 0 のページに。上限なら ENOSPC: SIGBUS)。まわりのページ (fault-around: noio で呼ぶ) の穴は
     /// None で、ページを作らない (Linux の filemap_map_pages はページキャッシュにあるものだけを写す)
@@ -1071,18 +1121,27 @@ impl Inode for TmpInode {
     }
 
     fn seals(&self) -> Option<u32> {
-        self.seals.get()
+        // memfd でない tmpfs のファイルは、もう何も足せない (Linux の shmem_get_inode の F_SEAL_SEAL)
+        self.seals.get().or(matches!(&*self.node.borrow(), Node::File(_)).then_some(F_SEAL_SEAL))
     }
 
-    fn add_seals(&self, s: u32) -> Result<(), i64> {
-        let cur = self.seals.get().ok_or_else(|| crate::why::inval())?;
+    // Linux の memfd_add_seals
+    fn add_seals(&self, mut s: u32) -> Result<(), i64> {
+        let cur = self.seals().ok_or_else(|| crate::why::inval())?;
         if s & !(F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE | F_SEAL_EXEC) != 0 {
             return Err(crate::why::inval());
         }
         if cur & F_SEAL_SEAL != 0 {
             return Err(-EPERM);
         }
-        // F_SEAL_WRITE は、書ける共有の写像が残っていると Linux では EBUSY。まだ写像までは見ない
+        // 実行できるものを封じれば、中身も (はじめから W^X に)
+        if s & F_SEAL_EXEC != 0 && self.attr.borrow().mode & 0o111 != 0 {
+            s |= F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
+        }
+        // 書ける (mprotect で書けるようにできる) 共有の写しが残っていれば EBUSY: 封のあとに中身が変わってはいけない
+        if s & F_SEAL_WRITE != 0 && cur & F_SEAL_WRITE == 0 && crate::vm::file_maps(|i, v| v.shared && !v.nowrite && i.id() == self.id()) > 0 {
+            return Err(-16); // EBUSY
+        }
         self.seals.set(Some(cur | s));
         Ok(())
     }
@@ -1220,31 +1279,14 @@ impl Inode for TmpInode {
     }
 
     fn rename(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {
-        crate::vfs::name_changed(self.id(), old);
-        crate::vfs::name_changed(newdir.id(), new);
-        let nd = TmpInode::downcast(newdir, &self.sb)?;
-        let child = self.with_dir(|m| m.get(old).cloned().ok_or(-ENOENT))?;
-        let is_dir = matches!(*child.node.borrow(), Node::Dir(_));
-        if is_dir && contains(&child, nd.ino) {
-            return Err(crate::why::inval());
-        }
-        // 上書きするなら、その名前の読む位置を引きつぐ (Linux の simple_offset_rename)
-        let mut keep = None;
-        if let Ok(existing) = nd.with_dir(|m| m.get(new).cloned().ok_or(-ENOENT)) {
-            if existing.ino == child.ino {
-                return Ok(());
-            }
-            keep = nd.pos.borrow().names.get(new).map(|e| e.0);
-            nd.unlink(new, is_dir)?;
-        }
-        self.with_dir(|m| Ok(m.remove(old)))?;
-        self.pos.borrow_mut().remove(old);
-        if is_dir {
-            self.attr.borrow_mut().nlink -= 1;
-        }
-        nd.insert_at(new, child, keep)?;
-        self.touch();
-        Ok(())
+        self.rename_in(old, newdir, new, None)
+    }
+
+    fn rename_whiteout(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<Option<InodeRef>, i64> {
+        // 先に作る: 数の上限 (ENOSPC) なら、名前も変えない
+        let mark = TmpInode::new(&self.sb, crate::vfs::S_IFCHR, Node::Dev(0, 0))?;
+        self.rename_in(old, newdir, new, Some(mark.clone()))?;
+        Ok(Some(mark))
     }
 
     fn exchange(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {
@@ -1283,6 +1325,10 @@ impl Inode for TmpInode {
             crate::vfs::dir_changed(self.id());
         }
         let mut a = self.attr.borrow_mut();
+        // 実行のビットを封じた memfd (Linux の shmem_setattr)
+        if self.seals.get().is_some_and(|s| s & F_SEAL_EXEC != 0) && (mode ^ a.mode) & 0o111 != 0 {
+            return Err(-EPERM);
+        }
         a.mode = (a.mode & S_IFMT) | (mode & 0o7777);
         a.ctime = now();
         Ok(())

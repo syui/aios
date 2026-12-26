@@ -2,13 +2,19 @@
 //   listns の spare2 が 0 でなければ EINVAL、mremap で伸ばした先がファイルにありえない位置なら EINVAL、
 //   まだどこにもつけていないマウント (fsmount、open_tree の OPEN_TREE_CLONE) の口の statmount (STATMOUNT_BY_FD)、
 //   からっぽのマウントの namespace をほかの namespace から見る statmount と listmount、
-//   ソケットの拡張属性が 128 こか 128 KiB のときの書きかえ (ENOSPC だった)
+//   ソケットの拡張属性が 128 こか 128 KiB のときの書きかえ (ENOSPC だった)、
+//   open の O_CREAT | O_DIRECTORY | O_EXCL (ディレクトリを作ってそのまま開く: EINVAL だった)、
+//   入っていない送り元の MCAST_LEAVE_SOURCE_GROUP のあとも組のものが届く (何も届かなくなった)、
+//   sched_setattr の SCHED_FLAG_KEEP_PARAMS でほかの決まりにするのは EINVAL (変えないで 0 だった)
 // それと、はなれたマウントの中のもののマウントの番号 (statx)、もとの名前へのリンク (EXDEV: これは前からおなじ)。root でだけ
 // test/ldiff.sh --root linux75 で Linux とくらべる。CI (vm-ctests) では、want とちがえば 1
 // gcc -O2 -static -o linux75 test/linux75.c
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -16,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -94,6 +101,157 @@ static uint64_t mid(int fd, const char *n, int *root) {
   return x.stx_mnt_id;
 }
 
+// open でディレクトリを作る
+#define MKDIR (O_CREAT | O_DIRECTORY | O_EXCL)
+static const char *O(long r) {
+  const char *s = E(r);
+  if (r >= 0) close((int)r), s = "ok";
+  return s;
+}
+static long oa2(int dirfd, const char *path, uint64_t flags, uint64_t mode, uint64_t resolve) {
+  return syscall(437, dirfd, path, &(uint64_t[3]){flags, mode, resolve}, 24);
+}
+static void mkdir_open(void) {
+  char top[] = "/tmp/linux75dXXXXXX";
+  if (!mkdtemp(top) || chdir(top)) {
+    perror("mkdtemp");
+    return;
+  }
+  mode_t um = umask(022);
+  // どの版でも EINVAL
+  T("mkdir no O_EXCL", "EINVAL", 0, "%s", O(open("d", O_CREAT | O_DIRECTORY, 0755)));
+  T("mkdir O_RDWR", "EINVAL", 0, "%s", O(open("d", MKDIR | O_RDWR, 0755)));
+  T("mkdir O_WRONLY", "EINVAL", 0, "%s", O(open("d", MKDIR | O_WRONLY, 0755)));
+  T("mkdir O_TRUNC", "EINVAL", 0, "%s", O(open("d", MKDIR | O_TRUNC, 0755)));
+  T("mkdir O_TMPFILE", "EINVAL", 0, "%s", O(open("d", MKDIR | O_TMPFILE | O_RDWR, 0755)));
+  T("mkdir none", "ENOENT", 0, "%s", E(access("d", F_OK)));
+
+  int in = inotify_init1(IN_NONBLOCK);
+  inotify_add_watch(in, ".", IN_CREATE | IN_OPEN | IN_CLOSE);
+  int fd = open("d", MKDIR | O_CLOEXEC, 07777);
+  T("mkdir", "ok", "EINVAL", "%s", fd < 0 ? E(-1) : "ok");
+  if (fd >= 0) {
+    struct stat a = {0}, b = {0};
+    fstat(fd, &a), stat("d", &b);
+    T("mkdir stat", "1 41755", 0, "%d %o", a.st_ino == b.st_ino && a.st_dev == b.st_dev, a.st_mode);
+    T("mkdir flags", "1 1", 0, "%d %d", fcntl(fd, F_GETFD), (fcntl(fd, F_GETFL) & (O_CREAT | O_EXCL | O_DIRECTORY)) == O_DIRECTORY);
+    char ev[400] __attribute__((aligned(8))), got[80] = "";
+    long n = read(in, ev, sizeof ev);
+    for (long i = 0; i < n; i += sizeof(struct inotify_event) + ((struct inotify_event *)(ev + i))->len)
+      snprintf(got + strlen(got), sizeof got - strlen(got), "%s%x", i ? " " : "", ((struct inotify_event *)(ev + i))->mask);
+    T("mkdir events", "40000100 40000020", 0, "%s", got);
+    const char *in1 = O(openat(fd, "f", O_CREAT | O_RDWR, 0600)), *in2 = O(openat(fd, "e/", MKDIR, 0700));
+    T("mkdir inside", "ok ok 1", 0, "%s %s %d", in1, in2, !access("d/e/.", F_OK));
+    fchmod(fd, 02775);
+    close(openat(fd, "g", MKDIR, 0750));
+    stat("d/g", &a);
+    T("mkdir in setgid", "42750", 0, "%o", a.st_mode);
+    close(fd);
+
+    if (symlink("nowhere", "l") || symlink("d", "ld")) perror("symlink");
+    close(open("f", O_CREAT, 0600));
+    static const char *const there[] = {"d", "d/", "f", "l", "ld", "ld/", ".", "..", "/", "d/."};
+    for (unsigned i = 0; i < sizeof there / sizeof *there; i++) {
+      char at[40];
+      snprintf(at, sizeof at, "mkdir over %s", there[i]);
+      const char *r1 = O(open(there[i], MKDIR, 0755)), *r2 = O(oa2(AT_FDCWD, there[i], MKDIR, 0755, 0x10 /* RESOLVE_IN_ROOT */));
+      T(at, "EEXIST EEXIST", 0, "%s %s", r1, r2);
+    }
+    const char *r1 = O(open("no/x", MKDIR, 0755)), *r2 = O(open("f/x", MKDIR, 0755));
+    T("mkdir in none", "ENOENT ENOTDIR", 0, "%s %s", r1, r2);
+    r1 = O(oa2(AT_FDCWD, "d/b///", MKDIR, 0755, 0x8 /* RESOLVE_BENEATH */)), r2 = O(oa2(AT_FDCWD, "../x", MKDIR, 0755, 0x8));
+    T("mkdir BENEATH", "ok EXDEV 0", 0, "%s %s %d", r1, r2, access("d/b/.", F_OK));
+    r1 = O(oa2(AT_FDCWD, "o", MKDIR | O_PATH, 0, 0)), r2 = O(open("o", MKDIR | O_PATH, 0755));
+    T("mkdir O_PATH", "EINVAL ENOENT", 0, "%s %s", r1, r2);
+    r1 = O(oa2(AT_FDCWD, "o", MKDIR | 1ull << 32, 0755, 0)), r2 = O(openat(AT_FDCWD, "", MKDIR | 1 << 26, 0755));
+    T("mkdir regular, empty", "EINVAL EEXIST", 0, "%s %s", r1, r2);
+    r1 = O(open("direct", MKDIR | O_DIRECT, 0755));
+    T("mkdir O_DIRECT", "EINVAL 0", 0, "%s %d", r1, access("direct", F_OK));
+    fflush(stdout);
+    int k = fork(), st = 0;
+    if (!k) {
+      if (chmod(".", 0755) || setresuid(65534, 65534, 65534)) _exit(100);
+      _exit(open("n", MKDIR, 0755) < 0 ? errno : 0);
+    }
+    waitpid(k, &st, 0);
+    T("mkdir nobody", "13", 0, "%d", WEXITSTATUS(st));
+    if (!mount("linux75", "d", "tmpfs", MS_RDONLY, 0)) {
+      r1 = O(open("d/x", MKDIR, 0755));
+      T("mkdir read-only", "EROFS", 0, "%s", r1);
+      umount2("d", MNT_DETACH);
+    }
+  }
+  close(in);
+  umask(um);
+  static const char *const all[] = {"d/f", "f", "l", "ld"}, *const dirs[] = {"d/e", "d/g", "d/b", "d", "direct"};
+  for (unsigned i = 0; i < 4; i++) unlink(all[i]);
+  for (unsigned i = 0; i < 5; i++) rmdir(dirs[i]);
+  if (chdir("/")) perror("chdir");
+  T("mkdir cleaned", "0", 0, "%s", E(rmdir(top)));
+}
+
+// 組に入ってから、入っていない送り元をやめる (EADDRNOTAVAIL): しくじっただけなので、組のものはそのまま届く。7.4 までは、
+// しぼりかたが INCLUDE {} に変わって、何も届かなくなった
+static const char *heard(int rx, int tx, const void *to, socklen_t len) {
+  char b[8] = "";
+  if (sendto(tx, "hello", 6, 0, to, len) != 6) return E(-1);
+  return recv(rx, b, sizeof b, 0) == 6 && !strcmp(b, "hello") ? "heard" : E(-1);
+}
+
+static void leave_source(void) {
+  struct timeval tv = {0, 300000};
+  int one = 1, lo = if_nametoindex("lo");
+  struct sockaddr_in g = {.sin_family = AF_INET, .sin_port = htons(7505), .sin_addr.s_addr = htonl(0xef090909)};
+  struct sockaddr_in src = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000009)};
+  struct ip_mreqn m = {.imr_multiaddr = g.sin_addr, .imr_ifindex = lo};
+  struct group_source_req r = {.gsr_interface = lo};
+  int rx = socket(AF_INET, SOCK_DGRAM, 0), tx = socket(AF_INET, SOCK_DGRAM, 0);
+  setsockopt(rx, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  setsockopt(rx, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  bind(rx, (void *)&g, sizeof g);
+  setsockopt(tx, IPPROTO_IP, IP_MULTICAST_IF, &m, sizeof m);
+  const char *in = E(setsockopt(rx, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m));
+  T("join", "0 heard", 0, "%s %s", in, heard(rx, tx, &g, sizeof g));
+  memcpy(&r.gsr_group, &g, sizeof g);
+  memcpy(&r.gsr_source, &src, sizeof src);
+  T("leave a source", "EADDRNOTAVAIL", 0, "%s", E(setsockopt(rx, IPPROTO_IP, MCAST_LEAVE_SOURCE_GROUP, &r, sizeof r)));
+  T(" and after it", "heard", "EAGAIN", "%s", heard(rx, tx, &g, sizeof g));
+  close(rx), close(tx);
+
+  // IPv6 は、しぼりかたを読む (lo には ff00::/8 への道がないので、送れない)
+  struct sockaddr_in6 g6 = {.sin6_family = AF_INET6}, src6 = {.sin6_family = AF_INET6};
+  inet_pton(AF_INET6, "ff12::7575", &g6.sin6_addr);
+  inet_pton(AF_INET6, "fe80::9", &src6.sin6_addr);
+  struct ipv6_mreq m6 = {.ipv6mr_multiaddr = g6.sin6_addr, .ipv6mr_interface = lo};
+  rx = socket(AF_INET6, SOCK_DGRAM, 0);
+  T("join v6", "0", 0, "%s", E(setsockopt(rx, IPPROTO_IPV6, IPV6_JOIN_GROUP, &m6, sizeof m6)));
+  memcpy(&r.gsr_group, &g6, sizeof g6);
+  memcpy(&r.gsr_source, &src6, sizeof src6);
+  T("leave a source v6", "EADDRNOTAVAIL", 0, "%s", E(setsockopt(rx, IPPROTO_IPV6, MCAST_LEAVE_SOURCE_GROUP, &r, sizeof r)));
+  struct group_filter gf = {.gf_interface = lo, .gf_fmode = 9};
+  memcpy(&gf.gf_group, &g6, sizeof g6);
+  socklen_t gl = GROUP_FILTER_SIZE(0);
+  in = E(getsockopt(rx, IPPROTO_IPV6, MCAST_MSFILTER, &gf, &gl));
+  T(" and after it v6", "0 exclude", "0 include", "%s %s", in, gf.gf_fmode == MCAST_EXCLUDE ? "exclude" : gf.gf_fmode == MCAST_INCLUDE ? "include" : "?");
+  close(rx);
+}
+
+// KEEP_PARAMS (決まりはそのまま) で、ほかの決まりに
+static void keep_params(void) {
+  struct {
+    uint32_t size, policy;
+    uint64_t flags;
+    int32_t nice;
+    uint32_t prio;
+    uint64_t runtime, deadline, period;
+  } a = {48, SCHED_BATCH, 0x10, 0, 0, 0, 0, 0};
+  const char *x1 = E(syscall(SYS_sched_setattr, 0, &a, 0));
+  int now = sched_getscheduler(0);
+  a.policy = SCHED_OTHER;
+  const char *x2 = E(syscall(SYS_sched_setattr, 0, &a, 0));
+  T("KEEP_PARAMS and another policy", "EINVAL, now 0, same 0", "0, now 0, same 0", "%s, now %d, same %s", x1, now, x2);
+}
+
 int main(void) {
   if (geteuid()) return puts("skip: not root"), 0;
   setvbuf(stdout, 0, _IOLBF, 0);
@@ -121,6 +279,10 @@ int main(void) {
   void *v = mremap(q, 0x8000, 0x20000, MREMAP_MAYMOVE);
   T("grow over the end", "EINVAL", "ok", "%s", v == MAP_FAILED ? E(-1) : "ok");
   close(fd);
+
+  mkdir_open();
+  leave_source();
+  keep_params();
 
   // ソケットの拡張属性: 限りは、書いたあとの数と大きさで
   int so = socket(AF_UNIX, SOCK_STREAM, 0), n = 0;

@@ -189,6 +189,43 @@ pub struct FaultRa {
     pub end: u64,
 }
 
+/// cachestat が 1 度に見るページのまど: from から SPAN ページの、あるもの、汚れたもの、書いているものの印
+pub struct CacheBits {
+    pub from: u64,
+    /// 数えるところ (この中だけ)
+    first: u64,
+    last: u64,
+    bits: [[u64; CacheBits::SPAN as usize / 64]; 3],
+}
+
+impl CacheBits {
+    pub const SPAN: u64 = 1024;
+    pub const HAVE: usize = 0;
+    pub const DIRTY: usize = 1;
+    pub const WRITEBACK: usize = 2;
+
+    /// first から last (含む) のうち、at のあるまど
+    pub fn new(at: u64, first: u64, last: u64) -> CacheBits {
+        CacheBits { from: at & !(Self::SPAN - 1), first, last, bits: [[0; Self::SPAN as usize / 64]; 3] }
+    }
+
+    /// まどの終わりの次
+    pub fn end(&self) -> u64 {
+        self.from + Self::SPAN
+    }
+
+    pub fn set(&mut self, kind: usize, page: u64) {
+        if page >= self.from.max(self.first) && page < self.end() && page <= self.last {
+            let i = page - self.from;
+            self.bits[kind][i as usize / 64] |= 1 << (i % 64);
+        }
+    }
+
+    pub fn count(&self, kind: usize) -> u64 {
+        self.bits[kind].iter().map(|b| b.count_ones() as u64).sum()
+    }
+}
+
 pub trait Inode {
     /// (ファイルシステムの番号, inode 番号)
     fn id(&self) -> (usize, u64);
@@ -313,10 +350,20 @@ pub trait Inode {
     fn resident(&self, _foff: usize) -> Option<bool> {
         None
     }
+    /// w のまど (CacheBits) の中で、メモリにあるページと、まだ書いていないもの、いま書いているものに印 (cachestat)。
+    /// 答えは、まどの先で次にページのありそうなところ (なければ u64::MAX)。vm.rs の写しの表の分は呼ぶほうが足す
+    fn cache_bits(&self, _w: &mut CacheBits) -> u64 {
+        u64::MAX
+    }
     /// ファイルハンドル (name_to_handle_at。Linux の export_operations の encode_fh): (種類, 中身)。parent は
     /// AT_HANDLE_CONNECTABLE のディレクトリでないもの (親も入れる)。作れないファイルシステムは None
     fn encode_fh(&self, _parent: Option<&InodeRef>) -> Option<(i32, Vec<u8>)> {
         None
+    }
+    /// ディレクトリを作ってそのまま開くこと (open の O_CREAT | O_DIRECTORY) ができないファイルシステムか (Linux の
+    /// SB_I_NO_ATOMIC_MKDIR: FUSE)。名前を引く前に EOPNOTSUPP
+    fn no_atomic_mkdir(&self) -> bool {
+        false
     }
     /// ハンドルを解けるか (fh_to_dentry) と、親つきのものも解けるか (fh_to_parent: AT_HANDLE_CONNECTABLE)
     fn can_decode_fh(&self) -> (bool, bool) {
@@ -438,6 +485,15 @@ pub trait Inode {
     /// できないファイルシステムは EINVAL (Linux と同じ)
     fn exchange(&self, _old: &str, _newdir: &InodeRef, _new: &str) -> Result<(), i64> {
         Err(crate::why::inval())
+    }
+    /// RENAME_WHITEOUT: rename して、元の名前に文字の装置の 0:0 (overlayfs の「消した」の印) をのこす。1 つの操作で: 印を
+    /// 作れなければ (ENOSPC など) 名前も変えない。答えはその印 (サーバーが作る FUSE は None)。できないファイルシステムは EINVAL
+    fn rename_whiteout(&self, _old: &str, _newdir: &InodeRef, _new: &str) -> Result<Option<InodeRef>, i64> {
+        Err(crate::why::inval())
+    }
+    /// RENAME_NOREPLACE: 先がないのは呼ぶほうが見てある。ほかの機械も変えられるもの (FUSE) は、サーバーにも言う
+    fn rename_noreplace(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {
+        self.rename(old, newdir, new)
     }
     /// O_TMPFILE: このディレクトリのファイルシステムに、名前のない (リンクが 0 の) ふつうのファイルを作る。
     /// 閉じたら消える。linkable なら一度だけ link で名前をつけられる (Linux の I_LINKABLE。ほかのリンクが 0 の
@@ -753,18 +809,24 @@ impl Drop for PollWaiter {
     }
 }
 
-pub fn write_sealed(ino: &InodeRef, off: usize, len: usize) -> Result<(), i64> {
+/// 封じた memfd に書ける長さ (Linux の shmem_write_begin はページごとに見るので、伸びないところまでのページは書く)。
+/// 書けなければ EPERM
+pub fn write_sealed(ino: &InodeRef, off: usize, len: usize) -> Result<usize, i64> {
     const F_SEAL_GROW: u32 = 4;
     const F_SEAL_WRITE: u32 = 8;
     const F_SEAL_FUTURE_WRITE: u32 = 0x10;
-    let Some(s) = ino.seals() else { return Ok(()) };
+    let Some(s) = ino.seals() else { return Ok(len) };
     if len > 0 && s & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
         return Err(-EPERM);
     }
-    if s & F_SEAL_GROW != 0 && off + len > ino.meta().size as usize {
-        return Err(-EPERM);
+    if s & F_SEAL_GROW == 0 {
+        return Ok(len);
     }
-    Ok(())
+    match ino.meta().size as usize {
+        size if off + len <= size => Ok(len),
+        size if off < size & !0xfff => Ok((size & !0xfff) - off),
+        _ => Err(-EPERM),
+    }
 }
 
 /// RLIMIT_FSIZE をこえた: 自分のスレッドに SIGXFSZ を送って EFBIG (Linux の send_sig(SIGXFSZ, current, 0): SI_USER で自分から)

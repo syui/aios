@@ -624,6 +624,15 @@ pub fn uts_owner() -> (u32, u32) {
     (take_uid(0).unwrap_or(0), take_gid(0).unwrap_or(0))
 }
 
+/// NET の namespace ごとの /proc/sys/net の値 (sysctl.rs の NET_SCOPED) の持ち主に見せるもの (Linux の net_ctl_set_ownership):
+/// 自分の NET の中なら、いまのユーザーの namespace の root、ほかは root
+pub fn net_owner() -> (u32, u32) {
+    if net().is_none() {
+        return (0, 0);
+    }
+    (take_uid(0).unwrap_or(0), take_gid(0).unwrap_or(0))
+}
+
 /// uname の sysname (/proc/sys/kernel/ostype)
 pub fn sysname() -> &'static str {
     match uname() {
@@ -1442,6 +1451,8 @@ pub struct NsInode {
     pub which: Which,
 }
 
+/// nsfs のハンドルの種類 (name_to_handle_at)
+const FILEID_NSFS: i32 = 0xf1;
 static NSFS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 fn nsfs_id() -> usize {
@@ -1519,6 +1530,16 @@ impl crate::vfs::Inode for NsInode {
 
     fn set_mtime(&self, _ns: u64) -> Result<(), i64> {
         Err(-EPERM)
+    }
+
+    /// ハンドル (struct nsfs_file_handle): ns_id (使いまわさない番号)、種類、番号
+    fn can_decode_fh(&self) -> (bool, bool) {
+        (true, false)
+    }
+
+    fn encode_fh(&self, parent: Option<&crate::vfs::InodeRef>) -> Option<(i32, Vec<u8>)> {
+        let (w, id) = (&self.which, self.which.id());
+        parent.is_none().then(|| (FILEID_NSFS, [&ns_id(id).to_le_bytes()[..], &(w.flag() as u32).to_le_bytes(), &(id as u32).to_le_bytes()].concat()))
     }
 
     /// NSFS_MAGIC
@@ -1685,46 +1706,34 @@ pub fn ns_id(inum: u64) -> u64 {
     }
 }
 
-/// 使われている (Linux の active な) namespace: 番号 (inum) → (種類 CLONE_NEW*, 持ち主のユーザーの namespace の番号。
-/// はじめのユーザーの namespace は 0)。はじめのものはいつも。プロセスが入っているもの (cred の ns、pid は入っているものと
-/// 子のためのもの)、nsfs の口 (開いた fd) のもの、それらの持ち主のユーザーの namespace と、その外のもの (Linux の
-/// __ns_ref_active_get が持ち主をたどる)
-fn active() -> alloc::collections::BTreeMap<u64, (u64, u64)> {
-    let mut m = alloc::collections::BTreeMap::new();
-    for (id, kind) in [(INIT_IPC, CLONE_NEWIPC), (INIT_UTS, CLONE_NEWUTS), (INIT_PID, CLONE_NEWPID), (INIT_CGROUP, CLONE_NEWCGROUP), (INIT_NET, CLONE_NEWNET), (INIT_MNT, CLONE_NEWNS)] {
-        m.insert(id, (kind, INIT_USER));
-    }
-    m.insert(INIT_USER, (CLONE_NEWUSER, 0));
-    let add = |w: &Which, m: &mut alloc::collections::BTreeMap<u64, (u64, u64)>| {
-        let mut at = w.owner();
+/// 使われている (Linux の active な) namespace をみな f に (同じものが何度か来る)。はじめのものはいつも。プロセスが入って
+/// いるもの (cred の ns、pid は入っているものと子のためのもの)、nsfs の口 (開いた fd) のもの、それらの持ち主のユーザーの
+/// namespace と、その外のもの (Linux の __ns_ref_active_get が持ち主をたどる)
+fn each_active(mut f: impl FnMut(&Which)) {
+    let mut add = |w: Which| {
+        let mut at = w.owner().clone();
         if !matches!(w, Which::User(_)) {
-            m.insert(w.id(), (w.flag(), id_of(at)));
+            f(&w);
         }
         while let Some(u) = at {
-            m.insert(u.id, (CLONE_NEWUSER, id_of(&u.by.user)));
-            at = &u.by.user;
+            at = u.by.user.clone();
+            f(&Which::User(Some(u)));
         }
+        f(&Which::User(None));
     };
+    let all = |n: &Ns| [Which::Uts(n.uts.clone()), Which::Ipc(n.ipc.clone()), Which::Net(n.net.clone()), Which::Mnt(n.mnt.clone()), Which::Pid(n.pid.clone()), Which::User(n.user.clone()), Which::Cgroup(n.cgroup.clone())];
+    for w in [Which::Uts(None), Which::Ipc(None), Which::Net(None), Which::Mnt(None), Which::Pid(None), Which::Cgroup(None)] {
+        add(w);
+    }
     let mut open = Vec::new();
     for p in crate::proc::live() {
         if p.state == crate::proc::State::Zombie {
             continue;
         }
-        let n = &p.cred.ns;
         if p.pid_ns.is_some() {
             open.push(Which::Pid(p.pid_ns.clone()));
         }
-        for w in [
-            Which::Uts(n.uts.clone()),
-            Which::Ipc(n.ipc.clone()),
-            Which::Net(n.net.clone()),
-            Which::Mnt(n.mnt.clone()),
-            Which::Pid(n.pid.clone()),
-            Which::User(n.user.clone()),
-            Which::Cgroup(n.cgroup.clone()),
-        ] {
-            add(&w, &mut m);
-        }
+        all(&p.cred.ns).into_iter().for_each(&mut add);
     }
     crate::proc::each_open_file(|f| {
         if let crate::file::Kind::Inode(ino, _) = &f.kind
@@ -1739,12 +1748,56 @@ fn active() -> alloc::collections::BTreeMap<u64, (u64, u64)> {
             let mut up = v.parent.clone();
             while let Some(u) = up {
                 up = u.parent.clone();
-                add(&Which::Pid(Some(u)), &mut m);
+                add(Which::Pid(Some(u)));
             }
         }
-        add(&w, &mut m);
+        add(w);
     }
+}
+
+/// 使われている namespace: 番号 (inum) → (種類 CLONE_NEW*, 持ち主のユーザーの namespace の番号。はじめのユーザーの
+/// namespace は 0)
+fn active() -> alloc::collections::BTreeMap<u64, (u64, u64)> {
+    let mut m = alloc::collections::BTreeMap::new();
+    each_active(|w| {
+        let own = match w {
+            Which::User(None) => 0,
+            Which::User(Some(u)) => id_of(&u.by.user),
+            w => id_of(w.owner()),
+        };
+        m.insert(w.id(), (w.flag(), own));
+    });
     m
+}
+
+/// ハンドル (NsInode の encode_fh) の namespace を開いたもの: (名前 "uts:[N]", nsfs の口)。Linux の nsfs_fh_to_dentry: 種類と番号は
+/// 0 でもよい (両方とも)、後ろの余りは 0 だけ。使われていないものと、自分のいまのものでなくて、みな見てよい人でもなければ
+/// ESTALE
+pub fn from_handle(ty: i32, fh: &[u8]) -> Result<(alloc::string::String, crate::vfs::InodeRef), i64> {
+    const ESTALE: i64 = 116;
+    let fh = &fh[..fh.len() & !3];
+    if ty != FILEID_NSFS || fh.len() < 16 || fh[16..].iter().any(|&b| b != 0) {
+        return Err(-ESTALE);
+    }
+    let id = u64::from_le_bytes(fh[..8].try_into().unwrap());
+    let w32 = |i: usize| u32::from_le_bytes(fh[i..i + 4].try_into().unwrap()) as u64;
+    let (kind, inum) = (w32(8), w32(12));
+    if (kind == 0) != (inum == 0) {
+        return Err(-ESTALE);
+    }
+    let mut got = None;
+    each_active(|w| {
+        if got.is_none() && ns_id(w.id()) == id && (kind == 0 || w.flag() == kind && w.id() == inum) {
+            got = Some(w.clone());
+        }
+    });
+    let w = got.filter(|w| w.id() == current_of(w.flag()) || may_see_all()).ok_or(-ESTALE)?;
+    Ok((alloc::format!("{}:[{}]", w.name(), w.id()), Rc::new(NsInode { which: w })))
+}
+
+/// nsfs の口か
+pub fn is_nsfs(ino: &crate::vfs::InodeRef) -> bool {
+    ino.as_any().is::<NsInode>()
 }
 
 /// いまのプロセスの、その種類の namespace の番号 (Linux の is_current_namespace: pid は入っているもの)

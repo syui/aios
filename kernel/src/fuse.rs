@@ -71,6 +71,10 @@ const ENODEV: i64 = 19;
 const ENOTTY: i64 = 25;
 const ENAMETOOLONG: i64 = 36;
 const ENOSYS: i64 = 38;
+// renameat2 と RENAME2 の印
+const RENAME_NOREPLACE: u32 = 1;
+const RENAME_EXCHANGE: u32 = 2;
+const RENAME_WHITEOUT: u32 = 4;
 const EOPNOTSUPP: i64 = 95;
 const ECONNABORTED: i64 = 103;
 const ENOTCONN: i64 = 107;
@@ -150,6 +154,7 @@ const POLL: u32 = 40;
 const NOTIFY_REPLY: u32 = 41;
 const BATCH_FORGET: u32 = 42;
 const READDIRPLUS: u32 = 44;
+const RENAME2: u32 = 45;
 const SYNCFS: u32 = 50;
 
 // INIT の機能の印
@@ -452,6 +457,8 @@ struct St {
     syncfs_capable: bool,
     /// BMAP が ENOSYS だった (Linux の fc->no_bmap)
     no_bmap: bool,
+    /// RENAME2 が ENOSYS だった (Linux の fc->no_rename2)
+    no_rename2: bool,
 }
 
 impl Drop for Conn {
@@ -1584,6 +1591,7 @@ fn new_conn(o: Opts, blk: Option<((u32, u32), Kind, u32)>) -> Result<InodeRef, i
             sync_fs,
             syncfs_capable: dev.admin,
             no_bmap: false,
+            no_rename2: false,
         }),
         waiting: Rc::new(Cell::new(0)),
     });
@@ -2116,6 +2124,51 @@ impl Node {
     fn mk(&self, op: u32, name: &str, args: &[&[u8]], ty: u32) -> Result<InodeRef, i64> {
         let o = self.conn.request(op, self.nodeid, args, 128, false, How::Normal)?;
         self.new_entry(name, &o, ty).map(|n| n as InodeRef)
+    }
+
+    /// RENAME、flags があれば RENAME2 (Linux の fuse_rename2: 7.23 から。サーバーが知らなければ (ENOSYS) 二度と聞かずに EINVAL)
+    fn rename2(&self, old: &str, newdir: &InodeRef, new: &str, flags: u32) -> Result<(), i64> {
+        let nd = newdir.as_any().downcast_ref::<Node>().map(|n| n.rc()).or_else(|| newdir.as_any().downcast_ref::<Handle>().map(|h| h.node.clone())).ok_or(-vfs::EXDEV)?;
+        let mut a = Vec::with_capacity(16);
+        put64(&mut a, nd.nodeid);
+        if flags != 0 {
+            let st = self.conn.st.borrow();
+            if st.no_rename2 || st.minor < 23 {
+                return Err(crate::why::inval());
+            }
+            put32(&mut a, flags);
+            put32(&mut a, 0);
+        }
+        let r = self.conn.request(if flags != 0 { RENAME2 } else { RENAME }, self.nodeid, &[&a, &cname(old), &cname(new)], 0, false, How::Normal);
+        match r {
+            Err(e) if e == -ENOSYS && flags != 0 => {
+                self.conn.st.borrow_mut().no_rename2 = true;
+                return Err(crate::why::inval());
+            }
+            r => r?,
+        };
+        // 覚えた名前は新しい名前へ動かす (Linux の d_move と d_exchange: 期限もそのまま)。上書きされた inode は捨てる
+        let take = |n: &Node, name: &str| {
+            let mut st = n.st.borrow_mut();
+            st.attr_until = 0;
+            st.entries.remove(name)
+        };
+        let (moved, there) = (take(self, old), take(&nd, new));
+        self.stale();
+        for (n, _, _) in [&moved, &there].into_iter().flatten() {
+            if let Some(n) = n {
+                n.stale();
+            }
+        }
+        if let Some(e @ (Some(_), _, _)) = moved {
+            nd.st.borrow_mut().entries.insert(new.into(), e);
+        }
+        if flags & RENAME_EXCHANGE != 0
+            && let Some(e @ (Some(_), _, _)) = there
+        {
+            self.st.borrow_mut().entries.insert(old.into(), e);
+        }
+        Ok(())
     }
 
     /// CREATE (Linux の fuse_create_open): O_CREAT のふつうのファイルを作って開く。答えは entry_out と open_out。ENOSYS なら
@@ -3174,6 +3227,15 @@ impl Inode for Node {
     fn holds_data(&self) -> bool {
         true
     }
+    fn cache_bits(&self, w: &mut crate::vfs::CacheBits) -> u64 {
+        use crate::vfs::CacheBits;
+        let st = self.st.borrow();
+        st.pages.range(w.from..w.end()).for_each(|(&p, _)| w.set(CacheBits::HAVE, p));
+        st.notup.range(w.from..w.end()).for_each(|&p| w.set(CacheBits::HAVE, p));
+        st.dirty.range(w.from..w.end()).for_each(|&p| w.set(CacheBits::DIRTY, p));
+        let next = st.pages.range(w.end()..).next().map_or(u64::MAX, |(&p, _)| p);
+        st.notup.range(w.end()..).next().map_or(next, |&p| p.min(next))
+    }
     fn id(&self) -> (usize, u64) {
         (self.conn.fs, self.nodeid)
     }
@@ -3235,6 +3297,9 @@ impl Inode for Node {
     }
     fn open_file(&self, flags: u32) -> Option<Result<InodeRef, i64>> {
         Some(Handle::open(self.rc(), flags).map(|h| h as InodeRef))
+    }
+    fn no_atomic_mkdir(&self) -> bool {
+        true
     }
     fn create_open(&self, name: &str, mode: u32, flags: u32) -> Option<Result<(InodeRef, InodeRef), i64>> {
         if !self.conn.has(NO_CREATE) {
@@ -3524,29 +3589,17 @@ impl Inode for Node {
         Ok(())
     }
     fn rename(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {
-        let nd = newdir.as_any().downcast_ref::<Node>().map(|n| n.rc()).or_else(|| newdir.as_any().downcast_ref::<Handle>().map(|h| h.node.clone())).ok_or(-vfs::EXDEV)?;
-        let mut a = Vec::with_capacity(8);
-        put64(&mut a, nd.nodeid);
-        self.conn.request(RENAME, self.nodeid, &[&a, &cname(old), &cname(new)], 0, false, How::Normal)?;
-        // 覚えた名前は新しい名前へ動かす (Linux の d_move: 期限もそのまま)。前からあった新しい名前の inode は捨てる
-        let moved = self.st.borrow_mut().entries.remove(old);
-        self.stale();
-        if let Some((Some(n), _, _)) = &moved {
-            n.stale();
-        }
-        let gone = {
-            let mut st = nd.st.borrow_mut();
-            st.attr_until = 0;
-            match moved {
-                Some(e @ (Some(_), _, _)) => st.entries.insert(new.into(), e),
-                _ => st.entries.remove(new),
-            }
-        };
-        if let Some((Some(n), _, _)) = &gone {
-            n.stale();
-        }
-        drop(gone);
-        Ok(())
+        self.rename2(old, newdir, new, 0)
+    }
+    fn rename_noreplace(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {
+        self.rename2(old, newdir, new, RENAME_NOREPLACE)
+    }
+    fn exchange(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {
+        self.rename2(old, newdir, new, RENAME_EXCHANGE)
+    }
+    /// 印はサーバーが作る (要求の uid と gid の持ちものに)
+    fn rename_whiteout(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<Option<InodeRef>, i64> {
+        self.rename2(old, newdir, new, RENAME_WHITEOUT).map(|_| None)
     }
     fn set_mode(&self, mode: u32) -> Result<(), i64> {
         self.setattr(FATTR_MODE, None, |a| a[68..72].copy_from_slice(&(mode & 0o7777).to_le_bytes()))
@@ -3751,6 +3804,9 @@ impl Drop for Handle {
 impl Inode for Handle {
     fn holds_data(&self) -> bool {
         true
+    }
+    fn cache_bits(&self, w: &mut crate::vfs::CacheBits) -> u64 {
+        self.node.cache_bits(w)
     }
     fn id(&self) -> (usize, u64) {
         self.node.id()
@@ -4016,6 +4072,9 @@ impl Inode for Handle {
     fn create(&self, name: &str, mode: u32, node: NewNode) -> Result<InodeRef, i64> {
         self.node.create(name, mode, node)
     }
+    fn no_atomic_mkdir(&self) -> bool {
+        true
+    }
     fn create_open(&self, name: &str, mode: u32, flags: u32) -> Option<Result<(InodeRef, InodeRef), i64>> {
         self.node.create_open(name, mode, flags)
     }
@@ -4030,6 +4089,15 @@ impl Inode for Handle {
     }
     fn rename(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {
         self.node.rename(old, newdir, new)
+    }
+    fn rename_noreplace(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {
+        self.node.rename_noreplace(old, newdir, new)
+    }
+    fn exchange(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {
+        self.node.exchange(old, newdir, new)
+    }
+    fn rename_whiteout(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<Option<InodeRef>, i64> {
+        self.node.rename_whiteout(old, newdir, new)
     }
     fn set_mode(&self, mode: u32) -> Result<(), i64> {
         self.node.set_mode(mode)

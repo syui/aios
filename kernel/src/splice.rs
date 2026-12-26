@@ -269,7 +269,7 @@ fn splice_pipe_to(a: &alloc::rc::Rc<file::PipeCell>, fo: &FileRef, pos: i64, len
             }
             io.ready(vfs::Soon::Write(Some(pos as usize), data.len()));
             let n = vfs::fsize_write(&io, pos as usize, data.len().min((max - pos) as usize))?;
-            vfs::write_sealed(&io, pos as usize, n)?;
+            let n = vfs::write_sealed(&io, pos as usize, n)?;
             vfs::drop_privs(&io)?;
             let w = io.write_at(pos as usize, &data[..n])?;
             if w > 0 && !fo.borrow().nonotify {
@@ -458,7 +458,7 @@ fn copy_inode_range(src: &InodeRef, pos: i64, dst: &InodeRef, opos: i64, len: us
             vfs::drop_privs(dst)?;
         }
         // RLIMIT_FSIZE の上限まで (そこからは EFBIG と SIGXFSZ: Linux の generic_write_checks)
-        let w = match vfs::fsize_write(dst, at, n).and_then(|n| vfs::write_sealed(dst, at, n).and_then(|_| dst.write_at(at, &tmp[..n]))) {
+        let w = match vfs::fsize_write(dst, at, n).and_then(|n| vfs::write_sealed(dst, at, n).and_then(|n| dst.write_at(at, &tmp[..n]))) {
             Ok(w) => w,
             Err(e) if done == 0 => return Err(e),
             Err(_) => break,

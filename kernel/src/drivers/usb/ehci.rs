@@ -27,7 +27,7 @@
 use crate::memlayout::{p2v, v2p};
 use crate::mmio::{r32, w32};
 use crate::usb::{
-    RECOVERY_MS, Step,
+    PortNow, RECOVERY_MS, Step,
     At, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EOPNOTSUPP, EOVERFLOW, EPIPE, EPROTO, ESHUTDOWN, ETIMEDOUT, Event, Hcd, RootHub, SPEED_HIGH, SPEED_LOW, Seg, Urb, delay_ms, ep0_guess, sleep_until, wait_until,
 };
 use alloc::boxed::Box;
@@ -984,6 +984,11 @@ impl Hc {
     }
 }
 
+/// PORTSC が v のポートのいま
+fn now(v: u32) -> PortNow {
+    PortNow { connected: v & PORT_CCS != 0, enabled: v & PORT_PE != 0, any: v & PORT_RWC != 0, changed: v & PORT_CSC != 0, broken: false }
+}
+
 impl Hcd for Hc {
     fn name(&self) -> &'static str {
         "ehci"
@@ -1005,13 +1010,17 @@ impl Hcd for Hc {
         w32(self.op + USBINTR, INTR);
     }
 
-    fn port_clear(&mut self, port: u32) -> (bool, bool, bool) {
+    fn port_clear(&mut self, port: u32) -> PortNow {
         let sc = self.portsc(port);
         let v = r32(sc);
         if v & PORT_RWC != 0 {
             w32(sc, v);
         }
-        (v & PORT_CCS != 0, v & PORT_PE != 0, v & PORT_CSC != 0)
+        now(v)
+    }
+
+    fn port_now(&self, port: u32) -> PortNow {
+        now(r32(self.portsc(port)))
     }
 
     /// Linux の ehci_hub_control の SetPortFeature PORT_RESET と check_reset_complete

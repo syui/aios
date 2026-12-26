@@ -2515,10 +2515,14 @@ static void saydir(int ref) {
         say("%d", f);
 }
 
+// O_CREAT | O_EXCL | O_DIRECTORY (ディレクトリを作って開く) は、Linux 7.5 から EINVAL でない (test/linux75.c): 手本が 7.5 に
+// なるまで O_DIRECTORY を外す
+static unsigned ofbits(const struct op *o) { return (o->of & 023) == 023 ? o->of & ~020u : o->of; }
+
 static int ofval(const struct op *o) {
     int v = accv[o->acc];
     for (int b = 0; b < NOF; b++)
-        if (o->of & (1u << b))
+        if (ofbits(o) & (1u << b))
             v |= ofv[b];
     return v;
 }
@@ -2526,7 +2530,7 @@ static int ofval(const struct op *o) {
 static void sayof(const struct op *o) {
     say("%s", accn[o->acc]);
     for (int b = 0; b < NOF; b++)
-        if (o->of & (1u << b))
+        if (ofbits(o) & (1u << b))
             say("|%s", ofn[b]);
 }
 

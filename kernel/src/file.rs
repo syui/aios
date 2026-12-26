@@ -2142,7 +2142,7 @@ impl OpenFile {
                     self.offset = ino.meta().size as usize;
                 }
                 let src = &src[..vfs::fsize_write(ino, self.offset, src.len())?];
-                vfs::write_sealed(ino, self.offset, src.len())?;
+                let src = &src[..vfs::write_sealed(ino, self.offset, src.len())?];
                 vfs::drop_privs(ino)?;
                 // O_APPEND の書きはじめはファイルシステムが書くときに決める (大きなロックなしの書きたしが、そのあいだに
                 // 終わりを伸ばしているかもしれない)
@@ -2215,11 +2215,12 @@ impl OpenFile {
 
     /// Linux の f_flags (F_GETFL と /proc/PID/fdinfo の flags)。open で開いたもの (ファイル、デバイス) には、64 ビットの
     /// カーネルがいつも足す O_LARGEFILE を見せる (aios はしまわない: 棚の速い open が口をくらべるので)。O_PATH は O_PATH、
-    /// O_DIRECTORY、O_NOFOLLOW だけ (Linux の O_PATH_FLAGS)
+    /// O_DIRECTORY、O_NOFOLLOW、O_EMPTYPATH だけ (Linux の O_PATH_FLAGS)
     pub fn linux_flags(&self) -> u32 {
         use abi::{O_DIRECTORY, O_LARGEFILE, O_NOFOLLOW};
         if self.flags & O_PATH != 0 {
-            return self.flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW);
+            const O_EMPTYPATH: u32 = 1 << 26;
+            return self.flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_EMPTYPATH);
         }
         let opened = matches!(self.kind, Kind::Inode(..) | Kind::Tty(_) | Kind::PtyMaster(_) | Kind::Null | Kind::Zero | Kind::Random) || matches!(&self.kind, Kind::Ops(o) if o.opened());
         self.flags | if opened { O_LARGEFILE } else { 0 }
@@ -2811,6 +2812,12 @@ pub static FAST_RW: [core::sync::atomic::AtomicU64; 14] = [const { core::sync::a
 /// 位置を使っている途中 (pos_slow)、5 ext4 のファイルでない、6 ページキャッシュにない、7 atime を変えるかもしれない
 /// (vfs::atime_fresh))。/proc/bkl に出す
 pub static FAST_READ: [core::sync::atomic::AtomicU64; 8] = [const { core::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// 新しいパイプの大きさ (Linux の alloc_pipe_info: pipe-max-size のほうが小さければ、それ)
+fn pipe_size() -> usize {
+    let max = PIPE_MAX.load(core::sync::atomic::Ordering::Relaxed);
+    if PIPE_SIZE > max && !crate::cred::current().capable(crate::cred::CAP_SYS_RESOURCE) { max } else { PIPE_SIZE }
+}
 
 /// パイプの中身: Linux の pipe_buffer と同じく、ページ (4KiB) ひとつずつの箱の列。箱の数はパイプの大きさ / 4KiB
 /// まで (Linux の max_usage。POLLOUT は箱があいていること)。write は、書く長さの 4KiB の端数が前の箱にまるごと
@@ -3592,7 +3599,7 @@ impl Pipe {
     fn alloc(ends: usize) -> Result<Rc<PipeCell>, i64> {
         const ENFILE: i64 = 23;
         let mut count = crate::ns::Count::of(crate::cred::current(), crate::ns::PIPES);
-        let mut cap = PIPE_SIZE;
+        let mut cap = pipe_size();
         let held = count.put((cap / PGSIZE) as u32);
         if Self::over_soft(held) {
             cap = 2 * PGSIZE;

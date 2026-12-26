@@ -309,7 +309,10 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   リセットして、番地と設定をつけなおし (usb.rs の reset_start: Linux の usb_reset_device)、同じコマンドを、あわせて 6 回まで
   出す (Linux の SD_MAX_RETRIES)。しくじった転送、おかしい CSW、ディスクの言うエラーも Linux と同じに出しなおす。それでも
   だめなら EIO で、次の読み書きはまたはじめから。リセットに 3 度つづけて答えない装置は、外して数えなおす (別のディスクに
-  なる)。ディスクを見る (大きさ、区画表) のは別の thread で、つないだとたんに答えないものがあっても、ほかの装置をつないだり
+  なる)。USB 3 のポートの、つながりだけが切れたとき (SS.Inactive。ゆれたケーブルや雑音で。ふつうのリセットではもどらない) は、
+  ハブの thread が warm reset で、装置を外さずにもどす (usb.rs の reset_here: Linux の port_event)。つながりが 1 度切れていたら、
+  通し番号も同じなら同じディスクのまま、ちがえば外して数えなおす。だから、開いているファイルも root もそのまま使える。
+  ディスクを見る (大きさ、区画表) のは別の thread で、つないだとたんに答えないものがあっても、ほかの装置をつないだり
   外したりは待たない。止まっている HDD は START STOP UNIT で回し、用意ができるまで 1 秒ごとに見る (長くても 30 秒。Linux の
   sd_spinup_disk)。LUN 0 のディスクを /dev/sdX (8:N、ディスクごとに 16。
   0600) に、区画 (MBR と GPT) を /dev/sdXN に (block.rs の add_disk)。/proc/partitions と /proc/diskstats、ブロックの
@@ -466,7 +469,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   Linux と同じ (上の「まだ」と、xHCI でもちがうもののほか)。ディスクとコンソールは `AIOS_USB=usb-ehci` の test/x86-disk.py と
   test/x86-boot.py。答えなくなるディスクは test/deadusb.py (返事を止める NBD のサーバーを、ふつうの QEMU の usb-storage に。xHCI、
   EHCI、ハブの下で: 1 度だけ、いつも、エラー、待っているあいだに抜く、リセットしてももどらない、つないだとたんに答えない。
-  USB の ext4 が root で、何度も答えなくなっても、中身がみな正しく e2fsck がきれいで、ほかのプロセスが止まらない)。同じテストは
+  USB の ext4 が root で、何度も答えなくなっても、中身がみな正しく e2fsck がきれいで、ほかのプロセスが止まらない)。USB 3 の
+  つながりが切れるのは、その cable と cablefs で (test/qemu-inactive.patch をあてた QEMU を AIOS_QEMU に)。同じテストは
   手本の Linux でも通る (KERNEL に linux:VMLINUZ:MODULES_DIR)。
   test/pci.c (ldiff --root) は、ホストブリッジだけと、装置を足したもの (pcie-root-port、pci-bridge、多機能の装置) で、
   DTB と ACPI の両方で手本の Linux と同じ (aios が見せていない of_node のリンクと、msi_irqs/ の中と

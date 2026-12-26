@@ -408,6 +408,21 @@ impl FatFs {
         }
     }
 
+    /// 2 つの場所のエントリが入れかわった (RENAME_EXCHANGE)
+    fn slots_swapped(&self, a: Loc, b: Loc) {
+        let take = |l: Loc| self.slots.borrow_mut().remove(&(l.dir, l.idx)).and_then(|w| w.upgrade());
+        let (at_a, at_b) = (take(a), take(b));
+        for (s, from, to) in [(at_a, a, b), (at_b, b, a)] {
+            match s {
+                Some(s) => {
+                    s.loc.set(Some(to));
+                    self.slots.borrow_mut().insert((to.dir, to.idx), Rc::downgrade(&s));
+                }
+                None => self.slot_changed(from.dir, from.idx),
+            }
+        }
+    }
+
     // ---- FAT (クラスタの鎖) ----
 
     fn chan(&self) -> usize {
@@ -815,6 +830,33 @@ impl FatFs {
             idx += 1;
         }
         Ok(out)
+    }
+
+    /// e がディレクトリで、ディレクトリ d がそれか、その下か (パスでは、大文字小文字のちがう名前がわからない)
+    fn holds(&self, e: &[u8; 32], mut d: u32) -> Result<bool, i64> {
+        if e[11] & ATTR_DIR != 0 {
+            for _ in 0..self.clusters {
+                if d == 0 {
+                    break;
+                }
+                if d == cluster_of(e) {
+                    return Ok(true);
+                }
+                d = self.read_entry(d, 1)?.map_or(0, |e| cluster_of(&e));
+            }
+        }
+        Ok(false)
+    }
+
+    /// e がディレクトリなら、その .. を parent に
+    fn set_dotdot(&self, e: &[u8; 32], parent: u32) -> Result<(), i64> {
+        if e[11] & ATTR_DIR != 0
+            && let Some(mut dd) = self.read_entry(cluster_of(e), 1)?
+        {
+            set_cluster(&mut dd, parent);
+            self.write_entry(cluster_of(e), 1, &dd)?;
+        }
+        Ok(())
     }
 
     fn find(&self, dir: u32, name: &str) -> Result<(usize, [u8; 32], usize), i64> {
@@ -1389,18 +1431,9 @@ impl Inode for FatNode {
         if nd.slot.gone.get().is_some() {
             return Err(-ENOENT);
         }
-        // 自分の中へは移せない (パスでは、大文字小文字のちがう名前がわからない)
-        if e[11] & ATTR_DIR != 0 {
-            let mut d = ndir;
-            for _ in 0..self.fs.clusters {
-                if d == 0 {
-                    break;
-                }
-                if d == cluster_of(&e) {
-                    return Err(crate::why::inval());
-                }
-                d = self.fs.read_entry(d, 1)?.map_or(0, |e| cluster_of(&e));
-            }
+        // 自分の中へは移せない
+        if self.fs.holds(&e, ndir)? {
+            return Err(crate::why::inval());
         }
         // 先があれば、そのエントリを書きかえる。なければ、新しいのを作ってから古いのを消す (Linux の vfat_rename も。消して
         // から作ると、作れなかったとき (使えない名前、いっぱい) や、そのあいだに電源が切れたとき、どちらの名前もない)
@@ -1438,11 +1471,8 @@ impl Inode for FatNode {
         self.fs.put_dirs()?;
         self.fs.remove_entries(dir, first, idx)?;
         // ディレクトリを移したら .. を直す
-        if e[11] & ATTR_DIR != 0 && dir != ndir {
-            if let Some(mut dd) = self.fs.read_entry(cluster_of(&e), 1)? {
-                set_cluster(&mut dd, ndir);
-                self.fs.write_entry(cluster_of(&e), 1, &dd)?;
-            }
+        if dir != ndir {
+            self.fs.set_dotdot(&e, ndir)?;
         }
         // 新しい名前がディスクにのってから、置きかえられたものの場所を空ける
         self.fs.put_fat()?;
@@ -1453,6 +1483,39 @@ impl Inode for FatNode {
             self.fs.free_chain(cluster_of(&g))?;
         }
         self.fs.put_fat()
+    }
+
+    /// RENAME_EXCHANGE (Linux の vfat_rename_exchange): 2 つのエントリの、名前のほか (種類、日時、クラスタ、大きさ) を
+    /// 入れかえる。エントリもクラスタもとらないので、いっぱいでもできる
+    fn exchange(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {
+        let _l = self.fs.lock();
+        self.fs.commit()?;
+        let dir = self.check_dir()?;
+        let ndir = newdir.as_any().downcast_ref::<FatNode>().ok_or(-EXDEV)?.check_dir()?;
+        let (ia, a, _) = self.fs.find(dir, old)?;
+        let (ib, b, _) = self.fs.find(ndir, new)?;
+        if (dir, ia) == (ndir, ib) {
+            return Ok(());
+        }
+        if self.fs.holds(&a, ndir)? || self.fs.holds(&b, dir)? {
+            return Err(crate::why::inval());
+        }
+        // はじめの 11 バイトは短い名前、12 はその大文字小文字の印
+        let with = |name: &[u8; 32], what: &[u8; 32]| {
+            let mut e = *name;
+            e[11] = what[11];
+            e[13..].copy_from_slice(&what[13..]);
+            e
+        };
+        self.fs.write_entry(dir, ia, &with(&a, &b))?;
+        self.fs.write_entry(ndir, ib, &with(&b, &a))?;
+        self.fs.slots_swapped(Loc { dir, idx: ia }, Loc { dir: ndir, idx: ib });
+        if dir != ndir {
+            self.fs.set_dotdot(&a, ndir)?;
+            self.fs.set_dotdot(&b, dir)?;
+        }
+        self.fs.put_fat()?;
+        self.fs.put_dirs()
     }
 
     fn set_mode(&self, mode: u32) -> Result<(), i64> {

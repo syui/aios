@@ -12,8 +12,8 @@
 //              ATTENTION なら出しなおす。端点が止まれば CLEAR_FEATURE (ENDPOINT_HALT) でもどす。書き出しのキャッシュがあれば
 //              SYNCHRONIZE CACHE(10) (flush)
 //   しくじり   答えがない (時間切れ: /sys の device/timeout) か、転送がしくじったか、CSW がおかしければ、ポートをリセットして
-//              (usb.rs の reset_start。Linux の usb_stor_port_reset)、できなければ Bulk-Only Mass Storage Reset で、もどす
-//              (recover)。それから同じコマンドを、あわせて 6 回まで (retry: Linux の scsi_decide_disposition と
+//              (usb.rs の reset_start。Linux の usb_stor_port_reset)、1 秒待ってもできなければ (ハブの thread がほかの装置を
+//              数えている) Bulk-Only Mass Storage Reset で、もどす (recover)。それから同じコマンドを、あわせて 6 回まで (retry: Linux の scsi_decide_disposition と
 //              SD_MAX_RETRIES)。リセットしてももどらない装置は、usb.rs が外して数えなおす
 //   コマンド   1 つのディスクに 1 度に 1 つ (Cmd: いま CBW、中身、CSW のどれを待っているか)。次へ進めるのは、見に来た
 //              ものならだれでもよい (step): root のディスクなので、眠って待つもの (大きなロックを放す) と、眠れずに
@@ -69,6 +69,9 @@ const BUSY_NS: u64 = 1_000_000_000;
 const MIN_SECTORS: usize = 128;
 /// 端点をもどす制御転送の時間切れ (Linux の usb_stor_clear_halt の 3 秒)
 const CTRL_MS: u64 = 3_000;
+/// ハブの thread がほかの装置を数えおわるのを待つ長さ (Linux の usb_lock_device_for_reset: 1 秒) と、見る間
+const LOCK_NS: u64 = 1_000_000_000;
+const LOCK_STEP_NS: u64 = 10_000_000;
 
 /// つかんだ口と、そのディスク
 pub struct Stor {
@@ -132,6 +135,8 @@ enum Phase {
     Csw(bool),
     /// 端点か装置をもどしている (mend): Cmd の fix の何番目か
     Fix(u8),
+    /// ハブの thread がほかの装置を数えおわるのを、いつまで待つか (Linux の usb_lock_device_for_reset)
+    Lock(u64),
     /// ポートをリセットしている (usb.rs の reset_poll)
     Reset,
 }
@@ -445,10 +450,13 @@ fn recv_csw(s: &mut Stor, again: bool) -> Result<(), i64> {
 
 /// ディスク k の出ているコマンドを、来ている答えのぶんだけ進める (Linux の usb_stor_Bulk_transport と
 /// usb_stor_invoke_transport)。終わったら答えを出した人に渡し、ディスクを空ける。呼ぶ前に usb.rs の kick を
-fn step(k: usize) {
+fn step(k: usize, sleep: bool) {
     let Ok(s) = stor_mut(k) else { return };
     let Some(c) = s.cmd.as_mut() else { return };
     let r = match (c.st, c.phase) {
+        (_, Phase::Lock(_)) if s.gone => Err(-ENODEV),
+        (_, Phase::Lock(_)) if sleep && now_ns() < c.end => return,
+        (_, Phase::Lock(until)) => lock(s, if sleep { until } else { 0 }),
         (_, Phase::Reset) => match (usb::reset_poll(s.b, s.d), c.then) {
             (Err(at), _) => {
                 c.end = at;
@@ -475,7 +483,7 @@ fn step(k: usize) {
         Ok(None) => return,
         Ok(Some(r)) => Ok(r),
         Err(_) if s.gone => Err(-ENODEV),
-        Err(e) if s.cmd.as_ref().is_some_and(|c| !c.failed) => match recover(s, e) {
+        Err(e) if s.cmd.as_ref().is_some_and(|c| !c.failed) => match recover(s, e, sleep) {
             Ok(_) => return,
             Err(e) => Err(e),
         },
@@ -522,17 +530,29 @@ fn step(k: usize) {
 }
 
 /// 時間切れ、しくじった転送、おかしい CSW: ポートをリセットして (Linux の usb_stor_invoke_transport の Handle_Errors:
-/// usb_stor_port_reset)、コマンドを e で終える。リセットを始められなければ (ハブの thread がほかの装置を数えている) Bulk-Only
-/// Mass Storage Reset と、両方の端点をもどす (usb_stor_Bulk_reset)
-fn recover(s: &mut Stor, e: i64) -> Result<Option<Done>, i64> {
+/// usb_stor_port_reset)、コマンドを e で終える
+fn recover(s: &mut Stor, e: i64, sleep: bool) -> Result<Option<Done>, i64> {
+    let Some(c) = s.cmd.as_mut() else { return Err(-ENODEV) };
+    (c.failed, c.then) = (true, Then::Fail(e));
+    lock(s, if sleep { now_ns() + LOCK_NS } else { 0 })
+}
+
+/// リセットを始める。始められなければ (ハブの thread がほかの装置を数えている) until まで待ち (眠れない人は待たない: ハブの
+/// thread が進めない)、それでもだめなら Bulk-Only Mass Storage Reset と、両方の端点をもどす (usb_stor_Bulk_reset)
+fn lock(s: &mut Stor, until: u64) -> Result<Option<Done>, i64> {
     let eps = [RESET, s.ep_in.0, s.ep_out.0];
     let Some(c) = s.cmd.as_mut() else { return Err(-ENODEV) };
-    c.failed = true;
     if usb::reset_start(s.b, s.d, chan()) {
-        (c.phase, c.then, c.end) = (Phase::Reset, Then::Fail(e), 0);
+        (c.phase, c.end) = (Phase::Reset, 0);
         return Ok(None);
     }
-    fix(s, &eps, Then::Fail(e))
+    let now = now_ns();
+    if now < until {
+        (c.phase, c.end) = (Phase::Lock(until), now + LOCK_STEP_NS);
+        return Ok(None);
+    }
+    let then = c.then;
+    fix(s, &eps, then)
 }
 
 /// いまの転送が状態 st で n バイト運んで終わったので、次のを出す。コマンドが終わったら Some
@@ -569,7 +589,7 @@ fn advance(s: &mut Stor, st: i64, n: usize) -> Result<Option<Done>, i64> {
         // 止まっていたら、もどして 1 度だけ読みなおす。長さ 0 の答えも (Linux の「Received 0-length CSW; retrying」)
         Phase::Csw(false) if st == -EPIPE => fix(s, &[ein], Then::Csw(true)),
         Phase::Csw(false) if st == 0 && n == 0 => recv_csw(s, true).map(|_| None),
-        Phase::Reset => Ok(None),
+        Phase::Reset | Phase::Lock(_) => Ok(None),
         Phase::Fix(i) => {
             mended(b, d, c.fix.0[i as usize]);
             mend(s, i + 1)
@@ -625,7 +645,7 @@ fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: boo
     };
     let look = || {
         usb::kick();
-        step(k);
+        step(k, sleep);
     };
     let len: usize = data.iter().map(|x| x.1).sum();
     let mut segs: Vec<Seg> = Vec::with_capacity(len.div_ceil(PAGE) + data.len());

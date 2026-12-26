@@ -160,6 +160,17 @@ static void refer(void) {
   move("exchange same rights", "d1/r1b", "d1/r3", RENAME_EXCHANGE);
 }
 
+// RENAME_WHITEOUT: 元のところに印 (文字の装置の 0:0) を作るので、そこに MAKE_REG も
+static void whiteouts(void) {
+  const unsigned long long mv = LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_REFER;
+  const char *d[] = {"w1", "w2"};
+  unsigned long long al[] = {mv, mv & ~LANDLOCK_ACCESS_FS_MAKE_REG};
+  sandbox(mv, d, al, 2);
+  move("whiteout same dir", "w1/x", "w1/y", 4);
+  move("whiteout, no make at the source", "w2/x", "w1/z", 4);
+  move("rename, no make at the source", "w2/x", "w1/z", 0);
+}
+
 // get_robust_list: 砂場の中から、砂場の外の親のものを
 static void robust(void) {
   const char *d[] = {"a"};
@@ -174,13 +185,13 @@ static void robust(void) {
 int main(void) {
   setvbuf(stdout, NULL, _IONBF, 0);
   snprintf(base, sizeof base, "/tmp/llorder.%d", getpid());
-  const char *dirs[] = {"", "/a", "/b", "/c1", "/c2", "/c3", "/d1", "/d2", "/d3"};
+  const char *dirs[] = {"", "/a", "/b", "/c1", "/c2", "/c3", "/d1", "/d2", "/d3", "/w1", "/w2"};
   for (unsigned i = 0; i < sizeof dirs / sizeof *dirs; i++) {
     char p[128];
     snprintf(p, sizeof p, "%s%s", base, dirs[i]);
     mkdir(p, 0700);
   }
-  const char *files[] = {"c1/x", "d1/r1", "d2/r2", "d1/r3", "d2/r4"};
+  const char *files[] = {"c1/x", "d1/r1", "d2/r2", "d1/r3", "d2/r4", "w1/x", "w2/x"};
   for (unsigned i = 0; i < sizeof files / sizeof *files; i++) {
     char x[128];
     path(x, files[i]);
@@ -191,6 +202,7 @@ int main(void) {
   run(no_make);
   run(links);
   run(refer);
+  run(whiteouts);
   run(robust);
   return 0;
 }

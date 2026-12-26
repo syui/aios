@@ -6,7 +6,7 @@
 #   NAME をあげれば、それだけを (TESTS にないテストも。aish-vm の ctests が使う)
 # どれもしくじった数を終了コードで返す。1 行に ok NAME か FAIL NAME。おしまいに ctests: N failed
 # hang.c と watch.c はテストではなく、わざと止まる道具なので入れない
-TESTS="mntparent mntlocked pathtwice mntflags mountmax deeppath filemax kmem kmembox boxports timewait pollmany timermany timersig fair procopts revealing boxlogs nsfd epollherd unixgc devkmsg traceexit linux75 ipcuser nestns sud mdwe oomshare hwbp procvm shmem nullfs accessro rseq crash epwake lowfd ptrace6 execregs deadns deadleader copysleep badtimeout heldclose ptracerdies perfmlock idinvalid nftdeep fullroot renamerace splicelock pidfsxattr fatfull mremapmove bigprot holecow altstack cpuitimer procargs leaderexit exitsig clone3flags pidnslife nsget ptrace5 pollmask fsfull fusewb fslimits memexec sockbugs ptyctl dirmove mvmount partbuf partio devfull pipepacket memcgpeer widemap membarrier overcommit tmpfssize netgate cputopo remountro mapcount fusefault usermount initctl stickylink usersleep badargs badhid apparmor appendrace aslr atime audit auditdir auditexec auditpath auditrules bigunmap blksplice caps capsmap capsns chattr chosen chrootlink clone3 closerange closeshared cpuclock cpuid cputime cpuvuln cowrace createrace credthread ctev ctnl cwdperm cwdrace gaterace leaserace dad6 deleg dentsfast dev devpts dirents extdents dnotify drmatomic drmkms drmrender drmsyncobj dumpable efivarfs epoll exec-thread fastmap fasync fasync2 fchroot fhandle flushrace forkcow fpregs frag6 fsrace fstime fsuid fsbugs fsx futex futex2 hrsleep hrtimers kernwrite selfconn timerovr itimerq kcmp futexrace goneopen inet6 inet6net inetsock tcpunhash inotify interpbase ipcns landlock-eexist landlockabi lease listns loginuid madvfree madvise manytasks maywrite mincore mld6 mldrep6 mlock mmapcoh mapclean mmrace mnt mountinfo mremap mseal ndsilence netlink newmount nftables nfteval nfteval6 nftsk nice ns nsfast nvidia-map onlink6 opentreeattr openat2 opencache openfast openrace orphan pagecache pagetables pathcache pciio peerpidfd perf perf2 perf3 perf4 perf5 perf6 perf7 perf8 perf9 perfmux pidfdinfo pidnsinit pidnswait pipefull pipeslots pivotns pivotroot pmtu6 pmu pmucpu rdpmc portparity posrace prctl procfiles procio procknobs procmadv procmaps procmem procpid procstatus procwait ptrace ptrace2 ptrace3 ptrace4 pwfast random rcrace readshort remapfp rdnss6 recverr6 rlimit rlock robust route rtnl6 rtnladdr rtnllink seccomp seccompnotify shm settime setns signalfd sigstatus sigtramp sleeps smallfiles splice statc bigtree diskmix atimes statmount statcache staticpie syncrange sysctl6 sysinfo syslog sysmisc sysvipc temp6 termios2 threadmap timesyncd tlbrace ttou ttyns udpwake uhid umountbusy uname unixrace unixsock uplink userns vdso vgetrandom vmsplice xattr"
+TESTS="rtsched fdroot seals cachestat pagemapscan procsys whiteout robustunlock guard openempty mntparent mntlocked pathtwice mntflags mountmax deeppath filemax kmem kmembox boxports timewait pollmany timermany timersig fair procopts revealing boxlogs nsfd epollherd unixgc devkmsg traceexit linux75 ipcuser nestns sud mdwe oomshare hwbp procvm shmem nullfs accessro rseq crash epwake lowfd ptrace6 execregs deadns deadleader copysleep badtimeout heldclose ptracerdies perfmlock idinvalid nftdeep fullroot renamerace splicelock pidfsxattr fatfull mremapmove bigprot holecow altstack cpuitimer procargs leaderexit exitsig clone3flags pidnslife nsget ptrace5 pollmask fsfull fusewb fslimits memexec sockbugs ptyctl dirmove mvmount partbuf partio devfull pipepacket memcgpeer widemap membarrier overcommit tmpfssize netgate cputopo remountro mapcount fusefault usermount initctl stickylink usersleep badargs badhid apparmor appendrace aslr atime audit auditdir auditexec auditpath auditrules bigunmap blksplice caps capsmap capsns chattr chosen chrootlink clone3 closerange closeshared cpuclock cpuid cputime cpuvuln cowrace createrace credthread ctev ctnl cwdperm cwdrace gaterace leaserace dad6 deleg dentsfast dev devpts dirents extdents dnotify drmatomic drmkms drmrender drmsyncobj dumpable efivarfs epoll exec-thread fastmap fasync fasync2 fchroot fhandle flushrace forkcow fpregs frag6 fsrace fstime fsuid fsbugs fsx futex futex2 hrsleep hrtimers kernwrite selfconn timerovr itimerq kcmp futexrace goneopen inet6 inet6net inetsock tcpunhash inotify interpbase ipcns landlock-eexist landlockabi lease listns loginuid madvfree madvise manytasks maywrite mincore mld6 mldrep6 mlock mmapcoh mapclean mmrace mnt mountinfo mremap mseal ndsilence netlink newmount nftables nfteval nfteval6 nftsk nice ns nsfast nvidia-map onlink6 opentreeattr openat2 opencache openfast openrace orphan pagecache pagetables pathcache pciio peerpidfd perf perf2 perf3 perf4 perf5 perf6 perf7 perf8 perf9 perfmux pidfdinfo pidnsinit pidnswait pipefull pipeslots pivotns pivotroot pmtu6 pmu pmucpu rdpmc portparity posrace prctl procfiles procio procknobs procmadv procmaps procmem procpid procstatus procwait ptrace ptrace2 ptrace3 ptrace4 pwfast random rcrace readshort remapfp rdnss6 recverr6 rlimit rlock robust route rtnl6 rtnladdr rtnllink seccomp seccompnotify shm settime setns signalfd sigstatus sigtramp sleeps smallfiles splice statc bigtree diskmix atimes statmount statcache staticpie syncrange sysctl6 sysinfo syslog sysmisc sysvipc temp6 termios2 threadmap timesyncd tlbrace ttou ttyns udpwake uhid umountbusy uname unixrace unixsock uplink userns vdso vgetrandom vmsplice xattr"
 
 case $1 in
 build)
@@ -72,8 +72,8 @@ run)
     fsfull) cmd="sudo -n ./$t $HOME" ;;
     # fatfull は FAT の像を loop でマウントするので root で
     fatfull) cmd="sudo -n ./$t $HOME" ;;
-    # fusewb は自分で FUSE のサーバーになってマウントするので root で
-    fusewb) cmd="sudo -n ./$t" ;;
+    # fusewb と whiteout は自分で FUSE のサーバーになってマウントするので root で
+    fusewb | whiteout | fdroot) cmd="sudo -n ./$t" ;;
     # unixgc (送られている途中のソケットの片づけと、数の限り) は root で
     unixgc) cmd="sudo -n ./$t" ;;
     # fslimits (大きさの上限、穴だらけのファイル、FIFO、深い tmpfs、/dev/fuse) は root で
@@ -226,12 +226,14 @@ run)
     rtnladdr) cmd="sudo -n ./$t" ;;
     # ndsilence も root で (raw の ICMP。近所さがしの失敗を 6 秒見る)
     ndsilence) cmd="sudo -n ./$t" ;;
-    # linux75 (マウント)、oomshare (cgroup の memory)、sud (kernel.syscall_user_dispatch を書く)、ipcuser と nestns (uid を写す) も root で
-    linux75 | oomshare | sud | ipcuser | nestns) cmd="sudo -n ./$t" ;;
+    # linux75 と openempty (マウント)、rtsched (実時間)、oomshare (cgroup の memory)、sud (kernel.syscall_user_dispatch を書く)、ipcuser と nestns (uid を写す) も root で
+    linux75 | openempty | rtsched | oomshare | sud | ipcuser | nestns) cmd="sudo -n ./$t" ;;
     # devkmsg も root で (カーネルのログに書く。/proc/sys/kernel の printk_devkmsg と dmesg_restrict)
     devkmsg) cmd="sudo -n ./$t" ;;
     # deleg は ext4 (ホーム) で (ロックなしの作る・消すの道もとめる)
     deleg) cmd="./$t $HOME" ;;
+    # cachestat も ext4 (ホーム) で (tmpfs は /tmp で)
+    cachestat) cmd="./$t $HOME" ;;
     # perf7 も root で (CPU ごとのイベント: paranoid が 0 より上なら CAP_PERFMON)。perf9 も (perf_event_max_sample_rate を書く)
     perf7 | perf9 | pmucpu | rdpmc) cmd="sudo -n ./$t" ;;
     *) cmd="./$t" ;;
@@ -241,11 +243,15 @@ run)
     [ "$t" = pathcache ] && [ "$(id -u)" != 0 ] && root="sudo -n ./$t /tmp /var/tmp"
     [ "$t" = statc ] && [ "$(id -u)" != 0 ] && root="sudo -n ./$t /var/tmp /tmp"
     [ "$t" = bigtree ] && [ "$(id -u)" != 0 ] && root="sudo -n ./$t /var/tmp"
+    # procsys の fs.pipe-max-size と vm.memfd_noexec は root で (書いて、もとに戻す)
+    [ "$t" = procsys ] && [ "$(id -u)" != 0 ] && root="sudo -n ./$t"
     # 時間切れ (300 秒) のまぎわに、まだ動いているそのテストのスレッドの様子 (/proc/ai/threads: 状態、システムコール、
     # 待っているもの) を残す。まれにしか止まらないものも、止まったときのわけが見える
     rm -f "$t.hang" "$t.dog"
     ( sleep 290 & echo $! > "$t.dog"; wait $! && grep "\"name\":\"$t\"" /proc/ai/threads > "$t.hang" 2>/dev/null ) &
-    if timeout 300 $cmd > "$t.out" 2>&1 && { [ -z "$root" ] || timeout 300 $root >> "$t.out" 2>&1; }; then
+    # (sudo のものは、timeout も root で: root になったものは、ほかの人には殺せない)
+    case $cmd in "sudo -n "*) cmd="sudo -n timeout 300 ${cmd#sudo -n }" ;; *) cmd="timeout 300 $cmd" ;; esac
+    if $cmd > "$t.out" 2>&1 && { [ -z "$root" ] || sudo -n timeout 300 ${root#sudo -n } >> "$t.out" 2>&1; }; then
       echo "ok $t"
       # 通っても見せたいもの
       grep '^#! ' "$t.out" | sed 's/^/  /'

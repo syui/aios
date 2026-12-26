@@ -510,16 +510,13 @@ fn call(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> R {
         GETCPU => (if a[0] != 0 { out(a[0] as usize, &(crate::smp::id() as u32).to_le_bytes()) } else { Ok(()) })
             .and_then(|_| if a[1] != 0 { out(a[1] as usize, &0u32.to_le_bytes()) } else { Ok(()) })
             .map(|_| 0),
-        // SCHED_OTHER の時間の幅。Linux の CFS は、ほかに走るもののない列では 0 (get_rr_interval_fair)、そうでなくても
-        // 1 jiffy に満たない slice は 0 になる。aios の線はみな SCHED_OTHER なので 0
+        // 1 度に走る時間の幅: RR は sched_rr_timeslice_ms、FIFO は 0。SCHED_OTHER は、Linux の CFS は、ほかに走るもののない列では
+        // 0 (get_rr_interval_fair)、そうでなくても 1 jiffy に満たない slice は 0 になるので 0
+        SCHED_RR_GET_INTERVAL if (a[0] as i32) < 0 => Err(crate::why::inval()),
         SCHED_RR_GET_INTERVAL => {
-            if (a[0] as i32) < 0 {
-                Err(crate::why::inval())
-            } else if a[0] as i32 != 0 && crate::ns::arg_pid(a[0] as i32 as i64).ok().and_then(|g| proc::find_any(g as u32)).is_none() {
-                Err(-3)
-            } else {
-                out(a[1] as usize, &timespec(0)).map(|_| 0)
-            }
+            let t = sched_target(a[0] as i32)?;
+            let ns = if t.policy == 2 { crate::rt::RR_TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64 * crate::timer::TICK_NS } else { 0 };
+            out(a[1] as usize, &timespec(ns)).map(|_| 0)
         }
         // やりなおすもの (Linux の restart_block) を持たない: do_no_restart_syscall と同じ EINTR。aios は眠りの
         // システムコールを、番号を変えずに同じ引数でやりなおす (signal.rs)
@@ -556,6 +553,7 @@ fn call(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> R {
         MPROTECT => sys_mprotect(a[0] as usize, a[1] as usize, a[2]),
         MADVISE => sys_madvise(a[0] as usize, a[1] as usize, a[2]),
         MINCORE => sys_mincore(a[0] as usize, a[1] as usize, a[2] as usize),
+        CACHESTAT => sysfile::cachestat(a[0] as u32 as u64, a[1] as usize, a[2] as usize, a[3] as u32),
         MSYNC => sys_msync(a[0] as usize, a[1] as usize, a[2]),
         MREMAP => sys_mremap(a[0] as usize, a[1] as usize, a[2] as usize, a[3], a[4] as usize),
         GETRANDOM => sys_getrandom(a[0] as usize, a[1] as usize, a[2] as u32),
@@ -1511,6 +1509,7 @@ fn sched_set(p: &mut proc::Proc, a: &SchedAttr) -> R {
     const SCHED_FLAG_ALL: u64 = 0x7f;
     const SCHED_FLAG_SUGOV: u64 = 0x1000_0000;
     const SCHED_FLAG_UTIL_CLAMP: u64 = 0x60;
+    const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
     let (policy, reset) = if a.policy < 0 {
         (p.policy as i32, p.reset_on_fork)
     } else {
@@ -1558,6 +1557,15 @@ fn sched_set(p: &mut proc::Proc, a: &SchedAttr) -> R {
     if a.flags & SCHED_FLAG_UTIL_CLAMP != 0 {
         return Err(-EOPNOTSUPP);
     }
+    // KEEP_PARAMS はほかの決まりに変えられない (7.5 の 9e86bd0f47。7.4 までは、変えないで 0 を返した)
+    if a.flags & SCHED_FLAG_KEEP_PARAMS != 0 {
+        if policy != p.policy as i32 {
+            return Err(crate::why::inval());
+        }
+        p.reset_on_fork = reset;
+        return Ok(0);
+    }
+    let old = crate::rt::prio(p);
     p.policy = policy as u8;
     p.reset_on_fork = reset;
     if fair {
@@ -1565,7 +1573,10 @@ fn sched_set(p: &mut proc::Proc, a: &SchedAttr) -> R {
         p.slice_ns = if a.runtime != 0 { a.runtime.clamp(100_000, 100_000_000) } else { 0 };
     }
     p.rt_priority = a.prio as u8;
+    // 走る順番も変わる。PI の futex を待っていれば、その持ち主の優先度も
+    crate::rt::changed(p, old);
     proc::weight_changed(p);
+    crate::futex::prio_changed(p.pid);
     Ok(0)
 }
 
@@ -2377,6 +2388,10 @@ fn remap_to(m: &mut proc::Mm, old: usize, old_len: usize, dst: usize, new_len: u
     m.pt.move_area(old, old_len, dst, new_len, keep).ok_or(-ENOMEM)?;
     if !keep && old_len != 0 {
         m.pt.unmap(old, old + old_len);
+        // vDSO を動かせば、シグナルから戻る番地も (Linux の vdso_mremap)
+        if old == m.vdso {
+            m.vdso = dst;
+        }
     }
     if fill {
         m.pt.populate_locked(dst + old_len, dst + new_len, true);
@@ -2463,8 +2478,8 @@ fn sys_mprotect(addr: usize, len: usize, prot: u64) -> R {
 ///   POPULATE_READ / WRITE   ページを写しておく (読めない・書けない領域は EINVAL)
 ///   NORMAL RANDOM SEQUENTIAL WILLNEED DONTDUMP DODUMP COLD PAGEOUT  何もしない (DODUMP と COLD と PAGEOUT は、ページを
 ///                           持たない装置の写しなら EINVAL)
-/// GUARD_INSTALL / REMOVE (Linux 6.13 の見張りのページ) はまだない: EINVAL (glibc は mprotect にする)。HUGEPAGE、MERGEABLE、
-/// HWPOISON などは手本の Linux の設定にもないので EINVAL
+///   GUARD_INSTALL / REMOVE  見張りのところを置く / 外す (vm.rs の Guards: glibc のスレッドのスタックの端)
+/// HUGEPAGE、MERGEABLE、HWPOISON などは手本の Linux の設定にもないので EINVAL
 fn sys_madvise(addr: usize, len: usize, advice: u64) -> R {
     madvise_in(proc::current().pt(), addr, len, advice)
 }
@@ -2525,7 +2540,9 @@ fn madvise_in(pt: &mut crate::vm::PageTable, addr: usize, len: usize, advice: u6
     const POPULATE_READ: u64 = 22;
     const POPULATE_WRITE: u64 = 23;
     const DONTNEED_LOCKED: u64 = 24;
-    if !matches!(advice, 0..=4 | 8..=11 | 16..=24) || addr & 0xfff != 0 {
+    const GUARD_INSTALL: u64 = 102;
+    const GUARD_REMOVE: u64 = 103;
+    if !matches!(advice, 0..=4 | 8..=11 | 16..=24 | GUARD_INSTALL | GUARD_REMOVE) || addr & 0xfff != 0 {
         return Err(crate::why::inval());
     }
     let alen = len.checked_add(0xfff).map(|l| l & !0xfff).ok_or_else(crate::why::inval)?;
@@ -2534,17 +2551,20 @@ fn madvise_in(pt: &mut crate::vm::PageTable, addr: usize, len: usize, advice: u6
         return Ok(0);
     }
     // 捨てる知らせは、封じた読むだけの無名の領域には EPERM (Linux の can_madvise_modify)
-    if matches!(advice, DONTNEED | DONTNEED_LOCKED | FREE | REMOVE | DONTFORK | WIPEONFORK) && pt.sealed_ro_anon_in(addr, end) {
+    if matches!(advice, DONTNEED | DONTNEED_LOCKED | FREE | REMOVE | DONTFORK | WIPEONFORK | GUARD_INSTALL) && pt.sealed_ro_anon_in(addr, end) {
         return Err(-EPERM);
     }
     let anon_private = |v: &crate::vm::Vma| matches!(v.back, Backing::Anon) && !v.shared;
+    let ok_if = |ok: bool| if ok { Ok(()) } else { Err(crate::why::inval()) };
+    // 装置のページ (VM_PFNMAP) と mlock をかけたところは捨てない (Linux の madvise_dontneed_free_valid_vma と can_madv_lru_vma)
+    let droppable = |v: &crate::vm::Vma| !matches!(v.back, Backing::Pages { .. }) && (!v.locked || advice == DONTNEED_LOCKED);
     let gap = match advice {
         DONTNEED | DONTNEED_LOCKED => {
-            let gap = pt.check_areas(addr, end, |_| Ok(()))?;
+            let gap = pt.check_areas(addr, end, |v| ok_if(droppable(v)))?;
             pt.discard(addr, end);
             gap
         }
-        FREE => pt.check_areas(addr, end, |v| if anon_private(v) { Ok(()) } else { Err(crate::why::inval()) })?,
+        FREE => pt.check_areas(addr, end, |v| ok_if(droppable(v) && anon_private(v) && !v.is_special()))?,
         // 写しているファイルのそこに穴をあける (Linux の madvise_remove)
         REMOVE => {
             let gap = pt.check_areas(addr, end, |v| match &v.back {
@@ -2558,17 +2578,22 @@ fn madvise_in(pt: &mut crate::vm::PageTable, addr: usize, len: usize, advice: u6
             }
             gap
         }
-        DONTFORK | DOFORK => pt.advise(addr, end, |_| Ok(()), |v| v.dontcopy = advice == DONTFORK)?,
-        WIPEONFORK => pt.advise(addr, end, |v| if anon_private(v) { Ok(()) } else { Err(crate::why::inval()) }, |v| v.wipe = true)?,
-        KEEPONFORK => pt.advise(addr, end, |v| if v.droppable { Err(crate::why::inval()) } else { Ok(()) }, |v| v.wipe = false)?,
+        GUARD_INSTALL => pt.guard(addr, end)?,
+        GUARD_REMOVE => pt.unguard(addr, end)?,
+        DONTFORK => pt.advise(addr, end, |_| Ok(()), |v| v.dontcopy = true)?,
+        DOFORK => pt.advise(addr, end, |v| ok_if(!v.is_special()), |v| v.dontcopy = false)?,
+        // カーネルの置いたページは、子でも同じもの
+        WIPEONFORK => pt.advise(addr, end, |v| ok_if(anon_private(v)), |v| v.wipe = !v.is_special())?,
+        KEEPONFORK => pt.advise(addr, end, |v| ok_if(!v.droppable), |v| v.wipe = false)?,
         POPULATE_READ | POPULATE_WRITE => {
             let write = advice == POPULATE_WRITE;
             let want = if write { crate::vm::PROT_WRITE } else { crate::vm::PROT_READ };
-            let gap = pt.check_areas(addr, end, |v| if v.prot & want != 0 { Ok(()) } else { Err(crate::why::inval()) })?;
+            let gap = pt.check_areas(addr, end, |v| ok_if(v.prot & want != 0 && !matches!(v.back, Backing::Pages { .. })))?;
             pt.populate(addr, end, write)?;
             gap
         }
-        DODUMP | COLD | PAGEOUT => pt.check_areas(addr, end, |v| if matches!(v.back, Backing::Pages { .. }) { Err(crate::why::inval()) } else { Ok(()) })?,
+        DODUMP => pt.check_areas(addr, end, |v| ok_if(!v.is_special() && !v.droppable))?,
+        COLD | PAGEOUT => pt.check_areas(addr, end, |v| ok_if(droppable(v)))?,
         // 先読みの知らせ (Linux の VM_RAND_READ と VM_SEQ_READ: 写しのフォルトの先読みが見る)
         NORMAL | RANDOM | SEQUENTIAL => {
             let ra = [0, crate::vm::RA_RANDOM, crate::vm::RA_SEQ][advice as usize];
@@ -2608,13 +2633,9 @@ fn sys_mincore(addr: usize, len: usize, vec: usize) -> R {
         return Err(-EFAULT);
     }
     let p = proc::current();
-    let c = &p.cred;
     // Linux と同じく 4096 ページずつ (大きさは呼ぶ人の言うままなので、まとめて持たない)
     for i in (0..n).step_by(4096) {
-        let (v, gap) = p.mm().pt.mincore(addr + i * 4096, (n - i).min(4096), |ino| {
-            let m = ino.meta();
-            m.uid == c.fsuid || c.may(&m, crate::cred::W, false)
-        });
+        let (v, gap) = p.mm().pt.mincore(addr + i * 4096, (n - i).min(4096), sysfile::may_see_cache);
         if !v.is_empty() {
             out(vec + i, &v)?;
         }
@@ -3381,6 +3402,8 @@ fn sys_prctl(op: u64, arg: usize, arg3: usize, arg4: u64, arg5: u64) -> R {
     const PR_SET_SYSCALL_USER_DISPATCH: u64 = 59;
     const PR_SET_MDWE: u64 = 65;
     const PR_GET_MDWE: u64 = 66;
+    /// "AUXV"
+    const PR_GET_AUXV: u64 = 0x4155_5856;
     /// CAP_LAST_CAP (40: CAP_CHECKPOINT_RESTORE)
     const CAP_LAST: u64 = 40;
     const EPERM: i64 = 1;
@@ -3393,6 +3416,15 @@ fn sys_prctl(op: u64, arg: usize, arg3: usize, arg4: u64, arg5: u64) -> R {
                 return Err(crate::why::inval());
             }
             p.pdeath_signal = arg as u8;
+        }
+        // exec で積んだ auxv (/proc/self/auxv と同じ): 入るだけ書いて、ぜんぶの長さを答える (Linux の prctl_get_auxv)
+        PR_GET_AUXV => {
+            if arg4 | arg5 != 0 {
+                return Err(crate::why::inval());
+            }
+            let b: Vec<u8> = p.mm().auxv.iter().flat_map(|x| x.to_le_bytes()).collect();
+            out(arg, &b[..b.len().min(arg3)])?;
+            return Ok(b.len() as i64);
         }
         PR_GET_PDEATHSIG => put_int(arg, p.pdeath_signal as i32)?,
         // set_tid_address と CLONE_CHILD_CLEARTID の番地 (Linux は CHECKPOINT_RESTORE のときだけ)

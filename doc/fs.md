@@ -8,6 +8,33 @@ API、statmount、pivot_root、umount、tmpfs のオプション) を Linux に�
 
 ## ファイル
 
+### open の新しいフラグ
+
+sysfile.rs の open_flags (openat は知らないフラグを捨て、openat2 は EINVAL) と check_open_flags (Linux の build_open_flags:
+組み合わせは、パスも dirfd も見る前に確かめる)。
+
+- O_EMPTYPATH (1 << 26。Linux 7.4): 名前が空なら dirfd のファイルそのもの (AT_FDCWD はいまのディレクトリ) を開きなおす。O_PATH
+  の口から読む口を、読む口から書く口を、/proc がなくても。許可は inode でもう 1 度見る。名前のないもの (パイプ、端末) は
+  そのもの (open_same)、ソケットと eventfd などは ENXIO
+- OPENAT2_REGULAR (1 << 32。Linux 7.4。openat2 だけ): ふつうのファイルでなければ、開く前に EFTYPE (134): FIFO で止まらず、装置を
+  動かさない。O_CREAT で作ってもよい。O_DIRECTORY といっしょは EINVAL
+- O_CREAT | O_EXCL | O_DIRECTORY (Linux 7.5): ディレクトリを作って、そのまま開く。mkdir と open のあいだに、ほかの人のものと
+  すりかわらない。O_EXCL がないか、書く口か、O_TRUNC なら EINVAL。FUSE では EOPNOTSUPP (Inode::no_atomic_mkdir)
+- test/openempty.c は Linux 7.4 と同じ。test/linux75.c の mkdir_open は、7.5 でなければ「old」
+
+### rename の印 (renameat2)
+
+NOREPLACE、EXCHANGE (Inode::exchange) と、WHITEOUT (Inode::rename_whiteout): 名前を変えて、元の名前に文字の装置の 0:0
+(overlayfs の「消した」の印) をのこす。fuse-overlayfs などが使う。
+
+- 1 つの操作で: 印の inode を先にとり、なければ (ENOSPC) 名前も変えない。ext4 は元の項目を印に向けかえる (Linux の
+  ext4_rename と同じ)。だれでも作れて (CAP_MKNOD はいらない)、持ち主は呼んだ人、許可は 0。inotify に作った知らせはない。
+  landlock では、元のところに MAKE_REG
+- EXCHANGE とほかの印はいっしょに使えない (EINVAL)。vfat も EXCHANGE はできる (Linux の vfat_rename_exchange: エントリの
+  名前のほかを入れかえる。いっぱいでも。test/fatfull.c)。WHITEOUT は EINVAL
+- FUSE: 印があれば RENAME2 (7.23 から) で頼む。サーバーが知らなければ (ENOSYS)、二度と頼まずに EINVAL
+- test/whiteout.c は Linux 7.4 と同じ
+
 ### 拡張属性 (xattr)
 
 setxattr、getxattr、listxattr、removexattr と l・f のもの、setxattrat などの *xattrat (Linux 6.13)。
@@ -89,6 +116,9 @@ Inode の encode_fh / decode_fh (Linux の export_operations)。
 - open_by_handle_at は CAP_DAC_READ_SEARCH (EPERM) が要り、mount_fd のあるマウントで解く: ext4 は番号から (予約、数をこえる、
   消したもの、generation のちがいは ESTALE)、tmpfs は根から名前をさがす。開いたものにつけるパスは、tmpfs はさがしたもの、ほかは
   パスの覚え、ディレクトリは .. をたどってマウントの根まで (名前を変えたあとも新しいパス)
+- pidfd (pidfd.rs の from_handle: 番号の 8 バイト、FILEID_KERNFS) と nsfs の口 (ns.rs の from_handle: struct nsfs_file_handle) も。
+  mount_fd は、その仲間の口か、FD_PIDFS_ROOT (-10002) と FD_NSFS_ROOT (-10003: Linux 6.17)。権利は要らず、見えるものだけ
+  (片づけられたプロセス、使われていない namespace は ESTALE)。test/fdroot.c は Linux 7.4 と同じ
 - まだないもの: ユーザーの namespace の中の CAP_SYS_ADMIN でよい場合 (may_decode_fh の HANDLE_CHECK_SUBTREE)
 
 fanotify の FID も同じハンドル。test/fhandle.c は ext4 と tmpfs で Linux と 22 行同じ (root でも)。

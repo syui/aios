@@ -727,7 +727,7 @@ impl crate::security::Lsm for Landlock {
     }
 
     /// rename: 元を消して、先に作る (先にあるものは消す)。入れかえなら、それも元のところへ作る。ディレクトリを
-    /// またぐなら両方に REFER も
+    /// またぐなら両方に REFER も。whiteout をのこすなら、元のところに MAKE_REG
     fn path_rename(&self, r: &crate::security::Rename) -> Result<(), i64> {
         let kind = |m: u32| if is_dir(m) { REMOVE_DIR } else { REMOVE_FILE };
         let mode = r.moving.meta().mode;
@@ -738,6 +738,9 @@ impl crate::security::Lsm for Landlock {
             if r.exchange {
                 check_parent(r.old, make_right(t.meta().mode))?;
             }
+        }
+        if r.whiteout {
+            check_parent(r.old, MAKE_REG)?;
         }
         if dir_of(r.old) != dir_of(r.new) {
             check_refer(r.old, is_dir(mode), r.new, r.target.filter(|_| r.exchange).map(|t| is_dir(t.meta().mode)))?;

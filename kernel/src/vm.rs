@@ -572,6 +572,49 @@ static PRIV: SpinLock<PageCache> = SpinLock::new(PageCache {
     groups: crate::memcg::Lists::new(),
 });
 
+/// ファイルを写した領域のうち want に合うものの数 (アドレス空間ごとに 1 度: スレッドは同じ空間を持つ)
+pub fn file_maps(want: impl Fn(&InodeRef, &Vma) -> bool) -> usize {
+    let mut n = 0;
+    crate::proc::each_pagetable(|pt| {
+        // ロックなしの mmap / munmap が領域の木を変えている途中でないように
+        let _h = pt.hold();
+        n += pt.vmas_iter().filter(|(_, v)| matches!(&v.back, Backing::File { ino, .. } if want(ino, v))).count();
+    });
+    n
+}
+
+/// ino のページ at から last (含む) のうち、メモリにあるもの、汚れたもの、書いているものの数を、まど (CacheBits) 1 つぶん
+/// sum に足す (cachestat)。答えは次に見るところ (なければ None)
+pub fn cache_step(ino: &InodeRef, first: u64, last: u64, at: u64, sum: &mut [u64; 3]) -> Option<u64> {
+    use crate::vfs::CacheBits;
+    let mut w = CacheBits::new(at, first, last);
+    let mut next = ino.cache_bits(&mut w);
+    let (fs, i) = ino.id();
+    let key = |p: u64| (fs, i, p.min(usize::MAX as u64) as usize);
+    let (here, ahead) = (key(w.from)..key(w.end()), key(w.end())..=key(u64::MAX));
+    let mut seen = |k: &FileKey| next = next.min(k.2 as u64);
+    for (k, c) in shared_file().range(here.clone()) {
+        w.set(CacheBits::HAVE, k.2 as u64);
+        if c.dirty {
+            w.set(CacheBits::DIRTY, k.2 as u64);
+        }
+    }
+    shared_file().range(ahead.clone()).next().map(|(k, _)| seen(k));
+    let c = PRIV.lock();
+    for (k, p) in c.pages.range(here.clone()) {
+        w.set(CacheBits::HAVE, k.2 as u64);
+        if p.written {
+            w.set(CacheBits::DIRTY, k.2 as u64);
+        }
+    }
+    c.holes.range(here).for_each(|k| w.set(CacheBits::HAVE, k.2 as u64));
+    c.pages.range(ahead.clone()).next().map(|(k, _)| seen(k));
+    c.holes.range(ahead).next().map(seen);
+    drop(c);
+    (0..3).for_each(|k| sum[k] += w.count(k));
+    (next <= last && next != u64::MAX).then_some(next)
+}
+
 /// ページキャッシュのページの数 (/proc/meminfo の Cached)
 pub fn cached_pages() -> usize {
     PRIV.lock().pages.len()
@@ -1651,6 +1694,16 @@ pub enum Backing {
     },
 }
 
+/// カーネルが置いたページの領域 (Linux の special mapping: vm_ops が special_mapping_vmops か vdso_vvar のもの)。捨てる madvise
+/// でも中身はなくならず、見張りは置けない (VM_DONTEXPAND なので VM_SPECIAL)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Special {
+    No,
+    Vdso,
+    /// 書けるようにもできない
+    Vvar,
+}
+
 #[derive(Clone)]
 pub struct Vma {
     pub end: usize,
@@ -1691,16 +1744,69 @@ pub struct Vma {
     pub ra: u8,
     /// static-PIE の再配置 (reloc.rs): これのあるページは、ファイルから写すときに書きかえて、自分のものにする
     pub fix: Option<crate::reloc::Fix>,
+    /// 見張りのところ (MADV_GUARD_INSTALL)。1 度でも置いたら Some のまま (Linux の VM_MAYBE_GUARD も外れない)
+    pub guard: Option<alloc::boxed::Box<Guards>>,
+    pub special: Special,
+}
+
+/// 見張りのところ (はじめ → 終わり。重ならず、となりあうものはつなぐ): さわれば SEGV_MAPERR で、中身はない (Linux の
+/// guard region)。領域を分けずにおけるので、PROT_NONE の領域をはさむより軽い (glibc のスレッドのスタックの端)。
+/// Linux は PTE に印を置く。ここは領域が覚え、ページを作るところ (フォルト、fault-around) が見る: 置くときにページを
+/// 捨てるので、見張りのところに PTE はない
+#[derive(Clone, Default)]
+pub struct Guards(BTreeMap<usize, usize>);
+
+impl Guards {
+    // [lockless]
+    fn has(&self, va: usize) -> bool {
+        self.0.range(..=va).next_back().is_some_and(|(_, &e)| va < e)
+    }
+
+    /// [s, e) を外す (はみ出るものは残す)
+    // [lockless]
+    fn cut(&mut self, s: usize, e: usize) {
+        if let Some((&a, &b)) = self.0.range(..s).next_back().filter(|(_, b)| **b > s) {
+            self.0.insert(a, s);
+            if b > e {
+                self.0.insert(e, b);
+            }
+        }
+        while let Some((&a, &b)) = self.0.range(s..e).next() {
+            self.0.remove(&a);
+            if b > e {
+                self.0.insert(e, b);
+            }
+        }
+    }
+
+    fn add(&mut self, mut s: usize, mut e: usize) {
+        self.cut(s, e);
+        if let Some((&a, _)) = self.0.range(..s).next_back().filter(|(_, b)| **b == s) {
+            s = a;
+        }
+        if let Some(b) = self.0.remove(&e) {
+            e = b;
+        }
+        self.0.insert(s, e);
+    }
+
+    /// [s, e) のものだけを、to からに動かしたもの
+    fn moved(&self, s: usize, e: usize, to: usize) -> Guards {
+        let mut g = self.clone();
+        g.cut(0, s);
+        g.cut(e, usize::MAX);
+        Guards(g.0.into_iter().map(|(a, b)| (a - s + to, b - s + to)).collect())
+    }
 }
 
 pub const RA_RANDOM: u8 = 1;
 pub const RA_SEQ: u8 = 2;
 
 impl Vma {
-    /// 外したら、そのまま捨ててよい (名前も、写したものも、開いたものも持たない)
+    /// 外したら、そのまま捨ててよい (名前も、写したものも、開いたものも、見張りも持たない)
     // [lockless]
     fn bare(&self) -> bool {
-        self.name.is_none() && self.file.is_none() && matches!(self.back, Backing::Anon)
+        self.name.is_none() && self.file.is_none() && self.guard.is_none() && matches!(self.back, Backing::Anon)
     }
 
     /// start から始まるこの領域のページの、写しの表での鍵の範囲 (MAP_SHARED のものと、MAP_PRIVATE の穴の 0 のページ)。
@@ -1711,6 +1817,41 @@ impl Vma {
         let Backing::File { ino, off, .. } = &self.back else { return None };
         let (fs, id) = ino.id();
         Some(((fs, id, off / PGSIZE), (fs, id, (off + (self.end - PGSIZE - start)) / PGSIZE + 1)))
+    }
+
+    /// カーネルか装置のページの領域か (Linux の VM_SPECIAL。ない印が vma_is_mm_backed)
+    pub fn is_special(&self) -> bool {
+        self.special != Special::No || matches!(self.back, Backing::Pages { .. })
+    }
+
+    /// va は見張りのところか (Guards)
+    // [lockless]
+    fn guarded(&self, va: usize) -> bool {
+        self.guard.as_ref().is_some_and(|g| g.has(va))
+    }
+
+    /// ページのない [s, e) を、見張りのところとそうでないところに分けて f(はじめ, 終わり, 見張りか) に。false なら止める
+    fn holes(&self, mut s: usize, e: usize, f: &mut impl FnMut(usize, usize, bool) -> bool) -> bool {
+        if let Some(g) = &self.guard {
+            let first = g.0.range(..=s).next_back().map_or(s, |(&a, _)| a);
+            for (&a, &b) in g.0.range(first..e) {
+                let (a, b) = (a.max(s), b.min(e));
+                if a < b {
+                    if s < a && !f(s, a, false) || !f(a, b, true) {
+                        return false;
+                    }
+                    s = b;
+                }
+            }
+        }
+        s >= e || f(s, e, false)
+    }
+
+    /// PTE e (s から始まるこの領域の va) のページは、ファイルのものか (kind は page_use の答え): ページキャッシュのものか共有
+    /// メモリか、ファイルの領域でまだ写していない (書けない PTE の) もの (aios はページで持たないファイルの私有の写しを、
+    /// はじめから自分のページに読む)
+    fn file_page(&self, file: bool, e: u64) -> bool {
+        file || self.shared || (matches!(self.back, Backing::File { .. }) && !writable(e))
     }
 
     /// start から始まるこの領域の、file の off から写したところのフォルトの先読みの知らせ
@@ -1742,6 +1883,8 @@ pub enum Commit {
 pub enum FaultErr {
     /// 領域がない (SEGV_MAPERR)
     NoMap,
+    /// 見張りのところ (Guards。Linux の VM_FAULT_SIGSEGV: SEGV_MAPERR)
+    Guard,
     /// 権限がない (SEGV_ACCERR)
     Access,
     NoMem,
@@ -1967,6 +2110,8 @@ pub struct PageTable {
     hiwater: AtomicUsize,
     /// この表の、数えている (Vma::acct) ページの数。捨てるときに commit.rs の合計から引く
     commit: usize,
+    /// 見張り (Guards) と領域の数の和の、見つもり (guard_room)
+    guards: usize,
 }
 
 /// rss の番号 (Linux の MM_ANONPAGES、MM_FILEPAGES、MM_SHMEMPAGES、MM_SWAPENTS)
@@ -2396,27 +2541,40 @@ fn rss_kind(e: u64) -> Option<usize> {
     }
 }
 
+/// ページの様子 (scan_pages。Linux の PAGE_IS_*)
+pub const PAGE_FILE: u64 = 1 << 2;
+pub const PAGE_PRESENT: u64 = 1 << 3;
+pub const PAGE_SWAPPED: u64 = 1 << 4;
+pub const PAGE_GUARD: u64 = 1 << 8;
+
 /// smaps の VmFlags (Linux の show_smap_vma_flags と同じ 2 文字。aios の領域から分かるもの)
 fn vm_flags(v: &Vma) -> alloc::string::String {
     let w = v.prot & PROT_WRITE != 0;
+    let pages = matches!(v.back, Backing::Pages { .. });
+    let vvar = v.special == Special::Vvar;
     let all = [
         (v.prot & PROT_READ != 0, "rd"),
         (w, "wr"),
         (v.prot & PROT_EXEC != 0, "ex"),
         (v.shared, "sh"),
         (true, "mr"),
-        (!v.shared || w, "mw"),
-        (true, "me"),
+        ((!v.shared || w) && !vvar, "mw"),
+        (!vvar, "me"),
         (v.shared, "ms"),
-        (matches!(v.back, Backing::Pages { .. }), "pf"),
+        (pages, "pf"),
+        (v.guard.is_some(), "gu"),
         (v.locked, "lo"),
+        (pages, "io"),
         (v.ra == RA_SEQ, "sr"),
         (v.ra == RA_RANDOM, "rr"),
         (v.dontcopy, "dc"),
+        (v.is_special(), "de"),
         (v.onfault, "lf"),
         (v.acct || !v.shared && w && !v.noreserve, "ac"),
         (v.noreserve, "nr"),
         (v.wipe, "wf"),
+        (pages || vvar, "dd"),
+        (vvar, "mm"),
         (v.sealed, "sl"),
     ];
     let mut f = alloc::string::String::from("VmFlags: ");
@@ -2894,7 +3052,7 @@ impl PageTable {
         let root = kalloc::alloc()? as *mut u64;
         init_root(root);
         TABLES.fetch_add(1, Ordering::Relaxed);
-        Some(Self { root, vmas: BTreeMap::new(), named: 0, name_dirs: (0, [0; 4]), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), uneven: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0), commit: 0 })
+        Some(Self { root, vmas: BTreeMap::new(), named: 0, name_dirs: (0, [0; 4]), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), uneven: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0), commit: 0, guards: 0 })
     }
 
     /// exit で (大きなロックを持って、自分だけの表に。このあとすぐ捨てること): ページとテーブルを返すのは、この CPU が
@@ -3206,7 +3364,12 @@ impl PageTable {
             Backing::File { off, .. } | Backing::Pages { off, .. } => *off += addr - start,
             Backing::Anon => {}
         }
-        self.vmas.get_mut(&start).unwrap().end = addr;
+        let lo = self.vmas.get_mut(&start).unwrap();
+        lo.end = addr;
+        if let (Some(a), Some(b)) = (&mut lo.guard, &mut hi.guard) {
+            a.cut(addr, hi.end);
+            b.cut(start, addr);
+        }
         self.vmas.insert(addr, hi);
     }
 
@@ -3381,7 +3544,7 @@ impl PageTable {
             (back, None)
         };
         let shmem = shared && matches!(&back, Backing::File { ino, .. } if !ino.mapped_writeback());
-        self.vmas.insert(start, Vma { end, prot, shared, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite, acct, noreserve, shmem, ra: 0, fix: None });
+        self.vmas.insert(start, Vma { end, prot, shared, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite, acct, noreserve, shmem, ra: 0, fix: None, guard: None, special: Special::No });
         if acct {
             self.charge(pages as isize);
         }
@@ -3465,9 +3628,14 @@ impl PageTable {
     pub fn discard(&mut self, start: usize, end: usize) {
         let _m = self.mutating();
         self.update_hiwater();
+        // 共有のメモリ (ほかのプロセスが使っている) と、カーネルのページは捨てない
+        self.zap(start, end, |v| (!v.shared || v.shmem) && v.special == Special::No);
+    }
+
+    /// [start, end) のうち own の領域のページを写しから外す (中身のあるファイルのページは、ファイルに残る)
+    fn zap(&mut self, start: usize, end: usize, own: impl Fn(&Vma) -> bool) {
         let mut g = Gather::new(self.root_pa());
-        // 共有のメモリは捨てない (ほかのプロセスが使っている)
-        for (&s, v) in self.vmas_in(start, end).filter(|(_, v)| !v.shared || v.shmem) {
+        for (&s, v) in self.vmas_in(start, end).filter(|(_, v)| own(v)) {
             self.each_entry(s.max(start), v.end.min(end), |va, pte| unsafe {
                 if is_swap(*pte) {
                     swap::free(slot_of(*pte));
@@ -3479,6 +3647,52 @@ impl PageTable {
             });
         }
         g.flush(self);
+    }
+
+    /// 見張りを置く (MADV_GUARD_INSTALL。Linux の madvise_guard_install): [start, end) のページを捨て、さわれば SIGSEGV に
+    /// する (共有で写したファイルのものは、この写しから外すだけ)。mlock をかけたところと、カーネルのページの写しには置けない
+    /// (EINVAL)。領域は分けない。写していないところがあれば true
+    pub fn guard(&mut self, start: usize, end: usize) -> Result<bool, i64> {
+        let _m = self.mutating();
+        let gap = self.check_areas(start, end, |v| if v.locked || v.is_special() { Err(crate::why::inval()) } else { Ok(()) })?;
+        self.guard_room()?;
+        self.update_hiwater();
+        let first = self.find(start).map_or(start, |(s, _)| s);
+        for (&s, v) in self.vmas.range_mut(first..end) {
+            v.guard.get_or_insert_default().add(s.max(start), v.end.min(end));
+        }
+        self.zap(start, end, |_| true);
+        Ok(gap)
+    }
+
+    /// 見張りを外す (MADV_GUARD_REMOVE): 次にさわれば、まだ触れていないところとして作る。mlock をかけたところでもよい
+    pub fn unguard(&mut self, start: usize, end: usize) -> Result<bool, i64> {
+        let _m = self.mutating();
+        let gap = self.check_areas(start, end, |v| if v.is_special() { Err(crate::why::inval()) } else { Ok(()) })?;
+        self.guard_room()?;
+        let first = self.find(start).map_or(start, |(s, _)| s);
+        for (_, v) in self.vmas.range_mut(first..end) {
+            if let Some(g) = &mut v.guard {
+                g.cut(start, end);
+            }
+        }
+        Ok(gap)
+    }
+
+    /// 見張りをもう 1 つふやせるか (置く。外すと、切れて 2 つになることがある)。見張りの数と領域の数の和は max_map_count まで
+    /// で、こえれば ENOMEM (Linux はページ表に置くので、そのメモリの分だけ)。数えなおすのは、前に数えてから max に
+    /// 届くほどふやしたときだけ (1 つ置くたびに領域をみな見ない)
+    fn guard_room(&mut self) -> Result<(), i64> {
+        const ENOMEM: i64 = 12;
+        let max = MAX_MAP_COUNT.load(Ordering::Relaxed);
+        self.guards += 1;
+        if self.guards >= max {
+            self.guards = self.vmas.values().map(|v| 1 + v.guard.as_ref().map_or(0, |g| g.0.len())).sum();
+            if self.guards >= max {
+                return Err(-ENOMEM);
+            }
+        }
+        Ok(())
     }
 
     /// mprotect の前半: 領域の許しを変える。ページのほうは、返したもので resync が少しずつ (終わったら resynced)。領域でないところが
@@ -3632,7 +3846,7 @@ impl PageTable {
                     }
                 }
                 _ => {
-                    self.vmas.insert(old_end, Vma { end: new_end, prot: PROT_RW, shared: false, back: Backing::Anon, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct: true, noreserve: false, shmem: false, ra: 0, fix: None });
+                    self.vmas.insert(old_end, Vma { end: new_end, prot: PROT_RW, shared: false, back: Backing::Anon, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct: true, noreserve: false, shmem: false, ra: 0, fix: None, guard: None, special: Special::No });
                     self.charge(pages as isize);
                 }
             }
@@ -3894,7 +4108,7 @@ impl PageTable {
     }
 
     /// /proc/PID/pagemap の 1 ページの 8 バイト (Linux の pte_to_pagemap_entry): 63 present、62 swapped、61 file (ページ
-    /// キャッシュのページか共有メモリ)、56 exclusive (写しているのが 1 つだけ)、PFN は show_pfn のときだけ (CAP_SYS_ADMIN)
+    /// キャッシュのページか共有メモリ)、58 guard (見張りのところ)、56 exclusive (写しているのが 1 つだけ)、PFN は show_pfn のときだけ (CAP_SYS_ADMIN)
     pub fn pagemap_entry(&self, va: usize, show_pfn: bool) -> u64 {
         let Some((s, v)) = self.find(va) else { return 0 };
         if matches!(v.back, Backing::Pages { .. }) {
@@ -3902,6 +4116,9 @@ impl PageTable {
         }
         let mut out = 0u64;
         let va = va & !(PGSIZE - 1);
+        if v.guarded(va) {
+            return 1 << 58;
+        }
         self.each_entry(va, va + PGSIZE, |_, pte| {
             let e = unsafe { *pte };
             if is_swap(e) {
@@ -3910,9 +4127,7 @@ impl PageTable {
             }
             let (file, mapcount, _) = page_use(v, s, va, e);
             out = 1 << 63;
-            // ファイルのページ: ページキャッシュのものか、ファイルの領域でまだ写していない (書けない PTE の) もの (aios は
-            // ページで持たないファイルの私有の写しを、はじめから自分のページに読む)
-            if file || v.shared || (matches!(v.back, Backing::File { .. }) && !writable(e)) {
+            if v.file_page(file, e) {
                 out |= 1 << 61;
             }
             if mapcount == 1 {
@@ -3923,6 +4138,47 @@ impl PageTable {
             }
         });
         out
+    }
+
+    /// [start, end) に領域があるか
+    pub fn has_area(&self, start: usize, end: usize) -> bool {
+        start < end && (self.find(start).is_some() || self.vmas.range(start..end).next().is_some())
+    }
+
+    /// [start, end) のページの様子を、下から順に f(はじめ, 終わり, 様子) へ (PAGEMAP_SCAN)。様子は Linux の PAGE_IS_* (PAGE_FILE
+    /// ほか。ないページは 0)。領域でないところと、装置のページの領域は飛ばす。f が false を返せば止める
+    pub fn scan_pages(&self, start: usize, end: usize, mut f: impl FnMut(usize, usize, u64) -> bool) {
+        // 1 度にたどる広さ (止めたあとも、残りの PTE をたどってしまうので)
+        const STEP: usize = 32 << 20;
+        let hole = |f: &mut dyn FnMut(usize, usize, u64) -> bool, v: &Vma, s, e| v.holes(s, e, &mut |a, b, g| f(a, b, if g { PAGE_SWAPPED | PAGE_GUARD } else { 0 }));
+        let first = self.find(start).map_or(start, |(s, _)| s);
+        for (&s, v) in self.vmas.range(first..end) {
+            if matches!(v.back, Backing::Pages { .. }) {
+                continue;
+            }
+            let (mut at, stop) = (s.max(start), v.end.min(end));
+            while at < stop {
+                let to = (at + STEP).min(stop);
+                let mut go = true;
+                self.each_entry(at, to, |va, pte| {
+                    if !go || at < va && !hole(&mut f, v, at, va) {
+                        go = false;
+                        return;
+                    }
+                    let e = unsafe { *pte };
+                    let cat = match is_swap(e) {
+                        true => PAGE_SWAPPED,
+                        false => PAGE_PRESENT | if v.file_page(page_use(v, s, va, e).0, e) { PAGE_FILE } else { 0 },
+                    };
+                    go = f(va, va + PGSIZE, cat);
+                    at = va + PGSIZE;
+                });
+                if !go || at < to && !hole(&mut f, v, at, to) {
+                    return;
+                }
+                at = to;
+            }
+        }
     }
 
     /// ファイルを写した領域の (はじめ, 終わり) (/proc/PID/map_files の中)
@@ -3953,6 +4209,10 @@ impl PageTable {
         let (start, v) = self.find(old)?;
         let mut new = v.clone();
         new.end = dst + new_len;
+        // 見張りもページといっしょに移る (写しをもう 1 つ作るだけなら移らない)
+        if let Some(g) = &mut new.guard {
+            **g = g.moved(old, old + old_len, dst);
+        }
         match &mut new.back {
             Backing::File { off, fend, .. } => {
                 *off += old - start;
@@ -4042,6 +4302,9 @@ impl PageTable {
         }
         if keep && let Some(v) = self.vmas.get_mut(&start) {
             (v.locked, v.onfault) = (false, false);
+            if let Some(g) = &mut v.guard {
+                g.cut(old, old + old_len);
+            }
         }
         Some(())
     }
@@ -4161,7 +4424,7 @@ impl PageTable {
     fn map_around(&mut self, start: usize, back: &Backing, prot: u8, page_va: usize, pte: *mut u64, ver: Option<(u64, u64)>) {
         let _p = crate::debug::span("vm:around");
         let Backing::File { ino, off, fend, .. } = back else { return };
-        let Some((_, v)) = self.find(page_va) else { return };
+        let Some((_, v)) = self.find(page_va).filter(|(_, v)| v.guard.is_none()) else { return };
         let (lo, hi) = around(start, v.end, *fend, page_va);
         let ver = ver.unwrap_or_else(|| file_ver(ino));
         let size = pg_up(ver.1 as usize);
@@ -4192,8 +4455,8 @@ impl PageTable {
     fn map_around_shared(&mut self, start: usize, back: &Backing, prot: u8, page_va: usize, pte: *mut u64, ver: Option<(u64, u64)>) {
         let _p = crate::debug::span("vm:around");
         let Backing::File { ino, off, fend, .. } = back else { return };
-        let end = self.find(page_va).map_or(page_va + PGSIZE, |(_, v)| v.end);
-        let (lo, hi) = around(start, end, *fend, page_va);
+        let Some((_, v)) = self.find(page_va).filter(|(_, v)| v.guard.is_none()) else { return };
+        let (lo, hi) = around(start, v.end, *fend, page_va);
         let size = pg_up(ver.unwrap_or_else(|| file_ver(ino)).1 as usize);
         let exec = prot & PROT_EXEC != 0;
         let mut n = 0;
@@ -4238,7 +4501,7 @@ impl PageTable {
 
     /// 共有メモリのフォルトの fault-around: まど (around) のうち、もうあるページだけを (穴のページは作らない)
     fn map_around_shmem(&mut self, start: usize, ino: &InodeRef, off: usize, prot: u8, page_va: usize, pte: *mut u64) {
-        let Some((_, v)) = self.find(page_va) else { return };
+        let Some((_, v)) = self.find(page_va).filter(|(_, v)| v.guard.is_none()) else { return };
         let (lo, hi) = around(start, v.end, usize::MAX, page_va);
         let size = pg_up(ino.meta().size as usize);
         let mut n = 0;
@@ -4345,6 +4608,9 @@ impl PageTable {
         let _m = self.mutating();
         *kind = 1;
         let (start, v) = self.find(va).ok_or(FaultErr::NoMap)?;
+        if v.guarded(va) {
+            return Err(FaultErr::Guard);
+        }
         let (prot, shared, shmem, back) = (v.prot, v.shared, v.shmem, v.back.clone());
         let fault_ra = match &back {
             Backing::File { off, .. } => v.fault_ra(start, *off),
@@ -4825,9 +5091,11 @@ impl PageTable {
         }
     }
 
-    /// va に決まったページを写す (vDSO)。ページはカーネルも持ちつづける
-    pub fn install(&mut self, va: usize, page: *mut u8, prot: u8) -> Option<()> {
+    /// va から始まる領域に、決まったページを写す (vDSO)。ページはカーネルも持ちつづける
+    pub fn install(&mut self, va: usize, page: *mut u8, prot: u8, special: Special) -> Option<()> {
         let _m = self.mutating();
+        let v = self.vmas.get_mut(&va)?;
+        (v.special, v.nowrite) = (special, special == Special::Vvar);
         let pte = self.walk(va, true)?;
         kalloc::get(page);
         self.set_pte(pte, unsafe { *pte }, make_pte(v2p(page as usize) as u64, prot, false) | PTE_KIND);
@@ -4958,6 +5226,9 @@ impl PageTable {
             return (false, None);
         }
         let page_va = pg_down(va);
+        if v.guarded(va) {
+            return (false, None);
+        }
         // まだテーブルのないところ (mmap はいつも先へ写すので、2 MiB ごとに) も、ここで作る
         let Some(pte) = self.walk_fast(page_va) else { return (false, None) };
         let slot = unsafe { AtomicU64::from_ptr(pte) };
@@ -5058,7 +5329,8 @@ impl PageTable {
     fn map_around_fast(&self, start: usize, v: &Vma, page_va: usize, pte: *mut u64) {
         use core::sync::atomic::AtomicU64;
         let Backing::File { ino, off, fend, ver } = &v.back else { return };
-        if off % PGSIZE != 0 {
+        // 見張りのあるところ (Guards) は、まわりを写さない
+        if off % PGSIZE != 0 || v.guard.is_some() {
             return;
         }
         let (lo, hi) = around(start, v.end, *fend, page_va);
@@ -5294,7 +5566,7 @@ impl PageTable {
                 self.note(b'm', va, end, prot);
                 self.last_end = end;
                 self.named += name.is_some() as u64;
-                self.vmas.insert(va, Vma { end, prot, shared: false, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct, noreserve, shmem: false, ra: 0, fix: None });
+                self.vmas.insert(va, Vma { end, prot, shared: false, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct, noreserve, shmem: false, ra: 0, fix: None, guard: None, special: Special::No });
                 if acct {
                     self.charge((len / PGSIZE) as isize);
                 }
@@ -5454,6 +5726,7 @@ impl PageTable {
             return None;
         }
         self.vmas = vmas;
+        self.guards = parent.guards;
         self.named += 1;
         self.charge(pages as isize);
         Some(())
@@ -5477,6 +5750,10 @@ impl PageTable {
         let mut new = self.vmas.clone();
         new.retain(|_, v| {
             (v.locked, v.onfault) = (false, false);
+            // 中身を写さない領域は、見張りも写さない (Linux は dup_mmap の copy_page_range で写すので)
+            if v.wipe && let Some(g) = &mut v.guard {
+                g.0.clear();
+            }
             !v.dontcopy
         });
         Some(new)
@@ -5817,7 +6094,7 @@ impl PageTable {
             if self.user_pa(va, write, false).is_none() {
                 match self.fault(va, write, false) {
                     Ok(()) => {}
-                    Err(FaultErr::Bus | FaultErr::Access) => return Err(-EFAULT),
+                    Err(FaultErr::Bus | FaultErr::Access | FaultErr::Guard) => return Err(-EFAULT),
                     Err(_) => return Err(-ENOMEM),
                 }
             }

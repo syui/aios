@@ -61,6 +61,8 @@ pub const CAP_FS_MASK: u64 = {
 };
 /// CAP_LAST_CAP (40: CAP_CHECKPOINT_RESTORE) と、みなの組 (Linux の CAP_FULL_SET)
 pub const CAP_LAST: u32 = 40;
+/// 1 人の組の数の上限 (Linux の NGROUPS_MAX)
+pub const NGROUPS_MAX: usize = 65536;
 pub const CAP_FULL: u64 = (1 << (CAP_LAST + 1)) - 1;
 /// securebits (Linux の include/uapi/linux/securebits.h)。ロックはそれぞれ 1 つ上のビット
 pub const SECBIT_NOROOT: u32 = 1 << 0;
@@ -733,7 +735,7 @@ pub fn setgroups(size: usize, list: usize) -> Res {
     if !c.ns_cap(CAP_SETGID) || !crate::ns::may_setgroups(c) {
         return Err(-EPERM);
     }
-    if size > 65536 {
+    if size > NGROUPS_MAX {
         return Err(crate::why::inval());
     }
     let mut g = Vec::with_capacity(size);

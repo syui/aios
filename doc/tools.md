@@ -379,7 +379,8 @@ ML-DSA-44 と Ed25519 をあわせた IANA の ssh-mldsa44-ed25519。openssh の
 
 ## カーネルの値 (/proc/sys と sysctl)
 
-Linux と同じ場所と形。書けるのは root。値の表は kernel/src/sysctl.rs (1 行足せば 1 つ増える)。いつもの値にするなら
+Linux と同じ場所と形。書けるのは root。値の表は kernel/src/sysctl.rs (1 行足せば 1 つ増える)。
+数は 0x の 16 進と 0 の 8 進も。test/procsys.c は Linux 7.4 でも通る。いつもの値にするなら
 /etc/aios.json の `sysctl` に書く。
 
 | 名前 | |
@@ -398,8 +399,15 @@ Linux と同じ場所と形。書けるのは root。値の表は kernel/src/sys
 | `fs.file-max` | みなで開けるものの数 (はじめは RAM の 10 KiB に 1 つ。こえると ENFILE、CAP_SYS_ADMIN は開ける)。`fs.file-nr` は、いまの数、0、上限 |
 | `fs.mount-max` | 1 つの namespace のマウントの数 (100000。こえると ENOSPC) |
 | `fs.protected_symlinks` `fs.protected_hardlinks` `fs.protected_fifos` `fs.protected_regular` | /tmp のような、だれでも書けて sticky なところで、ほかの人のリンクをたどらない、ほかの人のファイルにハードリンクを作らない、ほかの人の FIFO とファイルを O_CREAT で開かない (Linux の Documentation/admin-guide/sysctl/fs.rst)。既定はどれも 1 (Linux のカーネルは 0 で、systemd が 1 にする) |
+| `fs.pipe-max-size` | F_SETPIPE_SZ で広げられる上限 (既定 1048576。2 のべきに切り上げ。CAP_SYS_RESOURCE があればこえられる) |
+| `kernel.cap_last_cap` `kernel.ngroups_max` `kernel.overflowuid` `kernel.overflowgid` `fs.overflowuid` `fs.overflowgid` `kernel.pid_max` `kernel.threads-max` `kernel.pty.*` `kernel.sem` `kernel.shm*` `kernel.msg*` `kernel.seccomp.actions_avail` `kernel.arch` `kernel.version` `kernel.tainted` `kernel.sysctl_writes_strict` | 読むだけ。カーネルの限りそのもの。プログラムが起動のときに読む (bwrap は overflowuid がないと動かず、libcap は cap_last_cap、glibc は ngroups_max、ipcs は sem と msg と shm) |
 | `kernel.dmesg_restrict` | 1 (既定) なら、カーネルのメッセージを読めるのは root と wheel だけ |
 | `net.ipv4.tcp_syncookies` | 外からの TCP のつながりかけがいっぱいになったら、何も覚えずに答える (SYN cookies: doc/net.md)。1 (既定) はいっぱいのときだけ、2 はいつも、0 は使わない (SYN を捨てる) |
+| `net.core.somaxconn` `net.unix.max_dgram_qlen` | listen の待ち行列の上限 (既定 4096。Go はこれを読んで backlog にする) と、UNIX のデータグラムの行列の長さ (10) |
+| `net.ipv4.ip_local_port_range` `net.ipv4.ip_unprivileged_port_start` | ポート 0 のときに選ぶところ (既定 32768 60999。ソケットごとなら IP_LOCAL_PORT_RANGE) と、だれでも bind できるはじめのポート (1024。上の下の端はこれより下にできない) |
+| `net.ipv4.tcp_keepalive_time` `_intvl` `_probes` `net.ipv4.tcp_congestion_control` | TCP_KEEPIDLE、TCP_KEEPINTVL、TCP_KEEPCNT (7200 75 9) と TCP_CONGESTION (cubic か reno) の既定。この 8 つは NET の namespace ごと (netconf.rs) で、その中の CAP_NET_ADMIN を持つ人も書ける |
+| `net.core.rmem_max` `net.core.rmem_default` ほか、`net.ipv4.tcp_rmem` `tcp_wmem` `tcp_fin_timeout` `tcp_retries2` `tcp_syn_retries` `ip_default_ttl` `ip_forward` | 読むだけ (いま使っている値) |
+| `vm.memfd_noexec` | memfd_create で MFD_EXEC とも MFD_NOEXEC_SEAL とも言わないもの: 0 (既定) は実行できる、1 は実行できない。2 なら MFD_EXEC も断る (EACCES) |
 | `vm.max_map_count` | 1 つのプロセスのメモリの領域の数の上限 (既定 1048576。こえたら mmap などが ENOMEM) |
 | `vm.mmap_min_addr` | CAP_SYS_RAWIO のない人が MAP_FIXED などで写せる番地の下の端 (既定 65536)。番地 0 の近くにものを置けないようにする。書くのにも CAP_SYS_RAWIO がいる |
 | `vm.overcommit_memory` | メモリの約束 (mmap や brk で、まだ触れていないページ) をどこまで受けるか。0 (既定) は 1 度に RAM とスワップの合計をこえるものだけ断り、1 は断らず、2 は `/proc/meminfo` の Committed_AS が CommitLimit をこえるものを断る (ENOMEM。fork も) |
