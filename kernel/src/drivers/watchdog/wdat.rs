@@ -104,7 +104,7 @@ fn op(e: &[u8]) -> Option<Op> {
     }
     let at = match space {
         0 if addr & (size as u64 - 1) != 0 => return None,
-        // ファームウェアのメモリ (ACPI NVS) にあることもある
+        // ファームウェアのメモリ (ACPI NVS) にあることもある。RAM が 4 GiB の上にもあれば、その下の装置の穴もここ (穴は MTRR がキャッシュさせない)
         0 if crate::memlayout::is_mapped_ram(addr as usize, size as usize) => crate::memlayout::p2v(addr as usize),
         0 => crate::memlayout::map_device(addr as usize, size as usize)?,
         1 if crate::arch::HAS_PORTS && addr <= 0x1_0000 - size as u64 => addr as usize,

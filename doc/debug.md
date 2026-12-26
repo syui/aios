@@ -86,8 +86,8 @@ aish-sys の `stack` の `file` でたどれる)。Claude は aish-sys の `watc
 | 0 から 9 | 端末に出す記録のレベル |
 | c | わざと落とす (記録が残るかのたしかめ) |
 
-ほかの字は一覧が出る。字はほかのプログラムには行かない (Alt + SysRq だけなら行く)。EVIOCGRAB でキーボードをひとりじめしたプログラムが
-いるあいだは効かない (Linux と同じ)。どれを許すかは `/proc/sys/kernel/sysrq` (0 なにも、1 みな (はじめ)、ほかは Linux の印の組: 2 レベル、
+ほかの字は一覧が出る。字はほかのプログラムには行かない (Alt + SysRq だけなら行く)。aikey のように、
+キーボードをひとりじめ (EVIOCGRAB) するプログラムがいても効く (aios がえらんだちがい sysrq-grab)。どれを許すかは `/proc/sys/kernel/sysrq` (0 なにも、1 みな (はじめ)、ほかは Linux の印の組: 2 レベル、
 8 調べもの、16 s、32 u、64 e i f、128 b o、256 n)。キーボードがなければ、root が `/proc/sysrq-trigger` に字を書く (`echo w > /proc/sysrq-trigger`。
 こちらは印を見ない)。シリアルの口では Ctrl-P が p、Ctrl-] が t。test/sysrq.py と test/sysrq.c が見る。
 

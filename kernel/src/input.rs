@@ -317,10 +317,11 @@ impl Client {
     }
 }
 
-/// まとまったイベントを、キーボードのものなら SysRq に先に見せて (自分のものを抜く)、読む人へ (Linux の input_handle_events_filter。
-/// EVIOCGRAB した人がいれば、見せない)
+/// まとまったイベントを、キーボードのものなら SysRq に先に見せて (自分のものを抜く)、読む人へ (Linux の input_handle_events_filter)
+/// aios がえらんだちがい (sysrq-grab): Linux は EVIOCGRAB した人がいると、SysRq に見せない。デスクトップではキーを入れかえる
+/// プログラム (aikey) がいつもつかんでいるので、それでは固まったときに効かない
 fn deliver(d: &mut Input, vals: &[(u16, u16, i32)]) {
-    if d.grab.is_some() || !bit(&d.cbits[0], 1) || !bit(&d.cbits[1], crate::sysrq::LEFT_ALT) {
+    if !bit(&d.cbits[0], 1) || !bit(&d.cbits[1], crate::sysrq::LEFT_ALT) {
         return pass(d, vals);
     }
     let (rest, again) = d.sysrq.filter(vals);
