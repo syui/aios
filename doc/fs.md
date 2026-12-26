@@ -293,6 +293,30 @@ vfat (vfat.rs) は FAT12、FAT16、FAT32 (どれかは、Linux と同じに、FA
 loop (mount -o loop)。fsync と sync は、ディスクの書きこみのキャッシュも (loop なら、もとのファイルも) 出す。test/fatfull.c は loop で、test/badfat.py は
 それを区画で動かし、そのあとこわれた FAT を test/badfat.c でためす。
 
+### ルートでないディスクの ext4
+
+`mount -t ext4 /dev/sda1 DIR` (extfs.rs の mount_dev)。ext2 と ext3 の名前でも (Linux の CONFIG_EXT4_USE_FOR_EXT2 と同じく、その
+名前では、そのころにあった機能だけのもの)。種類を言わない mount は ext3、ext2、ext4 の順にためす。中はルートの ext4 と同じもので、
+マウントごとに 1 つの ExtFs (区画、キャッシュ、ジャーナル、見つけたこわれ) を持つ。知らせには区画の名前がつく (`extfs: sda1: ...`)。
+
+- オプション: noload (norecovery) と、aios のすることと同じもの (data=ordered、errors=continue、barrier、commit=N など) は受ける。
+  知らないものは EINVAL。errors=remount-ro と panic は、errors=continue とみなすと知らせる
+- 前に電源が切れていれば、マウントのときにジャーナルを再生し、消したのに開いていたファイル (orphan) を片づける。読むだけのマウントでも、
+  書ける装置なら (Linux と同じ)。書けない装置で再生がいるものは、noload でなければ EROFS
+- 同じ装置をもう 1 度マウントすると、同じもの (ルートの装置も)。読むだけと書けるものを混ぜると EBUSY
+- 外す (umount) と、のこりを眠って書き、きれいに止めた印をつけ、覚えていたページを返して、ディスクを放す (extfs::reap。umount が戻る
+  ときには済んでいる)。umount -l のあとは、おしまいの 1 人が閉じたときに。スワップファイルや loop につないだファイルがあれば EBUSY
+  (vfs::Pin)
+- ジャーナルのないもの (ext2) は、書きはじめるときに s_state の「きれいに外した」印を消し、外すときに戻す: 書いているあいだに電源が
+  切れたら、次の e2fsck が全部を調べる
+- USB のディスクを抜かれたら、書くのも fsync も EIO (Linux の bdev_mark_dead)。外せて、つなぎなおせばまたマウントできる
+- x86_64 では、ルートでないディスクは、言わなければ書けない (aios.disks): `blockdev --setrw /dev/sda` のあとで。でなければ EACCES
+  (mount のコマンドは、読むだけでやりなおす)
+- まだ: loop の装置 (mount -o loop)、大きなロックなしの作る・消す・開く・stat (fastdir と statc: ルートだけ)
+
+test/ext4disk.c が中身 (Linux でも同じ答え)、test/ext4disk.py が USB と SATA で、e2fsck、電源を切る、抜くまで。test/goodext.py と
+test/badext.py は AIOS_SECOND=1 で、いろいろな形の像と、こわれた像を 2 つめのディスクにして動かす。
+
 ### NTFS (読むだけ)
 
 ntfs.rs は、Windows のディスクや USB のメモリの NTFS を読むだけで見せる: mount -t ntfs3 DEV DIR (ntfs でも)。名前、日時、大きさ、

@@ -80,6 +80,8 @@ def one(job):
     for more in (" badext.make", ""):
         text, late = badext.machine(kernel, disk, log, 120, b"badext: made" if more else b"\0", more, "/dev/vda")
         seen += [x for x in text.split("\n") if "extfs: " in x]
+        if os.environ.get("AIOS_SECOND") and not more and not ("second: umount: ok" in text and "second: the disk is free" in text):
+            why.append("not unmounted: " + " / ".join(x for x in text.split("\n") if "second: " in x))
         if ("badext: made" if more else "badext: done 0") not in text or late:
             why.append("not done: " + " / ".join(text.strip().split("\n")[-3:])[:300])
         why += [x for x in text.split("\n") if "corrupted" in x or "panicked" in x or "bad orphan" in x or "orphan list" in x][:4]

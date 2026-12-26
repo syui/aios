@@ -5,7 +5,9 @@
 #   python3 test/badext.py KERNEL [N (形ごとに。既定 120)] [形[:こわし方][:番号]...]
 #     KERNEL は aarch64 の Image か x86_64 の ELF。e2fsprogs がいる。形: plain (チェックサムなし、1 KiB)、old (間接ブロック)、
 #     csum (metadata_csum、4 KiB)。番号をつければその 1 つだけで、記録と像を build/badext に残す
+# AIOS_SECOND=1 なら、像をルートでなく 2 つめのディスク (SATA。x86_64 だけ) にして、test/second.c がマウントして chroot する。
 # しくじった数で終わる
+import atexit
 import glob
 import os
 import random
@@ -14,6 +16,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -315,6 +318,25 @@ def bad_journal(r, m):
 HOWS = [bad_sb, bad_gd, bad_inode, bad_tree, bad_dir, bad_index, bad_xattr, bad_bitmap, bad_any, bad_journal]
 
 
+LOCK = threading.Lock()
+
+
+def second_root(kernel):
+    """AIOS_SECOND のときの小さなルート (test/second.c)"""
+    d = os.path.join(fragin.top, "build", "second")
+    img = os.path.join(d, "root-" + str(os.getpid()))
+    with LOCK:
+        if not os.path.exists(img):
+            r = os.path.join(d, "tree")
+            for x in ("dev", "proc", "sys", "tmp", "run", "m"):
+                os.makedirs(os.path.join(r, x), exist_ok=True)
+            compile_init(kernel, os.path.join(r, "init"), "second.c")
+            env = dict(os.environ, PATH=os.environ["PATH"] + ":/opt/homebrew/opt/e2fsprogs/sbin:/usr/sbin:/sbin")
+            subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-d", r, img, "16m"], check=True, env=env, stderr=subprocess.DEVNULL)
+            atexit.register(os.remove, img)
+    return img
+
+
 def machine(kernel, disk, log, limit, stop=b"\0", more="", root="/dev/vda1"):
     """起こして、おわりか stop か limit 秒まで。(記録, 時間切れか)"""
     head = open(kernel, "rb").read(64)
@@ -325,8 +347,13 @@ def machine(kernel, disk, log, limit, stop=b"\0", more="", root="/dev/vda1"):
         q = ["qemu-system-aarch64", "-global", "virtio-mmio.force-legacy=false", "-M", "virt", "-accel", "hvf" if hvf else "tcg", "-cpu", "host" if hvf else "max"]
     else:
         q = ["qemu-system-x86_64", "-M", "q35", "-accel", kvm, "-cpu", "host" if kvm == "kvm" else "max"]
+    second = os.environ.get("AIOS_SECOND")
+    if second:
+        root, more = "/dev/vda", more + " aios.disks=all second=" + root.replace("/dev/vd", "sd")
     q += ["-smp", "2", "-m", "512M", "-display", "none", "-serial", "file:" + log, "-no-reboot", "-kernel", kernel, "-append", "root=%s rw init=/init panic=1 console=" % root + ("ttyAMA0" if arm else "ttyS0") + more,
-          "-drive", "file=%s,if=none,format=raw,cache=unsafe,id=r" % disk, "-device", "virtio-blk-%s,drive=r" % ("device" if arm else "pci")]
+          "-drive", "file=%s,if=none,format=raw,cache=unsafe,id=r" % (second_root(kernel) + ",snapshot=on" if second else disk), "-device", "virtio-blk-%s,drive=r" % ("device" if arm else "pci")]
+    if second:
+        q += ["-drive", "file=%s,if=none,format=raw,cache=unsafe,id=s" % disk, "-device", "ide-hd,drive=s,bus=ide.0"]
     open(log, "w").close()
     p = subprocess.Popen(q, stdin=subprocess.DEVNULL)
     end, text, late = time.time() + limit, b"", True

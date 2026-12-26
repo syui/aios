@@ -176,6 +176,8 @@ int main(int argc, char **argv) {
     waitpid(p, &st, 0);
     printf("badext: done %d\n", st);
     sync();
+    // (test/second.c が、外して、止める)
+    if (getenv("SECOND")) return 0;
     reboot(RB_POWER_OFF);
     for (;;) pause();
 }

@@ -83,6 +83,8 @@ struct Dev {
     state: State,
     /// つないだファイル (Linux の lo_backing_file)
     file: Option<FileRef>,
+    /// そのファイルのあるマウントを外せないように
+    pin: Option<crate::vfs::Pin>,
     offset: u64,
     sizelimit: u64,
     flags: u32,
@@ -97,7 +99,7 @@ struct Dev {
 
 impl Dev {
     fn new(num: u32) -> Dev {
-        Dev { num, state: State::Unbound, file: None, offset: 0, sizelimit: 0, flags: 0, name: [0; LO_NAME_SIZE], size: 0, bsize: SECTOR as u32, openers: 0 }
+        Dev { num, state: State::Unbound, file: None, pin: None, offset: 0, sizelimit: 0, flags: 0, name: [0; LO_NAME_SIZE], size: 0, bsize: SECTOR as u32, openers: 0 }
     }
 }
 
@@ -429,6 +431,7 @@ impl LoopFile {
         }
         d.bsize = bs;
         d.size = calc_size(&d, &f);
+        d.pin = f.borrow().node().map(|(_, s)| crate::vfs::Pin::new(s.mnt()));
         d.file = Some(f);
         d.state = State::Bound;
         Ok(0)
@@ -674,6 +677,7 @@ impl Drop for LoopFile {
             d.size = 0;
             d.bsize = SECTOR as u32;
             d.state = State::Unbound;
+            d.pin = None;
             d.file.take()
         };
         // つないだファイルを閉じるのは借りを返してから (下の loop の release が呼ばれることがある)

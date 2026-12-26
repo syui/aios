@@ -137,7 +137,7 @@ CI が通るのを待ってから git.syui.ai にミラーして、base、aikern
 
 ### ファイルシステム
 
-- ext2 / ext4（extent、64bit、metadata_csum、htree、jbd2 のジャーナル）、FAT12 / 16 / 32、tmpfs、proc、sysfs、FUSE、loop、swap
+- ext2 / ext4（extent、64bit、metadata_csum、htree、jbd2 のジャーナル。ルートのほかのディスクのものもマウントできる）、FAT12 / 16 / 32、tmpfs、proc、sysfs、FUSE、loop、swap
 - まだのもの（doc）: ext4 の ACL と遅延割り当て、マウントの伝わりかた（いつも private）、overlayfs
 
 ### ネットワーク

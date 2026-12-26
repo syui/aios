@@ -336,12 +336,12 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   0600) に、区画 (MBR と GPT) を /dev/sdXN に (block.rs の add_disk)。/proc/partitions と /proc/diskstats、ブロックの
   ioctl (BLKGETSIZE64、BLKSSZGET、BLKPBSZGET、BLKIOMIN、BLKROGET、BLKRAGET、HDIO_GETGEO は Linux の
   scsicam_bios_param と同じ形)。`mount -t vfat /dev/sda1 DIR` で中の FAT を (vfat.rs の mount_dev。/proc/mounts の印は
-  Linux の既定、stat の blksize はクラスタの大きさ)。/sys (kernel/src/sysscsi.rs) は USB の口の下の hostN、
+  Linux の既定、stat の blksize はクラスタの大きさ)、ext4 も (doc/fs.md の「ルートでないディスクの ext4」)。/sys (kernel/src/sysscsi.rs) は USB の口の下の hostN、
   targetH:0:0、H:0:0:0 (scsi_device/、scsi_disk/、bsg/) と block/sdX (queue/、iosched/、mq/0、区画の sdXN)、
   /sys/bus/scsi、/sys/class の scsi_host、scsi_device、scsi_disk、bsg、/sys/block、/sys/class/block、/sys/dev/block と
   /sys/dev/char/252:N。つないだり外したり (あとからつないだ装置もつかみ、外すと /dev、/proc/partitions、/sys から
   消す。開いた /dev/sdX は読むと 0 で大きさ 0、区画は EIO。開いているあいだ、ホストと sd の番号はとっておく)。
-  まだ: /dev/bsg、512 バイトでないセクタ、LUN が 2 つ以上、UAS、ext4 などほかのファイルシステム (root でなければ)
+  まだ: /dev/bsg、512 バイトでないセクタ、LUN が 2 つ以上、UAS
 - USB のストレージを root に: `root=/dev/sda2`、`root=PARTUUID=...`、`root=UUID=...` (はじめのディスクになければ、usb_storage を
   起こして 10 秒まで待つ)。ESP も同じディスクから /boot に。SCSI のコマンドは 1 つずつ、CBW、中身、CSW と進める機械にして、
   眠れるもの (大きなロックを放す) も眠れないものも、割り込みも、だれでも先へ進められる。中身は写さずに、ページの

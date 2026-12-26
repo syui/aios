@@ -159,7 +159,7 @@ pub fn enter(tf: &mut TrapFrame, ev: Event, info: u64) {
 const FAST_FETCHES: usize = 128;
 
 /// 速い道がほしがったブロックを、大きなロックを取って読む (眠って待つあいだは放している)。読めたら true
-fn fast_fetch(want: (u64, u64), nr: u64, a0: u64) -> bool {
+fn fast_fetch(want: (usize, u64, u64), nr: u64, a0: u64) -> bool {
     crate::smp::wake_deferred();
     proc::kernel_enter();
     let cause = crate::smp::Cause::sys(nr, a0);

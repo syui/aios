@@ -674,6 +674,14 @@ pub trait Inode {
     fn always_ro(&self) -> bool {
         false
     }
+    /// 書けるように付けなおせるか (mount -o remount,rw。Linux の s_op->reconfigure が断るもの)
+    fn may_write(&self) -> Result<(), i64> {
+        Ok(())
+    }
+    /// のっているディスクが、なくなったか (書き出しは、いつもしくじる)
+    fn gone(&self) -> bool {
+        false
+    }
     /// 読み書きで眠る (BKL を持ったまま RefCell を借りない道で: file::read_opt、sysfile::pread)
     fn sleeps(&self) -> bool {
         false
@@ -2270,6 +2278,9 @@ pub fn remount(path: &str, attrs: u32, keep_atime: bool, sb: bool, data: &str) -
 pub fn remount_sb(root: &InodeRef, ro: bool) -> Result<(), i64> {
     const EBUSY: i64 = 16;
     let fs = root.id().0;
+    if !ro {
+        root.may_write()?;
+    }
     let ro = ro || root.always_ro();
     if ro && !sb_ro(fs) {
         shed_later(|_| true, u64::MAX);
@@ -2282,7 +2293,7 @@ pub fn remount_sb(root: &InodeRef, ro: bool) -> Result<(), i64> {
             return Err(-EBUSY);
         }
         set_sb_ro(fs, true);
-        root.settle();
+        crate::proc::flush_sleepable(|| root.settle());
     } else {
         set_sb_ro(fs, ro);
         if !ro {
@@ -2508,7 +2519,7 @@ pub const MNT_EXPIRE: u64 = 4;
 /// MNT_EXPIRE の印をつけたマウントの番号 (Linux の mnt_expiry_mark)
 static EXPIRING: crate::spinlock::SpinLock<Vec<u32>> = crate::spinlock::SpinLock::new(Vec::new());
 
-/// 使っている人 (開いたもの、写したもの、動かしているプログラム、cwd、根、送っている途中のもの) のいるマウントの番号 (Linux の
+/// 使っている人 (開いたもの、写したもの、動かしているプログラム、cwd、根、送っている途中のもの、カーネル (Pin)) のいるマウントの番号 (Linux の
 /// mnt_count)。/dev/null などの装置と bind したソケットは、aios ではパスを持たないので数えない (名前つきのパイプは数える: node)
 fn users() -> alloc::collections::BTreeSet<u32> {
     let tables = all_tables();
@@ -2530,7 +2541,30 @@ fn users() -> alloc::collections::BTreeSet<u32> {
             used.extend(of.node().map(|(_, s)| s.mnt()));
         }
     });
+    used.extend(PINNED.get().iter());
     used
+}
+
+/// カーネルが使っているファイル (スワップファイル、loop につないだもの) のあるマウントの番号
+static PINNED: Bkl<Vec<u32>> = Bkl::new(Vec::new());
+
+/// マウント (番号) を外せないようにしておくしるし (Linux の mntget と、落とすときの mntput)
+pub struct Pin(u32);
+
+impl Pin {
+    pub fn new(mnt: u32) -> Pin {
+        PINNED.get().push(mnt);
+        Pin(mnt)
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        let l = PINNED.get();
+        if let Some(i) = l.iter().position(|&m| m == self.0) {
+            l.swap_remove(i);
+        }
+    }
 }
 
 /// path (たどったあと) に、あとからかぶせたものがあれば、そのいちばん上の根 (Linux の LOOKUP_MOUNTPOINT の handle_lookup_down):
@@ -2709,9 +2743,39 @@ pub fn leave_later() {
     }
 }
 
+/// 外したファイルシステムの片づけ (extfs::reap: 書いて、ディスクを放す。のこりがあれば true)
+static REAPER: Bkl<Option<fn() -> bool>> = Bkl::new(None);
+/// 外したばかりのものがある (その人のシステムコールの終わりに) か、まだ使っている人がいた (書き出しのスレッドの回ごとに)
+static BURY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static BURY_LATER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn register_reaper(f: fn() -> bool) {
+    *REAPER.get() = Some(f);
+}
+
+/// ファイルシステムが、どこにもマウントしていないものになった (Inode::unmounted から): あとで片づける
+pub fn bury() {
+    BURY.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn reap() {
+    use core::sync::atomic::Ordering::Relaxed;
+    BURY.store(false, Relaxed);
+    if let Some(f) = *REAPER.get() {
+        let more = f();
+        BURY_LATER.store(more, Relaxed);
+    }
+}
+
+/// ファイルシステム fs を外した: パスの覚えが、その inode を持ったままにしない
+pub fn forget_fs(fs: usize) {
+    PATHS.get().retain(|_, e| !e.found.as_ref().is_some_and(|(_, x)| x.id().0 == fs));
+}
+
 /// tidy に、することがあるか
 pub fn untidy() -> bool {
-    LATER_ANY.load(core::sync::atomic::Ordering::Relaxed) || SWEEP.load(core::sync::atomic::Ordering::Relaxed)
+    use core::sync::atomic::Ordering::Relaxed;
+    LATER_ANY.load(Relaxed) || SWEEP.load(Relaxed) || BURY.load(Relaxed)
 }
 
 /// 手放したものがあれば、もうだれも使っていない外したマウントを片づける (システムコールの終わりと、プロセスの終わりに)
@@ -2723,6 +2787,9 @@ pub fn tidy() {
     }
     if SWEEP.load(core::sync::atomic::Ordering::Relaxed) {
         sweep();
+    }
+    if BURY.load(core::sync::atomic::Ordering::Relaxed) {
+        reap();
     }
 }
 
@@ -3508,18 +3575,49 @@ pub type SyncErrors = Vec<(usize, i64)>;
 
 /// マウントしているファイルシステムの根に sync (書き出し) をたのむ (同じファイルシステムは 1 度)。しくじったものを返す
 fn sync_roots() -> SyncErrors {
-    let mut seen = alloc::collections::BTreeSet::new();
+    let ids: alloc::collections::BTreeSet<usize> = all_roots().iter().map(|r| r.id().0).collect();
     let mut errs = Vec::new();
-    for r in all_roots() {
-        let id = r.id().0;
-        if seen.insert(id)
-            && let Err(e) = r.sync()
-        {
-            println!("sync: error {}", e);
+    for id in ids {
+        // 根を持つのは、それを書くあいだだけ (ほかのディスクを書いているあいだに外せるように)
+        let _busy = Syncing::new(id);
+        let Some(r) = all_roots().into_iter().find(|r| r.id().0 == id) else { continue };
+        if let Err(e) = r.sync() {
+            if !r.gone() {
+                println!("sync: error {}", e);
+            }
             errs.push((id, e));
         }
     }
     errs
+}
+
+/// いま書き出している (その根を持っている) ファイルシステム: sync_roots がひとりずつ 1 つ
+static SYNCING: Bkl<Vec<usize>> = Bkl::new(Vec::new());
+
+struct Syncing(usize);
+
+impl Syncing {
+    fn new(fs: usize) -> Syncing {
+        SYNCING.get().push(fs);
+        Syncing(fs)
+    }
+}
+
+impl Drop for Syncing {
+    fn drop(&mut self) {
+        let l = SYNCING.get();
+        if let Some(i) = l.iter().position(|&f| f == self.0) {
+            l.swap_remove(i);
+        }
+        crate::proc::wakeup(&raw const SYNCING as usize);
+    }
+}
+
+/// ファイルシステム fs の書き出しをしている人が、その根を放すまで待つ (外したあとの片づけ)
+pub fn wait_synced(fs: usize) {
+    while SYNCING.get().contains(&fs) {
+        crate::proc::sleep_nointr(&raw const SYNCING as usize);
+    }
 }
 
 /// sync_all を、書き出しがディスクを眠って待つようにして (fsync、sync、syncfs、RWF_SYNC、reboot: システムコールの
@@ -3768,6 +3866,9 @@ extern "C" fn flusher() -> ! {
             *FLUSH_WANTED.get() = true;
         }
         let _ = sync_all_wait();
+        if BURY_LATER.load(Relaxed) {
+            reap();
+        }
         let slept = SWITCHES.load(Relaxed) != sw;
         let t1 = crate::smp::timed_now();
         crate::smp::account(Cause::Kthread, t1.saturating_sub(t0), slept, t1);

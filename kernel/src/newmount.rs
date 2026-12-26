@@ -132,7 +132,7 @@ impl FsCtx {
                     // cgroup (v1) のオプション (FSCONFIG_CREATE で cgroup1.rs に渡す: 値のあるものは KEY=VALUE。まちがいは
                     // そこで EINVAL)
                     // FUSE、vfat、ntfs3 も、マウントするところで見る (知らないものは FUSE と ntfs3 なら EINVAL。vfat のものはまだ見ない)
-                    ("cgroup", _) | ("fuse" | "fuseblk" | "vfat" | "ntfs3" | "ntfs", _) if key != "source" => {
+                    ("cgroup", _) | ("fuse" | "fuseblk" | "vfat" | "ntfs3" | "ntfs" | "ext2" | "ext3" | "ext4", _) if key != "source" => {
                         if !p.data.is_empty() {
                             p.data.push(',');
                         }

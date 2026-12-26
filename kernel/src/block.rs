@@ -202,7 +202,7 @@ pub fn mount_root() -> Option<crate::fs::DiskRoot> {
         }
         return None;
     }
-    match crate::extfs::ExtFs::mount() {
+    match crate::extfs::ExtFs::mount_root() {
         Ok(fs) => {
             let boot = boot().map(|p| crate::vfat::FatFs::mount(p).map(|b| (b.root(), part_name(&p), b.kind())));
             Some(crate::fs::DiskRoot { root: fs.root(), dev: name(), kind: fs.kind(), boot })
@@ -316,6 +316,7 @@ pub fn gendisks() -> impl Iterator<Item = (u8, &'static Gendisk)> {
 pub fn del_disk(disk: u8) {
     let Some(g) = gendisk(disk) else { return };
     g.dead = true;
+    GONE[disk as usize / 64].fetch_or(1 << (disk % 64), Ordering::Relaxed);
     g.parts.clone().iter().for_each(remove_node);
     if g.opens == 0 {
         free_disk(disk);
@@ -325,15 +326,38 @@ pub fn del_disk(disk: u8) {
 /// ディスクの中のキャッシュにあった書きが消えた (つながりが切れて、もどったとき: usbstor.rs の power_lost)
 pub fn writes_lost(disk: u8) {
     let Some(g) = gendisk(disk) else { return };
-    if disk == root().disk && !g.lost {
-        println!("block: {}: the root file system stays as its last commit from now on (fsync says EIO): please reboot", g.name);
+    if journaled(disk) && !g.lost {
+        let (what, how) = if disk == root().disk { ("root", "reboot") } else { ("ext4", "unmount it and mount it again") };
+        println!("block: {}: the {} file system stays as its last commit from now on (fsync says EIO): please {}", g.name, what, how);
     }
     g.lost = true;
+}
+
+/// ディスク disk に、ジャーナルのあるもの (ext4) をマウントしているか
+fn journaled(disk: u8) -> bool {
+    disk == root().disk || crate::extfs::on_disk(disk)
+}
+
+/// ディスク disk の ext4 を、はじめてマウントする: 前に消えた書きは、もうだれのものでもない
+pub fn forget_lost(disk: u8) {
+    if let Some(g) = gendisk(disk).filter(|_| !journaled(disk)) {
+        g.lost = false;
+    }
+}
+
+/// 外したディスクの印 (del_disk から free_disk まで。gendisk の dead を、ロックなしで見る)
+static GONE: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// ディスク disk は、もう外されているか (その上のファイルシステムは、何をしても EIO: Linux の bdev_mark_dead から s_op->shutdown)
+// [lockless]
+pub fn gone(disk: u8) -> bool {
+    GONE[disk as usize / 64].load(Ordering::Relaxed) >> (disk % 64) & 1 != 0
 }
 
 fn free_disk(disk: u8) {
     let Some(g) = DISKS.get().get_mut(disk as usize - 1).and_then(Option::take) else { return };
     crate::blkqueue::forget(g.seq);
+    GONE[disk as usize / 64].fetch_and(!(1 << (disk % 64)), Ordering::Relaxed);
     (g.release)(g.key);
 }
 
@@ -1003,63 +1027,59 @@ pub fn cgroup_io_stat() -> String {
     s
 }
 
-/// root の区画から読む (extfs)。読んだバイトは読ませたスレッドの /proc/PID/io の read_bytes に (Linux の submit_bio)
-pub fn read(sector: u64, buf: &mut [u8]) -> Result<(), i64> {
+// ---- ext4 の読み書き ----
+// どれも、マウントした区画 p をもらう (ルートとはかぎらない)
+
+/// 区画 p から読む (extfs)。読んだバイトは読ませたスレッドの /proc/PID/io の read_bytes に (Linux の submit_bio)
+pub fn read(p: &Part, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
     crate::proc::io_add(crate::proc::IO_READ_BYTES, buf.len() as u64);
-    let p = root();
     if p.disk != 0 && sector + (buf.len() / SECTOR) as u64 <= p.len {
         let _p = crate::prof::span("block:read");
-        return gd_read(&p, sector, buf, false);
+        return gd_read(p, sector, buf, false);
     }
-    read_part(&p, sector, buf)
+    read_part(p, sector, buf)
 }
 
-/// root の区画から、眠って待って読む (extfs の読むだけの道。大きなロックはほかの CPU が使う)
-pub fn read_wait(sector: u64, buf: &mut [u8]) -> Result<(), i64> {
+/// 区画 p から、眠って待って読む (extfs の読むだけの道。大きなロックはほかの CPU が使う)
+pub fn read_wait(p: &Part, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
     let _p = crate::prof::span("block:read");
     crate::proc::io_add(crate::proc::IO_READ_BYTES, buf.len() as u64);
-    let p = root();
     if sector + (buf.len() / SECTOR) as u64 > p.len {
         return Err(-5);
     }
     if p.disk != 0 {
-        return gd_read(&p, sector, buf, true);
+        return gd_read(p, sector, buf, true);
     }
     let t0 = crate::timer::uptime_ns();
     crate::trace::blk(false, p.start + sector, (buf.len() / SECTOR) as u64);
     let r = raw_read_wait(dev()?, p.start + sector, buf);
     crate::trace::blk_done(t0);
-    count(&p, false, p.start + sector, (buf.len() / SECTOR) as u64, t0, &r);
+    count(p, false, p.start + sector, (buf.len() / SECTOR) as u64, t0, &r);
     r
 }
 
-pub fn write(sector: u64, buf: &[u8]) -> Result<(), i64> {
-    let p = root();
+/// 区画 p へ書く (extfs)
+pub fn write(p: &Part, sector: u64, buf: &[u8]) -> Result<(), i64> {
     if p.disk != 0 && sector + (buf.len() / SECTOR) as u64 <= p.len {
         let _p = crate::prof::span("block:write");
         if crate::debug::should_fail_io() {
             return Err(-5);
         }
-        return gd_write(&p, sector, buf, false);
+        return gd_write(p, sector, buf, false);
     }
-    write_part(&p, sector, buf)
+    write_part(p, sector, buf)
 }
 
-/// root の区画の sector から、pages (each バイトずつ) へつづけて読む (extfs の先読み: キャッシュのページそのものへ)
-pub fn read_pages(sector: u64, pages: &[*mut u8], each: usize, sleep: bool) -> Result<(), i64> {
+/// 区画 p の sector から、pages (each バイトずつ) へつづけて読む (extfs の先読み: キャッシュのページそのものへ)
+pub fn read_pages(p: &Part, sector: u64, pages: &[*mut u8], each: usize, sleep: bool) -> Result<(), i64> {
     let _p = crate::prof::span("block:read");
     crate::proc::io_add(crate::proc::IO_READ_BYTES, (pages.len() * each) as u64);
-    rw_pages(&root(), sector, pages, each, false, sleep)
+    rw_pages(p, sector, pages, each, false, sleep)
 }
 
-/// root の区画の sector から、pages (each バイトずつ) をつづけて、眠って待って書く (extfs の眠って書く書き出しの、
-/// ファイルの中身: キャッシュのページそのものから)
-pub fn write_pages_wait(sector: u64, pages: &[*mut u8], each: usize) -> Result<(), i64> {
-    write_pages_part(&root(), sector, pages, each)
-}
-
-/// write_pages_wait の、区画 p に書くもの (swap.rs)
-pub fn write_pages_part(p: &Part, sector: u64, pages: &[*mut u8], each: usize) -> Result<(), i64> {
+/// 区画 p の sector から、pages (each バイトずつ) をつづけて、眠って待って書く (extfs の眠って書く書き出しの、ファイルの中身:
+/// キャッシュのページそのものから。swap.rs も)
+pub fn write_pages_wait(p: &Part, sector: u64, pages: &[*mut u8], each: usize) -> Result<(), i64> {
     let _p = crate::prof::span("block:write");
     if crate::debug::should_fail_io() {
         return Err(-5);
@@ -1085,6 +1105,10 @@ fn rw_pages(p: &Part, sector: u64, pages: &[*mut u8], each: usize, write: bool, 
         let r = (g.pages)(g.key, p.start + sector, pages, each, write, sleep);
         count(p, write, p.start + sector, all, t0, &r);
         return r;
+    }
+    // (外して、もうないディスク: はじめのディスクのほうへ行かない)
+    if p.disk != 0 {
+        return Err(-5);
     }
     let d = dev()?;
     // 写さずに渡せるのは virtio でかたまりを 2 つ以上入れられるときと NVMe (ページごとの PRP)。ほかは 1 つのバッファに写して
@@ -1136,51 +1160,47 @@ fn bounced(d: Dev, sector: u64, pages: &[*mut u8], each: usize, write: bool, sle
     Ok(())
 }
 
-/// root の区画へ、眠って待って書く (extfs の眠って書く書き出し。大きなロックはほかの CPU が使う)
-pub fn write_wait(sector: u64, buf: &[u8]) -> Result<(), i64> {
+/// 区画 p へ、眠って待って書く (extfs の眠って書く書き出し。大きなロックはほかの CPU が使う)
+pub fn write_wait(p: &Part, sector: u64, buf: &[u8]) -> Result<(), i64> {
     let _p = crate::prof::span("block:write");
-    let p = root();
     if sector + (buf.len() / SECTOR) as u64 > p.len || crate::debug::should_fail_io() {
         return Err(-5);
     }
     if p.disk != 0 {
-        return gd_write(&p, sector, buf, true);
+        return gd_write(p, sector, buf, true);
     }
-    if read_only(&p) {
+    if read_only(p) {
         return Err(-30);
     }
     let t0 = crate::timer::uptime_ns();
     crate::trace::blk(true, p.start + sector, (buf.len() / SECTOR) as u64);
     let r = raw_write_wait(dev()?, p.start + sector, buf);
     crate::trace::blk_done(t0);
-    count(&p, true, p.start + sector, (buf.len() / SECTOR) as u64, t0, &r);
+    count(p, true, p.start + sector, (buf.len() / SECTOR) as u64, t0, &r);
     r
 }
 
-/// 根のディスクの書きこみのキャッシュをディスクへ (Linux の blkdev_issue_flush)。キャッシュのないもの (SD) と、前の
-/// flush から書いていないものは何もしない。sleep なら眠って待つ
-pub fn flush(sleep: bool) -> Result<(), i64> {
-    flush_part(&root(), sleep)
-}
-
-/// 区画 p ののっているディスクの書きこみのキャッシュをディスクへ (flush と、ディスクの fsync: Linux の blkdev_fsync の
-/// blkdev_issue_flush)。数えかたも Linux と同じ: キャッシュがあれば区画とディスク全体の書いた回数に 1 (セクタのない
-/// REQ_PREFLUSH の書きこみ)、flush のコマンドを出したらディスク全体の flush に 1 (blk_account_io_flush)
+/// 区画 p ののっているディスクの書きこみのキャッシュをディスクへ (ext4 のコミットと fsync、ディスクの fsync: Linux の
+/// blkdev_issue_flush)。キャッシュのないもの (SD) と、前の flush から書いていないものは何もしない。sleep なら眠って待つ。
+/// 数えかたも Linux と同じ: キャッシュがあれば区画とディスク全体の書いた回数に 1 (セクタのない REQ_PREFLUSH の書きこみ)、
+/// flush のコマンドを出したらディスク全体の flush に 1 (blk_account_io_flush)
 pub fn flush_part(p: &Part, sleep: bool) -> Result<(), i64> {
     // queue/write_cache を write through にしたら flush しない (Linux は REQ_PREFLUSH を落とす)
     if crate::blkqueue::wc_off(crate::blkqueue::key(p.disk)) {
         return Ok(());
     }
-    let t0 = crate::timer::uptime_ns();
-    let issued = if let Some(g) = gendisk(p.disk) {
+    let (t0, disk) = (crate::timer::uptime_ns(), p.disk);
+    let issued = if let Some(g) = gendisk(disk) {
         let _p = crate::prof::span("block:flush");
-        // 書きの消えた root は、起こしなおすまで flush できない: 1 度だけしくじると、次のコミットが、消えた書きのあるままジャーナルの
-        // 頭を進めてしまう
-        if g.dead || g.lost && p.disk == root().disk {
+        // 書きの消えた ext4 は、外す (root なら起こしなおす) まで flush できない: 1 度だけしくじると、次のコミットが、消えた書きのある
+        // ままジャーナルの頭を進めてしまう
+        if g.dead || g.lost && journaled(disk) {
             return Err(-5);
         }
         (g.flush)(g.key, sleep).inspect_err(|&e| failed(p, 2, 0, e))?;
         g.wce
+    } else if disk != 0 {
+        return Err(-5);
     } else {
         let Ok(d) = dev() else { return Ok(()) };
         let _p = crate::prof::span("block:flush");
@@ -1191,7 +1211,7 @@ pub fn flush_part(p: &Part, sleep: bool) -> Result<(), i64> {
         }
         .inspect_err(|&e| failed(p, 2, 0, e))?
     };
-    if disk_write_cache(p.disk) {
+    if disk_write_cache(disk) {
         // cgroup の io.stat の wios にも (Linux の blk_cgroup_bio_start: 中身のない書きこみの bio)
         charge(p, true, 0, 0, 1);
         stat_add(p, ST_WRITE, 1, 0, t0);
@@ -1323,18 +1343,17 @@ fn atomic_write(
     r.map(|_| n)
 }
 
-/// root の区画の sector へ、buf (ext4 のブロック 1 つ: extfs がたしかめた大きさとそろえ) をちぎれずに 1 つのコマンドで
+/// 区画 p の sector へ、buf (ext4 のブロック 1 つ: extfs がたしかめた大きさとそろえ) をちぎれずに 1 つのコマンドで
 /// 書く (Linux の ext4 の DIO の REQ_ATOMIC の bio)。ちぎれずに書けない区画は EOPNOTSUPP
-pub fn write_atomic_root(sector: u64, buf: &[u8]) -> Result<(), i64> {
-    let p = root();
+pub fn write_atomic(p: &Part, sector: u64, buf: &[u8]) -> Result<(), i64> {
     let n = (buf.len() / SECTOR) as u64;
     if sector + n > p.len || crate::debug::should_fail_io() {
         return Err(-5);
     }
-    if read_only(&p) {
+    if read_only(p) {
         return Err(-30);
     }
-    if part_atomic(&p).is_none() {
+    if part_atomic(p).is_none() {
         return Err(-95);
     }
     // 書いた人の write_bytes は、extfs がブロックのキャッシュに入れたときに数えている
@@ -1346,7 +1365,7 @@ pub fn write_atomic_root(sector: u64, buf: &[u8]) -> Result<(), i64> {
         _ => Err(-95),
     };
     crate::trace::blk_done(t0);
-    count(&p, true, p.start + sector, n, t0, &r);
+    count(p, true, p.start + sector, n, t0, &r);
     r
 }
 
@@ -1476,34 +1495,28 @@ fn gd_discard(p: &Part, sector: u64, count: u64, sleep: bool) -> Result<u64, i64
     f(g.key, sector, count, l.discard_max as u64, l.discard_gran as u64 / SECTOR as u64, sleep)
 }
 
-/// root の区画の sector から count セクタを捨てる (ext4 の FITRIM。空きのブロックだけなので、使っているかは見ない)。
+/// 区画 p の sector から count セクタを捨てる (ext4 の FITRIM。空きのブロックだけなので、使っているかは見ない)。
 /// 捨てられるのは virtio-blk と NVMe、SATA (ほかは EOPNOTSUPP)。眠らない: 眠ると、そのあいだにほかが ext4 の空きを使い
 /// はじめ、まだ捨てていない空き (FITRIM の読んだビットマップ) に書いたものを捨ててしまう
-pub fn discard_root(sector: u64, count: u64) -> Result<(), i64> {
-    let p = root();
+pub fn discard_free(p: &Part, sector: u64, count: u64) -> Result<(), i64> {
     if sector.saturating_add(count) > p.len {
         return Err(-5);
     }
     let _p = crate::prof::span("block:discard");
     let t0 = crate::timer::uptime_ns();
     let n = match dev() {
-        Ok(Dev::Virtio) if p.disk == 0 && !read_only(&p) => virtio_blk::discard(p.start + sector, count, false, false),
-        Ok(Dev::Nvme) if p.disk == 0 && !read_only(&p) => nvme_discard(&p, p.start + sector, count, false, false),
-        _ if p.disk != 0 && !read_only(&p) => gd_discard(&p, p.start + sector, count, false),
+        Ok(Dev::Virtio) if p.disk == 0 && !read_only(p) => virtio_blk::discard(p.start + sector, count, false, false),
+        Ok(Dev::Nvme) if p.disk == 0 && !read_only(p) => nvme_discard(p, p.start + sector, count, false, false),
+        _ if p.disk != 0 && !read_only(p) => gd_discard(p, p.start + sector, count, false),
         _ => Err(-95),
     }
-    .inspect_err(|&e| failed(&p, 3, p.start + sector, e))?;
-    count_hw(&p, false, p.start + sector, count, n, t0);
+    .inspect_err(|&e| failed(p, 3, p.start + sector, e))?;
+    count_hw(p, false, p.start + sector, count, n, t0);
     Ok(())
 }
 
-/// 根のディスクに書きこみのキャッシュがあるか (書いたものは flush までディスクにないかもしれない)
-pub fn write_cache() -> bool {
-    disk_write_cache(root().disk)
-}
-
-/// ディスク disk に書きこみのキャッシュがあるか (Linux の bdev_write_cache)
-fn disk_write_cache(disk: u8) -> bool {
+/// ディスク disk に書きこみのキャッシュがあるか (Linux の bdev_write_cache): 書いたものは flush までディスクにないかもしれない
+pub fn disk_write_cache(disk: u8) -> bool {
     if crate::blkqueue::wc_off(crate::blkqueue::key(disk)) {
         return false;
     }

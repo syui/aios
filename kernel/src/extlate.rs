@@ -598,7 +598,7 @@ impl ExtFs {
         while done < pages.len() && (done == 0 || self.late.waiters.get() == 0 || crate::timer::uptime_ns() < self.late.until.get()) {
             let n = pages[done..].chunk_by(|a, b| a.0 + 1 == b.0).next().map_or(0, |r| r.len().min(256));
             let ptrs: Vec<*mut u8> = pages[done..done + n].iter().map(|&(_, p)| p).collect();
-            r = crate::blkcg::paid(|| crate::block::write_pages_wait(pages[done].0 * spb, &ptrs, self.bsize));
+            r = crate::blkcg::paid(|| crate::block::write_pages_wait(&self.part, pages[done].0 * spb, &ptrs, self.bsize));
             if r.is_err() {
                 break;
             }
