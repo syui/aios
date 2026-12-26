@@ -96,6 +96,7 @@ mod nftables;
 mod nfhook;
 mod conntrack;
 mod ctnetlink;
+mod pagelist;
 mod parts;
 mod pidfd;
 mod posix_timers;

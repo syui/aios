@@ -434,8 +434,8 @@ io.latency (systemd の IODeviceLatencyTargetSec)、blk-ioprio.c の io.prio.cla
   charge は 1 ページずつ (aios がえらんだちがい (memcg-exact-charge): Linux は CPU ごとに 64 ページまとめて先にとっておく)。
   移っても charge はもとのまま (Linux の v2 と同じ)
 - 回収 (vm.rs の reclaim_memcg: Linux の try_to_free_mem_cgroup_pages のファイルのページ): その入れものと子孫が charge した、
-  だれも写していないページをページキャッシュの表と ext4 のキャッシュ (memcg の shrinker) から捨て (入れものごとの列 (memcg.rs の
-  Lists。Linux の lruvec) を古いものからすこしだけ見る: 機械ぜんぶのキャッシュはめぐらない)、
+  だれも写していないページをページキャッシュの表と ext4 のキャッシュ (memcg の shrinker) から捨て (入れものごとの列
+  (pagelist.rs。Linux の lruvec) を古いものからすこしだけ見る: 機械ぜんぶのキャッシュはめぐらない)、
   足りなければ入れものの中のプロセスの表から、しばらく触れていないファイルのページの写しを外し、もうだれも写していなければ、
   そのページをその場で捨てる (vm.rs の drop_unmapped_pages。穴の 0 のページも。フォルトの中なら、自分の表からも: test/boxmap.c)。
   空かなければ、列をだんだん深く、おわりはみな見る。まだディスクにないページは書き出してから。
