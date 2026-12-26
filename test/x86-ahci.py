@@ -56,6 +56,8 @@ keep)
   echo "together: $(cut -c1-32 /tmp/1 /tmp/2 /tmp/3 | sort -u | tr '\n' ' ')";;
 root)
   n=$(cat /count 2>/dev/null); echo $((n+1)) > /count; echo "count: $(cat /count)"; echo "boot: $(cat /boot/esp)"
+  # / のある区画とディスクを、番号から (SATA だけの機械で、/sys/dev/block がなかった)
+  v=/sys/dev/block/$(awk '$5 == "/" {print $3}' /proc/self/mountinfo); echo "of root: $(cat $v/partition) $(cat $v/../dev) $(ls /sys/class/block | tr '\n' ' ')"
   [ -e /big.md5 ] && { md5sum -c /big.md5 2>&1 | sed 's/^/kept: /'; cmp /big /boot/big && echo "kept on fat: ok"; }
   o=$(disk 2); blockdev --setrw /dev/$o
   dd if=/dev/urandom of=/tmp/r bs=1M count=48 2>/dev/null; a=$(md5sum < /tmp/r | cut -c1-32)
@@ -188,7 +190,7 @@ def main():
         with open(img(name + "2.img"), "wb") as f:
             f.truncate(64 * MIB)
         args = "aiostest=root rd.modules_load=ahci %sroot=PARTUUID=%s2" % (more, SATA[:-1])
-        want = ["root: /dev/sda2 ext4", "boot: sata", "file: same", "disk: same", "small: ok", "odd: same", "fstrim: ok", "file after trim: same", "discard: ok 0\n", "before the hole: same",
+        want = ["root: /dev/sda2 ext4", "boot: sata", "of root: 2 8:0 sda sda1 sda2 sdb \n", "file: same", "disk: same", "small: ok", "odd: same", "fstrim: ok", "file after trim: same", "discard: ok 0\n", "before the hole: same",
                 "irq: 1 %d\n" % (not more), "errors: 0\n"] + done
         for n in (1, 2):
             log = boot(elf, "%s%d" % (name, n), args, ssd(0, name + ".img") + ssd(1, name + "2.img"))
