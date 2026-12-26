@@ -443,7 +443,7 @@ fn charge(s: u16, disk: u8, write: bool, sector: u64, bytes: u64, ios: u64) -> u
 /// 待つ bio は、シグナルでは戻らない)
 pub fn wait() {
     let until = core::mem::take(&mut crate::proc::current().io_until);
-    crate::proc::sleep_killable_until_ns(until);
+    crate::proc::as_io(|| crate::proc::sleep_killable_until_ns(until));
 }
 
 /// cgroup.rs のフック (main.rs がつなぐ)
