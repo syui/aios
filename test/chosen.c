@@ -9,6 +9,8 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/input.h>
+#include <linux/uhid.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +22,7 @@
 #include <signal.h>
 #include <sys/epoll.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
@@ -1565,6 +1568,74 @@ static void pipe_hard(void) {
     check("pipe-hard", n > 0, n == 0, got);
 }
 
+static void hid_put(int fd, struct uhid_event *e) {
+    if (write(fd, e, sizeof *e) < 0) perror("uhid");
+}
+
+static void sysrq_grab(void) {
+    // ふつうのキーボード (Alt などの 8 ビット、空き、キーが 6 つ)
+    static const unsigned char desc[] = {
+        0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+        0x75, 0x08, 0x95, 0x01, 0x81, 0x01, 0x19, 0x00, 0x29, 0x65, 0x25, 0x65, 0x95, 0x06, 0x81, 0x00, 0xc0,
+    };
+    // Alt、SysRq、h を順に押し、逆に放す
+    static const unsigned char keys[][4] = {{4}, {4, 0, 0x46}, {4, 0, 0x46, 0x0b}, {4, 0, 0x46}, {4}, {0}};
+    static struct uhid_event e;
+    int h = open("/dev/uhid", O_RDWR | O_CLOEXEC | O_NONBLOCK), log = open("/dev/kmsg", O_RDONLY | O_NONBLOCK), kb = -1;
+    if (h < 0 || log < 0) {
+        printf("skip sysrq-grab: needs root and /dev/uhid\n");
+        close(h), close(log);
+        return;
+    }
+    char was[16] = "", b[9000], got[200] = "", name[32], path[40];
+    int on = open("/proc/sys/kernel/sysrq", O_RDWR | O_CLOEXEC);
+    if (read(on, was, sizeof was - 1) < 0 || pwrite(on, "1", 1, 0) < 0) perror("sysrq");
+    memset(&e, 0, sizeof e);
+    e.type = UHID_CREATE2;
+    strcpy((char *)e.u.create2.name, "aios chosen keys");
+    e.u.create2.bus = BUS_USB, e.u.create2.vendor = 0x1234, e.u.create2.product = 0x5678;
+    e.u.create2.rd_size = sizeof desc;
+    memcpy(e.u.create2.rd_data, desc, sizeof desc);
+    hid_put(h, &e);
+    for (int t = 0; t < 100 && kb < 0; t++, usleep(20000)) {
+        for (int i = 0; i < 64 && kb < 0; i++) {
+            snprintf(path, sizeof path, "/dev/input/event%d", i);
+            int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            memset(name, 0, sizeof name);
+            if (fd >= 0 && ioctl(fd, EVIOCGNAME(sizeof name - 1), name) >= 0 && !strcmp(name, "aios chosen keys"))
+                kb = fd;
+            else if (fd >= 0)
+                close(fd);
+        }
+    }
+    int grabbed = kb >= 0 && !ioctl(kb, EVIOCGRAB, 1), help = 0, n = 0;
+    lseek(log, 0, SEEK_END);
+    for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
+        memset(&e, 0, sizeof e);
+        e.type = UHID_INPUT2;
+        e.u.input2.size = 8;
+        memcpy(e.u.input2.data, keys[i], 4);
+        hid_put(h, &e);
+        usleep(20000);
+    }
+    struct input_event v;
+    for (int t = 0; t < 25; t++, usleep(20000)) {
+        while (kb >= 0 && read(kb, &v, sizeof v) == sizeof v)
+            if (v.type == EV_KEY && n < 150) n += snprintf(got + n, sizeof got - n, "%d/%d ", v.code, v.value);
+        ssize_t r;
+        while ((r = read(log, b, sizeof b - 1)) > 0 || (r < 0 && errno == EPIPE))
+            if (r > 0) b[r] = 0, help |= strstr(b, "sysrq: HELP") != NULL;
+    }
+    int only_alt = !strcmp(got, "56/1 56/0 "), all = strstr(got, "35/1") != NULL;
+    snprintf(got + n, sizeof got - n, "for the one with the grab, %s", help ? "and the kernel answers" : "no answer from the kernel");
+    memset(&e, 0, sizeof e);
+    e.type = UHID_DESTROY;
+    hid_put(h, &e);
+    if (pwrite(on, was, strlen(was), 0) < 0) perror("sysrq");
+    close(on), close(h), close(log), close(kb);
+    check("sysrq-grab", grabbed && help && only_alt, grabbed && !help && all, got);
+}
+
 int main(int argc, char **argv) {
     struct utsname u;
     on_aios = uname(&u) == 0 && !strcmp(u.sysname, "aios");
@@ -1613,6 +1684,7 @@ int main(int argc, char **argv) {
             deep_path();
             mount_total();
             pipe_hard();
+            sysrq_grab();
         }
     }
     if (!on_aios)

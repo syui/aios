@@ -758,6 +758,11 @@ pub trait Inode {
     fn unmounted(&self) {}
     /// もう書かない (読むだけにした、電源を切る): みな書いて、きれいに止めた印をつける (ext4: extfs の settle)
     fn settle(&self) {}
+    /// 使っている人がいても、もう書かせない (on。いまあるものは書いて、きれいに止めてから) か、また書いてよい。ディスクのものでなければ
+    /// false (強いて読むだけに: emergency_remount)
+    fn seal(&self, _on: bool) -> bool {
+        false
+    }
     /// umount2 の MNT_FORCE: 外せるかを見る前に (Linux の umount_begin: FUSE はつながりを切り、答えを待つ人を起こす)
     fn umount_begin(&self) {}
 }
@@ -2275,8 +2280,26 @@ pub fn remount_sb(root: &InodeRef, ro: bool) -> Result<(), i64> {
         root.settle();
     } else {
         set_sb_ro(fs, ro);
+        if !ro {
+            root.seal(false);
+        }
     }
     Ok(())
+}
+
+/// ディスクのファイルシステムをみな、使っている人がいても、書き出してから読むだけに (SysRq の u: Linux の do_emergency_remount)。
+/// あたらしいものから
+pub fn emergency_remount() {
+    let mut seen = alloc::collections::BTreeSet::new();
+    for r in all_roots().into_iter().rev() {
+        let fs = r.id().0;
+        if seen.insert(fs) && !sb_ro(fs) {
+            let _ = sync_one_wait(&r, None);
+            if r.seal(true) {
+                set_sb_ro(fs, true);
+            }
+        }
+    }
 }
 
 /// ファイルシステム fs に、書ける口で開いたもの (Linux の mnt_get_writers) か、消したのにまだ開いているもの (s_remove_count) が

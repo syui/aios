@@ -94,6 +94,10 @@ int main(int argc, char **argv) {
         printf(geteuid() ? "ok   needs root\n" : "FAIL /dev/uhid: %s\n", strerror(errno));
         return geteuid() == 0;
     }
+    // でたらめなキーが、Alt + SysRq + e (みな終わらせる) や b (起こしなおす) にならないように
+    char was[16] = "";
+    int q = open("/proc/sys/kernel/sysrq", O_RDWR | O_CLOEXEC);
+    if (q >= 0) (void)!read(q, was, sizeof was - 1), (void)!pwrite(q, "0", 1, 0);
     for (unsigned i = 0; i < sizeof FIXED / sizeof *FIXED; i++) {
         printf("at   %s\n", FIXED[i].what);
         one(fd, FIXED[i].d, FIXED[i].n);
@@ -141,6 +145,7 @@ int main(int argc, char **argv) {
     int before = made;
     one(fd, MOUSE, sizeof MOUSE);
     close(fd);
+    if (q >= 0) (void)!pwrite(q, was, strlen(was), 0), close(q);
     int bad = made != before + 1;
     printf("%s a good mouse at the end\nbadhid: %d descriptors, %d taken, %d reports, %d failed\n", bad ? "FAIL" : "ok  ", rounds, made, sent, bad);
     return bad;

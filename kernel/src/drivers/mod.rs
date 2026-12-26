@@ -46,4 +46,14 @@ pub mod usb {
 }
 pub mod watchdog {
     pub mod itco;
+    pub mod sp5100;
+    pub mod wdat;
+
+    /// 起動のとき (pci::init のあと): ACPI の表があればそれ、なければチップセットのもの
+    pub fn init() {
+        if !wdat::init() {
+            itco::init();
+            sp5100::init();
+        }
+    }
 }

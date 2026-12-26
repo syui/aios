@@ -4791,15 +4791,22 @@ pub fn name_to_handle_at(dirfd: i64, pathp: usize, handlep: usize, midp: usize, 
             (cwd, i)
         } else {
             let f = file_of(dirfd as u64)?;
-            let b = f.borrow();
-            match (b.node(), &b.kind) {
-                (Some((i, p)), _) => (p.here().trim_start_matches('/').into(), i.clone()),
-                // pidfd (pidfs): 使いまわさない番号の 8 バイト
-                (None, Kind::PidFd(pid)) => {
-                    let room = handle_room(handlep)?;
-                    return handle_out(handlep, midp, flags, room, vfs::PIDFS_MNT, crate::pidfd::FILEID_KERNFS, &(*pid as u64).to_le_bytes());
+            // ユーザーのメモリを写すと眠ることがあるので、口は借りたままにしない
+            let of = {
+                let b = f.borrow();
+                match (b.node(), &b.kind) {
+                    (Some((i, p)), _) => Ok((p.here().trim_start_matches('/').into(), i.clone())),
+                    (None, Kind::PidFd(pid)) => Err(*pid as u64),
+                    _ => return Err(-EOPNOTSUPP),
                 }
-                _ => return Err(-EOPNOTSUPP),
+            };
+            match of {
+                Ok(o) => o,
+                // pidfd (pidfs): 使いまわさない番号の 8 バイト
+                Err(pid) => {
+                    let room = handle_room(handlep)?;
+                    return handle_out(handlep, midp, flags, room, vfs::PIDFS_MNT, crate::pidfd::FILEID_KERNFS, &pid.to_le_bytes());
+                }
             }
         }
     } else {

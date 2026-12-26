@@ -65,6 +65,32 @@ aish-sys の `stack` の `file` でたどれる)。Claude は aish-sys の `watc
 集めるもの (journald など) はこちらを読む。書けるのは root だけで、頭に `<優先度>` をつけられる。書きすぎでログが
 流れないように、開いたものごとに 5 秒に 10 こまで (`/proc/sys/kernel/printk_devkmsg` = `ratelimit` / `on` / `off`)。
 
+## 画面が動かなくなったとき (SysRq)
+
+デスクトップやプログラムが固まっても、カーネルが生きていれば、キーボードから直に頼める (kernel/src/sysrq.rs。Linux の Magic SysRq と
+同じ)。**Alt を押したまま SysRq (PrintScreen) を押し、Alt を押したまま字のキー**を押す。答えはカーネルの記録 (dmesg) に出る。
+
+電源のボタンを長く押す前に、**s、u、b を、2、3 秒ずつあけて順に**: 書き出し、ディスクを読むだけにし、起こしなおす。ファイルはこわれず、
+固まったときの記録も、次の起動の `/proc/ai/crash/kernel` と `/var/log/crash/` に残る (下の lastwords)。わけを知りたければ、その前に w と l と t も。
+
+| 字 | すること |
+|---|---|
+| s | 書いていないものをみな書き出す (`Emergency Sync complete` まで) |
+| u | ディスクのファイルシステムをみな、使っている人がいても読むだけに (`mount -o remount,rw` でもどる) |
+| b | すぐ起こしなおす (書き出さない)。o は電源を切る |
+| e、i | init のほかみなに SIGTERM、SIGKILL (init がサービスを起こしなおす) |
+| f | メモリをいちばん持っているものを 1 つ終わらせる (OOM) |
+| w、t、p | 眠って待っていて止められないもの (ディスクなど)、すべてのスレッド、プロセスの一覧 |
+| l、m | CPU ごとの、いま走っているもの。メモリの使いみち |
+| n | 実時間のもの (SCHED_FIFO、SCHED_RR) と負の nice を、ふつうに |
+| 0 から 9 | 端末に出す記録のレベル |
+| c | わざと落とす (記録が残るかのたしかめ) |
+
+ほかの字は一覧が出る。字はほかのプログラムには行かない (Alt + SysRq だけなら行く)。aikey のように、
+キーボードをひとりじめ (EVIOCGRAB) するプログラムがいても効く (aios がえらんだちがい sysrq-grab)。どれを許すかは `/proc/sys/kernel/sysrq` (0 なにも、1 みな (はじめ)、ほかは Linux の印の組: 2 レベル、
+8 調べもの、16 s、32 u、64 e i f、128 b o、256 n)。キーボードがなければ、root が `/proc/sysrq-trigger` に字を書く (`echo w > /proc/sysrq-trigger`。
+こちらは印を見ない)。シリアルの口では Ctrl-P が p、Ctrl-] が t。test/sysrq.py と test/sysrq.c が見る。
+
 ## カーネルが落ちたとき・止まったとき (lastwords)
 
 落ちる (panic) と、ほかの CPU を止めて、わけと、すべての CPU がいたところを出す (kernel/src/lastwords.rs)。画面を GPU の
@@ -77,7 +103,10 @@ aish-sys の `stack` の `file` でたどれる)。Claude は aish-sys の `watc
 | `netconsole=@こちらの番地/eth0,@むこうの番地/むこうのMAC` | 落ちたときに、記録 (dmesg) の終わりの 24 KB を UDP の 6666 番に送る (Linux の oops_only。ポートは `@` の前に書ける。MAC を書かなければ、みなに)。ふだんは何も送らない |
 | `softlockup_panic=0` | 止まった CPU を見つけても、`watchdog: BUG: soft lockup` と記録に出すだけ。書かなければ、落ちたことにする |
 | `nmi_watchdog=0` | 計数器の NMI (下) を使わない |
-| `iTCO_wdt.heartbeat=N` | 装置の番犬 (下) の秒数。書かなければ 30、0 なら使わない |
+| `iTCO_wdt.heartbeat=N` | Intel のチップセットの番犬 (下) の秒数。書かなければ 30、0 なら使わない |
+| `sp5100_tco.heartbeat=N` | AMD のチップセットの番犬の秒数。書かなければ 60、0 なら使わない |
+| `wdat_wdt.timeout=N` | ACPI の表 (WDAT) の番犬の秒数。書かなければ 30、0 なら使わない |
+| `acpi_no_watchdog` | ACPI の表の番犬を使わず、チップセットのものを使う |
 
 どの落ちかたでも、起こしなおす前に、記録の終わりの 64 KB を RAM の決まった場所 (頭から 256 MB のところ。RAM が 512 MB より小さければ
 まん中) に書いておく。起こしなおしても RAM は消えないので、次のカーネルが `/proc/ai/crash/kernel` (root だけ。1 行目は `time エポック秒`) に
@@ -92,11 +121,19 @@ Intel の x86_64 では、CPU ごとの計数器も見ている (kernel/src/arch
 いると、その CPU 自身に NMI が来て、`Watchdog detected hard LOCKUP` で落ちる。どの CPU もみな割り込みを止めて回っていても見つかる。計数器は tick の
 たびに巻きもどすので、ふだんは鳴らない。CPU に計数器がないところ (QEMU の TCG) と AMD では使わない。
 
-どの CPU も hlt で止まるか、機械そのものが固まると、これらの見張りも動かない。Intel の ICH6 から 9 シリーズまでのチップセットなら、その中の番犬 (iTCO:
-kernel/src/drivers/watchdog/itco.rs) が、CPU の外で数えて起こしなおす。cpu0 が 1 秒ごとになでていて、とぎれると 30 秒の 2 回ぶん (60 秒ほど) で。
-Linux は、だれかが `/dev/watchdog` を開くまで使わないが、aios はカーネルが起動のときから自分でなでる (`panic=0` のあいだは止める)。番犬が起こしなおし
-たときは、次の起動の記録に `iTCO_wdt: the last restart was by the watchdog` が出る。ファームウェアや基板がこの番犬を閉じている機械もあり、そこでは
-`unable to reset NO_REBOOT flag` と出して使わない (Linux と同じ)。
+どの CPU も hlt で止まるか、機械そのものが固まると、これらの見張りも動かない。PC のチップセットの中の番犬 (kernel/src/drivers/watchdog/) が、CPU の外で
+数えて起こしなおす。cpu0 が 1 秒ごとになでていて、とぎれると鳴る。Linux は、だれかが `/dev/watchdog` を開くまで使わないが、aios はカーネルが起動の
+ときから自分でなでる (`panic=0` のあいだは止める)。はじめの 1 秒に、数えるのが速すぎないかも見る (速すぎれば、使わない)。
+
+| ドライバ | 機械 | とぎれてから起こしなおすまで |
+|---|---|---|
+| wdat_wdt (wdat.rs) | さわりかたを ACPI の表 (WDAT) に書いてあるもの。あれば、ほかより先に使う (Linux と同じ) | 30 秒 (中身が iTCO なら 60 秒ほど) |
+| iTCO_wdt (itco.rs) | Intel の ICH6 から 9 シリーズ、100 シリーズから (SMBus の装置の中) | 30 秒の 2 回ぶん (60 秒ほど) |
+| sp5100-tco (sp5100.rs) | AMD (SB600 から Ryzen まで) | 60 秒 |
+
+番犬が起こしなおしたときは、次の起動の記録に `the last restart was by the watchdog` が出る。ファームウェアや基板がこの番犬を閉じている機械もあり、
+そこでは `unable to reset NO_REBOOT flag` や `Watchdog hardware is disabled` や `turned off by the firmware` と出して使わない。ACPI の表のほう
+だけが閉じているなら、`acpi_no_watchdog` でチップセットのものを試せる。自分の機械でどうかは `dmesg | grep -i 'wdt\|sp5100'` で見られる。
 
 `panic` と `softlockup_panic` は、動いているあいだも `sysctl kernel.panic=10` のように変えられる。
 

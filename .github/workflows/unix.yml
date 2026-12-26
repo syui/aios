@@ -106,6 +106,7 @@ jobs:
           # おそいディスクにたくさんの人が書いても、ほかの人は止まらず、機械も落ちないか
           AIOS_ACCEL=kvm python3 test/slowdisk.py
           AIOS_ACCEL=kvm python3 test/slowdisk.py 25 128 -O ^has_journal
+          AIOS_ACCEL=kvm python3 test/slowdisk.py map
 
       - name: SATA test
         # AHCI のディスク: 起こすまで触らない、起きて読み書き、捨てる、INTx、読めないセクタ
@@ -122,6 +123,14 @@ jobs:
       - name: EHCI test
         # xHCI より前の PC の USB: キーボード、マウス、ストレージ、抜き差し
         run: AIOS_ACCEL=kvm python3 test/x86-usb.py /bin/busybox
+
+      - name: SysRq test
+        # USB のキーボードの Alt + SysRq: s、u、b で起こしなおし、ext4 はきれいで、記録が残る
+        run: AIOS_ACCEL=kvm AIOS_KERNEL=build/x86-boot/target/x86_64-unknown-none/release/aios python3 test/sysrq.py
+
+      - name: Hardware watchdog test
+        # どの CPU も止まった機械を、チップセットの番犬が起こしなおす (iTCO と、ACPI の WDAT から)
+        run: AIOS_ACCEL=kvm AIOS_KERNEL=build/x86-boot/target/x86_64-unknown-none/release/aios python3 test/hwdog.py
 
       - name: Silent USB disk test
         # 答えなくなった USB のディスク: リセットしてもどす、出しなおす、抜けばすぐやめる、ほかのプロセスと装置を待たせない
