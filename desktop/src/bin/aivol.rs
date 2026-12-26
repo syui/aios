@@ -526,12 +526,14 @@ fn paint(p: &mut Panel, s: &Sound, l: &Layout, over: Option<usize>, note: Option
     p.draw(&n, W - PAD - w, 26, panel::SMALL, panel::DIM);
     let cy = l.track.y + l.track.h / 2;
     p.icon(s.icon(), l.icon.x + l.icon.w / 2, cy, 20.0, if s.mute { panel::DIM } else { panel::FG });
+    p.name(l.icon, if s.mute { say("Unmute", "音を出す") } else { say("Mute", "音を消す") });
     // つまみの中心が動くのは、溝の両端の内側
     let t = Rect { x: l.track.x, y: cy - 3, w: l.track.w, h: 6 };
     p.image.round(t, 3, 0x3a4152, 255);
     let k = knob(l, s.level);
     p.image.round(Rect { w: k - t.x, ..t }, 3, if s.mute { panel::DIM } else { panel::ACCENT }, 255);
     p.image.round(Rect { x: k - 9, y: cy - 9, w: 18, h: 18 }, 9, if s.mute { 0xa0a8b8 } else { 0xffffff }, 255);
+    p.name(l.track, say("Volume", "音量"));
     p.image.fill(Rect { x: PAD, y: l.label - 6, w: W - 2 * PAD, h: 1 }, panel::LINE);
     p.draw(say("Output", "出力"), PAD, l.label + 14, panel::SMALL, panel::DIM);
     for &(i, r) in &l.rows {
@@ -545,6 +547,7 @@ fn paint(p: &mut Panel, s: &Sound, l: &Layout, over: Option<usize>, note: Option
         p.draw_in(&o.label, r.x + 42, mid + 5, r.w - 72, panel::FONT_SIZE, if o.ready { panel::FG } else { panel::DIM });
         if on {
             p.icon(CHECK, r.x + r.w - 16, mid, 16.0, panel::ACCENT);
+            p.name(Rect { x: r.x + r.w - 24, y: mid - 8, w: 16, h: 16 }, say("in use", "使用中"));
         }
     }
     if let Some(n) = note {
