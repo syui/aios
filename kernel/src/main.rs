@@ -284,6 +284,7 @@ pub extern "C" fn kmain() -> ! {
     vfs::notify::register_fan(&fanotify::OPS);
     // AF_UNIX: fd を閉じたあとの gc (システムコールの終わり) と、大きなロックなしの read / write (syscall::fast)
     file::register_release_deferred(unix::gc_check);
+    file::register_sent(unix::each_sent);
     file::register_fast_rw_sock(unix::fast_rw);
     syscall::register(socket::SYSCALLS, socket::sys);
     syscall::register(module::SYSCALLS, module::sys);

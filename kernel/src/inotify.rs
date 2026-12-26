@@ -165,7 +165,7 @@ pub fn add_watch(fd: u64, path: &str, mask: u32) -> Result<i64, i64> {
         return Err(crate::why::inval());
     }
     let n = f.borrow().kind.ops::<InotifyFile>().map(|n| n.0.clone()).ok_or_else(crate::why::inval)?;
-    let cwd = proc::current().files().cwd.clone();
+    let cwd = proc::current().files().cwd();
     let (_, ino) = vfs::lookup(&cwd, path, mask & IN_DONT_FOLLOW == 0)?;
     if mask & IN_ONLYDIR != 0 && !ino.meta().is_dir() {
         return Err(-ENOTDIR);

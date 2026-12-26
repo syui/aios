@@ -9,6 +9,7 @@ pub use crate::arch::switch::FpState;
 use crate::cell::{Bkl, PerCpu};
 use crate::exec::{self, Image};
 use crate::file::{self, FileRef, Kind};
+use crate::home::Spot;
 use crate::kstack;
 use crate::smp::MAXCPU;
 use crate::trap::TrapFrame;
@@ -253,18 +254,16 @@ pub struct Files {
     /// これより下の fd はみな埋まっている: 空きはここからさがす (Linux の fdtable の next_fd。1 万本のつながりを持つものが、
     /// 開くたびにはじめから見て回らないように)。空けた人が下げる (freed)
     low: Seen,
-    pub cwd: String,
+    cwd: Spot,
     /// いまのディレクトリの inode (Linux の fs->pwd の dentry のかわり: chdir と fchdir で持つ。None はまだ引いていない)。
     /// 消されたか (リンクが 0) を getcwd が見る (パスは同じ名前で作りなおされたものを指すかもしれない)
     pub cwd_ino: Option<crate::vfs::InodeRef>,
     /// cwd があるのをたしかめたときの vfs::dirs_gone (大きなロックなしの getcwd は、それからディレクトリが消えていなければ見ない)
     pub cwd_seen: Seen,
-    /// chroot のルート (先頭 / なし、"" は本当のルート。fork と exec で受けつぐ)
-    pub root: String,
-    /// root に印があるとき (ほかのマウントの namespace か、はなれたマウントの中: home.rs)、その inode (文字ではたどれなくなることがある)
+    /// chroot のルート (Spot::root() なら、していない。fork と exec で受けつぐ)
+    root: Spot,
+    /// chroot しているとき、root の inode (名前ではたどれなくなることがある)
     pub root_ino: Option<crate::vfs::InodeRef>,
-    /// cwd と root がほかのマウントの namespace のものなら、その名札 (namespace がなくなっても、マウントの印がのこる)
-    homes: [Option<alloc::sync::Arc<crate::home::Home>>; 2],
     /// RLIMIT_NOFILE のソフトの上限 (fork と exec で受けつぐ)
     pub nofile: usize,
     /// 作るファイルの mode から外すもの (umask。fork で受けつぐ。Linux の fs_struct と同じくスレッドで共有)
@@ -426,6 +425,21 @@ impl Gate {
     }
 }
 
+/// cwd か根 s を、いまのプロセスのマウントの namespace で: fd の表 (cwd と根もそこ) を分けているスレッドの 1 つが namespace を写すと、
+/// 表には写す前のものがのこるので、写したほうのものに
+fn own(s: &Spot) -> alloc::borrow::Cow<'_, Spot> {
+    use alloc::borrow::Cow;
+    let me = current();
+    match &me.cred.ns.mnt {
+        Some(ns) if s.mnt() != 0 && !me.files.as_ref().is_some_and(|f| f.private()) && !s.clear(ns.id, crate::vfs::mounts_ver()) => {
+            let mut c = s.clone();
+            crate::vfs::follow(ns, &mut c);
+            if c.mnt() == s.mnt() { Cow::Borrowed(s) } else { Cow::Owned(c) }
+        }
+        _ => Cow::Borrowed(s),
+    }
+}
+
 impl Files {
     /// fd i を v にする (表を伸ばすことも)。もとのものを返す。表を変えるのはこれと add だけ (gate のため)
     pub fn set(&mut self, i: usize, v: Option<Fd>) -> Option<Fd> {
@@ -464,20 +478,20 @@ impl Files {
     /// (statc::usable) で読んでいるあいだは待つ (前のものは門の外で落とす)。ino はそのディレクトリ (None ならパスから
     /// あとで引く: マウントを動かしたときなど)
     pub fn set_cwd_at(&mut self, cwd: String, ino: Option<crate::vfs::InodeRef>) {
+        let cwd = Spot::new(cwd);
         let old = {
             let _w = self.gate.write();
             self.cwd_seen.set(0);
             core::mem::replace(&mut self.cwd, cwd)
         };
         let old_ino = core::mem::replace(&mut self.cwd_ino, ino);
-        self.homes[0] = crate::home::keep(&self.cwd);
         drop(old);
         drop(old_ino);
     }
 
     /// cwd がこの文字で、消したディレクトリなら、その inode (vfs::removed)
     pub fn dead_cwd(&self, cwd: &str) -> Option<crate::vfs::InodeRef> {
-        self.cwd_ino.as_ref().filter(|i| self.cwd == cwd && i.meta().nlink == 0).cloned()
+        self.cwd_ino.as_ref().filter(|i| i.meta().nlink == 0 && self.cwd() == cwd).cloned()
     }
 
     pub fn set_cwd(&mut self, cwd: String) {
@@ -486,14 +500,47 @@ impl Files {
 
     /// chroot のルートを変える (set_cwd と同じく門を通して)
     pub fn set_root(&mut self, root: String, ino: Option<crate::vfs::InodeRef>) {
-        let old_ino = core::mem::replace(&mut self.root_ino, ino.filter(|_| root.starts_with('\0')));
+        let root = if root.is_empty() { Spot::root() } else { Spot::new(root) };
+        let old_ino = core::mem::replace(&mut self.root_ino, ino.filter(|_| !root.is_root()));
         let old = {
             let _w = self.gate.write();
             core::mem::replace(&mut self.root, root)
         };
-        self.homes[1] = crate::home::keep(&self.root);
         drop(old);
         drop(old_ino);
+    }
+
+    /// いまのディレクトリ (いまのプロセスの文字。先頭 / なし)
+    pub fn cwd(&self) -> String {
+        own(&self.cwd).here().into_owned()
+    }
+
+    /// いまのディレクトリの覚え (大きなロックなしの道から)
+    // [lockless]
+    pub fn cwd_spot(&self) -> &Spot {
+        &self.cwd
+    }
+
+    /// chroot のルート (先頭 / なし、"" は本当のルート)
+    pub fn root(&self) -> String {
+        if self.root.is_root() { String::new() } else { own(&self.root).here().into_owned() }
+    }
+
+    pub fn root_spot(&self) -> alloc::borrow::Cow<'_, Spot> {
+        own(&self.root)
+    }
+
+    /// chroot していないか
+    // [lockless]
+    pub fn at_root(&self) -> bool {
+        self.root.is_root()
+    }
+
+    /// マウントの namespace を写して入った人の cwd と根を、写したほうへ
+    pub fn follow(&mut self, ns: &crate::vfs::MountNs) {
+        let _w = self.gate.write();
+        crate::vfs::follow(ns, &mut self.cwd);
+        crate::vfs::follow(ns, &mut self.root);
     }
 
     /// ほかのプロセスの表から写す (procfs、pidfd_getfd)。持ち主は大きなロックなしで fd を置いたり棚へしまったり
@@ -1569,23 +1616,29 @@ pub fn each_files(mut f: impl FnMut(&mut Files)) {
 }
 
 /// 生きているプロセス (代表スレッド) をみな (Vec を使わない: oom.rs は取れないときに呼ばれる)
-/// マウントの namespace mnt のプロセスが使っているパス (先頭 / なし) を f に。Linux でマウントの数を増やしている
-/// もの: 開いたファイル (O_PATH も)、cwd と root、写したファイル (mmap と、動かしているプログラムのセグメント)。
-/// ファイルには inode の id もつける (同じところに重ねたマウントのどれのものか)。umount の EBUSY (vfs::umount) が数える。
-/// /dev/null などの装置と bind したソケットはパスを持たないので数えない (名前つきのパイプ (FIFO) は数える: node)
-pub fn each_path_in_mnt(mnt: u64, mut f: impl FnMut(&str, Option<(usize, u64)>)) {
+/// プロセスが使っているところ (each_held)
+pub enum Held<'a> {
+    /// 開いたファイル (O_PATH も)、cwd と根
+    Spot(&'a Spot),
+    /// 開いたものを持たない写し (大きなロックなしの mmap): 名前と inode の id
+    Name(&'a str, (usize, u64)),
+}
+
+/// 生きているプロセスが使っているところを、みな f に (そのプロセスのマウントの namespace の番号と)。Linux でマウントの数を増やして
+/// いるもの (vfs::users)。/dev/null などの装置と bind したソケットはパスを持たない (名前つきのパイプ (FIFO) は持つ: node)
+pub fn each_held(f: &mut dyn FnMut(u64, Held)) {
     let mut tables: Vec<usize> = Vec::new();
-    let mut pts: Vec<*const crate::vm::PageTable> = Vec::new();
+    let mut spaces: Vec<usize> = Vec::new();
     for p in live() {
         if p.state == State::Zombie {
             continue;
         }
-        let home = p.cred.ns.mnt_id();
-        // 印つきの文字 (ほかの namespace のもの) は、その namespace のものとして
-        let mut held = |ns: u64, path: &str, id: Option<(usize, u64)>| {
-            let (ns, path) = crate::home::whose(ns, path);
-            if ns == mnt {
-                f(path, id);
+        let ns = p.cred.ns.mnt_id();
+        let open = |of: &FileRef, f: &mut dyn FnMut(u64, Held)| {
+            if let Ok(of) = of.try_borrow()
+                && let Some((_, spot)) = of.node()
+            {
+                f(ns, Held::Spot(spot));
             }
         };
         if let Some(files) = &p.files
@@ -1597,30 +1650,27 @@ pub fn each_path_in_mnt(mnt: u64, mut f: impl FnMut(&str, Option<(usize, u64)>))
             let _w = t.gate.write();
             // 分けていない表の持ち主は、門を通らずに棚のロックの中で置く・外す (file::fast_open、fast_close)
             let _s = t.shelf.hold();
-            held(home, &t.cwd, None);
-            held(home, &t.root, None);
+            f(ns, Held::Spot(&t.cwd));
+            f(ns, Held::Spot(&t.root));
             for fd in t.fds.iter().flatten() {
-                if let Ok(of) = fd.file.try_borrow()
-                    && let Some((ino, spot)) = of.node()
-                    && let Some(ns) = spot.ns()
-                {
-                    held(ns, spot.text(), Some(ino.id()));
-                }
+                open(&fd.file, f);
             }
         }
-        if p.mm.is_some() {
-            let pt = &p.mm().pt as *const crate::vm::PageTable;
-            if pts.contains(&pt) {
-                continue;
+        if let Some(mm) = &p.mm
+            && !spaces.contains(&mm.id())
+        {
+            spaces.push(mm.id());
+            let m = mm.get();
+            for of in &m.files {
+                open(of, f);
             }
-            pts.push(pt);
-            // SAFETY: shm.rs の nattch と同じ。大きなロックの中で、生きているプロセスのアドレス空間を読むだけ。ロックなしの
-            // mmap / munmap が領域の木を変えている途中でないように hold で止める
-            let t = unsafe { &*pt };
-            let _h = t.hold();
-            for (_, v) in t.vmas_iter() {
-                if let (crate::vm::Backing::File { ino, .. }, Some(n)) = (&v.back, &v.name) {
-                    held(home, n, Some(ino.id()));
+            // ロックなしの mmap / munmap が領域の木を変えている途中でないように hold で止める
+            let _h = m.pt.hold();
+            for (_, v) in m.pt.vmas_iter() {
+                match (&v.file, &v.back, &v.name) {
+                    (Some(of), ..) => open(of, f),
+                    (_, crate::vm::Backing::File { ino, .. }, Some(n)) => f(ns, Held::Name(n, ino.id())),
+                    _ => {}
                 }
             }
         }
@@ -1630,82 +1680,68 @@ pub fn each_path_in_mnt(mnt: u64, mut f: impl FnMut(&str, Option<(usize, u64)>))
 /// 最後の名前が name のディレクトリを cwd か根にしているプロセスがいるか (vfs::removed の前に。ほかの namespace や chroot でも、
 /// 最後の名前は同じ)
 pub fn cwd_named(name: &str) -> bool {
-    let is = |p: &str| p.ends_with(name) && p.rsplit('/').next() == Some(name);
+    let is = |s: &Spot| s.text().rsplit('/').next() == Some(name);
     live().filter(|p| p.state != State::Zombie).any(|p| p.files.as_ref().is_some_and(|f| is(&f.get().cwd) || is(&f.get().root)))
 }
 
-/// マウントの namespace mnt の、cwd が path (先頭 / なし) で、まだ inode を持っていないプロセスに、ino を持たせる
-pub fn pin_cwd(mnt: u64, path: &str, ino: &crate::vfs::InodeRef) {
-    for p in live().filter(|p| p.state != State::Zombie) {
-        if let Some(files) = &p.files {
-            let t = files.get();
-            if t.cwd_ino.is_none() && crate::home::whose(p.cred.ns.mnt_id(), t.cwd.trim_start_matches('/')) == (mnt, path) {
-                t.cwd_ino = Some(ino.clone());
-            }
-        }
-    }
+/// 覚えているところの書きかえ (vfs の renamed、removed、pivot_root、move_mount)
+pub struct Turn<'a> {
+    /// 開いたもの、cwd、根の、新しいところ (変わらなければ None): (見る人のマウントの namespace, cwd か根か, いまのところ, わかれば inode の id)
+    #[allow(clippy::type_complexity)]
+    pub spot: &'a dyn Fn(u64, bool, &Spot, Option<(usize, u64)>) -> Option<Spot>,
+    /// 動かしているプログラムと、写したファイルの新しい名前: (そのプロセスのマウントの namespace, いまの名前, inode の id)
+    #[allow(clippy::type_complexity)]
+    pub name: &'a dyn Fn(u64, &str, (usize, u64)) -> Option<String>,
+    /// 名前の変わるもののあるディレクトリの印 (vm::dir_bit。空なら写したものはみな見る)
+    pub dirs: &'a [u8],
 }
 
-/// パスの書きかえ (rename_paths): いまのパスと、わかればその inode の id と、cwd か root かから、変わるなら新しいパス。cwd に同じ
-/// パスを返したら、そこにあるものが変わった (cwd_ino を引きなおす)
-pub type Rename<'a> = &'a dyn Fn(&str, Option<(usize, u64)>, bool) -> Option<String>;
-
-/// マウントの namespace mnt のプロセスが覚えているパスを f で書きかえる (vfs::renamed、pivot_root、move_mount): cwd と root、開いた
-/// ファイル、写したファイル、動かしているプログラム。dirs は、変わるもののあるディレクトリの印 (vm::dir_bit。空なら写したものは
-/// みな見る)。apply がなければ何も変えずに、変わるものがあるかだけを答える (1 つ見つけたら終わる)。apply は
-/// membarrier::stopped の中で: 大きなロックなしの道は、分けていない表の cwd とパスを、門を通らずに読む。もう使わない inode は
-/// apply に入れる (捨てると眠るかもしれないので、stopped を出てから)
-pub fn rename_paths(mnt: u64, dirs: &[u8], f: Rename, apply: Option<&mut Vec<crate::vfs::InodeRef>>) -> bool {
+/// どのプロセスの覚えているところも、t で書きかえる。apply がなければ何も変えずに、変わるものがあるかだけを答える (1 つ見つけたら
+/// 終わる)。apply は membarrier::stopped の中で: 大きなロックなしの道は、分けていない表の cwd とパスを、門を通らずに読む。もう使わない
+/// inode は apply に入れる (捨てると眠るかもしれないので、stopped を出てから)
+pub fn turn(t: &Turn, apply: Option<&mut Vec<crate::vfs::InodeRef>>) -> bool {
     let mut unused = Vec::new();
     let (apply, old) = (apply.is_some(), apply.unwrap_or(&mut unused));
     let (mut tables, mut spaces): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
     // 同じ OpenFile がいくつもの表にある (fork、dup): 入れかえのとき、2 度変えるともどってしまう
     let mut done: Vec<*const u8> = Vec::new();
     let mut hit = false;
-    let mut open = |of: &FileRef| {
-        let key = Rc::as_ptr(of) as *const u8;
-        if done.contains(&key) || !crate::file::rename_path(of, mnt, f, apply) {
-            return false;
-        }
-        done.push(key);
-        true
-    };
     for p in live() {
         if p.state == State::Zombie {
             continue;
         }
-        let home = p.cred.ns.mnt_id();
-        // 印つきの文字 (ほかの namespace のもの) は、その namespace のものとして、印をつけたまま
-        let f = |path: &str, id: Option<(usize, u64)>, seat: bool| {
-            let (ns, inner) = crate::home::whose(home, path);
-            let new = if ns == mnt { f(inner, id, seat)? } else { return None };
-            Some(if inner.len() == path.len() { new } else { crate::home::mark(ns, &new) })
+        let ns = p.cred.ns.mnt_id();
+        let mut open = |of: &FileRef| {
+            let key = Rc::as_ptr(of) as *const u8;
+            if done.contains(&key) || !crate::file::turn(of, &|s, id| (t.spot)(ns, false, s, Some(id)), apply) {
+                return false;
+            }
+            done.push(key);
+            true
         };
-        let f: Rename = &f;
         if let Some(files) = &p.files
             && !tables.contains(&files.id())
         {
             tables.push(files.id());
-            let t = files.get();
-            let _w = t.gate.write();
-            let _s = t.shelf.hold();
-            if let Some(n) = f(&t.cwd, t.cwd_ino.as_ref().map(|i| i.id()), true) {
-                hit = true;
-                if apply {
-                    if n == t.cwd {
-                        old.extend(t.cwd_ino.take());
+            let f = files.get();
+            let _w = f.gate.write();
+            let _s = f.shelf.hold();
+            // ほかのマウントへ行ったら、そこにあるものも変わった (inode は引きなおす)
+            for (s, ino) in [(&mut f.cwd, &mut f.cwd_ino), (&mut f.root, &mut f.root_ino)] {
+                if let Some(n) = (t.spot)(ns, true, s, ino.as_ref().map(|i| i.id())) {
+                    hit = true;
+                    if apply {
+                        if n.mnt() != s.mnt() {
+                            old.extend(ino.take());
+                        }
+                        *s = n;
                     }
-                    t.cwd = n;
-                    t.cwd_seen.set(0);
                 }
             }
-            if let Some(n) = f(&t.root, None, true) {
-                hit = true;
-                if apply {
-                    t.root = n;
-                }
+            if apply {
+                f.cwd_seen.set(0);
             }
-            for fd in t.fds.iter().flatten() {
+            for fd in f.fds.iter().flatten() {
                 hit |= open(&fd.file);
             }
         }
@@ -1714,7 +1750,7 @@ pub fn rename_paths(mnt: u64, dirs: &[u8], f: Rename, apply: Option<&mut Vec<cra
         {
             spaces.push(mm.id());
             let m = mm.get();
-            if let Some(n) = f(&m.exe, Some(m.exe_id), false) {
+            if let Some(n) = (t.name)(ns, &m.exe, m.exe_id) {
                 hit = true;
                 if apply {
                     m.exe = n;
@@ -1723,7 +1759,7 @@ pub fn rename_paths(mnt: u64, dirs: &[u8], f: Rename, apply: Option<&mut Vec<cra
             for of in &m.files {
                 hit |= open(of);
             }
-            hit |= m.pt.rename_vmas(dirs, f, &mut open, apply);
+            hit |= m.pt.rename_vmas(t.dirs, &|n, id| (t.name)(ns, n, id), &mut open, apply);
         }
         if hit && !apply {
             return true;
@@ -1745,7 +1781,7 @@ pub fn each_open_file(mut f: impl FnMut(&crate::file::OpenFile)) {
         {
             tables.push(files.id());
             let t = files.get();
-            // each_path_in_mnt と同じ
+            // each_held と同じ
             let _w = t.gate.write();
             let _s = t.shelf.hold();
             for fd in t.fds.iter().flatten() {
@@ -1769,7 +1805,8 @@ pub fn each_vma(mut f: impl FnMut(&crate::vm::Vma)) {
             continue;
         }
         pts.push(pt);
-        // SAFETY: each_path_in_mnt と同じ
+        // SAFETY: shm.rs の nattch と同じ。大きなロックの中で、生きているプロセスのアドレス空間を読むだけ。ロックなしの mmap / munmap が
+        // 領域の木を変えている途中でないように hold で止める
         let t = unsafe { &*pt };
         let _h = t.hold();
         for (_, v) in t.vmas_iter() {
@@ -2328,7 +2365,7 @@ pub fn current_cred() -> crate::cred::Cred {
 /// exec が使う cwd。user_init のときはまだ current がないのでルート
 pub fn current_cwd() -> String {
     match cur().and_then(|i| procs()[i].files.as_ref()) {
-        Some(f) => f.get().cwd.clone(),
+        Some(f) => f.get().cwd(),
         None => String::new(),
     }
 }
@@ -2336,11 +2373,6 @@ pub fn current_cwd() -> String {
 /// いまのプロセスのマウントの namespace の番号 (起動中ははじめのもの)
 pub fn mnt_id() -> u64 {
     current_cred_ref().ns.mnt_id()
-}
-
-/// いまのプロセスのマウントの namespace の名札 (はじめのものなら None)
-pub fn mnt_home() -> Option<alloc::sync::Arc<crate::home::Home>> {
-    current_cred_ref().ns.mnt.as_ref()?.home()
 }
 
 /// いまのプロセスのマウントの namespace (はじめのものなら None。起動中も)
@@ -2353,52 +2385,63 @@ pub fn current_mnt() -> Option<Rc<crate::vfs::MountNs>> {
 pub fn exe_file(p: &Proc) -> Option<(String, crate::vfs::InodeRef)> {
     let m = p.mm.as_ref().filter(|_| !p.kthread)?.get();
     // はじめの 1 つがプログラム、つぎが ld.so (exec::Image::held)
-    let (ino, ns) = m.files.first()?.borrow().node().map(|(i, s)| (i.clone(), s.ns()))?;
-    Some((crate::home::here(ns.unwrap_or_else(mnt_id), &m.exe).into_owned(), ino))
+    m.files.first()?.borrow().node().map(|(i, s)| (s.here().into_owned(), i.clone()))
 }
 
 /// p のいまのディレクトリ: パスと inode (消されていても)。/proc/PID/cwd と PIDFD_GET_CWD
 pub fn cwd_dir(p: &Proc) -> Option<(String, crate::vfs::InodeRef)> {
     let f = p.files.as_ref()?.get();
-    let ns = p.cred.ns.mnt_id();
-    let ino = f.cwd_ino.clone().or_else(|| crate::vfs::dir_in(ns, &f.cwd).ok())?;
-    Some((crate::home::here(ns, &f.cwd).into_owned(), ino))
+    seat_of(p, &f.cwd, &f.cwd_ino)
 }
 
-/// p の根 (chroot、pivot_root): パスと inode。/proc/PID/root と PIDFD_GET_ROOT。p のマウントの namespace で引く。failfs の根
-/// (inode のないもの) は None
+/// p の根 (chroot、pivot_root): パスと inode。/proc/PID/root と PIDFD_GET_ROOT。failfs の根 (inode のないもの) は None
 pub fn root_dir(p: &Proc) -> Option<(String, crate::vfs::InodeRef)> {
-    let root = p.files.as_ref()?.get().root.clone();
-    if root == crate::vfs::FAILFS {
+    let f = p.files.as_ref()?.get();
+    if f.root.text() == crate::vfs::FAILFS {
         return None;
     }
-    let ns = p.cred.ns.mnt_id();
-    let ino = crate::vfs::dir_in(ns, &root).ok()?;
-    Some((crate::home::here(ns, &root).into_owned(), ino))
+    seat_of(p, &f.root, &f.root_ino)
+}
+
+/// p の cwd か根 s の、いまのプロセスの文字でのパスと inode
+fn seat_of(p: &Proc, s: &Spot, ino: &Option<crate::vfs::InodeRef>) -> Option<(String, crate::vfs::InodeRef)> {
+    let name = seat_name(p, s);
+    let ino = ino.clone().or_else(|| crate::vfs::inode_noperm(&name).ok())?;
+    Some((name, ino))
+}
+
+fn seat_name(p: &Proc, s: &Spot) -> String {
+    if s.is_root() { crate::vfs::from_ns(&p.cred.ns.mnt, "") } else { s.here().into_owned() }
+}
+
+/// p の cwd と根の、いまのプロセスの文字でのパス (/proc/PID/cwd と root の名前)
+pub fn seats(p: &Proc) -> Option<(String, String)> {
+    let f = p.files.as_ref()?.get();
+    Some((seat_name(p, &f.cwd), seat_name(p, &f.root)))
 }
 
 /// chroot のルート。current がないとき、終わりかけて fd の表を捨てたあと (exit で前のプログラムを閉じる知らせが、
 /// 入っているディレクトリを引く: Mm::files) は本当のルート
 pub fn current_root() -> String {
     match cur().and_then(|i| procs()[i].files.as_ref()) {
-        Some(f) => f.get().root.clone(),
+        Some(f) => f.get().root(),
         None => String::new(),
     }
 }
 
 /// chroot しているか (根が本当のルートでない。current_root のように写さずに)
 pub fn chrooted() -> bool {
-    cur().and_then(|i| procs()[i].files.as_ref()).is_some_and(|f| !f.get().root.is_empty())
+    cur().and_then(|i| procs()[i].files.as_ref()).is_some_and(|f| !f.get().at_root())
 }
 
-/// 根に印がある (ほかのマウントの namespace のもの、はなれたマウント、failfs) か
+/// 根が、名前で見えないところ (印つき: home.rs) か failfs か
 pub fn far_root() -> bool {
-    cur().and_then(|i| procs()[i].files.as_ref()).is_some_and(|f| f.get().root.starts_with('\0'))
+    cur().and_then(|i| procs()[i].files.as_ref()).is_some_and(|f| f.get().root().starts_with('\0'))
 }
 
 /// 根が failfs (fchroot の FD_FAILFS_ROOT: vfs::FAILFS) か
 pub fn failfs_root() -> bool {
-    cur().and_then(|i| procs()[i].files.as_ref()).is_some_and(|f| f.get().root == crate::vfs::FAILFS)
+    cur().and_then(|i| procs()[i].files.as_ref()).is_some_and(|f| f.get().root.text() == crate::vfs::FAILFS)
 }
 
 pub fn nprocs() -> usize {
@@ -2492,7 +2535,7 @@ pub fn user_init() {
     }
     let p = alloc_proc().expect("user_init: no proc slot");
     p.load_image(img);
-    let mut files = Files { fds: Vec::new(), low: Seen::default(), cwd: String::new(), root_ino: None, homes: [None, None], cwd_ino: None, cwd_seen: Seen::default(), root: String::new(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false };
+    let mut files = Files { fds: Vec::new(), low: Seen::default(), cwd: Spot::root(), root_ino: None, cwd_ino: None, cwd_seen: Seen::default(), root: Spot::root(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false };
     let console = file::new(Kind::Tty(crate::tty::console()), 2);
     for _ in 0..3 {
         files.add(console.clone(), false, 0);
@@ -3779,7 +3822,7 @@ fn empty_mm() -> Option<Shared<Mm>> {
 
 /// 空の fd の表
 fn empty_files() -> Shared<Files> {
-    Shared::new(Files { fds: Vec::new(), low: Seen::default(), cwd: String::new(), root_ino: None, homes: [None, None], cwd_ino: None, cwd_seen: Seen::default(), root: String::new(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false })
+    Shared::new(Files { fds: Vec::new(), low: Seen::default(), cwd: Spot::root(), root_ino: None, cwd_ino: None, cwd_seen: Seen::default(), root: Spot::root(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false })
 }
 
 /// tgid のプロセスに、まだ終わっていない (ゾンビでない) スレッドが代表のほかにいるか (Linux の !thread_group_empty)。
@@ -3994,6 +4037,11 @@ pub fn unshare(flags: u64) -> Result<i64, i64> {
     if empty {
         p.files().set_root(String::new(), None);
         p.files().set_cwd(String::new());
+    } else if flags & crate::ns::CLONE_NEWNS != 0
+        && p.files.as_ref().is_some_and(|f| f.private())
+        && let Some(ns) = &p.cred.ns.mnt
+    {
+        p.files().follow(ns);
     }
     Ok(0)
 }
@@ -4097,8 +4145,12 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         let _p = crate::debug::span("proc:fork_files");
         let mut f = parent.files().clone();
         if has(CLONE_EMPTY_MNTNS) {
-            (f.root, f.cwd, f.cwd_ino) = (String::new(), String::new(), None);
+            (f.root, f.root_ino, f.cwd, f.cwd_ino) = (Spot::root(), None, Spot::root(), None);
             f.cwd_seen.set(0);
+        } else if has(crate::ns::CLONE_NEWNS)
+            && let Some(ns) = &cred.ns.mnt
+        {
+            f.follow(ns);
         }
         Shared::new(f)
     };

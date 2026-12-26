@@ -1,6 +1,6 @@
 // VFS: ファイルシステムの共通の形と、パスの探索、マウント
 use crate::cell::Bkl;
-use crate::home::{self, Home, Stone};
+use crate::home::{self, Spot};
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -852,9 +852,6 @@ pub fn kill_fcaps(ino: &InodeRef) -> Result<(), i64> {
     Ok(())
 }
 
-static ROOT: Bkl<Option<InodeRef>> = Bkl::new(None);
-/// ルートの (もと, 種類) (/proc/mounts の 1 行目)
-static ROOT_INFO: Bkl<(String, String)> = Bkl::new((String::new(), String::new()));
 static NEXT_FS: Bkl<usize> = Bkl::new(0);
 
 pub fn new_fs_id() -> usize {
@@ -938,34 +935,33 @@ pub fn st_dev(fs: usize) -> u64 {
 }
 
 pub fn set_root(r: InodeRef, source: &str, fstype: &str) {
-    *ROOT.get() = Some(r);
-    *ROOT_INFO.get() = (source.into(), fstype.into());
-    mounts_changed(&init_mnt());
+    let ns = init_mnt();
+    *ns.list.borrow_mut() = Table::new(alloc::vec![Mount::new(r, source, fstype, false, 0)]);
+    mounts_changed(&ns);
 }
 
-/// いまのプロセスの namespace の根 (pivot_root で入れかえたもの。なければはじめからのルート)
+/// いまのプロセスの namespace の / (aios の / は、いつも、いちばん上にかぶせたもの)
 pub fn root() -> InodeRef {
-    crate::proc::current_mnt().map_or_else(first, |ns| root_of(&ns))
-}
-
-/// はじめからのルート
-fn first() -> InodeRef {
-    ROOT.get().clone().expect("no root filesystem")
-}
-
-/// ns の根のマウントの根
-fn root_of(ns: &MountNs) -> InodeRef {
-    ns.top.borrow().as_ref().map(|m| m.root.clone()).unwrap_or_else(first)
+    let ns = current_mnt();
+    let l = ns.list.borrow();
+    l.get(l.deepest("", false)).map(|m| m.root.clone()).expect("no root filesystem")
 }
 
 // ---- マウント表と、マウントの namespace ----
-// マウントは「ディレクトリ (id) の上に、ほかの根をかぶせる」こと。表は namespace ごと (CLONE_NEWNS で写す)。
-// パスをたどるとき (cross)、いまのプロセスの表を見る。プロセスがいない (起動中) ならはじめの表
+// マウントは「ディレクトリの上に、ほかの根をかぶせる」こと。表は namespace ごと (CLONE_NEWNS で写す)。
+//
+// ものの場所は (マウント, その根からのパス) で決まる (Linux の struct path)。マウント先も (親のマウント, その根からのパス)。
+// だから、表は木になる: パスをたどって渡るのは、いまいるマウントの子だけで、.. は親のマウント先へもどる。はじめの根から見た名前
+// (target) は、そこから作る覚えで、上にほかのものをかぶせれば、同じ名前がそちらを指す (見えなくなったものの文字は home.rs)
 
 #[derive(Clone)]
 pub struct Mount {
     /// マウントの番号 (mountinfo、statx の stx_mnt_id、fdinfo の mnt_id。namespace を写すと新しい番号)
     id: u32,
+    /// 親のマウント (Linux の mnt_parent)。親のないもの (namespace の根、はなれたマウントの根、外したもの) は自分
+    parent: u32,
+    /// マウント先: 親のマウントの根からのパス (先頭 / なし)
+    point: String,
     /// マウント先 (ディレクトリかファイル) の id と、それを持っていること (Linux の mountpoint の dentry: 番号がほかのものに
     /// 使いまわされず、大きなロックなしの unlink (ExtFs::fast_unlink) は、だれかの持っているものを消さない)
     at: (usize, u64),
@@ -975,7 +971,7 @@ pub struct Mount {
     root_path: String,
     /// もと (bind マウントは、もとのファイルシステムのもの: Linux と同じ)
     source: String,
-    /// マウント先のパス (先頭 / なし。/proc/mounts 用)
+    /// 木の根からのマウント先 (先頭 / なし): 親の target と point から (settle)
     target: String,
     fstype: String,
     /// 読むだけ (MS_RDONLY): この下では作る・消す・書くは EROFS
@@ -985,12 +981,40 @@ pub struct Mount {
     /// 外せない印 (Linux の MNT_LOCK_*: 特権のない人が写したマウントの namespace へ、外から受けついだもの: lock_attrs)。
     /// ATTR_ATIME があれば atime のしかたも変えられない
     locked: u32,
-    /// 同じところに重ねた、この番号のマウントの下にかくれているもの (pivot_root(".", "."): 新しい根の下のもの。もとの根が
-    /// 同じ名前にかぶさっているので、パスでは見分けられない)。なければ 0
-    below: u32,
+    /// 外せない、動かせない (Linux の MNT_LOCKED: 同じく受けついだもの。外すと、下にかくれているものが見えてしまう)
+    fixed: bool,
+    /// namespace を写したときの、もとの番号 (follow)
+    origin: u32,
 }
 
 impl Mount {
+    fn new(root: InodeRef, source: &str, fstype: &str, ro: bool, attrs: u32) -> Mount {
+        note_attrs(attrs, &root);
+        let id = new_mnt_id();
+        Mount { id, parent: id, point: String::new(), at: (0, 0), on: None, root, root_path: "/".into(), source: source.into(), target: String::new(), fstype: fstype.into(), ro, attrs, locked: 0, fixed: false, origin: 0 }
+    }
+
+    fn fs(&self) -> usize {
+        self.root.id().0
+    }
+
+    /// 親のないものか
+    fn is_top(&self) -> bool {
+        self.parent == self.id
+    }
+
+    /// 親からはなす
+    fn detach(&mut self) {
+        (self.parent, self.at, self.on, self.fixed) = (self.id, (0, 0), None, false);
+        self.point.clear();
+        self.target.clear();
+    }
+
+    /// 中の rel の、ファイルシステムの中のパス (先頭 / なし)
+    fn place(&self, rel: &str) -> String {
+        join_rel(self.root_path.trim_matches('/'), rel)
+    }
+
     /// いまの印をみな外せなくする (Linux の lock_mnt_tree)
     fn lock_attrs(&mut self) {
         self.locked |= self.attrs & (ATTR_NOSUID | ATTR_NODEV | ATTR_NOEXEC) | if self.ro { ATTR_RDONLY } else { 0 } | ATTR_ATIME;
@@ -1119,17 +1143,108 @@ pub fn sb_ro(fs: usize) -> bool {
     SB_RO.get().contains(&fs)
 }
 
+/// マウントの namespace の表: はじめが根で、親はいつも子より前。名前から引く索引 (Names) は、書きかえるとき (deref_mut) に捨てて、
+/// つぎに引くときに作る
+#[derive(Clone, Default)]
+struct Table {
+    all: Vec<Mount>,
+    names: core::cell::OnceCell<Names>,
+}
+
+impl core::ops::Deref for Table {
+    type Target = Vec<Mount>;
+    fn deref(&self) -> &Vec<Mount> {
+        &self.all
+    }
+}
+
+impl core::ops::DerefMut for Table {
+    fn deref_mut(&mut self) -> &mut Vec<Mount> {
+        self.names.take();
+        &mut self.all
+    }
+}
+
+impl Table {
+    fn new(all: Vec<Mount>) -> Table {
+        Table { all, names: Default::default() }
+    }
+
+    /// path (先頭 / なし、見える名前) をふくむいちばん深いマウント: 根から、path にかかる子へ順に。name なら path は名前 (そこに
+    /// かぶせたものの中でなく、その名前のあるところ)。索引を引くのは path の区切りごとに 1 度なので、マウントの数にはよらない
+    fn deepest(&self, path: &str, name: bool) -> usize {
+        let (l, b) = (&self.all[..], path.as_bytes());
+        if l.len() < 2 {
+            return 0;
+        }
+        let names = self.names.get_or_init(|| Names::of(l));
+        let (mut i, mut n, mut h) = (0, 0, 0);
+        loop {
+            // path[..n] にかぶせたもの (重ねたものは、いちばん上まで)
+            while !(name && n == b.len())
+                && let Some(k) = names.find(l, Names::key(h, l[i].id), l[i].id, &path[..n])
+            {
+                i = k;
+            }
+            if n == b.len() {
+                return i;
+            }
+            h = Names::step(h, b[n]);
+            n += 1;
+            while n < b.len() && b[n] != b'/' {
+                h = Names::step(h, b[n]);
+                n += 1;
+            }
+        }
+    }
+}
+
+/// (親の番号, 木の根からのマウント先) から、表の何番めかを引く (key の下のほう, 何番め + 1)。0 は空き。数は 2 のべきで、
+/// 半分より多くは使わない
+#[derive(Clone)]
+struct Names(Vec<(u32, u32)>);
+
+impl Names {
+    fn step(h: u64, b: u8) -> u64 {
+        (h ^ b as u64 ^ 0x80).wrapping_mul(0x100_0000_01b3)
+    }
+
+    fn key(h: u64, parent: u32) -> u64 {
+        let k = (h ^ (parent as u64) << 32).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        k ^ k >> 32
+    }
+
+    fn of(l: &[Mount]) -> Names {
+        let mut t = alloc::vec![(0, 0); (l.len() * 2).next_power_of_two()];
+        for (i, m) in l.iter().enumerate().filter(|(_, m)| !m.is_top()) {
+            let k = Names::key(m.target.bytes().fold(0, Names::step), m.parent);
+            let mut s = k as usize & (t.len() - 1);
+            while t[s].1 != 0 {
+                s = (s + 1) & (t.len() - 1);
+            }
+            t[s] = (k as u32, i as u32 + 1);
+        }
+        Names(t)
+    }
+
+    fn find(&self, l: &[Mount], key: u64, parent: u32, target: &str) -> Option<usize> {
+        let mut s = key as usize & (self.0.len() - 1);
+        loop {
+            let (k, i) = self.0[s];
+            let i = (i as usize).checked_sub(1)?;
+            if k == key as u32 && l[i].parent == parent && l[i].target == target {
+                return Some(i);
+            }
+            s = (s + 1) & (self.0.len() - 1);
+        }
+    }
+}
+
 pub struct MountNs {
     pub id: u64,
-    /// 開いたものが持つ名札 (はじめの namespace はなくならないので None)
-    home: Option<alloc::sync::Arc<Home>>,
     /// 持ち主 (その中の root がマウントしてよい)
     pub own: crate::ns::Own,
-    /// ルート (/) のマウントの番号
-    root_id: core::cell::Cell<u32>,
-    /// pivot_root でルートにしたマウント (根、もと、種類。target は ""、at は使わない)。None ははじめからのルート (ROOT)
-    top: crate::cell::RefCell<Option<Mount>>,
-    list: crate::cell::RefCell<Vec<Mount>>,
+    list: crate::cell::RefCell<Table>,
     /// 大きなロックなしの道が見るもの (None は INIT_VIEW)。list を変えたら mounts_changed
     view: Option<alloc::boxed::Box<View>>,
 }
@@ -1139,27 +1254,12 @@ impl MountNs {
     fn view(&self) -> &View {
         self.view.as_deref().unwrap_or(&INIT_VIEW)
     }
-
-    pub fn home(&self) -> Option<alloc::sync::Arc<Home>> {
-        self.home.clone()
-    }
 }
 
-/// なくなるとき、ここで開いたものを持つ人がまだいれば、マウントの印だけのこす (Linux は開いたものがマウントを持つので、
-/// namespace がなくなっても読むだけや nosuid はそのまま)
+/// なくなるとき、マウントは外したことに (Linux の put_mnt_ns の umount_tree): 開いたものを持つ人がまだいれば、のこる
 impl Drop for MountNs {
     fn drop(&mut self) {
-        let Some(h) = &self.home else { return };
-        h.bury(|| {
-            let l = self.list.borrow();
-            let root = match &*self.top.borrow() {
-                Some(t) => (t.root.id().0, t.root_path.clone(), t.ro, t.attrs),
-                None => (ROOT.get().as_ref().map_or(0, |r| r.id().0), "/".into(), false, 0),
-            };
-            let mut v = alloc::vec![Stone { target: String::new(), id: self.root_id.get(), ro: root.2, attrs: root.3, fs: root.0, root_path: root.1 }];
-            v.extend(l.iter().map(|m| Stone { target: m.target.clone(), id: m.id, ro: m.ro, attrs: m.attrs, fs: m.root.id().0, root_path: m.root_path.clone() }));
-            v
-        });
+        shed(core::mem::take(&mut **self.list.borrow_mut()), false);
     }
 }
 
@@ -1185,11 +1285,8 @@ fn init_mnt() -> Rc<MountNs> {
         .get_or_insert_with(|| {
             Rc::new(MountNs {
                 id: crate::ns::INIT_MNT,
-                home: None,
                 own: crate::ns::Own::INIT,
-                root_id: core::cell::Cell::new(new_mnt_id()),
-                top: crate::cell::RefCell::new(None),
-                list: crate::cell::RefCell::new(Vec::new()),
+                list: Default::default(),
                 view: None,
             })
         })
@@ -1240,22 +1337,11 @@ pub struct MountView {
 
 /// ns のマウントを、根のマウントから表の順に (mountinfo と同じもの)
 pub fn mount_views(ns: &Rc<MountNs>) -> Vec<MountView> {
-    let l = ns.list.borrow();
-    let rid = ns.root_id.get();
-    let mut v = Vec::with_capacity(l.len() + 1);
-    let root = match &*ns.top.borrow() {
-        Some(t) => MountView { id: rid, parent: rid, root: t.root.clone(), root_path: t.root_path.clone(), target: String::new(), source: t.source.clone(), fstype: t.fstype.clone(), ro: t.ro, attrs: t.attrs },
-        None => {
-            let (source, fstype) = ROOT_INFO.get().clone();
-            MountView { id: rid, parent: rid, root: ROOT.get().clone().expect("no root filesystem"), root_path: "/".into(), target: String::new(), source, fstype, ro: false, attrs: 0 }
-        }
-    };
-    v.push(root);
-    for (i, m) in l.iter().enumerate() {
-        let parent = containing(&l, &m.target, i).map_or(rid, |j| l[j].id);
-        v.push(MountView { id: m.id, parent, root: m.root.clone(), root_path: m.root_path.clone(), target: m.target.clone(), source: m.source.clone(), fstype: m.fstype.clone(), ro: m.ro, attrs: m.attrs });
-    }
-    v
+    views(&ns.list.borrow())
+}
+
+fn views(l: &[Mount]) -> Vec<MountView> {
+    l.iter().map(|m| MountView { id: m.id, parent: m.parent, root: m.root.clone(), root_path: m.root_path.clone(), target: m.target.clone(), source: m.source.clone(), fstype: m.fstype.clone(), ro: m.ro, attrs: m.attrs }).collect()
 }
 
 /// ファイルシステム fs が読むだけか (Linux の SB_RDONLY: statmount の sb_flags)
@@ -1264,45 +1350,48 @@ pub fn sb_readonly(fs: usize) -> bool {
 }
 
 /// いまの表を写した新しい namespace (unshare / clone の CLONE_NEWNS)。写したマウントは新しい番号 (Linux の copy_tree)。
-/// 持ち主のユーザーの namespace がもとの表とちがうか、特権のない人 (no_new_privs) が作るなら、受けついだマウントの nodev、
-/// nosuid、noexec、読むだけ、atime は、中では外せない (Linux の copy_mnt_ns の lock_mnt_tree)。empty なら根のマウントだけ
+/// 持ち主のユーザーの namespace がもとの表とちがうか、特権のない人 (no_new_privs) がはじめて作るなら、受けついだマウントは中では
+/// 外せず、nodev、nosuid、noexec、読むだけ、atime も外せない (Linux の copy_mnt_ns の lock_mnt_tree)。empty なら根のマウントだけ
 /// (UNSHARE_EMPTY_MNTNS)。その根は、いつも nullfs: Linux の起動のときの namespace の根は nullfs で、見えているルートはその上に
-/// かぶさったもの
+/// かぶさったもの。写した人の cwd と根は follow で
 pub fn new_mnt_ns(id: u64, own: crate::ns::Own, empty: bool) -> Rc<MountNs> {
     let from = current_mnt();
-    let lock = own.id() != from.own.id() || !global_admin();
-    // 根のマウントから番号をつける (Linux の copy_tree: 根がいちばん小さい。listmount は番号の順)
-    let root_id = new_mnt_id();
-    let mut list = from.list.borrow().clone();
+    let c = crate::cred::current();
+    let lock = own.id() != from.own.id() || (c.ns.user.is_none() && !global_admin() && !from.own.lent(c));
+    let mut list: Vec<Mount> = Vec::new();
     if empty {
-        list.clear();
-    }
-    let old: Vec<u32> = list.iter().map(|m| m.id).collect();
-    for m in list.iter_mut() {
-        m.id = new_mnt_id();
-        if lock {
-            m.lock_attrs();
+        // 起動のときの中のマウント (vfs_kern_mount) なので、relatime の印もない
+        list.push(Mount::new(crate::nullfs::root(), "nullfs", "nullfs", false, ATTR_STRICTATIME));
+    } else {
+        // 根のマウントから番号をつける (Linux の copy_tree: 根がいちばん小さい。listmount は番号の順)
+        for m in from.list.borrow().iter() {
+            let id = new_mnt_id();
+            let parent = list.iter().find(|n| n.origin == m.parent).map_or(id, |n| n.id);
+            list.push(Mount { id, parent, origin: m.id, ..m.clone() });
         }
     }
-    for i in 0..list.len() {
-        list[i].below = old.iter().position(|&o| o == list[i].below).map_or(0, |k| list[k].id);
-    }
-    // 起動のときの中のマウント (vfs_kern_mount) なので、relatime の印もない
-    let null = || Mount { id: root_id, at: (0, 0), on: None, root: crate::nullfs::root(), root_path: "/".into(), source: "nullfs".into(), target: String::new(), fstype: "nullfs".into(), ro: false, attrs: ATTR_STRICTATIME, locked: 0, below: 0 };
-    let top = if empty { Some(null()) } else { from.top.borrow().clone() }.map(|mut m| {
-        m.id = root_id;
-        if lock {
+    if lock {
+        for m in list.iter_mut() {
             m.lock_attrs();
+            m.fixed |= !m.is_top();
         }
-        m
-    });
+    }
     let view = alloc::boxed::Box::new(View::new());
     view.refresh(&list);
-    let n = Rc::new(MountNs { id, home: Some(Home::new(id)), own, root_id: core::cell::Cell::new(root_id), top: crate::cell::RefCell::new(top), list: crate::cell::RefCell::new(list), view: Some(view) });
+    let n = Rc::new(MountNs { id, own, list: crate::cell::RefCell::new(Table::new(list)), view: Some(view) });
     let all = ALL_MNT.get();
     all.retain(|w| w.strong_count() > 0);
     all.push(Rc::downgrade(&n));
     n
+}
+
+/// 写した namespace ns に入る人の、もとの namespace のマウントにある cwd か根 s を、写したほうへ (Linux の copy_mnt_ns の new_fs)
+pub fn follow(ns: &MountNs, s: &mut Spot) {
+    if s.mnt() != 0
+        && let Some(m) = ns.list.borrow().iter().find(|m| m.origin == s.mnt())
+    {
+        s.onto(m.id, join_rel(&m.target, s.rel()), m.target.len(), ns.id);
+    }
 }
 
 /// マウントするときに根を作るもの
@@ -1381,93 +1470,118 @@ fn is_init_mnt(ns: &Rc<MountNs>) -> bool {
     Rc::ptr_eq(ns, &init_mnt())
 }
 
+/// マウントの表の版 (変わるたびに増える。どの namespace のものも): 名前で見えるかをたしかめたとき (Spot::here) からかわっていないか
+static MOUNTS_VER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+// [lockless]
+pub fn mounts_ver() -> u64 {
+    MOUNTS_VER.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// ns のマウントの表 (かぶせたもの、読むだけなどの印) を変えたあと、表の借りを返してから: 大きなロックなしの道 (statc、
 /// fastdir) に見せる写しを作りなおし、パスの覚えを古くして、いま前の表で ext4 を書きかえているものが終わるのを待つ (そちらは
-/// ext4 のロックの中で、全体の版が引く前と同じかを見る: fastdir::still)。戻ったあとに、読むだけになったところへ書くものはない
+/// ext4 のロックの中で、全体の版が引く前と同じかを見る: fastdir::still)。戻ったあとに、読むだけになったところへ書くものはない。
+/// 表の版は、覚えを古くする前とあとに進める: 覚えを引く前とあとで表の版が同じなら、引いた答えは、その版の表のもの (statc::find)
 fn mounts_changed(ns: &MountNs) {
+    use core::sync::atomic::Ordering::SeqCst;
     ns.view().refresh(&ns.list.borrow());
+    MOUNTS_VER.fetch_add(1, SeqCst);
     names_changed();
+    MOUNTS_VER.fetch_add(1, SeqCst);
     drop(crate::smp::fs_lock());
 }
 
+/// ファイルシステムの根 fsroot を path (たどったあと) にかぶせる
 pub fn mount_ro(path: &str, fsroot: InodeRef, source: &str, fstype: &str, ro: bool, attrs: u32) -> Result<(), i64> {
     check_mnt(path)?;
-    if resolve("", path, true)?.meta().is_dir() != fsroot.meta().is_dir() {
+    let (target, dir) = lookup("", path, true)?;
+    if dir.meta().is_dir() != fsroot.meta().is_dir() {
         return Err(-ENOTDIR);
     }
     // 同じファイルシステム (分けあうもの: cgroup2) を、それがかぶさっているところ (いちばん上のマウントの根) にもう一度は
     // EBUSY (16。Linux の do_add_mount の "Refuse the same filesystem on the same mount point")
-    {
-        let (target, _) = lookup("", path, true)?;
-        let ns = current_mnt();
-        let l = ns.list.borrow();
-        if l.iter().rev().find(|m| m.target == target).is_some_and(|m| m.root.id().0 == fsroot.id().0) {
-            return Err(-16);
-        }
+    if at(&target, false, |l, i, rel| rel.is_empty() && !l[i].is_top() && l[i].fs() == fsroot.id().0) == Some(true) {
+        return Err(-16);
     }
-    mount_at(path, fsroot, "/", source, fstype, ro, attrs, 0)
+    attach(alloc::vec![Mount::new(fsroot, source, fstype, ro, attrs)], &target, dir)
 }
 
 /// bind マウント (MS_BIND): src (先頭 / なし、たどったあと) の root (ディレクトリかファイル。path も同じ種類) を path に。mountinfo の root の欄と、
 /// もと・種類は、src をふくむマウントのもの (Linux と同じ。前の aios は もと が "/src"、種類が "none" だった)
-/// recursive (MS_REC) なら、src の下のマウント (src をふくむマウントより上に重なっているもの) も写して、path の下の同じ
-/// ところへ (Linux の copy_tree。写すのは置く前: path が src の下でも、置いたものは写さない)。知らせは上から
+/// recursive (MS_REC) なら、src の下のマウントも写して、path の下の同じところへ (写すのは置く前: path が src の下でも、置いたものは
+/// 写さない)
 pub fn mount_bind(path: &str, root: InodeRef, src: &str, ro: bool, attrs: u32, recursive: bool) -> Result<(), i64> {
-    check_mnt(src)?;
-    check_mnt(path)?;
-    let (root_path, source, fstype, from_attrs, from_ro, locked) = bind_source(src);
-    let subs: Vec<Mount> = if recursive {
-        let ns = current_mnt();
-        let l = ns.list.borrow();
-        let from = containing(&l, src, l.len()).map_or(0, |i| i + 1);
-        l[from..].iter().filter(|m| m.target != src && under(&m.target, src)).cloned().collect()
-    } else {
-        Vec::new()
-    };
-    mount_at(path, root, &root_path, &source, &fstype, ro || from_ro, attrs | from_attrs, locked)?;
-    if subs.is_empty() {
-        return Ok(());
+    // もとは、いまの namespace のものか、はなれたマウント (Linux の may_copy_tree)
+    if detached_id(src).is_none() {
+        check_mnt(src)?;
     }
+    check_mnt(path)?;
+    let mut v = copy_tree(src, root, recursive)?;
+    v[0].ro |= ro;
+    v[0].attrs |= attrs;
+    note_attrs(v[0].attrs, &v[0].root);
+    let (target, dir) = lookup("", path, true)?;
+    attach(v, &target, dir)
+}
+
+/// src (たどったあと。そこの inode は root) から下の写し (Linux の copy_tree と clone_mnt): 印と、外せない印は、もとのマウントのものを
+/// 受けつぐ。recursive なら、その下にかぶせたものも。でなければ、外せないものが下にかぶさっていれば EINVAL (has_locked_children:
+/// その下にかくれているものが、写しでは見えてしまう)
+fn copy_tree(src: &str, root: InodeRef, recursive: bool) -> Result<Vec<Mount>, i64> {
+    at(src, false, |l, i, rel| {
+        let below_it = |m: &Mount| !m.is_top() && m.parent == l[i].id && under(&m.point, rel);
+        if !recursive && l.iter().any(|m| m.fixed && below_it(m)) {
+            return Err(crate::why::inval());
+        }
+        let rp = &l[i].root_path;
+        let root_path = if rel.is_empty() { rp.clone() } else { alloc::format!("{}/{}", rp.trim_end_matches('/'), rel) };
+        let mut top = Mount { id: new_mnt_id(), root, root_path, ..l[i].clone() };
+        top.detach();
+        let mut v = alloc::vec![top];
+        let mut from = alloc::vec![l[i].id];
+        for m in l.iter().filter(|m| recursive && !m.is_top()) {
+            let Some(p) = from.iter().position(|&o| o == m.parent) else { continue };
+            if p == 0 && !under(&m.point, rel) {
+                continue;
+            }
+            let point = String::from(if p == 0 { below(&m.point, rel) } else { &m.point });
+            let target = join_rel(&v[p].target, &point);
+            v.push(Mount { id: new_mnt_id(), parent: v[p].id, point, target, ..m.clone() });
+            from.push(m.id);
+        }
+        Ok(v)
+    })
+    .ok_or_else(crate::why::inval)?
+}
+
+/// 木 v を、いまの namespace の to (たどったあと。そこの inode は dir) にかぶせる。知らせは上から
+fn attach(mut v: Vec<Mount>, to: &str, dir: InodeRef) -> Result<(), i64> {
     let ns = current_mnt();
-    let target = ns.list.borrow().last().map(|m| m.target.clone()).unwrap_or_default();
-    let mut ids = Vec::new();
-    for mut m in subs {
-        m.id = new_mnt_id();
-        m.target = join_rel(&target, below(&m.target, src));
-        ids.push(m.id);
-        ns.list.borrow_mut().push(m);
+    {
+        let mut l = ns.list.borrow_mut();
+        let (p, point, dir) = landing(&l, to, dir)?;
+        let base = join_rel(&l[p].target, &point);
+        (v[0].parent, v[0].point, v[0].at, v[0].on) = (l[p].id, point, dir.id(), Some(dir));
+        for m in v.iter_mut() {
+            m.target = join_rel(&base, &m.target);
+        }
+        l.extend(v.iter().cloned());
     }
     mounts_changed(&ns);
-    for id in ids {
-        mnt_note(&ns, id, notify::FS_MNT_ATTACH);
+    for m in &v {
+        mnt_note(&ns, m.id, notify::FS_MNT_ATTACH);
     }
     Ok(())
 }
 
-/// src (たどったあと) をふくむマウントの、bind したときの (root の欄, もと, 種類, 印, 読むだけ, 外せない印)。印はもとの
-/// マウントのものを受けつぐ (Linux の clone_mnt)
-fn bind_source(src: &str) -> (String, String, String, u32, bool, u32) {
-    let from = |m: &Mount, p: &str| {
-        let rel = below(p, &m.target);
-        let rp = if rel.is_empty() { m.root_path.clone() } else { alloc::format!("{}/{}", m.root_path.trim_end_matches('/'), rel) };
-        (rp, m.source.clone(), m.fstype.clone(), m.attrs, m.ro, m.locked)
-    };
-    // はなれたマウントから (fsmount の fd を /proc/self/fd/N で): その木のもの
-    if let Some(id) = detached_id(src) {
-        let (d, p) = (DETACHED.get(), home::plain(src));
-        if let Some(d) = d.get(&id) {
-            return from(&d.mounts[containing(&d.mounts, p, d.mounts.len()).unwrap_or(0)], p);
-        }
-    }
-    let ns = current_mnt();
-    let l = ns.list.borrow();
-    match containing(&l, src, l.len()) {
-        Some(i) => from(&l[i], src),
-        None => match &*ns.top.borrow() {
-            Some(t) => from(t, src),
-            None => from(&first_root(&ns), src),
-        },
-    }
+/// to (たどったあと。そこの inode は dir) にかぶせるところ: (親のマウント, その中のマウント先, その inode)。見えないところに、もう
+/// かぶさっているものがあれば、そのいちばん上に (Linux の lock_mount)
+fn landing(l: &Table, to: &str, dir: InodeRef) -> Result<(usize, String, InodeRef), i64> {
+    let (i, rel) = locate(l, to, false).ok_or_else(crate::why::inval)?;
+    Ok(match cover(l, i, rel) {
+        Some(k) => (k, String::new(), l[k].root.clone()),
+        None => (i, rel.into(), dir),
+    })
 }
 
 /// path が t の下 (t そのものも)。t が "" (ルート) ならどれも
@@ -1475,20 +1589,141 @@ fn under(path: &str, t: &str) -> bool {
     t.is_empty() || path == t || (path.len() > t.len() && path.starts_with(t) && path.as_bytes()[t.len()] == b'/')
 }
 
-/// l[..before] のうち、path をふくむいちばん深いマウント (同じところに重ねたものは上のもの)。なければルート (None)
-fn containing(l: &[Mount], path: &str, before: usize) -> Option<usize> {
-    l[..before].iter().enumerate().filter(|(_, m)| under(path, &m.target)).max_by_key(|(_, m)| m.target.len()).map(|(i, _)| i)
+fn index_of(l: &[Mount], id: u32) -> Option<usize> {
+    l.iter().position(|m| m.id == id)
 }
 
-fn mount_at(path: &str, fsroot: InodeRef, root_path: &str, source: &str, fstype: &str, ro: bool, attrs: u32, locked: u32) -> Result<(), i64> {
+/// i 番めの親
+fn upper(l: &[Mount], i: usize) -> Option<usize> {
+    if l[i].is_top() { None } else { index_of(l, l[i].parent) }
+}
+
+/// i 番めのマウントの rel にかぶせてあるもの (重ねたものは、いちばん上)
+fn cover(l: &[Mount], i: usize, rel: &str) -> Option<usize> {
+    let (mut top, mut at, mut rel) = (None, l[i].id, rel);
+    while let Some(k) = l.iter().position(|m| m.parent == at && !m.is_top() && m.point == rel) {
+        (top, at, rel) = (Some(k), l[k].id, "");
+    }
+    top
+}
+
+/// i 番めと、その下のマウントの番号 (上から)
+fn tree(l: &[Mount], i: usize) -> Vec<u32> {
+    let mut ids = alloc::vec![l[i].id];
+    for m in l.iter().filter(|m| !m.is_top()) {
+        if ids.contains(&m.parent) {
+            ids.push(m.id);
+        }
+    }
+    ids
+}
+
+/// つなぎかえたあとに: 親が子より前にくるようにならべ (同じ深さは前の順のまま)、target を作りなおす
+fn settle(l: &mut [Mount]) {
+    let depth = |mut i: usize| {
+        let mut d = 0usize;
+        while let Some(p) = upper(l, i) {
+            (i, d) = (p, d + 1);
+        }
+        d
+    };
+    let deep: alloc::collections::BTreeMap<u32, usize> = (0..l.len()).map(|i| (l[i].id, depth(i))).collect();
+    l.sort_by_key(|m| deep[&m.id]);
+    for i in 0..l.len() {
+        l[i].target = upper(l, i).map_or(String::new(), |p| join_rel(&l[p].target, &l[i].point));
+    }
+}
+
+/// 印つきの path の、l の中のマウントと、その根からのパス。l にないものなら None
+fn marked<'a>(l: &[Mount], path: &'a str) -> Option<(usize, &'a str)> {
+    let (id, rel) = home::split(path)?;
+    Some((index_of(l, id)?, rel))
+}
+
+/// path (たどったあと。印つきでも) の、l の中のマウントと、その根からのパス。l にないものなら None
+fn locate<'a>(l: &Table, path: &'a str, name: bool) -> Option<(usize, &'a str)> {
+    if path.starts_with('\0') {
+        return marked(l, path);
+    }
+    let path = path.trim_start_matches('/');
+    let i = l.deepest(path, name);
+    Some((i, below(path, &l.get(i)?.target)))
+}
+
+/// path (たどったあと) のあるマウントの表 (いまの namespace のもの。印つきなら、はなれたマウントの木か、ほかの namespace のものか、
+/// 外したものかも) で f を: (表, その中の番号, マウントの根からのパス)。どこにもなければ None
+fn at<T>(path: &str, name: bool, f: impl FnOnce(&[Mount], usize, &str) -> T) -> Option<T> {
     let ns = current_mnt();
-    let (target, dir) = lookup("", path, true)?;
-    note_attrs(attrs, &fsroot);
-    let id = new_mnt_id();
-    ns.list.borrow_mut().push(Mount { id, at: dir.id(), on: Some(dir), root: fsroot, root_path: root_path.into(), source: source.into(), target, fstype: fstype.into(), ro, attrs, locked, below: 0 });
-    mounts_changed(&ns);
-    mnt_note(&ns, id, notify::FS_MNT_ATTACH);
-    Ok(())
+    let l = ns.list.borrow();
+    if let Some((i, rel)) = locate(&l, path, name) {
+        return Some(f(&l, i, rel));
+    }
+    if let Some((l, (i, rel))) = DETACHED.get().values().map(|d| &d.mounts).chain([&*LIMBO.get()]).find_map(|l| Some((l, marked(l, path)?))) {
+        return Some(f(l, i, rel));
+    }
+    let ns = all_tables().into_iter().find(|n| marked(&n.list.borrow(), path).is_some())?;
+    let l = ns.list.borrow();
+    marked(&l, path).map(|(i, rel)| f(&l, i, rel))
+}
+
+/// マウント mnt の rel を、いまのプロセスの文字で (その名前で見えなければ印つき)
+pub fn name_of(mnt: u32, rel: &str) -> String {
+    let ns = current_mnt();
+    let l = ns.list.borrow();
+    if let Some(i) = index_of(&l, mnt) {
+        let path = join_rel(&l[i].target, rel);
+        if l.deepest(&path, false) == i {
+            return path;
+        }
+    }
+    home::mark(mnt, rel)
+}
+
+/// いまのプロセスに、名前 path (はじめの base がマウント先) で、マウント mnt のものが見えるか
+pub fn shows(mnt: u32, path: &str, base: usize) -> bool {
+    let ns = current_mnt();
+    let l = ns.list.borrow();
+    l.get(l.deepest(path, false)).is_some_and(|m| m.id == mnt && m.target.len() == base)
+}
+
+/// 開いたもののところ (Spot::new): path は、いまのプロセスの文字で、たどったあと
+pub fn spot(path: String) -> Spot {
+    let ver = mounts_ver();
+    let path = if path.starts_with('/') { path.trim_start_matches('/').into() } else { path };
+    if let Some((id, rel)) = home::split(&path) {
+        if id == 0 {
+            return Spot::nowhere(rel.into());
+        }
+        let base = at(&path, false, |l, i, _| l[i].target.clone()).unwrap_or_default();
+        let ns = all_tables().iter().find(|n| index_of(&n.list.borrow(), id).is_some()).map_or(0, |n| n.id);
+        return Spot::from_parts(join_rel(&base, rel), id, base.len(), ns);
+    }
+    let Some((id, base)) = at(&path, false, |l, i, _| (l[i].id, l[i].target.len())) else { return Spot::nowhere(path) };
+    Spot::seen_at(path, id, base, crate::proc::mnt_id(), ver)
+}
+
+/// マウントの namespace ns の人の文字 path (たどったあと) を、いまのプロセスの文字に
+pub fn from_ns(ns: &Option<Rc<MountNs>>, path: &str) -> String {
+    let ns = ns.clone().unwrap_or_else(init_mnt);
+    let l = ns.list.borrow();
+    match locate(&l, path, false) {
+        Some((i, rel)) => name_of(l[i].id, rel),
+        None => path.into(),
+    }
+}
+
+/// from_ns と同じで、ファイルシステム fs のもの。名前のところがほかのファイルシステムなら (かぶせたあと)、マウントはわからない (LOST)
+pub fn from_ns_on(ns: &Option<Rc<MountNs>>, path: &str, fs: usize) -> String {
+    let p = from_ns(ns, path);
+    if at(&p, false, |l, i, _| l[i].fs()) == Some(fs) { p } else { home::mark(u32::MAX, home::plain(&p)) }
+}
+
+/// path (たどったあと) の、マウントの木の根からの名前: 印つきでも、そのまわりのマウントをのぼった名前に (Linux の d_path)
+pub fn full(path: &str) -> String {
+    if !path.starts_with('\0') {
+        return path.into();
+    }
+    at(path, false, |l, i, rel| join_rel(&l[i].target, rel)).unwrap_or_else(|| home::plain(path).into())
 }
 
 /// マウントのできごと (fanotify の FAN_MNT_ATTACH と FAN_MNT_DETACH、動かしたものは両方: Linux の mnt_notify)。番号は
@@ -1554,16 +1789,25 @@ pub fn mnt_tag(p: &crate::proc::Proc) -> u64 {
     p.cred.ns.mnt.as_ref().map_or(crate::ns::INIT_MNT, |n| n.id)
 }
 
-/// path (先頭 / なし、たどったあと) のあるマウントを 1 語に (statc の表): 番号と、WORD_RO、WORD_ROOT。わからなければ
-/// (はなれたマウントの中) 0
+/// path (先頭 / なし、たどったあと) のあるマウントを 1 語に (statc の表、Spot::fast): 番号 (WORD_ID) と、マウント先の長さ
+/// (WORD_BASE から WORD_LEN ビット)、WORD_RO、WORD_ROOT。わからなければ (名前で見えないものと、入りきらない長さ) 0
 pub fn mount_word(path: &str) -> u64 {
     if path.starts_with('\0') {
         return 0;
     }
-    let (id, root) = mount_of(path);
-    id | if check_writable(path).is_err() { WORD_RO } else { 0 } | if root { WORD_ROOT } else { 0 }
+    at(path, false, |l, i, rel| {
+        let m = &l[i];
+        if m.target.len() >> WORD_LEN != 0 {
+            return 0;
+        }
+        m.id as u64 | (m.target.len() as u64) << WORD_BASE | if m.ro || sb_ro(m.fs()) { WORD_RO } else { 0 } | if rel.is_empty() { WORD_ROOT } else { 0 }
+    })
+    .unwrap_or(0)
 }
 
+pub const WORD_ID: u64 = 0xffff_ffff;
+pub const WORD_BASE: u32 = 32;
+pub const WORD_LEN: u32 = 24;
 /// 書けない (マウントかファイルシステムが読むだけ: check_writable が EROFS)
 pub const WORD_RO: u64 = 1 << 62;
 /// マウントの根
@@ -1571,30 +1815,25 @@ pub const WORD_ROOT: u64 = 1 << 63;
 
 /// path がマウントの根か (umount できるか: Linux の can_umount の path_mounted)
 pub fn mounted(path: &str) -> bool {
-    let Ok(top) = resolve("", path, true) else { return false };
-    current_mnt().list.borrow().iter().any(|m| m.root.id() == top.id())
+    at(path, false, |_, _, rel| rel.is_empty()).unwrap_or(false)
 }
 
 /// path にかぶせてあるもの (いちばん上) の印を attrs (ATTR_RDONLY も) に (mount -o remount,ro。Linux の do_reconfigure_mnt と
 /// do_remount の set_mount_attributes: 前の印は残らない)。keep_atime なら atime のしかたは前のまま。sb なら
 /// ファイルシステムも読むだけに / 書けるように (Linux の順: 印を外せるか、ファイルシステム、それからマウントの印)
 pub fn remount(path: &str, attrs: u32, keep_atime: bool, sb: bool, data: &str) -> Result<(), i64> {
-    check_mnt(path)?;
     let ns = current_mnt();
     let ro = attrs & ATTR_RDONLY != 0;
+    let id = locate(&ns.list.borrow(), path, false).filter(|(_, rel)| rel.is_empty()).map(|(i, _)| ns.list.borrow()[i].id).ok_or_else(crate::why::inval)?;
     let want = |m: &Mount| attrs | if keep_atime { m.attrs & (ATTR_ATIME | ATTR_NODIRATIME) } else { 0 };
-    // path のマウントに f を。前は根の inode でさがしていたので、bind した (根が同じ) あとのほうを変えていた。
-    // はじめの根は表にないので、無名の口 (top) に
     let with = |f: &mut dyn FnMut(&mut Mount) -> Result<InodeRef, i64>| -> Result<InodeRef, i64> {
-        if path.is_empty() {
-            return f(ns.top.borrow_mut().get_or_insert_with(|| first_root(&ns)));
-        }
         let mut l = ns.list.borrow_mut();
-        let i = containing(&l, path, l.len()).filter(|&i| l[i].target == path).ok_or_else(|| crate::why::inval())?;
+        // 書き出しを待つあいだに、外したかもしれない
+        let i = index_of(&l, id).ok_or_else(crate::why::inval)?;
         f(&mut l[i])
     };
     let root = with(&mut |m| {
-        if sb && !may_change_sb(m.root.id().0) {
+        if sb && !may_change_sb(m.fs()) {
             return Err(-crate::cred::EPERM);
         }
         m.clone().set_attrs(want(m)).map(|_| m.root.clone())
@@ -1609,12 +1848,6 @@ pub fn remount(path: &str, attrs: u32, keep_atime: bool, sb: bool, data: &str) -
     with(&mut |m| m.set_attrs(want(m)).map(|_| m.root.clone()))?;
     mounts_changed(&ns);
     Ok(())
-}
-
-/// はじめの根のマウント (印を変えるまでは表にない)
-fn first_root(ns: &MountNs) -> Mount {
-    let (source, fstype) = ROOT_INFO.get().clone();
-    Mount { id: ns.root_id.get(), at: (0, 0), on: None, root: ROOT.get().clone().expect("no root filesystem"), root_path: "/".into(), source, target: String::new(), fstype, ro: false, attrs: 0, locked: 0, below: 0 }
 }
 
 /// root のファイルシステムを、読むだけに / 書けるように (Linux の reconfigure_super)。読むだけにするのは、書ける口で開いた
@@ -1660,105 +1893,24 @@ fn in_use_to_write(fs: usize) -> bool {
     writes || open.iter().any(|i| i.meta().nlink == 0)
 }
 
-/// path (先頭 / なし、たどったあとのもの) に書いてよいか: いちばん深いマウント (path がその下にあるもの) が
-/// 読むだけなら EROFS
+/// どこにもつながらないもの (口を閉じて捨てた、はなれたマウントなど) の印: なにもわからないので、いちばんきびしく
+const LOST: (bool, u32) = (true, ATTR_NOSUID | ATTR_NODEV | ATTR_NOEXEC);
+
+/// どのマウントの表にもない path の印: カーネルの中だけのもの (memfd など: 0 番) には、なにもない
+fn unseen(path: &str) -> (bool, u32) {
+    if home::split(path).is_some_and(|s| s.0 == 0) { (false, 0) } else { LOST }
+}
+
+/// path (先頭 / なし、たどったあとのもの) に書いてよいか: そのマウントかファイルシステムが読むだけなら EROFS
 pub fn check_writable(path: &str) -> Result<(), i64> {
     const EROFS: i64 = 30;
-    if seat(path, |s| s.ro || s.fs.is_some_and(sb_ro)) { Err(-EROFS) } else { Ok(()) }
-}
-
-/// パスのあるマウント (Linux の path->mnt の見えるところ)
-struct Seat<'a> {
-    /// マウントの番号
-    id: u64,
-    ro: bool,
-    attrs: u32,
-    /// そのファイルシステム。わからなければ (名札のない namespace のもの) None
-    fs: Option<usize>,
-    /// マウントの根がファイルシステムのどこか
-    root_path: &'a str,
-    /// マウントの根からのパス (先頭 / なし。"" ならマウントの根)
-    rel: &'a str,
-}
-
-impl<'a> Seat<'a> {
-    fn of(m: &'a Mount, path: &'a str) -> Seat<'a> {
-        Seat { id: m.id as u64, ro: m.ro, attrs: m.attrs, fs: Some(m.root.id().0), root_path: &m.root_path, rel: below(path, &m.target) }
-    }
-
-    /// ファイルシステムの中のどこか (inode の番号のかわり: Linux なら dentry)
-    fn place(&self) -> Option<(usize, String)> {
-        Some((self.fs?, join_rel(self.root_path.trim_matches('/'), self.rel)))
-    }
-}
-
-/// path (先頭 / なし、たどったあと) をふくむいちばん深いマウントを f に: いまの namespace の表で。印つきなら、はなれたマウントの木か、
-/// その namespace の表 (もうなければ、のこした印) で
-fn seat<T>(path: &str, f: impl FnOnce(&Seat) -> T) -> T {
-    // なにもわからない: いちばんきびしく
-    let lost = Seat { id: 0, ro: true, attrs: ATTR_NOSUID | ATTR_NODEV | ATTR_NOEXEC, fs: None, root_path: "", rel: path };
-    if let Some(id) = detached_id(path) {
-        let d = DETACHED.get();
-        let rel = home::plain(path);
-        let m = d.get(&id).map(|d| &d.mounts).and_then(|ms| containing(ms, rel, ms.len()).map(|i| &ms[i]));
-        return match m {
-            Some(m) => f(&Seat::of(m, rel)),
-            // 口を閉じて捨てたもの (cwd にしていたなど)
-            None => f(&Seat { id: id as u64, ..lost }),
-        };
-    }
-    match World::of(path) {
-        (World::Live(ns), p) => {
-            let l = ns.list.borrow();
-            if let Some(i) = containing(&l, p, l.len()) {
-                return f(&Seat::of(&l[i], p));
-            }
-            // 根: pivot_root したもの (か、印を変えたはじめの根) は、そのマウントの印も
-            let top = ns.top.borrow();
-            let id = ns.root_id.get() as u64;
-            match &*top {
-                Some(t) => f(&Seat { id, ..Seat::of(t, p) }),
-                None => f(&Seat { id, ro: false, attrs: 0, fs: ROOT.get().as_ref().map(|r| r.id().0), root_path: "/", rel: p }),
-            }
-        }
-        (World::Gone(stones), p) => match stones.iter().filter(|s| under(p, &s.target)).max_by_key(|s| s.target.len()) {
-            Some(s) => f(&Seat { id: s.id as u64, ro: s.ro, attrs: s.attrs, fs: Some(s.fs), root_path: &s.root_path, rel: below(p, &s.target) }),
-            None => f(&lost),
-        },
-    }
-}
-
-/// パスを見る namespace
-enum World {
-    Live(Rc<MountNs>),
-    /// もうない namespace の、のこした印
-    Gone(alloc::sync::Arc<[Stone]>),
-}
-
-impl World {
-    /// path の印の namespace (なければいまのもの) と、その中のパス
-    fn of(path: &str) -> (World, &str) {
-        let Some((id, p)) = home::split(path) else { return (World::Live(current_mnt()), path) };
-        let w = match mnt_ns_of(id) {
-            Some(ns) => World::Live(ns),
-            None => World::Gone(Home::find(id).and_then(|h| h.stones()).unwrap_or_default()),
-        };
-        (w, p)
-    }
-}
-
-/// 番号 id (ns.id) の、生きているマウントの namespace
-fn mnt_ns_of(id: u64) -> Option<Rc<MountNs>> {
-    if id == crate::ns::INIT_MNT {
-        return Some(init_mnt());
-    }
-    ALL_MNT.get().iter().filter_map(|w| w.upgrade()).find(|n| n.id == id)
+    if at(path, false, |l, i, _| l[i].ro || sb_ro(l[i].fs())).unwrap_or_else(|| unseen(path).0) { Err(-EROFS) } else { Ok(()) }
 }
 
 /// いまの namespace のマウントのパスか (Linux の check_mnt)。ほかの namespace のものは、動かすことも、写すことも、印を変えることも
 /// できない (EINVAL)
 pub fn check_mnt(path: &str) -> Result<(), i64> {
-    if home::split(path).is_some() { Err(crate::why::inval()) } else { Ok(()) }
+    if locate(&current_mnt().list.borrow(), path, false).is_some() { Ok(()) } else { Err(crate::why::inval()) }
 }
 
 /// atime を覚えるファイルシステム (ext4) を strictatime でマウントしたことがあるか (あれば file_accessed は覚え
@@ -1890,34 +2042,30 @@ pub fn file_accessed(ino: &InodeRef, path: &str, flags: u32) {
 /// ファイルシステム fs の path (たどったあと) のあるマウントの (読むだけか, ATTR_*)。access(2) で見る。path のところにあるのが
 /// ほかのファイルシステム (たどったリンクが名前のないもの (memfd など) をさしていた) なら、どちらもない
 pub fn mount_says(path: &str, fs: usize) -> (bool, u32) {
-    seat(path, |s| if s.fs.is_none_or(|f| f == fs) { (s.ro, s.attrs) } else { (false, 0) })
+    at(path, false, |l, i, _| if l[i].fs() == fs { (l[i].ro, l[i].attrs) } else { (false, 0) }).unwrap_or_else(|| unseen(path))
 }
 
 /// path (たどったあと) のあるマウントの印 (ATTR_NOEXEC など: exec、mmap、デバイスを開くときに見る)
 pub fn mount_flags(path: &str) -> u32 {
-    seat(path, |s| s.attrs)
+    at(path, false, |l, i, _| l[i].attrs).unwrap_or_else(|| unseen(path).1)
 }
 
 /// path (たどったあと) のあるマウントの印を statfs の f_flags に (Linux の calculate_f_flags: マウントのものと、ファイルシステムの
 /// 読むだけ)。コンテナの道具は、ここで見た印をつけて、マウントしなおす
 pub fn mount_st(path: &str) -> u64 {
     const ST: [(u32, u64); 5] = [(ATTR_NOSUID, 0x2), (ATTR_NODEV, 0x4), (ATTR_NOEXEC, 0x8), (ATTR_NODIRATIME, 0x800), (ATTR_NOSYMFOLLOW, 0x2000)];
-    seat(path, |s| {
-        let atime = match s.attrs & ATTR_ATIME {
-            ATTR_NOATIME => 0x400,
-            ATTR_STRICTATIME => 0,
-            _ => 0x1000,
-        };
-        let ro = (s.ro || s.fs.is_some_and(sb_ro)) as u64;
-        ST.iter().filter(|(a, _)| s.attrs & a != 0).fold(ST_VALID | ro | atime, |f, (_, st)| f | st)
-    })
+    let (ro, attrs) = at(path, false, |l, i, _| (l[i].ro || sb_ro(l[i].fs()), l[i].attrs)).unwrap_or_else(|| unseen(path));
+    let atime = match attrs & ATTR_ATIME {
+        ATTR_NOATIME => 0x400,
+        ATTR_STRICTATIME => 0,
+        _ => 0x1000,
+    };
+    ST.iter().filter(|(a, _)| attrs & a != 0).fold(ST_VALID | ro as u64 | atime, |f, (_, st)| f | st)
 }
 
 /// f_flags があるという印 (f_flags を知らない古いカーネルは 0)
 pub const ST_VALID: u64 = 0x20;
 
-/// path にかぶせてあるもの (いちばん上) を外す。detach (MNT_DETACH) なら、その下にあるマウントもいっしょに (Linux の
-/// umount_tree)
 pub const MNT_FORCE: u64 = 1;
 pub const MNT_DETACH: u64 = 2;
 pub const MNT_EXPIRE: u64 = 4;
@@ -1925,90 +2073,105 @@ pub const MNT_EXPIRE: u64 = 4;
 /// MNT_EXPIRE の印をつけたマウントの番号 (Linux の mnt_expiry_mark)
 static EXPIRING: crate::spinlock::SpinLock<Vec<u32>> = crate::spinlock::SpinLock::new(Vec::new());
 
-/// path (先頭 / なし、たどったあと) を使っているもの (開いたファイル、写したファイル、cwd、root) の持ち主のマウント:
-/// path をふくむいちばん深いマウント。同じところに重ねたものは、そのファイルのファイルシステム (fs) のもののうち上の
-/// もの (下のマウントで開いたファイルは、上にかぶせたマウントを止めない)
-fn owner(l: &[Mount], path: &str, fs: Option<usize>) -> Option<usize> {
-    let top = containing(l, path, l.len())?;
-    let same_fs = fs.and_then(|fs| (0..=top).rev().find(|&i| l[i].target == l[top].target && l[i].root.id().0 == fs));
-    Some(same_fs.unwrap_or(top))
-}
-
-/// マウント i を使っているか (Linux の propagate_mount_busy の数): 下のマウントがある (あとからマウント先の中に
-/// かぶせたもの。同じところに重ねたものも) か、この namespace のプロセスがその中のものを使っている (proc::each_path_in_mnt)
-fn mount_busy(ns: &MountNs, l: &[Mount], i: usize) -> bool {
-    if l[i + 1..].iter().any(|m| under(&m.target, &l[i].target) && m.below != l[i].id) {
-        return true;
-    }
-    let mut used = false;
-    crate::proc::each_path_in_mnt(ns.id, |p, ino| {
-        // はなれたマウント ("\0mnt:N") のものは、どのマウント先の下でもない
-        used |= !used && !p.starts_with('\0') && owner(l, p, ino.map(|id| id.0)) == Some(i);
+/// 使っている人 (開いたもの、写したもの、動かしているプログラム、cwd、根、送っている途中のもの) のいるマウントの番号 (Linux の
+/// mnt_count)。/dev/null などの装置と bind したソケットは、aios ではパスを持たないので数えない (名前つきのパイプは数える: node)
+fn users() -> alloc::collections::BTreeSet<u32> {
+    let tables = all_tables();
+    let mut used = alloc::collections::BTreeSet::new();
+    // ns の人の名前 path のあるマウント (fs がわかれば、そのファイルシステムのものだけ)
+    let named = |ns: u64, path: &str, fs: Option<usize>| {
+        let l = tables.iter().find(|t| t.id == ns)?.list.borrow();
+        locate(&l, path, false).map(|(i, _)| &l[i]).filter(|m| fs.is_none_or(|f| f == m.fs())).map(|m| m.id)
+    };
+    crate::proc::each_held(&mut |ns, h| {
+        used.extend(match h {
+            crate::proc::Held::Spot(s) if s.is_root() => named(ns, "", None),
+            crate::proc::Held::Spot(s) => Some(s.mnt()),
+            crate::proc::Held::Name(n, id) => named(ns, n, Some(id.0)),
+        });
+    });
+    crate::file::each_sent(&mut |f| {
+        if let Ok(of) = f.try_borrow() {
+            used.extend(of.node().map(|(_, s)| s.mnt()));
+        }
     });
     used
 }
 
-/// umount2 (Linux の do_umount): path (たどったあと) がマウントの根でなければ EINVAL (ルートも)。MNT_EXPIRE は
-/// DETACH か FORCE といっしょ、または root (chroot の根) のマウントなら EINVAL、使っていれば EBUSY、印がなければ印を
-/// つけて EAGAIN、あれば外す。MNT_DETACH は使っていても下のマウントごと外す。ほかは使っていれば EBUSY (mount_busy)。
-/// MNT_FORCE は、外せるかを見る前にファイルシステムに知らせる (Linux の umount_begin: Inode::umount_begin。FUSE はつながりを
-/// 切る。tmpfs と ext4 は何もしない)。
+/// path (たどったあと) に、あとからかぶせたものがあれば、そのいちばん上の根 (Linux の LOOKUP_MOUNTPOINT の handle_lookup_down):
+/// pivot_root(".", ".") のあとの umount2(".") が、cwd の上に重なったもとの根を外す
+pub fn topmost(path: String) -> String {
+    match at(&path, false, |l, i, rel| cover(l, i, rel).map(|k| l[k].id)).flatten() {
+        Some(k) => name_of(k, ""),
+        None => path,
+    }
+}
+
+/// umount2 (Linux の do_umount): path (たどったあと) が、いまの namespace のマウントの根でなければ EINVAL (ルートも。外から
+/// 受けついだもの (Mount::fixed) も)。MNT_EXPIRE は DETACH か FORCE といっしょ、または root (chroot の根) のマウントなら EINVAL、
+/// 使っていれば EBUSY、印がなければ印をつけて EAGAIN、あれば外す。MNT_DETACH は使っていても下のマウントごと外す。ほかは、下に
+/// マウントがあるか、使っている人がいれば (users) EBUSY。MNT_FORCE は、外せるかを見る前にファイルシステムに知らせる (Linux の
+/// umount_begin: Inode::umount_begin。FUSE はつながりを切る。tmpfs と ext4 は何もしない)。
 /// ないもの: Linux はマウントを通ってたどるたび (mntput) に MNT_EXPIRE の印を消すが、aios は消さない (2 回目はいつも外す)
 pub fn umount(path: &str, flags: u64) -> Result<(), i64> {
     const EBUSY: i64 = 16;
     const EAGAIN: i64 = 11;
-    check_mnt(path)?;
     let detach = flags & MNT_DETACH != 0;
     let ns = current_mnt();
-    let mut l = ns.list.borrow_mut();
-    let i = containing(&l, path, l.len()).filter(|&i| l[i].target == path).ok_or_else(|| crate::why::inval())?;
-    if flags & MNT_EXPIRE != 0 {
-        let root = crate::proc::current().files().root.clone();
-        if flags & (MNT_FORCE | MNT_DETACH) != 0 || containing(&l, &root, l.len()) == Some(i) {
-            return Err(crate::why::inval());
+    let gone = {
+        let mut l = ns.list.borrow_mut();
+        let i = locate(&l, path, false).filter(|&(i, rel)| rel.is_empty() && !l[i].is_top() && !l[i].fixed).ok_or_else(crate::why::inval)?.0;
+        let id = l[i].id;
+        drop(l);
+        let busy = || ns.list.borrow().iter().any(|m| m.parent == id) || users().contains(&id);
+        if flags & MNT_EXPIRE != 0 {
+            let root = crate::proc::current_root();
+            if flags & (MNT_FORCE | MNT_DETACH) != 0 || mount_of(&root).0 == id as u64 {
+                return Err(crate::why::inval());
+            }
+            if busy() {
+                return Err(-EBUSY);
+            }
+            let mut marks = EXPIRING.lock();
+            if !marks.contains(&id) {
+                marks.push(id);
+                return Err(-EAGAIN);
+            }
         }
-        if mount_busy(&ns, &l, i) {
+        if flags & MNT_FORCE != 0 {
+            let root = ns.list.borrow()[i].root.clone();
+            root.umount_begin();
+        }
+        if !detach && busy() {
             return Err(-EBUSY);
         }
-        let mut marks = EXPIRING.lock();
-        if !marks.contains(&l[i].id) {
-            marks.push(l[i].id);
-            return Err(-EAGAIN);
+        l = ns.list.borrow_mut();
+        // umount_begin が眠ったあいだに、ほかの人が外したかもしれない
+        let i = index_of(&l, id).ok_or_else(crate::why::inval)?;
+        take_tree(&mut l, i)
+    };
+    let covered = gone[0].target.is_empty();
+    dropped(&ns, gone, false);
+    if covered {
+        // 根にかぶせていたものを外して、かくれていた根がまた見えた (pivot_root(".", ".") のあと): 「いまの根」(Spot::root) に
+        let top = ns.list.borrow().first().map_or(0, |m| m.id);
+        if mount_of("").0 == top as u64 {
+            turn(&Vec::new(), &[], &[], &|who, s| (who == ns.id && s.mnt() == top && s.rel().is_empty()).then(Spot::root));
         }
     }
-    if flags & MNT_FORCE != 0 {
-        l[i].root.umount_begin();
-    }
-    if !detach && mount_busy(&ns, &l, i) {
-        return Err(-EBUSY);
-    }
-    let gone = take_mount(&mut l, i, detach);
-    drop(l);
-    dropped(&ns, gone);
     Ok(())
 }
 
-/// l の i 番めを外す (tree なら、その下のマウントごと。かくれていたもの (below) は残って、見えるようになる)
-fn take_mount(l: &mut Vec<Mount>, i: usize, tree: bool) -> Vec<Mount> {
-    let first = l.remove(i);
-    let mut gone = Vec::new();
-    let hidden: Vec<u32> = l.iter_mut().filter(|m| m.below == first.id).map(|m| (m.below = 0, m.id).1).collect();
-    if tree {
-        let mut k = i;
-        while k < l.len() {
-            if under(&l[k].target, &first.target) && !hidden.contains(&l[k].id) {
-                gone.push(l.remove(k));
-            } else {
-                k += 1;
-            }
-        }
-    }
-    gone.insert(0, first);
+/// l の i 番めを、その下のマウントごと外す (上から)
+fn take_tree(l: &mut Vec<Mount>, i: usize) -> Vec<Mount> {
+    let ids = tree(l, i);
+    let (gone, kept) = core::mem::take(l).into_iter().partition(|m| ids.contains(&m.id));
+    *l = kept;
     gone
 }
 
-/// ns の表から外したもの (表の借りは返してから): 知らせと、もうどこにもないファイルシステムの後片づけ
-fn dropped(ns: &MountNs, gone: Vec<Mount>) {
+/// ns の表から外したもの (表の借りは返してから): 知らせと、後片づけ
+fn dropped(ns: &MountNs, gone: Vec<Mount>, connected: bool) {
     EXPIRING.lock().retain(|&m| !gone.iter().any(|g| g.id == m));
     for m in &gone {
         mnt_note(ns, m.id, notify::FS_MNT_DETACH);
@@ -2016,10 +2179,90 @@ fn dropped(ns: &MountNs, gone: Vec<Mount>) {
     mounts_changed(ns);
     // 閉じたファイルの棚 (file::Shelf) に、外したものの inode が残らないように
     crate::file::shelf_flush_all();
+    shed(gone, connected);
+    tidy();
+}
+
+// ---- 外したあとも使われているマウント ----
+// 開いたもの、cwd、根は、外したマウント (umount の MNT_DETACH、なくなった namespace、口を閉じたはなれたマウント) のものでも、その印
+// (読むだけなど) のまま使える (Linux の struct path が持つ mount)。最後の 1 つがなくなったら片づける
+
+/// 外したもの。親は、いっしょに外してつながったままのもの
+static LIMBO: Bkl<Vec<Mount>> = Bkl::new(Vec::new());
+/// 外したマウントと、はなれたマウントの番号のめじるし (番号 % 64 のビット): そのどれかのものを手放したら、SWEEP を立てる
+static LOOSE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SWEEP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// マウント mnt のもの (Spot) を手放した
+// [lockless]
+pub fn let_go(mnt: u32) {
+    use core::sync::atomic::Ordering::Relaxed;
+    if LOOSE.load(Relaxed) >> (mnt % 64) & 1 != 0 {
+        SWEEP.store(true, Relaxed);
+    }
+}
+
+/// 表から外した木 (上から) を LIMBO に。connected でなければ、つながったままなのは外せないもの (fixed: 外すと、その下にかくれて
+/// いるものが、開いたままのディレクトリから見えてしまう) だけ (Linux の disconnect_mount)
+fn shed(mut gone: Vec<Mount>, connected: bool) {
+    let ids: Vec<u32> = gone.iter().map(|m| m.id).collect();
+    for m in gone.iter_mut() {
+        if !(connected || m.fixed) || !ids.contains(&m.parent) {
+            m.detach();
+        }
+    }
+    LIMBO.get().extend(gone);
+    settle(LIMBO.get());
+    SWEEP.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// 手放したものがあれば、もうだれも使っていない外したマウントを片づける (システムコールの終わりと、プロセスの終わりに)
+#[inline]
+pub fn tidy() {
+    if SWEEP.load(core::sync::atomic::Ordering::Relaxed) {
+        sweep();
+    }
+}
+
+#[cold]
+fn sweep() {
+    use core::sync::atomic::Ordering::SeqCst;
+    // 口が閉じたはなれたマウント (Linux の FMODE_NEED_UNMOUNT の dissolve_on_fput)
+    let closed: Vec<u32> = DETACHED.get().iter().filter(|(_, d)| d.file.as_ref().is_none_or(|w| w.strong_count() == 0)).map(|(&id, _)| id).collect();
+    for d in closed.iter().filter_map(|id| DETACHED.get().remove(id)) {
+        shed(d.mounts, true);
+    }
+    let (limbo, mut gone) = (LIMBO.get(), Vec::new());
+    let marks = |l: &[Mount]| l.iter().chain(DETACHED.get().values().flat_map(|d| &d.mounts)).fold(0, |b, m| b | 1 << (m.id % 64));
+    // めじるしを先に: 使っている人を数えるあいだに、大きなロックなしの close が手放したものも、つぎの片づけで見る
+    LOOSE.fetch_or(marks(limbo), SeqCst);
+    SWEEP.store(false, SeqCst);
+    if !limbo.is_empty() {
+        let used = users();
+        let mut kept: Vec<u32> = Vec::new();
+        for mut m in core::mem::take(limbo) {
+            // 親がなくなれば、はなれる
+            let held = !m.is_top() && kept.contains(&m.parent);
+            if !held {
+                m.detach();
+            }
+            if held || used.contains(&m.id) {
+                kept.push(m.id);
+                limbo.push(m);
+            } else {
+                gone.push(m);
+            }
+        }
+        settle(limbo);
+    }
+    LOOSE.store(marks(limbo), SeqCst);
+    if gone.is_empty() {
+        return;
+    }
     // どこにもマウントしていないファイルシステムに知らせる (Linux の deactivate_super と kill_sb: FUSE は切る)
-    let left: alloc::collections::BTreeSet<usize> = all_roots().iter().map(|r| r.id().0).collect();
+    let mut left: alloc::collections::BTreeSet<usize> = all_roots().iter().map(|r| r.id().0).collect();
     for m in gone {
-        if !left.contains(&m.root.id().0) {
+        if left.insert(m.fs()) {
             m.root.unmounted();
         }
     }
@@ -2036,50 +2279,33 @@ fn all_tables() -> Vec<Rc<MountNs>> {
     t
 }
 
-/// path (先頭 / なし) の名前のあるマウント: path そのものにかぶせたものは入れない (path がマウント先なら、その下のもの)
-fn holder(l: &[Mount], path: &str) -> Option<usize> {
-    l.iter().enumerate().filter(|(_, m)| m.target != path && under(path, &m.target)).max_by_key(|(_, m)| m.target.len()).map(|(i, _)| i)
-}
-
-/// path が base の下か (base 自身も) を、ものとして: path か、その上のどれかが、base と同じファイルシステムの同じところか。ほかの
-/// namespace のパスは、文字ではくらべられない (Linux の landlock は inode でくらべながら、マウントをこえて上へ行く)
+/// path が base の下か (base 自身も) を、ものとして: path か、その上のどれかが、base と同じファイルシステムの同じところか。名前で
+/// 見えないもの (印つき) は、文字ではくらべられない (Linux の landlock は inode でくらべながら、マウントをこえて上へ行く)
 pub fn beneath_far(path: &str, base: &str) -> bool {
-    let Some(b) = seat(base, |s| s.place()) else { return false };
-    let mut p = path;
-    loop {
-        if seat(p, |s| s.place()).is_some_and(|x| x == b) {
-            return true;
+    let Some(b) = at(base, false, |l, i, rel| (l[i].fs(), l[i].place(rel))) else { return false };
+    at(path, false, |l, i, rel| {
+        let (mut i, mut rel) = (i, String::from(rel));
+        loop {
+            if l[i].fs() == b.0 && under(&l[i].place(&rel), &b.1) && under(&b.1, l[i].root_path.trim_matches('/')) {
+                return true;
+            }
+            // マウント先そのもの (かくれている) は見ない (Linux の landlock の jump_up)
+            loop {
+                let Some(p) = upper(l, i) else { return false };
+                (i, rel) = (p, l[i].point.clone());
+                if let Some((dir, _)) = rel.rsplit_once('/').or((!rel.is_empty()).then_some(("", ""))) {
+                    rel = dir.into();
+                    break;
+                }
+            }
         }
-        if home::plain(p).is_empty() {
-            return false;
-        }
-        p = p.rsplit_once('/').map_or("", |(d, _)| d);
-    }
+    })
+    .unwrap_or(false)
 }
 
-/// ns の path の、そのファイルシステムの中でのパス (先頭 / なし。mountinfo の 4 つめの続き)
-fn place(ns: &MountNs, path: &str) -> String {
-    if let Some(id) = detached_id(path) {
-        let rel = below(path, &detached_path(id));
-        let d = DETACHED.get();
-        let Some(ms) = d.get(&id).map(|d| &d.mounts) else { return rel.into() };
-        let Some(m) = holder(ms, rel).or(Some(0)).and_then(|i| ms.get(i)) else { return rel.into() };
-        return join_rel(m.root_path.trim_matches('/'), below(rel, &m.target));
-    }
-    if home::split(path).is_some() {
-        return match World::of(path) {
-            (World::Live(ns), p) => place(&ns, p),
-            (World::Gone(stones), p) => {
-                let s = stones.iter().filter(|s| s.target != p && under(p, &s.target)).max_by_key(|s| s.target.len()).or(stones.first());
-                s.map_or(String::new(), |s| join_rel(s.root_path.trim_matches('/'), below(p, &s.target)))
-            }
-        };
-    }
-    let l = ns.list.borrow();
-    match holder(&l, path) {
-        Some(i) => join_rel(l[i].root_path.trim_matches('/'), below(path, &l[i].target)),
-        None => join_rel(ns.top.borrow().as_ref().map_or("", |t| t.root_path.trim_matches('/')), path),
-    }
+/// path の名前の、そのファイルシステムの中でのパス (先頭 / なし。mountinfo の 4 つめの続き)
+fn place(path: &str) -> String {
+    at(path, true, |l, i, rel| l[i].place(rel)).unwrap_or_else(|| home::plain(path).into())
 }
 
 /// ディレクトリ dir の中の name (たどったあとのパス full) に、マウントがかぶせてあるか。いまの namespace でなら Err(EBUSY)
@@ -2089,16 +2315,14 @@ fn place(ns: &MountNs, path: &str) -> String {
 pub fn mounts_on(dir: &InodeRef, name: &str, full: &str, rmdir: Option<bool>) -> Result<Vec<(u64, u32)>, i64> {
     const EBUSY: i64 = 16;
     let fs = dir.id().0;
-    // 引く前にふるう: マウント先の終わりの名前か、同じところに重ねたもの (下のマウントの根にかぶせている)
-    let stacked = |l: &[Mount], m: &Mount| l.iter().any(|o| o.id != m.id && o.target == m.target);
-    let named = |m: &Mount| m.target.strip_suffix(name).is_some_and(|h| h.is_empty() || h.ends_with('/'));
-    let mut near: Vec<(Rc<MountNs>, u32, (usize, u64), bool, String)> = Vec::new();
+    // 引く前にふるう: マウント先の終わりの名前が同じもの
+    let mut near: Vec<(Rc<MountNs>, u32, (usize, u64), String)> = Vec::new();
     for ns in all_tables() {
         let l = ns.list.borrow();
-        for m in l.iter().filter(|m| m.at.0 == fs) {
-            let s = stacked(&l, m);
-            if s || named(m) {
-                near.push((ns.clone(), m.id, m.at, s, m.target.clone()));
+        for (i, m) in l.iter().enumerate().filter(|(_, m)| m.at.0 == fs) {
+            let Some(at) = upper(&l, i).map(|p| l[p].place(&m.point)) else { continue };
+            if at.rsplit('/').next() == Some(name) {
+                near.push((ns.clone(), m.id, m.at, at));
             }
         }
     }
@@ -2112,10 +2336,10 @@ pub fn mounts_on(dir: &InodeRef, name: &str, full: &str, rmdir: Option<bool>) ->
     }
     let here = current_mnt();
     // ディレクトリの名前は 1 つだけ。ファイルはリンクがいくつもあるかもしれないので、名前も見る
-    let mine = if is_dir { String::new() } else { place(&here, full) };
+    let mine = if is_dir { String::new() } else { place(full) };
     let mut away = Vec::new();
-    for (ns, id, at, stacked, target) in near {
-        if at == ino.id() && (is_dir || stacked || place(&ns, &target) == mine) {
+    for (ns, id, at, place) in near {
+        if at == ino.id() && (is_dir || place == mine) {
             if Rc::ptr_eq(&ns, &here) {
                 return Err(-EBUSY);
             }
@@ -2131,10 +2355,10 @@ pub fn detach_mounts(ids: &[(u64, u32)]) {
         let Some(ns) = all_tables().into_iter().find(|t| t.id == n) else { continue };
         let gone = {
             let mut l = ns.list.borrow_mut();
-            let Some(i) = l.iter().position(|m| m.id == id) else { continue };
-            take_mount(&mut l, i, true)
+            let Some(i) = index_of(&l, id) else { continue };
+            take_tree(&mut l, i)
         };
-        dropped(&ns, gone);
+        dropped(&ns, gone, true);
     }
 }
 
@@ -2145,7 +2369,7 @@ pub struct Moved<'a> {
     pub ino: &'a InodeRef,
 }
 
-/// パスの書きかえ 1 つ: from にある id のものと、dir ならその下のものは to へ
+/// ファイルシステムの中のパスの書きかえ 1 つ: from にある id のものと、dir ならその下のものは to へ
 struct Shift {
     from: String,
     to: String,
@@ -2154,40 +2378,69 @@ struct Shift {
 }
 
 impl Shift {
-    /// p (先頭の / はあっても) の新しいパス。id は p のもの (わかれば): 同じパスでもほかのもの (消したあとに作りなおしたもの、
-    /// 上にかぶせたもの) は変えない
+    /// p の新しいパス。id は p のもの (わかれば): 同じパスでもほかのもの (消したあとに作りなおしたもの) は変えない
     fn apply(&self, p: &str, id: Option<(usize, u64)>) -> Option<String> {
-        let t = p.trim_start_matches('/');
-        let to = if t == self.from {
+        if p == self.from {
             id.is_none_or(|i| i == self.id).then(|| self.to.clone())
         } else {
-            (self.dir && under(t, &self.from)).then(|| join_rel(&self.to, below(t, &self.from)))
-        }?;
-        Some(if t.len() < p.len() { alloc::format!("/{}", to) } else { to })
+            (self.dir && under(p, &self.from)).then(|| join_rel(&self.to, below(p, &self.from)))
+        }
+    }
+
+    /// 根がファイルシステムの中の rp のマウントで、中の名前が変わるか。根そのもの (か、その上) の名前が変わっても、マウントの中の
+    /// 名前は変わらない。bind の外へ出たものは、もう名前がない
+    fn inside(&self, rp: &str) -> bool {
+        self.from != rp && under(&self.from, rp) && under(&self.to, rp)
     }
 }
 
-/// ファイルシステム fs の中のパスの書きかえ steps を、ns で見える名前で: その場所を見せているマウントごとに
-fn in_ns(ns: &MountNs, fs: usize, steps: &[Shift]) -> Vec<Shift> {
-    let mut seen: Vec<Shift> = Vec::new();
-    let (l, top) = (ns.list.borrow(), ns.top.borrow());
-    let (rfs, rp) = match &*top {
-        Some(t) => (t.root.id().0, t.root_path.as_str()),
-        None => (ROOT.get().as_ref().map_or(0, |r| r.id().0), "/"),
-    };
-    let roots = core::iter::once((None, rfs, rp, "")).chain(l.iter().enumerate().map(|(i, m)| (Some(i), m.root.id().0, m.root_path.as_str(), m.target.as_str())));
-    for (k, _, rp, target) in roots.filter(|r| r.1 == fs) {
-        let rp = rp.trim_matches('/');
-        // 根そのもの (か、その上) の名前が変わっても、マウントの中の名前は変わらない。bind の外へ出たものは、もう名前がない
-        for s in steps.iter().filter(|s| s.from != rp && under(&s.from, rp) && under(&s.to, rp)) {
-            let from = join_rel(target, below(&s.from, rp));
-            // ほかのマウントにかくれているところ
-            if holder(&l, &from) == k {
-                seen.push(Shift { from, to: join_rel(target, below(&s.to, rp)), id: s.id, dir: s.dir });
-            }
-        }
+/// マウント m の中の rel (id のもの) の、書きかえ steps のあとの名前 (変わらなければ None)
+fn shifted(steps: &[Shift], m: &Mount, rel: &str, id: Option<(usize, u64)>) -> Option<String> {
+    let rp = m.root_path.trim_matches('/');
+    let p = join_rel(rp, rel);
+    steps.iter().filter(|s| s.id.0 == m.fs() && s.inside(rp)).find_map(|s| s.apply(&p, id)).map(|n| below(&n, rp).into())
+}
+
+/// 変える前のマウントの表 (namespace の番号と、その写し。0 は、はなれたマウントと外したもの)
+type Before = Vec<(u64, Table)>;
+
+fn loose() -> impl Iterator<Item = &'static mut Mount> {
+    DETACHED.get().values_mut().flat_map(|d| d.mounts.iter_mut()).chain(LIMBO.get().iter_mut())
+}
+
+/// マウントの表を変えた (名前を変えたなら steps も) あと、覚えている名前をみな新しくする: 開いたもの、cwd、根 (Spot) と、動かして
+/// いるプログラム、写したもの。seat は、cwd と根で、ほかのところへ行くもの (pivot_root)。dirs は proc::Turn のもの。変わるものが
+/// あるときだけ、ほかの CPU を止めて (大きなロックなしの道は、門を通らずに cwd とパスを読む)
+fn turn(before: &Before, steps: &[Shift], dirs: &[u8], seat: &dyn Fn(u64, &Spot) -> Option<Spot>) {
+    let mut now: alloc::collections::BTreeMap<u32, (String, u64)> = loose().map(|m| (m.id, (m.target.clone(), 0))).collect();
+    for t in all_tables() {
+        now.extend(t.list.borrow().iter().map(|m| (m.id, (m.target.clone(), t.id))));
     }
-    seen
+    let was: alloc::collections::BTreeMap<u32, &Mount> = before.iter().flat_map(|b| b.1.iter()).map(|m| (m.id, m)).collect();
+    // マウント mnt の rel の、いまの (名前, そのうちマウント先の長さ, namespace)
+    let named = |mnt: u32, rel: &str, id: Option<(usize, u64)>| {
+        let (target, ns) = now.get(&mnt)?;
+        let new = was.get(&mnt).and_then(|m| shifted(steps, m, rel, id));
+        Some((join_rel(target, new.as_deref().unwrap_or(rel)), target.len(), *ns))
+    };
+    let spot = |ns: u64, chair: bool, s: &Spot, id: Option<(usize, u64)>| {
+        if chair && let Some(n) = seat(ns, s) {
+            return Some(n);
+        }
+        let (path, base, ns) = named(s.mnt(), s.rel(), id)?;
+        (!s.is(&path, base, ns)).then(|| Spot::from_parts(path, s.mnt(), base, ns))
+    };
+    let name = |ns: u64, n: &str, id: (usize, u64)| {
+        let l = &before.iter().find(|b| b.0 == ns)?.1;
+        let (i, rel) = locate(l, n, false).filter(|&(i, _)| l[i].fs() == id.0)?;
+        let to = named(l[i].id, rel, Some(id))?.0;
+        (to != n.trim_start_matches('/')).then(|| if n.starts_with('/') { alloc::format!("/{}", to) } else { to })
+    };
+    let t = crate::proc::Turn { spot: &spot, name: &name, dirs };
+    if crate::proc::turn(&t, None) {
+        let mut old = Vec::new();
+        crate::membarrier::stopped(|| crate::proc::turn(&t, Some(&mut old)));
+    }
 }
 
 /// 消したディレクトリの名前につける印 (Linux の d_path と同じ)
@@ -2197,17 +2450,15 @@ pub const DELETED: &str = " (deleted)";
 /// つける。同じ名前で作りなおしたほかのディレクトリを指さないように (Linux は dentry を持つ)。だれかがそこにいそうなとき
 /// (proc::cwd_named) だけ、名前を変えるもの (renamed) より先に呼ぶ
 pub fn removed(full: &str, ino: &InodeRef) {
-    let from = place(&current_mnt(), full);
-    let steps = [Shift { to: alloc::format!("{}{}", from, DELETED), from, id: ino.id(), dir: false }];
-    for ns in all_tables() {
-        let seen = in_ns(&ns, ino.id().0, &steps);
-        if seen.is_empty() {
-            continue;
-        }
-        for s in &seen {
-            crate::proc::pin_cwd(ns.id, &s.from, ino);
-        }
-        rewrite(&ns, &[], &|p, id, dir| if dir { seen.iter().find_map(|s| s.apply(p, id)) } else { None });
+    let (from, id) = (place(full), ino.id());
+    let spot = |_: u64, chair: bool, s: &Spot, i: Option<(usize, u64)>| {
+        let here = chair && s.mnt() != 0 && i.is_none_or(|i| i == id);
+        let gone = here && at(&home::mark(s.mnt(), s.rel()), false, |l, i, rel| l[i].fs() == id.0 && !rel.is_empty() && l[i].place(rel) == from) == Some(true);
+        gone.then(|| s.deleted())
+    };
+    let t = crate::proc::Turn { spot: &spot, name: &|_, _, _| None, dirs: &[] };
+    if crate::proc::turn(&t, None) {
+        crate::membarrier::stopped(|| crate::proc::turn(&t, Some(&mut Vec::new())));
     }
 }
 
@@ -2224,55 +2475,64 @@ pub fn cwd_name(path: String, ino: &InodeRef) -> String {
     if ino.meta().nlink == 0 && !path.ends_with(DELETED) { path + DELETED } else { path }
 }
 
-/// 名前を変えた (rename。2 つを入れかえたなら moves は 2 つ) あと、文字で覚えているパスをみな新しい名前に: マウント先と bind の
-/// もと、プロセスの cwd と root、開いたもの、写したもの、動かしているプログラム (proc::rename_paths)。どの namespace のものも、
-/// そこから見える名前で。変えないと、cwd から先のパスが、同じ名前で作りなおしたほかのディレクトリを指し、読むだけのマウントの
-/// 印は、上のディレクトリの名前が変わると外れる。
+/// 名前を変えた (rename。2 つを入れかえたなら moves は 2 つ) あと、覚えているパスをみな新しい名前に: マウント先と bind のもと、
+/// 開いたもの、cwd と根、写したもの、動かしているプログラム (turn)。どの namespace のものも。変えないと、cwd から先のパスが、
+/// 同じ名前で作りなおしたほかのディレクトリを指す。
 /// ディレクトリでなければ、ほかに持っている人のいるときだけ呼ぶ (Inode::others)。ソケットで送っている途中のもの (SCM_RIGHTS) と、
 /// ほかのスレッドが使っている途中 (借りている) のものは、前の名前のまま (dirfd は inode からたどるので、見える名前だけ)
 pub fn renamed(moves: &[Moved]) {
-    let here = current_mnt();
     let fs = moves[0].ino.id().0;
-    let steps: Vec<Shift> = moves.iter().map(|m| Shift { from: place(&here, m.from), to: place(&here, m.to), id: m.ino.id(), dir: m.ino.meta().is_dir() }).collect();
-    let apply = |steps: &[Shift], p: &str, id: Option<(usize, u64)>| steps.iter().find_map(|s| s.apply(p, id));
-    // bind のもと (root_path) はファイルシステムの中のパス
-    let source = |m: &mut Mount| {
-        if m.root.id().0 == fs
-            && let Some(p) = apply(&steps, &m.root_path, Some(m.root.id()))
+    let steps: Vec<Shift> = moves.iter().map(|m| Shift { from: place(m.from), to: place(m.to), id: m.ino.id(), dir: m.ino.meta().is_dir() }).collect();
+    let mut before: Before = alloc::vec![(0, Table::new(loose().map(|m| m.clone()).collect()))];
+    before.extend(all_tables().iter().map(|t| (t.id, t.list.borrow().clone())));
+    // マウント先 (親の中の名前) と、bind のもと (ファイルシステムの中のパス)
+    let fix = |was: &[Mount], m: &mut Mount| {
+        let point = upper_of(was, m).and_then(|p| shifted(&steps, p, &m.point, Some(m.at)));
+        if m.fs() == fs
+            && let Some(p) = steps.iter().find_map(|s| s.apply(m.root_path.trim_matches('/'), Some(m.root.id())))
         {
-            m.root_path = p;
+            m.root_path = alloc::format!("/{}", p);
         }
+        point.map(|p| m.point = p).is_some()
     };
-    for ns in all_tables() {
-        let seen = in_ns(&ns, fs, &steps);
-        let mut moved = false;
-        {
-            let mut l = ns.list.borrow_mut();
-            for m in l.iter_mut() {
-                source(m);
-                if let Some(t) = apply(&seen, &m.target, Some(m.at)) {
-                    m.target = t;
-                    moved = true;
-                }
+    loose().for_each(|m| {
+        fix(&before[0].1, m);
+    });
+    let mut dirs: Vec<u8> = Vec::new();
+    for (t, (_, was)) in all_tables().iter().zip(&before[1..]) {
+        let moved = {
+            let mut l = t.list.borrow_mut();
+            let n = l.iter_mut().filter_map(|m| fix(was, m).then_some(())).count();
+            if n != 0 {
+                settle(&mut l);
             }
-            if moved {
-                // 親が子より前に (move_mount と同じ)
-                l.sort_by_key(|m| if m.target.is_empty() { 0 } else { m.target.split('/').count() });
+            n != 0
+        };
+        // 写したものは、名前の変わるもののある表だけを見る (vm::PageTable::rename_vmas)
+        for m in was.iter().filter(|m| m.fs() == fs) {
+            let rp = m.root_path.trim_matches('/');
+            for s in steps.iter().filter(|s| s.inside(rp)) {
+                let from = join_rel(&m.target, below(&s.from, rp));
+                dirs.push(crate::vm::dir_bit(if s.dir { &from } else { from.rsplit_once('/').map_or("", |d| d.0) }));
             }
-            ns.top.borrow_mut().iter_mut().for_each(source);
         }
         if moved {
-            mounts_changed(&ns);
+            let l = t.list.borrow();
+            dirs.extend(was.iter().filter(|m| l.iter().any(|n| n.id == m.id && n.target != m.target)).map(|m| crate::vm::dir_bit(&m.target)));
+            drop(l);
+            mounts_changed(t);
         }
-        if seen.is_empty() {
-            continue;
-        }
-        // 写したものは、このディレクトリの下のものがある表だけを見る (vm::PageTable::rename_vmas)
-        let dirs: Vec<u8> = seen.iter().map(|s| crate::vm::dir_bit(if s.dir { &s.from } else { s.from.rsplit_once('/').map_or("", |d| d.0) })).collect();
-        let f = |p: &str, id: Option<(usize, u64)>, _: bool| apply(&seen, p, id);
-        rewrite(&ns, &dirs, &f);
     }
-    DETACHED.get().values_mut().flat_map(|d| d.mounts.iter_mut()).for_each(source);
+    if !DETACHED.get().is_empty() || !LIMBO.get().is_empty() {
+        DETACHED.get().values_mut().for_each(|d| settle(&mut d.mounts));
+        settle(LIMBO.get());
+    }
+    turn(&before, &steps, &dirs, &|_, _| None);
+}
+
+/// l の中の、m の親
+fn upper_of<'a>(l: &'a [Mount], m: &Mount) -> Option<&'a Mount> {
+    if m.is_top() { None } else { l.iter().find(|p| p.id == m.parent) }
 }
 
 /// a と b (先頭 / なし。どちらかが "" でも) をつなぐ
@@ -2291,108 +2551,77 @@ fn below<'a>(p: &'a str, t: &str) -> &'a str {
 
 /// pivot_root (Linux の fs/namespace.c の do_pivot_root)。root はいまのプロセスの根 (chroot の根。"" は namespace の
 /// 根)、new と old はたどったあとのパス、old_dir は old のディレクトリ (マウントの上ならそのいちばん上の根)。
-/// たしかめは Linux と同じ順: new か old が根と同じマウントにあれば EBUSY、根がマウントの根でない、根のマウントに親が
-/// ない (はじめの namespace の根: Linux の rootfs と同じに見る。速い道ははじめの根を見ている)、new がマウントの根でない、
-/// old が new の下にない、は EINVAL。
-/// それから、new のマウント (N) を根のマウント (R) のいたところへ、R を old へ。namespace の根が R なら N がその
-/// namespace の根になり (top)、R は old にかぶせたマウントに。ほかのマウントのパスも、そのプロセスたちの覚えている文字
-/// (cwd と root、開いたものなど: proc::rename_paths) も同じに書きかえる: N の下は根の下へ、R の下は old の下へ (Linux は
-/// ディレクトリで覚えているので変わらないもの)。根そのものだった cwd と root は N (Linux の chroot_fs_refs)
+/// たしかめは Linux と同じ順: new が外から受けついだもの (fixed) なら EINVAL、new か old が根と同じマウントにあれば EBUSY、根が
+/// マウントの根でない、根のマウントに親がない (はじめの namespace の根: Linux の rootfs と同じに見る。からっぽの namespace の
+/// nullfs も)、new がマウントの根でない、old が new の下にない、new が根の下にない、は EINVAL。
+/// それから、new のマウント (N) を根のマウント (R) のいたところへ、R を old へつなぎかえる。根そのものだった cwd と根は N へ
+/// (Linux の chroot_fs_refs)
 pub fn pivot_root(root: &str, new: &str, old: &str, old_dir: &InodeRef) -> Result<(), i64> {
     const EBUSY: i64 = 16;
-    [root, new, old].into_iter().try_for_each(check_mnt)?;
     let ns = current_mnt();
-    let mut l = ns.list.borrow_mut();
-    let n = l.len();
-    let (new_m, root_m, old_m) = (containing(&l, new, n), containing(&l, root, n), containing(&l, old, n));
-    if new_m == root_m || old_m == root_m {
-        return Err(-EBUSY);
-    }
-    let root_of = |m: Option<usize>| m.map_or(String::new(), |i| l[i].target.clone());
-    // namespace の根そのもの (下にマウントのないもの) は入れかえられない: からっぽの namespace の nullfs も
-    if root_of(root_m) != root || (root_m.is_none() && (is_init_mnt(&ns) || crate::nullfs::is(&self::root()))) {
-        return Err(crate::why::inval());
-    }
-    let Some(ni) = new_m.filter(|&i| l[i].target == new) else { return Err(crate::why::inval()) };
-    if !under(old, new) || !under(new, root) {
-        return Err(crate::why::inval());
-    }
-    let nt = l[ni].target.clone();
-    let rel_old = String::from(below(old, &nt));
-    // 書きかえ: N の下は根の下へ、根の下 (N でないところ) は old の下へ
-    let map = |p: &str| -> String {
-        if under(p, &nt) {
-            join_rel(root, below(p, &nt))
-        } else if under(p, root) {
-            join_rel(&join_rel(root, &rel_old), below(p, root))
-        } else {
-            p.into()
+    let (before, r, n) = {
+        let mut l = ns.list.borrow_mut();
+        let (Some((ri, rrel)), Some((ni, nrel)), Some((oi, orel))) = (locate(&l, root, false), locate(&l, new, false), locate(&l, old, false)) else {
+            return Err(crate::why::inval());
+        };
+        if l[ni].fixed {
+            return Err(crate::why::inval());
         }
+        if ni == ri || oi == ri {
+            return Err(-EBUSY);
+        }
+        if !rrel.is_empty() || (l[ri].is_top() && (is_init_mnt(&ns) || crate::nullfs::is(&l[ri].root))) {
+            return Err(crate::why::inval());
+        }
+        let (r, n) = (l[ri].id, l[ni].id);
+        if !nrel.is_empty() || l[ni].is_top() || !climb(&l, oi, orel, Some((n, ""))).1 || !climb(&l, ni, "", Some((r, ""))).1 {
+            return Err(crate::why::inval());
+        }
+        let before: Before = alloc::vec![(ns.id, l.clone())];
+        // R のいたところへ N (外せない印も)
+        let top = l[ri].is_top();
+        let (parent, point, at, on, fixed) = (if top { n } else { l[ri].parent }, l[ri].point.clone(), l[ri].at, l[ri].on.clone(), l[ri].fixed);
+        (l[ni].parent, l[ni].point, l[ni].at, l[ni].on, l[ni].fixed) = (parent, point, at, on, fixed);
+        let (o, orel) = (l[oi].id, String::from(orel));
+        (l[ri].parent, l[ri].point, l[ri].at, l[ri].on, l[ri].fixed) = (o, orel, old_dir.id(), Some(old_dir.clone()), false);
+        settle(&mut l);
+        (before, r, n)
     };
-    // 開いたもののパスは、ここにマウントしているファイルシステムのものだけ (memfd などの名前は、パスではない)
-    let here: Vec<usize> = l.iter().map(|m| m.root.id().0).chain(core::iter::once(ns.top.borrow().as_ref().map_or_else(|| self::root().id().0, |t| t.root.id().0))).collect();
-    let mut nm = l.remove(ni);
-    let mut rm = match root_m {
-        Some(ri) => {
-            let ri = if ri > ni { ri - 1 } else { ri };
-            let rm = l.remove(ri);
-            (nm.at, nm.on) = (rm.at, rm.on.clone());
-            rm
-        }
-        // 根が namespace の根: N を根に (番号も)、もとの根を old にかぶせるマウントに
-        None => {
-            (nm.at, nm.on) = ((0, 0), None);
-            let id = ns.root_id.replace(nm.id);
-            let old_top = ns.top.borrow_mut().replace(Mount { target: String::new(), ..nm.clone() });
-            match old_top {
-                Some(mut t) => {
-                    t.id = id;
-                    t
-                }
-                None => {
-                    let (source, fstype) = ROOT_INFO.get().clone();
-                    Mount { id, at: (0, 0), on: None, root: ROOT.get().clone().expect("no root filesystem"), root_path: "/".into(), source, target: String::new(), fstype, ro: false, attrs: 0, locked: 0, below: 0 }
-                }
-            }
-        }
-    };
-    (rm.at, rm.on) = (old_dir.id(), Some(old_dir.clone()));
-    rm.target = join_rel(root, &rel_old);
-    for m in l.iter_mut() {
-        // もとの根を新しい根に重ねる (old が new そのもの) なら、新しい根の下のものは、もとの根にかくれる
-        if rel_old.is_empty() && under(&m.target, &nt) {
-            m.below = rm.id;
-        }
-        m.target = map(&m.target);
-    }
-    nm.target = String::from(root);
-    // 知らせは R、それから N (どちらも動かしたもの: Linux の pivot_root の mnt_notify_add)
-    let moved = [rm.id, nm.id];
-    // 親が子より前に (mountinfo の親の番号と、重ねたものの上下): N のあとに R (old が N の根なら、R が上に重なる)
-    if root_m.is_some() {
-        l.push(nm);
-    }
-    l.push(rm);
-    l.sort_by_key(|m| if m.target.is_empty() { 0 } else { m.target.split('/').count() });
-    drop(l);
-    // その namespace のプロセスの cwd と root (根そのものだったものは N: もとのパスのまま) と、開いたものなど
-    rewrite(&ns, &[], &|p, id, seat| {
-        let t = p.trim_start_matches('/');
-        if seat && p == root {
-            return Some(p.into());
-        }
-        if p.starts_with('\0') || id.is_some_and(|i| !here.contains(&i.0)) {
-            return None;
-        }
-        let to = map(t);
-        (to != t).then(|| if t.len() < p.len() { alloc::format!("/{}", to) } else { to })
-    });
     mounts_changed(&ns);
+    // 根そのものだった cwd と根は N へ。N が namespace の根で、いちばん上に見えているなら、「いまの根」(Spot::root) に
+    let to = {
+        let l = ns.list.borrow();
+        let i = index_of(&l, n).unwrap_or(0);
+        if l[i].is_top() && l.deepest("", false) == i { Spot::root() } else { Spot::from_parts(l[i].target.clone(), n, l[i].target.len(), ns.id) }
+    };
+    let top = before[0].1.first().is_some_and(|m| m.id == r);
+    turn(&before, &[], &[], &|who, s| {
+        let at_r = if s.is_root() { top && who == ns.id } else { s.mnt() == r && s.rel().is_empty() };
+        (at_r && !(s.is_root() && to.is_root())).then(|| to.clone())
+    });
     crate::file::shelf_flush_all();
-    for id in moved {
+    // 知らせは R、それから N (どちらも動かしたもの: Linux の pivot_root の mnt_notify_add)
+    for id in [r, n] {
         mnt_note(&ns, id, notify::FS_MNT_ATTACH | notify::FS_MNT_DETACH);
     }
     Ok(())
+}
+
+/// i 番めのマウントの rel の名前を、stop (マウントの番号と、その中のパス) から。着かなければ (か、なければ) 木のいちばん上から。着いたか
+/// (Linux の prepend_path)
+fn climb(l: &[Mount], i: usize, rel: &str, stop: Option<(u32, &str)>) -> (String, bool) {
+    let (mut i, mut rel, mut tail) = (i, String::from(rel), String::new());
+    loop {
+        if let Some((id, base)) = stop
+            && l[i].id == id
+            && under(&rel, base)
+        {
+            return (join_rel(below(&rel, base), &tail), true);
+        }
+        tail = join_rel(&rel, &tail);
+        let Some(p) = upper(l, i) else { return (tail, false) };
+        (i, rel) = (p, l[i].point.clone());
+    }
 }
 
 // ---- はなれたマウントと、マウントを移す・印を変える (新しい mount の API: newmount.rs) ----
@@ -2408,28 +2637,29 @@ struct Detached {
 
 static DETACHED: Bkl<alloc::collections::BTreeMap<u32, Detached>> = Bkl::new(alloc::collections::BTreeMap::new());
 
-/// はなれたマウントの根のパス (先頭が NUL: ふつうのパスにはないので、覚えやマウントの表とまざらない)。中のものはその下
+/// はなれたマウント id の根のパス (印つき)。中のものはその下
 pub fn detached_path(id: u32) -> String {
-    alloc::format!("\0mnt:{}", id)
+    home::mark(id, "")
 }
 
-/// path がはなれたマウントの中なら、その番号
+/// path がはなれたマウントの木の中なら、その木の根の番号
 pub fn detached_id(path: &str) -> Option<u32> {
-    home::head(path).0.strip_prefix("\0mnt:")?.parse().ok()
-}
-
-/// 口が閉じたはなれたマウントを捨てる (Linux の FMODE_NEED_UNMOUNT の dissolve_on_fput)
-fn detached_sweep() {
-    DETACHED.get().retain(|_, d| d.file.as_ref().is_none_or(|w| w.strong_count() > 0));
+    let id = home::split(path)?.0;
+    DETACHED.get().iter().find(|(_, d)| index_of(&d.mounts, id).is_some()).map(|(&k, _)| k)
 }
 
 /// 作ったファイルシステムの根を、はなれたマウントに (fsmount)。番号を返す
 pub fn detached_new(root: InodeRef, source: &str, fstype: &str, ro: bool, attrs: u32) -> u32 {
-    detached_sweep();
-    note_attrs(attrs, &root);
-    let id = new_mnt_id();
-    let m = Mount { id, at: (0, 0), on: None, root, root_path: "/".into(), source: source.into(), target: String::new(), fstype: fstype.into(), ro, attrs, locked: 0, below: 0 };
-    DETACHED.get().insert(id, Detached { ns: crate::ns::next_id(), mounts: alloc::vec![m], file: None });
+    detach(alloc::vec![Mount::new(root, source, fstype, ro, attrs)])
+}
+
+/// 木 mounts を、はなれたマウントに。番号を返す
+fn detach(mounts: Vec<Mount>) -> u32 {
+    let id = mounts[0].id;
+    LOOSE.fetch_or(mounts.iter().fold(0, |b, m| b | 1 << (m.id % 64)), core::sync::atomic::Ordering::Relaxed);
+    // 口ができなければ (EMFILE)、このシステムコールの終わりに捨てる
+    SWEEP.store(true, core::sync::atomic::Ordering::Relaxed);
+    DETACHED.get().insert(id, Detached { ns: crate::ns::next_id(), mounts, file: None });
     id
 }
 
@@ -2443,209 +2673,126 @@ pub fn detached_file(id: u32, f: &crate::file::FileRef) {
 /// path (たどったあと) とその inode を写した、はなれたマウント (open_tree の OPEN_TREE_CLONE: Linux の open_detached_copy。
 /// bind と同じく、もと・種類・印・読むだけはふくむマウントのもの)。recursive (AT_RECURSIVE) なら下のマウントも
 pub fn detached_clone(path: &str, ino: InodeRef, recursive: bool) -> Result<u32, i64> {
-    if detached_id(path).is_some() {
-        return Err(crate::why::inval());
+    if detached_id(path).is_none() {
+        check_mnt(path)?;
     }
-    check_mnt(path)?;
-    detached_sweep();
-    let (root_path, source, fstype, attrs, ro, locked) = bind_source(path);
-    let id = new_mnt_id();
-    let mut mounts = alloc::vec![Mount { id, at: (0, 0), on: None, root: ino, root_path, source, target: String::new(), fstype, ro, attrs, locked, below: 0 }];
-    if recursive {
-        let ns = current_mnt();
-        for m in ns.list.borrow().iter().filter(|m| m.target != path && under(&m.target, path)) {
-            let mut c = m.clone();
-            c.id = new_mnt_id();
-            c.target = below(&m.target, path).into();
-            mounts.push(c);
-        }
-    }
-    DETACHED.get().insert(id, Detached { ns: crate::ns::next_id(), mounts, file: None });
-    Ok(id)
+    Ok(detach(copy_tree(path, ino, recursive)?))
 }
 
 /// はなれたマウント id の木 (statmount の STATMOUNT_BY_FD で見る。target は根からの相対。根が先) と、無名の namespace の番号
 pub fn detached_views(id: u32) -> (Vec<MountView>, u64) {
-    let d = DETACHED.get();
-    let Some(Detached { ns, mounts: ms, .. }) = d.get(&id) else { return (Vec::new(), 0) };
-    let parent = |i: usize| containing(ms, &ms[i].target, i).map_or(id, |j| ms[j].id);
-    (ms.iter().enumerate().map(|(i, m)| MountView { id: m.id, parent: parent(i), root: m.root.clone(), root_path: m.root_path.clone(), target: m.target.clone(), source: m.source.clone(), fstype: m.fstype.clone(), ro: m.ro, attrs: m.attrs }).collect(), *ns)
+    DETACHED.get().get(&id).map_or((Vec::new(), 0), |d| (views(&d.mounts), d.ns))
 }
 
 /// はなれたマウント id を to (たどったあと) に置く (move_mount)。根と to のディレクトリかどうかがちがえば EINVAL
 pub fn detached_attach(id: u32, to: &str) -> Result<(), i64> {
-    if detached_id(to).is_some() {
-        return Err(crate::why::inval());
-    }
     check_mnt(to)?;
     let dir = resolve("", to, true)?;
     let is_dir = DETACHED.get().get(&id).ok_or_else(crate::why::inval)?.mounts[0].root.meta().is_dir();
     if is_dir != dir.meta().is_dir() {
         return Err(crate::why::inval());
     }
-    let mut d = DETACHED.get().remove(&id).ok_or_else(crate::why::inval)?;
-    for (k, m) in d.mounts.iter_mut().enumerate() {
-        m.target = join_rel(to, &m.target);
-        if k == 0 {
-            (m.at, m.on) = (dir.id(), Some(dir.clone()));
-        }
-    }
-    let ns = current_mnt();
-    let ids: Vec<u32> = d.mounts.iter().map(|m| m.id).collect();
-    ns.list.borrow_mut().extend(d.mounts);
-    mounts_changed(&ns);
-    for id in ids {
-        mnt_note(&ns, id, notify::FS_MNT_ATTACH);
-    }
+    let d = DETACHED.get().remove(&id).ok_or_else(crate::why::inval)?;
+    attach(d.mounts, to, dir)?;
+    turn(&Vec::new(), &[], &[], &|_, _| None);
     Ok(())
 }
 
-/// ns のプロセスが覚えているパスを f で書きかえる (renamed、pivot_root、move_mount)。変わるものがあるときだけ、ほかの CPU を止めて
-/// (大きなロックなしの道は、門を通らずに cwd とパスを読む)
-fn rewrite(ns: &MountNs, dirs: &[u8], f: crate::proc::Rename) {
-    if crate::proc::rename_paths(ns.id, dirs, f, None) {
-        let mut old = Vec::new();
-        crate::membarrier::stopped(|| crate::proc::rename_paths(ns.id, dirs, f, Some(&mut old)));
-    }
-}
-
-/// 覚えているパス p (先頭の / はなくても) を、読む人の根 (chroot) からのパスに (Linux の d_path: /proc の fd、cwd、root、exe、maps)。根の
-/// 外のものは、はじめの根から
+/// 覚えているパス p (here() の文字) を、読む人の根 (chroot) からのパスに (Linux の d_path: /proc の fd、cwd、root、exe、maps)。根の
+/// 外のものは、namespace の根から。どこにもつながらないものは、そのマウントの根から
 pub fn seen(p: &str) -> String {
     let p = p.trim_start_matches('/');
-    // もうない namespace のものは、そのマウントの根から (つながる先がない)
-    if matches!(World::of(p), (World::Gone(_), _)) {
-        return seat(p, |s| alloc::format!("/{}", s.rel));
+    let f = crate::proc::current().files();
+    let top = f.root();
+    if !p.starts_with('\0') && !top.starts_with('\0') {
+        return alloc::format!("/{}", if under(p, &top) { below(p, &top) } else { p });
     }
-    let root = &crate::proc::current().files().root;
-    alloc::format!("/{}", if p.starts_with('\0') == root.starts_with('\0') && under(p, root) { below(p, root) } else { home::plain(p) })
+    let top = f.root_spot();
+    let stop = Some((top.mnt(), top.rel())).filter(|s| s.0 != 0);
+    let name = at(p, false, |l, i, rel| climb(l, i, rel, stop).0);
+    alloc::format!("/{}", name.as_deref().unwrap_or(home::plain(p)))
+}
+
+/// p の、プロセスの根 root からの名前 (getcwd)。根から届かないもの (根の外、ほかの namespace、はなれたマウント) は None
+pub fn seen_under(p: &str, root: &Spot) -> Option<String> {
+    if root.is_root() {
+        return ours(p);
+    }
+    let stop = Some((root.mnt(), root.rel())).filter(|s| s.0 != 0)?;
+    at(p, false, |l, i, rel| climb(l, i, rel, Some(stop))).filter(|c| c.1).map(|c| c.0)
+}
+
+/// いまの namespace のマウントのパス p の、その根からの名前: 上にほかのものをかぶせていて、名前では見えなくても (AppArmor のくらべる
+/// 名前: Linux の d_absolute_path と our_mnt)。ほかの namespace のものと、はなれたマウントは None
+pub fn ours(p: &str) -> Option<String> {
+    match home::split(p) {
+        None => return Some(p.into()),
+        Some((0, name)) => return Some(name.into()),
+        _ => {}
+    }
+    let ns = current_mnt();
+    let l = ns.list.borrow();
+    locate(&l, p, false).map(|(i, rel)| join_rel(&l[i].target, rel))
 }
 
 /// マウントの根 from を、その下のマウントごと to へ移す (move_mount と mount(2) の MS_MOVE: Linux の do_move_mount)。
-/// from がマウントの根でなければ EINVAL、to が from の下なら ELOOP、ディレクトリかどうかがちがえば EINVAL。その
-/// namespace のプロセスが覚えている文字も (from の下は to の下へ: rewrite)
+/// from がマウントの根でなければ EINVAL、ディレクトリかどうかがちがえば EINVAL、namespace の根と外から受けついだもの (fixed) は
+/// EINVAL、to が from の木の中なら ELOOP。覚えている名前も新しく (turn)
 pub fn move_mount(from: &str, to: &str) -> Result<(), i64> {
-    if detached_id(to).is_some() {
-        return Err(crate::why::inval());
-    }
-    check_mnt(from)?;
     check_mnt(to)?;
     let ns = current_mnt();
-    let i = {
-        let l = ns.list.borrow();
-        let top = resolve("", from, false)?;
-        l.iter().rposition(|m| m.target == from && m.root.id() == top.id()).filter(|_| !from.is_empty()).ok_or_else(crate::why::inval)?
-    };
+    let find = |l: &Table| locate(l, from, false).filter(|(_, rel)| rel.is_empty()).map(|(i, _)| i).ok_or_else(crate::why::inval);
+    find(&ns.list.borrow())?;
     let dir = resolve("", to, true)?;
-    if ns.list.borrow()[i].root.meta().is_dir() != dir.meta().is_dir() {
-        return Err(crate::why::inval());
-    }
-    if under(to, from) {
-        return Err(-ELOOP);
-    }
-    let (top, top_root) = {
-        let l = ns.list.borrow();
-        (l[i].id, l[i].root.id())
-    };
-    let mut there = Vec::new();
-    {
+    let (before, id) = {
         let mut l = ns.list.borrow_mut();
-        let (mut kept, mut moved) = (Vec::new(), Vec::new());
-        for (k, m) in core::mem::take(&mut *l).into_iter().enumerate() {
-            if k == i || (m.target != from && under(&m.target, from)) {
-                moved.push((k == i, m));
-            } else {
-                kept.push(m);
-            }
+        let i = find(&l)?;
+        if l[i].root.meta().is_dir() != dir.meta().is_dir() || l[i].is_top() || l[i].fixed {
+            return Err(crate::why::inval());
         }
-        for (root, m) in moved.iter_mut() {
-            m.target = join_rel(to, below(&m.target, from));
-            if *root {
-                (m.at, m.on) = (dir.id(), Some(dir.clone()));
-            }
-            there.push(m.root.id().0);
+        let (p, point, dir) = landing(&l, to, dir)?;
+        if tree(&l, i).contains(&l[p].id) {
+            return Err(-ELOOP);
         }
-        kept.extend(moved.into_iter().map(|(_, m)| m));
-        kept.sort_by_key(|m| if m.target.is_empty() { 0 } else { m.target.split('/').count() });
-        *l = kept;
-    }
-    // from そのものは、動かしたマウントの根だけ (かぶせる前のディレクトリにいる人は、そのまま)
-    rewrite(&ns, &[], &|p, id, _| {
-        let t = p.trim_start_matches('/');
-        if !under(t, from) || id.is_some_and(|i| if t == from { i != top_root } else { !there.contains(&i.0) }) {
-            return None;
-        }
-        let to = join_rel(to, below(t, from));
-        Some(if t.len() < p.len() { alloc::format!("/{}", to) } else { to })
-    });
+        let before: Before = alloc::vec![(ns.id, l.clone())];
+        (l[i].parent, l[i].point, l[i].at, l[i].on) = (l[p].id, point, dir.id(), Some(dir));
+        let id = l[i].id;
+        settle(&mut l);
+        (before, id)
+    };
     mounts_changed(&ns);
+    turn(&before, &[], &[], &|_, _| None);
     // 動かしたのは上のマウントだけ (下のものは親ごと)
-    mnt_note(&ns, top, notify::FS_MNT_ATTACH | notify::FS_MNT_DETACH);
+    mnt_note(&ns, id, notify::FS_MNT_ATTACH | notify::FS_MNT_DETACH);
     Ok(())
 }
 
 /// path (たどったあと) がマウントの根なら (根の inode, 種類) (fspick と mount_setattr: Linux の path_mounted)
 pub fn mount_root(path: &str) -> Option<(InodeRef, String)> {
-    if let Some(id) = detached_id(path) {
-        let d = DETACHED.get();
-        let m = d.get(&id)?.mounts.first()?;
-        return (path == detached_path(id)).then(|| (m.root.clone(), m.fstype.clone()));
-    }
-    let (World::Live(ns), path) = World::of(path) else { return None };
-    if path.is_empty() {
-        return Some(match &*ns.top.borrow() {
-            Some(t) => (t.root.clone(), t.fstype.clone()),
-            None => (root_of(&ns), ROOT_INFO.get().1.clone()),
-        });
-    }
-    let l = ns.list.borrow();
-    l.iter().rposition(|m| m.target == path).map(|i| (l[i].root.clone(), l[i].fstype.clone()))
+    at(path, false, |l, i, rel| rel.is_empty().then(|| (l[i].root.clone(), l[i].fstype.clone())))?
 }
 
 /// マウントの根 path の印を変える (mount_setattr: set を足して clr を外す。ATTR_RDONLY は読むだけ)。recursive なら下の
 /// マウントも。根でなければ EINVAL、外せない印 (Mount::locked) が外れるなら、どれも変えずに EPERM
 pub fn set_mount_attrs(path: &str, set: u32, clr: u32, recursive: bool) -> Result<(), i64> {
-    check_mnt(path)?;
     let want = |m: &Mount| ((m.attrs | if m.ro { ATTR_RDONLY } else { 0 }) & !clr) | set;
-    // 先にみな見て (写しで)、だめなものがなければ変える (Linux の mount_setattr_prepare)
-    let check = |m: &Mount| m.clone().set_attrs(want(m));
-    let apply = |m: &mut Mount| {
-        let a = want(m);
-        let _ = m.set_attrs(a);
+    let change = |l: &mut [Mount], at: Option<usize>| {
+        let i = at.ok_or_else(crate::why::inval)?;
+        let ids = if recursive { tree(l, i) } else { alloc::vec![l[i].id] };
+        // 先にみな見て (写しで)、だめなものがなければ変える (Linux の mount_setattr_prepare)
+        l.iter().filter(|m| ids.contains(&m.id)).try_for_each(|m| m.clone().set_attrs(want(m)))?;
+        l.iter_mut().filter(|m| ids.contains(&m.id)).try_for_each(|m| {
+            let a = want(m);
+            m.set_attrs(a)
+        })
     };
+    if let Some(d) = detached_id(path).and_then(|id| DETACHED.get().get_mut(&id)) {
+        let at = marked(&d.mounts, path).filter(|(_, rel)| rel.is_empty()).map(|(i, _)| i);
+        return change(&mut d.mounts, at);
+    }
     let ns = current_mnt();
-    if let Some(id) = detached_id(path) {
-        if path != detached_path(id) {
-            return Err(crate::why::inval());
-        }
-        let d = DETACHED.get();
-        let t = d.get_mut(&id).ok_or_else(crate::why::inval)?;
-        let n = if recursive { t.mounts.len() } else { 1 };
-        t.mounts.iter().take(n).try_for_each(check)?;
-        t.mounts.iter_mut().take(n).for_each(apply);
-        return Ok(());
-    }
-    let below = |m: &Mount| m.target != path && under(&m.target, path);
-    if recursive {
-        ns.list.borrow().iter().filter(|m| below(m)).try_for_each(check)?;
-    }
-    if path.is_empty() {
-        let mut top = ns.top.borrow_mut();
-        let t = top.get_or_insert_with(|| first_root(&ns));
-        check(t)?;
-        apply(t);
-    } else {
-        let mut l = ns.list.borrow_mut();
-        let i = l.iter().rposition(|m| m.target == path).ok_or_else(crate::why::inval)?;
-        check(&l[i])?;
-        apply(&mut l[i]);
-    }
-    if recursive {
-        let mut l = ns.list.borrow_mut();
-        for m in l.iter_mut().filter(|m| below(m)) {
-            apply(m);
-        }
-    }
+    let at = locate(&ns.list.borrow(), path, false).filter(|(_, rel)| rel.is_empty()).map(|(i, _)| i);
+    change(&mut ns.list.borrow_mut(), at)?;
     mounts_changed(&ns);
     Ok(())
 }
@@ -2667,26 +2814,16 @@ pub fn has_filesystem(name: &str) -> bool {
     name == "tmpfs" || find_fs(name).is_ok()
 }
 
-/// path (先頭 / なし、たどったあと) をふくむマウントの、マウント先のパスと根 (open_by_handle_at が、そのファイル
-/// システムでハンドルを解く)
-pub fn mount_root_of(path: &str) -> Option<(String, InodeRef)> {
-    // はなれたマウントの木は、その根から (下のものも、もとのファイルシステムのもの)
-    if let Some(id) = detached_id(path) {
-        return DETACHED.get().get(&id).and_then(|d| d.mounts.first()).map(|m| (detached_path(id), m.root.clone()));
-    }
-    let (World::Live(ns), p) = World::of(path) else { return None };
-    let far = |t: &str| if home::split(path).is_some() { home::mark(ns.id, t) } else { t.into() };
-    let l = ns.list.borrow();
-    Some(match containing(&l, p, l.len()) {
-        Some(i) => (far(&l[i].target), l[i].root.clone()),
-        None => (far(""), root_of(&ns)),
-    })
+/// path (先頭 / なし、たどったあと) をふくむマウントの番号と根 (open_by_handle_at が、そのファイルシステムでハンドルを解く。
+/// 中のものの名前は name_of で)
+pub fn mount_root_of(path: &str) -> Option<(u32, InodeRef)> {
+    at(path, false, |l, i, _| (l[i].id, l[i].root.clone()))
 }
 
 /// path (先頭 / なし、たどったあと) をふくむマウントの番号と、path がそのマウントの根か (statx の stx_mnt_id と
-/// STATX_ATTR_MOUNT_ROOT、fdinfo の mnt_id)。いまのプロセスの表で
+/// STATX_ATTR_MOUNT_ROOT、fdinfo の mnt_id)
 pub fn mount_of(path: &str) -> (u64, bool) {
-    seat(path, |s| (s.id, s.rel.is_empty()))
+    at(path, false, |l, i, rel| (l[i].id as u64, rel.is_empty())).unwrap_or_else(|| home::split(path).map_or((0, false), |(id, rel)| (id as u64, rel.is_empty())))
 }
 
 /// mountinfo と /proc/mounts の名前の書き方 (Linux の mangle と seq_path: 空白、タブ、改行、\ を 8 進に。もとと種類は # も)
@@ -2702,49 +2839,30 @@ fn mangle(s: &str, hash: bool) -> String {
     o
 }
 
-/// /proc/PID/mountinfo (Linux の show_mountinfo): ns の表を、root (先頭 / なし。chroot の根: "" はルート) から見たもの。
+/// /proc/PID/mountinfo (Linux の show_mountinfo): ns の表を、root (chroot の根) から見たもの。
 ///   番号 親の番号 major:minor 根 マウント先 マウントの印 - 種類 もと ファイルシステムの印
-/// 親は、マウント先をふくむ前のマウント (なければルートのマウント。ルートの親は自分)。伝わり方 (shared: など) は、aios の
-/// マウントはいつも private なので出さない。印は rw か ro と relatime (Linux の既定) だけ (nosuid などはまだ見ていない)。
-/// root の外にあるマウントは出さない (Linux の seq_path_root の SEQ_SKIP)
-pub fn mountinfo_text_of(ns: Option<Rc<MountNs>>, root: &str) -> String {
+/// 伝わり方 (shared: など) は、aios のマウントはいつも private なので出さない。root の外にあるマウントは出さない (Linux の
+/// seq_path_root の SEQ_SKIP)
+pub fn mountinfo_text_of(ns: Option<Rc<MountNs>>, root: &Spot) -> String {
     let ns = ns.unwrap_or_else(init_mnt);
     let l = ns.list.borrow();
-    let shown = |target: &str| -> Option<String> {
-        if !under(target, root) {
-            return None;
-        }
-        let rel = if root.is_empty() { target } else { target[root.len()..].trim_start_matches('/') };
-        Some(alloc::format!("/{}", mangle(rel, false)))
-    };
-    let line = |id: u32, parent: u32, dev: (u32, u32), root_path: &str, point: &str, ro: bool, attrs: u32, fs: usize, fstype: &str, source: &str| {
-        let sb = if sb_ro(fs) { "ro" } else { "rw" };
-        alloc::format!("{} {} {}:{} {} {} {} - {} {} {}{}\n", id, parent, dev.0, dev.1, mangle(root_path, false), point, mnt_opts(ro, attrs), mangle(fstype, true), mangle(source, true), sb, fs_opts(fs))
-    };
+    let stop = Some((root.mnt(), root.rel())).filter(|s| s.0 != 0);
     let mut s = String::new();
-    let rid = ns.root_id.get();
-    if let Some(p) = shown("").filter(|_| !null_covered(&ns)) {
-        match &*ns.top.borrow() {
-            Some(t) => s.push_str(&line(rid, rid, fs_dev(t.root.id().0), &t.root_path, &p, t.ro, t.attrs, t.root.id().0, &t.fstype, &t.source)),
-            None => {
-                let (src, ty) = ROOT_INFO.get().clone();
-                let fs = ROOT.get().as_ref().map_or(0, |r| r.id().0);
-                s.push_str(&line(rid, rid, fs_dev(fs), "/", &p, false, 0, fs, &ty, &src));
-            }
+    for (i, m) in l.iter().enumerate().skip(null_covered(&l) as usize) {
+        let (point, inside) = climb(&l, i, "", stop);
+        if stop.is_some() && !inside {
+            continue;
         }
-    }
-    for (i, m) in l.iter().enumerate() {
-        let Some(p) = shown(&m.target) else { continue };
-        let parent = containing(&l, &m.target, i).map_or(rid, |j| l[j].id);
-        s.push_str(&line(m.id, parent, fs_dev(m.root.id().0), &m.root_path, &p, m.ro, m.attrs, m.root.id().0, &m.fstype, &m.source));
+        let (dev, sb) = (fs_dev(m.fs()), if sb_ro(m.fs()) { "ro" } else { "rw" });
+        s.push_str(&alloc::format!("{} {} {}:{} {} /{} {} - {} {} {}{}\n", m.id, m.parent, dev.0, dev.1, mangle(&m.root_path, false), mangle(&point, false), mnt_opts(m.ro, m.attrs), mangle(&m.fstype, true), mangle(&m.source, true), sb, fs_opts(m.fs())));
     }
     s
 }
 
 /// からっぽの namespace の根 (nullfs) に、ほかのものをかぶせたか: 中のプロセスは、かぶせたものに chroot していて、下の
 /// nullfs は見えない (aios の / は、いつもいちばん上のもの)
-fn null_covered(ns: &MountNs) -> bool {
-    ns.top.borrow().as_ref().is_some_and(|t| crate::nullfs::is(&t.root)) && ns.list.borrow().iter().any(|m| m.target.is_empty())
+fn null_covered(l: &[Mount]) -> bool {
+    l.first().is_some_and(|t| crate::nullfs::is(&t.root)) && l.len() > 1
 }
 
 /// /proc/mounts (いまの表)
@@ -2755,19 +2873,12 @@ pub fn mounts_text() -> String {
 /// /proc/PID/mounts (ns の表。None ははじめのもの)
 pub fn mounts_text_of(ns: Option<Rc<MountNs>>) -> String {
     let ns = ns.unwrap_or_else(init_mnt);
-    // 印は Linux の show_vfsmnt: マウントの印 (rw か ro、nosuid ...、relatime) とファイルシステムのオプション
-    let opts = |ro: bool, attrs: u32, fs: usize| alloc::format!("{}{}", mnt_opts(ro || sb_ro(fs), attrs), fs_opts(fs));
-    let (src, ty, o) = match &*ns.top.borrow() {
-        Some(t) => (t.source.clone(), t.fstype.clone(), opts(t.ro, t.attrs, t.root.id().0)),
-        None => {
-            let (s, t) = ROOT_INFO.get().clone();
-            (s, t, opts(false, 0, ROOT.get().as_ref().map_or(0, |r| r.id().0)))
-        }
-    };
-    let mut s = if null_covered(&ns) { String::new() } else { alloc::format!("{} / {} {} 0 0\n", mangle(&src, true), mangle(&ty, true), o) };
-    for m in ns.list.borrow().iter() {
-        let o = opts(m.ro, m.attrs, m.root.id().0);
-        s.push_str(&alloc::format!("{} /{} {} {} 0 0\n", mangle(&m.source, true), mangle(&m.target, false), mangle(&m.fstype, true), o));
+    let l = ns.list.borrow();
+    let mut s = String::new();
+    for m in l.iter().skip(null_covered(&l) as usize) {
+        // 印は Linux の show_vfsmnt: マウントの印 (rw か ro、nosuid ...、relatime) とファイルシステムのオプション
+        let opts = mnt_opts(m.ro || sb_ro(m.fs()), m.attrs);
+        s.push_str(&alloc::format!("{} /{} {} {}{} 0 0\n", mangle(&m.source, true), mangle(&m.target, false), mangle(&m.fstype, true), opts, fs_opts(m.fs())));
     }
     s
 }
@@ -2789,13 +2900,11 @@ pub fn settle_all() {
     }
 }
 
-/// マウントしているファイルシステムの根 (どの namespace のものも。同じものが何度も入っていることがある)
+/// マウントしているファイルシステムの根 (どの namespace のものも、はなれたマウントと、外したのにまだ使っているものも。同じものが
+/// 何度も入っていることがある)
 fn all_roots() -> Vec<InodeRef> {
-    let mut roots: Vec<InodeRef> = ROOT.get().iter().cloned().collect();
-    let mut tables = alloc::vec![init_mnt()];
-    tables.extend(ALL_MNT.get().iter().filter_map(|w| w.upgrade()));
-    for t in tables {
-        roots.extend(t.top.borrow().iter().map(|m| m.root.clone()));
+    let mut roots: Vec<InodeRef> = loose().map(|m| m.root.clone()).collect();
+    for t in all_tables() {
         roots.extend(t.list.borrow().iter().map(|m| m.root.clone()));
     }
     roots
@@ -3014,70 +3123,31 @@ extern "C" fn flusher() -> ! {
     }
 }
 
-/// マウント先ならかぶせたものの根に置きかえる
-pub fn cross(i: InodeRef) -> InodeRef {
-    cross_in(&current_mnt(), i)
+/// w (たどったあと) のディレクトリの中の名前 c で引いた i が、マウント先なら、かぶせたもの (重ねたものは、いちばん上) の番号と根。
+/// 渡るのは、w のあるマウントの子だけ (同じディレクトリを、ほかの bind の下から見ても渡らない: Linux の __lookup_mnt)
+fn over(w: &str, c: &str, i: &InodeRef) -> Option<(u32, InodeRef)> {
+    let id = i.id();
+    let child = |l: &[Mount], p: usize, rel: &str| {
+        // ディレクトリの名前は 1 つだけ。ファイルはリンクがいくつもあるかもしれないので、名前も見る
+        let here = |m: &&Mount| m.parent == l[p].id && m.at == id && !m.is_top() && (m.point == join(rel, c) || i.meta().is_dir());
+        let k = index_of(l, l.iter().find(here)?.id)?;
+        let k = cover(l, k, "").unwrap_or(k);
+        Some((l[k].id, l[k].root.clone()))
+    };
+    if !w.starts_with('\0') && !current_mnt().list.borrow().iter().any(|m| m.at == id) {
+        return None;
+    }
+    at(w, false, child)?
 }
 
-/// w (たどったあとのパス) のところで引いた i が、マウント先ならかぶせたものの根に: w が印つきなら、はなれたマウントの木か、
-/// その namespace の表で (もうない namespace なら、下のマウントへは行けない: Linux の umount_tree がみなはずす)
-pub fn cross_by(w: &str, i: InodeRef) -> InodeRef {
-    if !w.starts_with('\0') {
-        return cross(i);
+/// w の中の名前 c で引いた i の、渡ったあとの (パス, inode)
+pub fn cross_by(w: &str, c: &str, i: InodeRef) -> (String, InodeRef) {
+    match over(w, c, &i) {
+        // 名前で見えるところからは、名前のまま
+        Some((_, root)) if !w.starts_with('\0') => (join(w, c), root),
+        Some((id, root)) => (name_of(id, ""), root),
+        None => (join(w, c), i),
     }
-    if let Some(id) = detached_id(w) {
-        return DETACHED.get().get(&id).map_or(i.clone(), |d| cross_list(&d.mounts, i));
-    }
-    match World::of(w).0 {
-        World::Live(ns) => cross_in(&ns, i),
-        World::Gone(_) => i,
-    }
-}
-
-/// パスの印 h (home::head) のところのディレクトリ: "" はいまの namespace の根、ほかはその namespace の根か、はなれたマウントの根
-fn head_dir(h: &str) -> Result<InodeRef, i64> {
-    if h.is_empty() {
-        return Ok(cross(root()));
-    }
-    if let Some(id) = detached_id(h) {
-        return DETACHED.get().get(&id).map(|d| d.mounts[0].root.clone()).ok_or(-ENOENT);
-    }
-    match World::of(h).0 {
-        World::Live(ns) => Ok(cross_in(&ns, root_of(&ns))),
-        World::Gone(_) => Err(-ENOENT),
-    }
-}
-
-/// マウントの namespace ns (番号) の人の、たどったあとのパス path (先頭 / なし) のディレクトリ。ほかのプロセスの
-/// 根を引くため: リンクはもうなく、通ってよいかも見ない (Linux は dentry を持っている)
-pub fn dir_in(ns: u64, path: &str) -> Result<InodeRef, i64> {
-    let cur = inode_noperm(&home::here(ns, path))?;
-    if !cur.meta().is_dir() {
-        return Err(-ENOTDIR);
-    }
-    Ok(cur)
-}
-
-fn cross_in(ns: &MountNs, i: InodeRef) -> InodeRef {
-    cross_list(&ns.list.borrow(), i)
-}
-
-fn cross_list(l: &[Mount], mut i: InodeRef) -> InodeRef {
-    if l.is_empty() {
-        return i;
-    }
-    // かぶせたものの根がまたマウント先なら、その上へ (重ねたマウント)。同じディレクトリに bind したときなどに
-    // 回りつづけないよう、1 つのマウントは 1 回だけ (使った印は、はじめの 64 個はビットで、先は Vec で)
-    let (mut used, mut more) = (0u64, Vec::new());
-    while let Some(k) = (0..l.len()).rev().find(|&k| l[k].at == i.id() && if k < 64 { used >> k & 1 == 0 } else { !more.contains(&k) }) {
-        if k < 64 {
-            used |= 1 << k;
-        } else {
-            more.push(k);
-        }
-        i = l[k].root.clone();
-    }
-    i
 }
 
 /// cwd (先頭 / なし) を基準に path を絶対化し、. と .. を畳む
@@ -3103,6 +3173,10 @@ fn normal_into(out: &mut String, cwd: &str, path: &str, simple: bool) -> bool {
     }
     // chroot: / はプロセスのルートから始まり、.. はルートより上に出ない
     let root = crate::proc::current_root();
+    // 根が名前で見えないところなら、文字の上では、.. を根で止められない
+    if simple && root.starts_with('\0') && !path.starts_with('/') && path.split('/').any(|c| c == "..") {
+        return false;
+    }
     let base = if path.starts_with('/') { root.as_str() } else { cwd };
     let inside = !root.is_empty() && (base == root || base.starts_with(&(root.clone() + "/")));
     // 印のあるパスは、印のところより上へ出ない
@@ -3149,8 +3223,9 @@ pub fn may(ino: &InodeRef, m: &Meta, cred: &crate::cred::Cred, want: u32) -> Res
     }
 }
 
+/// 答えのパスは、つぎに眠るまでのもの (そのあいだにマウントの表は変わらない): 眠るなら、先に Spot::new で
 pub fn lookup(cwd: &str, path: &str, follow: bool) -> Result<(String, InodeRef), i64> {
-    lookup_by(cwd, path, follow, |w, i| (w.to_string(), i.clone()))
+    steady(None, |_| lookup_by(cwd, path, follow, |w, i| (w.to_string(), i.clone())))
 }
 
 /// lookup の答えを f (たどったパス, inode) で。パスのいらないもの (resolve) は、覚えのパスを写さない。
@@ -3169,15 +3244,21 @@ fn lookup_by<T>(cwd: &str, path: &str, follow: bool, f: impl Fn(&str, &InodeRef)
 
 /// path (先頭 / なし、たどったあとのもの: cwd や開いているディレクトリのパス) の inode を、通れるかを見ずに (Linux の cwd
 /// と開いているディレクトリは、上のディレクトリを通れなくても使える)
-fn inode_noperm(path: &str) -> Result<InodeRef, i64> {
-    let (h, rest) = home::head(path);
-    crate::proc::io_restart(|| {
-        let mut cur = head_dir(h)?;
-        for c in rest.split('/').filter(|c| !c.is_empty()) {
-            cur = cross_by(h, cur.lookup(c)?);
-        }
-        Ok(cur)
-    })
+pub fn inode_noperm(path: &str) -> Result<InodeRef, i64> {
+    let (root, rel) = at(path, false, |l, i, rel| (l[i].root.clone(), String::from(rel))).ok_or(-ENOENT)?;
+    crate::proc::io_restart(|| rel.split('/').filter(|c| !c.is_empty()).try_fold(root.clone(), |dir, c| dir.lookup(c)))
+}
+
+/// 印つきのパス path (たどったあとのもの) のもの。follow で、さいごがリンクなら、その先
+fn lookup_marked(path: &str, follow: bool) -> Result<(String, InodeRef), i64> {
+    let i = inode_noperm(path)?;
+    if follow
+        && i.meta().mode & S_IFMT == S_IFLNK
+        && let Some((dir, name)) = path.rsplit_once('/')
+    {
+        return found(lookup_resolve((inode_noperm(dir)?, dir.into()), name, true, 0, false)?);
+    }
+    Ok((path.into(), i))
 }
 
 /// 消したディレクトリの数 (1 から。rmdir と、rename で上書きしたディレクトリ)。getcwd が、cwd をたしかめてから
@@ -3199,10 +3280,10 @@ pub fn cwd_inode(cwd: &str) -> Result<InodeRef, i64> {
     if let Some(i) = dead_cwd(cwd) {
         return Ok(i);
     }
-    // 印つき (ほかの namespace、はなれたマウント) なら、持っている inode (namespace がもうなくても)
+    // 印つき (名前で見えないところ) なら、持っている inode (マウントがもうなくても)
     if cwd.starts_with('\0') {
         let f = crate::proc::current().files();
-        return f.cwd_ino.clone().filter(|_| f.cwd == cwd).map_or_else(|| inode_noperm(cwd), Ok);
+        return f.cwd_ino.clone().filter(|_| f.cwd() == cwd).map_or_else(|| inode_noperm(cwd), Ok);
     }
     match resolve("", cwd, true) {
         Err(e) if e == -crate::cred::EACCES => inode_noperm(cwd),
@@ -3217,18 +3298,12 @@ fn lookup_by_root<T>(cwd: &str, path: &str, follow: bool, f: &impl Fn(&str, &Ino
     }
     // 印のある根からは、その inode から 1 つずつ。failfs の根からは、絶対パスはみな EOPNOTSUPP (Linux の failfs_permission: 根を通れない)
     if path.starts_with('/') && crate::proc::far_root() {
-        let (w, i, _) = proc_root()?;
+        let (w, i) = proc_root()?;
         let (w, i) = found(lookup_resolve((i, w), path, follow, 0, false)?)?;
         return Ok(f(&w, &i));
     }
-    // 印のあるパス (ほかの namespace、はなれたマウント) は、印のところから 1 つずつ (覚えない)
     if path.starts_with('\0') {
-        let (h, rest) = home::head(path);
-        let at = head_dir(h)?;
-        if rest.is_empty() {
-            return Ok(f(h, &at));
-        }
-        let (w, i) = found(lookup_resolve((at, h.to_string()), rest, follow, 0, false)?)?;
+        let (w, i) = lookup_marked(path, follow)?;
         return Ok(f(&w, &i));
     }
     // 消したディレクトリと、印のあるディレクトリからは、その inode から
@@ -3795,9 +3870,7 @@ pub fn path_of_id(id: (usize, u64)) -> Option<String> {
 pub fn mounts_json() -> String {
     let esc = crate::debug::esc;
     let stats = |i: Option<&InodeRef>| i.and_then(|i| i.fs_stats()).unwrap_or_else(|| String::from("null"));
-    let (src, ty) = ROOT_INFO.get().clone();
-    let root = ROOT.get().clone();
-    let mut v = alloc::vec![alloc::format!("{{\"target\":\"/\",\"source\":\"{}\",\"type\":\"{}\",\"ro\":false,\"stats\":{}}}", esc(&src), esc(&ty), stats(root.as_ref()))];
+    let mut v = Vec::new();
     for m in init_mnt().list.borrow().iter() {
         v.push(alloc::format!(
             "{{\"target\":\"/{}\",\"source\":\"{}\",\"type\":\"{}\",\"ro\":{},\"stats\":{}}}",
@@ -3891,6 +3964,25 @@ fn found(r: Resolved) -> Result<(String, InodeRef), i64> {
     }
 }
 
+/// f (start からたどるもの) のあいだに眠って、マウントの表が変わっていたら、たどりなおす: start の名前も、途中の名前も、かぶせたものを
+/// 指すかもしれない (Linux の mount_lock の版)。はじめるところは、マウントとその中の場所で覚えておく。きりがなければ EAGAIN
+fn steady<T>(mut start: Option<(InodeRef, String)>, mut f: impl FnMut(&Option<(InodeRef, String)>) -> Result<T, i64>) -> Result<T, i64> {
+    const TRIES: usize = 64;
+    const EAGAIN: i64 = 11;
+    for _ in 0..TRIES {
+        let ver = mounts_ver();
+        let seat = start.as_ref().and_then(|s| at(&s.1, false, |l, i, rel| (l[i].id, rel.len())));
+        let r = f(&start);
+        if mounts_ver() == ver {
+            return r;
+        }
+        if let (Some(s), Some((id, n))) = (&mut start, seat) {
+            s.1 = name_of(id, &s.1[s.1.len() - n..]);
+        }
+    }
+    Err(-EAGAIN)
+}
+
 /// path (start があればそこからの相対、なければルートから) をたどる
 /// t: 答えを覚えてよいか (だめなら ok を false に) と、通ったディレクトリ (lookup の PATHS)、そのうちだれでもは通れないもの
 /// ディスクは、たどるのをやめて何も持たずに待つ (proc::io_restart)
@@ -3899,12 +3991,14 @@ fn walk(start: Option<(InodeRef, String)>, path: String, follow: bool, t: &mut T
     let _p = crate::debug::span("vfs:walk");
     let (ok, abs) = (t.ok, t.abs);
     let had = (t.dirs.len(), t.gates.len(), t.prefixes.len());
-    crate::proc::io_restart(|| {
-        (t.ok, t.abs) = (ok, abs);
-        t.dirs.truncate(had.0);
-        t.gates.truncate(had.1);
-        t.prefixes.truncate(had.2);
-        walk_once(start.clone(), path.clone(), follow, t)
+    steady(start, |start| {
+        crate::proc::io_restart(|| {
+            (t.ok, t.abs) = (ok, abs);
+            t.dirs.truncate(had.0);
+            t.gates.truncate(had.1);
+            t.prefixes.truncate(had.2);
+            walk_once(start.clone(), path.clone(), follow, t)
+        })
     })
 }
 
@@ -3915,7 +4009,7 @@ fn walk_once(mut start: Option<(InodeRef, String)>, mut path: String, follow: bo
     // リンクは 40 こまで (Linux の MAXSYMLINKS)
     'restart: for _ in 0..=40 {
         let comps: Vec<String> = path.split('/').filter(|c| !c.is_empty()).map(String::from).collect();
-        let (mut cur, mut walked) = start.take().unwrap_or_else(|| (cross(root()), String::new()));
+        let (mut cur, mut walked) = start.take().unwrap_or_else(|| (root(), String::new()));
         // いまのディレクトリの属性 (次の要素の分は、たどったときに読んだものを使う)
         let mut m = cur.meta();
         t.ok &= cur.path_cacheable();
@@ -3933,7 +4027,8 @@ fn walk_once(mut start: Option<(InodeRef, String)>, mut path: String, follow: bo
             if c.len() > 255 {
                 return Err(crate::why::at(-ENAMETOOLONG, &walked, c));
             }
-            let next = cross(cur.lookup(c).map_err(|e| crate::why::at(e, &walked, c))?);
+            let next = cur.lookup(c).map_err(|e| crate::why::at(e, &walked, c))?;
+            let next = over(&walked, c, &next).map_or(next, |(_, root)| root);
             t.ok &= next.path_cacheable();
             let last = i + 1 == comps.len();
             let nm = next.meta();
@@ -3976,7 +4071,7 @@ fn walk_once(mut start: Option<(InodeRef, String)>, mut path: String, follow: bo
                     rest.push_str(c);
                 }
                 let up = !target.starts_with('/') && target.split('/').find(|c| !c.is_empty() && *c != ".") == Some("..");
-                if !simple(&rest) || up && (!t.ok || crate::proc::chrooted()) {
+                if !simple(&rest) || up && (!t.ok || crate::proc::chrooted()) || target.starts_with('/') && crate::proc::far_root() {
                     t.ok = false;
                     return found(lookup_resolve((cur.clone(), walked.clone()), &rest, follow, 0, false)?);
                 }
@@ -4024,7 +4119,7 @@ fn walk_once(mut start: Option<(InodeRef, String)>, mut path: String, follow: bo
 
 pub fn resolve(cwd: &str, path: &str, follow: bool) -> Result<InodeRef, i64> {
     if path.is_empty() {
-        return Ok(cross(root()));
+        return Ok(root());
     }
     lookup_by(cwd, path, follow, |_, i| i.clone())
 }
@@ -4109,7 +4204,8 @@ pub fn parent_path(cwd: &str, path: &str) -> Result<(InodeRef, String, String), 
     }
     p.alive()?;
     p.name_ok()?;
-    Ok((p.dir, p.name, p.full))
+    let full = p.full();
+    Ok((p.dir, p.name, full))
 }
 
 /// 最後の名前の種類 (Linux の LAST_NORM、LAST_DOT、LAST_DOTDOT、LAST_ROOT)
@@ -4122,19 +4218,30 @@ pub enum Last {
 }
 
 /// 作る・消す・名前を変えるところ (Linux の filename_parentat): 最後の名前の親と、その名前と種類、名前のあとに /
-/// があったか、作るもののパス (先頭 / なし)。最後の名前を引くのも、. と .. と / をどうするかもシステムコールごとに
+/// があったか。最後の名前を引くのも、. と .. と / をどうするかもシステムコールごとに
 pub struct Parent {
     pub dir: InodeRef,
     pub name: String,
     pub last: Last,
     pub slash: bool,
-    pub full: String,
+    /// 親のところ: 名前を引いたり作ったりして眠るあいだに、マウントの表が変わっても、親のマウントのまま
+    at: Spot,
     /// 親が消したディレクトリ (開いたまま rmdir されたもの) で、名前を引けば ENOENT (Linux の IS_DEADDIR)。
     /// 名前を引くところで alive を見る (rename は . .. / の EBUSY と EXDEV をそれより先に見る)
     pub dead: bool,
 }
 
 impl Parent {
+    /// 作るもののパス (先頭 / なし)。眠ったあとは、聞きなおすこと
+    pub fn full(&self) -> String {
+        join_rel(&self.at.here(), &self.name)
+    }
+
+    /// 親のパス (先頭 / なし)
+    pub fn home(&self) -> String {
+        self.at.here().into_owned()
+    }
+
     /// 親が消したディレクトリなら ENOENT (Linux の __lookup_slow: ファイルシステムの lookup より先)
     pub fn alive(&self) -> Result<(), i64> {
         if self.dead { Err(-ENOENT) } else { Ok(()) }
@@ -4156,8 +4263,8 @@ pub fn parent_last(start: Option<(InodeRef, String)>, cwd: &str, path: &str) -> 
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() {
         // / そのもの
-        let (w, r, _) = proc_root()?;
-        return Ok(Parent { dir: r, name: String::new(), last: Last::Root, slash: false, full: w, dead: false });
+        let (w, r) = proc_root()?;
+        return Ok(Parent { dir: r, name: String::new(), last: Last::Root, slash: false, at: Spot::new(w), dead: false });
     }
     let slash = trimmed.len() < path.len();
     let (dpart, name) = match trimmed.rsplit_once('/') {
@@ -4176,6 +4283,7 @@ pub fn parent_last(start: Option<(InodeRef, String)>, cwd: &str, path: &str) -> 
         (false, Some((i, p))) => lookup_at(&i, &p, dpart, true)?,
         (false, None) => lookup(cwd, dpart, true)?,
     };
+    let at = Spot::new(dw);
     let m = dir.meta();
     if !m.is_dir() {
         return Err(-ENOTDIR);
@@ -4183,8 +4291,7 @@ pub fn parent_last(start: Option<(InodeRef, String)>, cwd: &str, path: &str) -> 
     crate::cred::current().check(&m, crate::cred::X)?;
     // 消したディレクトリ (開いたまま rmdir されたもの) の中の名前は、引くところで ENOENT (Linux の IS_DEADDIR。alive)
     let dead = last == Last::Norm && m.nlink == 0;
-    let full = if dw.is_empty() { name.to_string() } else { alloc::format!("{}/{}", dw, name) };
-    Ok(Parent { dir, name: name.to_string(), last, slash, full, dead })
+    Ok(Parent { dir, name: name.to_string(), last, slash, at, dead })
 }
 
 // ---- openat2 の resolve (RESOLVE_*) ----
@@ -4203,8 +4310,8 @@ pub enum Resolved {
     Missing(InodeRef, String, String),
 }
 
-/// たどっているところ: (パス (先頭 / なし), inode, マウントをまたいで入ったか (マウントの根))
-type Step = (String, InodeRef, bool);
+/// たどっているところ: (パス (先頭 / なし), inode)
+type Step = (String, InodeRef);
 
 fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() { name.to_string() } else { alloc::format!("{}/{}", dir, name) }
@@ -4212,39 +4319,75 @@ fn join(dir: &str, name: &str) -> String {
 
 /// プロセスのルート (chroot。なければ名前空間のルート)。failfs の根は通れない (EOPNOTSUPP)
 fn proc_root() -> Result<Step, i64> {
-    let r = crate::proc::current_root();
+    let f = crate::proc::current().files();
+    let r = f.root();
     if r.is_empty() {
-        return Ok((String::new(), cross(root()), false));
+        return Ok((r, root()));
     }
     if r == FAILFS {
         return Err(-EOPNOTSUPP);
     }
-    if r.starts_with('\0') && let Some(i) = crate::proc::current().files().root_ino.clone() {
-        return Ok((r, i, false));
-    }
-    let (p, i) = lookup("", &r, true)?;
-    Ok((p, i, false))
+    let i = f.root_ino.clone().map_or_else(|| inode_noperm(&r), Ok)?;
+    Ok((r, i))
 }
 
-/// ディレクトリのパス (たどったあとのもの) と、その上のディレクトリをみな。いちばん上はプロセスのルート (パスが
-/// ルートの外なら (chroot の前に開いたもの)、名前空間のルート。normalize と同じく、そこからは .. で上に出る)
-fn chain(path: &str) -> Result<Vec<Step>, i64> {
+/// ディレクトリ low と、その上のディレクトリをみな。いちばん上はプロセスのルート (ルートの外なら (chroot の前に開いたもの)、マウントの
+/// 木のいちばん上)。マウントの根の上は、親のマウントのマウント先の上。のぼった先に、あとからかぶせたものがあれば、それ (Linux の
+/// follow_dotdot と step_into)
+fn chain(low: Step) -> Result<Vec<Step>, i64> {
+    let f = crate::proc::current().files();
     // failfs の根なら、どのパスも根の外
-    let r = if crate::proc::failfs_root() { None } else { Some(proc_root()?) };
-    // 印のあるパスは、印のところ (その namespace の根か、はなれたマウントの根) から
-    let (h, rest) = home::head(path);
-    let (rest, mut out) = match r {
-        Some(r) if r.0 == h || path == r.0 || path.starts_with(&alloc::format!("{}/", r.0)) => (&path[r.0.len()..], alloc::vec![r]),
-        _ => (rest, alloc::vec![(h.to_string(), head_dir(h)?, false)]),
-    };
-    for c in rest.split('/').filter(|c| !c.is_empty()) {
-        let (w, cur) = out.last().map(|s| (s.0.clone(), s.1.clone())).unwrap();
-        let raw = cur.lookup(c)?;
-        let next = cross_by(&w, raw.clone());
-        let crossed = next.id() != raw.id();
-        out.push((join(&w, c), next, crossed));
+    let stop = Some(f.root_spot()).filter(|s| s.mnt() != 0).map(|s| (s.mnt(), String::from(s.rel())));
+    // 上から: (マウント, その根, 中のパスのはじめ, 終わり)
+    let legs = at(&low.0, false, |l, i, rel| {
+        let (mut i, mut rel) = (i, String::from(rel));
+        let mut legs = Vec::new();
+        loop {
+            let base = stop.as_ref().filter(|s| s.0 == l[i].id && under(&rel, &s.1)).map(|s| s.1.clone());
+            let done = base.is_some();
+            legs.insert(0, (l[i].id, l[i].root.clone(), base.unwrap_or_default(), rel));
+            match upper(l, i) {
+                Some(p) if !done => (i, rel) = (p, l[i].point.clone()),
+                _ => return legs,
+            }
+        }
+    });
+    let Some(legs) = legs else { return Ok(alloc::vec![low]) };
+    let mut out: Vec<Step> = Vec::new();
+    for (id, root, base, rel) in legs {
+        // 前のマウントのさいごは、このマウントの根がかぶさっているところ
+        out.pop();
+        let (mut at_rel, mut cur) = (String::new(), root);
+        let mut push = |rel: &str, i: &InodeRef| {
+            let path = home::mark(id, rel);
+            let top = at(&path, false, |l, i, rel| cover(l, i, rel).map(|k| (l[k].id, l[k].root.clone()))).flatten();
+            out.push(top.map_or_else(|| (name_of(id, rel), i.clone()), |(k, root)| (name_of(k, ""), root)));
+        };
+        if base.is_empty() {
+            push("", &cur);
+        }
+        for c in rel.split('/').filter(|c| !c.is_empty()) {
+            // low そのものは引かない (消したものかもしれない)
+            let next = join(&at_rel, c);
+            if next != rel {
+                cur = cur.lookup(c)?;
+            }
+            at_rel = next;
+            if under(&at_rel, &base) {
+                push(&at_rel, &cur);
+            }
+        }
     }
+    out.pop();
+    out.push(low);
     Ok(out)
+}
+
+/// 開いているディレクトリ dir (パス path) の .. (getdents が見せるもの)
+pub fn dotdot(path: &str, dir: &InodeRef) -> InodeRef {
+    let low = (String::from(path.trim_matches('/')), dir.clone());
+    let up = crate::proc::io_restart(|| chain(low.clone())).ok().and_then(|c| c.iter().rev().nth(1).map(|s| s.1.clone()));
+    up.unwrap_or_else(|| dir.clone())
 }
 
 /// openat2 の resolve のきまりで、start (dirfd のディレクトリ (inode, パス)) から path をたどる。lookup とちがい、.. と
@@ -4261,7 +4404,8 @@ pub fn lookup_resolve(start: (InodeRef, String), path: &str, follow: bool, resol
 /// lookup_resolve の、O_CREAT と O_EXCL の open (excl): 最後の名前は覚えていても聞きなおす (Inode::lookup_fresh)
 pub fn lookup_resolve_excl(start: (InodeRef, String), path: &str, follow: bool, resolve: u64, creat: bool, excl: bool) -> Result<Resolved, i64> {
     let _p = crate::debug::span("vfs:resolve");
-    crate::proc::io_restart(|| resolve_once(start.clone(), path, follow, resolve, creat, excl))
+    let start = (start.0, String::from(start.1.trim_matches('/')));
+    steady(Some(start), |start| crate::proc::io_restart(|| resolve_once(start.clone().unwrap(), path, follow, resolve, creat, excl)))
 }
 
 fn resolve_once(start: (InodeRef, String), path: &str, follow: bool, resolve: u64, creat: bool, excl: bool) -> Result<Resolved, i64> {
@@ -4271,7 +4415,9 @@ fn resolve_once(start: (InodeRef, String), path: &str, follow: bool, resolve: u6
     let no_symlinks = resolve & RESOLVE_NO_SYMLINKS != 0;
     let no_magic = no_symlinks || resolve & RESOLVE_NO_MAGICLINKS != 0;
     let cred = crate::cred::current();
-    let start: Step = (start.1.trim_matches('/').to_string(), start.0, false);
+    let start: Step = (start.1, start.0);
+    // NO_XDEV: a から b へ、マウントをまたぐか
+    let xdev = |a: &str, b: &str| no_xdev && mount_of(a).0 != mount_of(b).0;
     // name/ はディレクトリでなければならない (リンクならたどる)。最後のリンクの中身が / で終わるときも
     let mut must_dir = path.ends_with('/');
     let mut follow = follow || must_dir;
@@ -4313,22 +4459,13 @@ fn resolve_once(start: (InodeRef, String), path: &str, follow: bool, resolve: u6
                     continue;
                 }
                 at_root = true;
-                // 消したディレクトリの上
-                if stack[0].1.meta().nlink == 0 && !stack[0].0.is_empty() {
-                    stack = chain(stack[0].0.rsplit_once('/').map_or("", |p| p.0))?;
-                    continue;
-                }
-                // もうない namespace のマウントの根の上は、そこ (Linux の follow_dotdot: 親のマウントがない)
-                if matches!(World::of(&stack[0].0).0, World::Gone(_)) && mount_of(&stack[0].0).1 {
-                    continue;
-                }
-                stack = chain(&stack[0].0)?;
+                stack = chain(stack.remove(0))?;
                 if stack.len() == 1 {
                     continue;
                 }
             }
-            let (_, _, crossed) = stack.pop().unwrap();
-            if crossed && no_xdev {
+            let from = stack.pop().unwrap();
+            if xdev(&from.0, &stack[stack.len() - 1].0) {
                 return Err(-EXDEV);
             }
             continue;
@@ -4347,9 +4484,8 @@ fn resolve_once(start: (InodeRef, String), path: &str, follow: bool, resolve: u6
             Err(e) if e == -ENOENT && last => return Ok(Resolved::Missing(cur, w, c)),
             Err(e) => return Err(crate::why::at(e, &w, &c)),
         };
-        let next = cross_by(&w, raw.clone());
-        let crossed = next.id() != raw.id();
-        if crossed && no_xdev {
+        let (nw, next) = cross_by(&w, &c, raw);
+        if xdev(&w, &nw) {
             return Err(-EXDEV);
         }
         if next.meta().mode & S_IFMT == S_IFLNK && (!last || follow) {
@@ -4368,7 +4504,7 @@ fn resolve_once(start: (InodeRef, String), path: &str, follow: bool, resolve: u6
                 if no_magic {
                     return Err(-ELOOP);
                 }
-                if beneath || in_root || (no_xdev && ino.id().0 != cur.id().0) {
+                if beneath || in_root || (no_xdev && ino.id().0 != cur.id().0) || xdev(&w, &p) {
                     return Err(-EXDEV);
                 }
                 let p = p.trim_start_matches('/').to_string();
@@ -4379,7 +4515,7 @@ fn resolve_once(start: (InodeRef, String), path: &str, follow: bool, resolve: u6
                     return Ok(Resolved::Found(p, ino));
                 }
                 // /proc/self/fd/N/... : 開いているディレクトリから先を (その .. は、そのディレクトリの上)
-                stack = alloc::vec![(p, ino, false)];
+                stack = alloc::vec![(p, ino)];
                 at_root = false;
                 continue;
             }
@@ -4392,7 +4528,7 @@ fn resolve_once(start: (InodeRef, String), path: &str, follow: bool, resolve: u6
                     return Err(-EXDEV);
                 }
                 let r = if in_root { stack[0].clone() } else { proc_root()? };
-                if no_xdev && r.1.id().0 != cur.id().0 {
+                if xdev(&w, &r.0) {
                     return Err(-EXDEV);
                 }
                 if in_root {
@@ -4414,9 +4550,9 @@ fn resolve_once(start: (InodeRef, String), path: &str, follow: bool, resolve: u6
             }
             continue;
         }
-        stack.push((join(&w, &c), next, crossed));
+        stack.push((nw, next));
     }
-    let (w, i, _) = stack.pop().unwrap();
+    let (w, i) = stack.pop().unwrap();
     if must_dir && !i.meta().is_dir() {
         return Err(-ENOTDIR);
     }
@@ -4425,12 +4561,12 @@ fn resolve_once(start: (InodeRef, String), path: &str, follow: bool, resolve: u6
 
 /// なければディレクトリを作りながら path をたどる (起動時用)
 pub fn mkdir_p(path: &str, mode: u32) -> Result<InodeRef, i64> {
-    let mut cur = cross(root());
+    let (mut w, mut cur) = (String::new(), root());
     for c in path.split('/').filter(|c| !c.is_empty()) {
-        cur = match cur.lookup(c) {
-            Ok(n) => cross(n),
+        (w, cur) = match cur.lookup(c) {
+            Ok(n) => cross_by(&w, c, n),
             // ないときだけ (読めないディスクに、同じ名前をもう 1 つ足さない)
-            Err(e) if e == -ENOENT => cur.create(c, S_IFDIR | mode, NewNode::Dir)?,
+            Err(e) if e == -ENOENT => (join(&w, c), cur.create(c, S_IFDIR | mode, NewNode::Dir)?),
             Err(e) => return Err(e),
         };
     }
@@ -4877,9 +5013,10 @@ pub mod notify {
         FAN.val().perm(path.trim_start_matches('/'), ino, FS_PRE_ACCESS, Some((start, end - start)))
     }
 
-    /// path の ino を開いた口が、中身の前の許しを聞くか (開くときに決める: Linux の FMODE_FSNOTIFY_HSM)
-    pub fn pre_watched(path: &str, ino: &InodeRef) -> bool {
-        PRE_WATCHED.load(core::sync::atomic::Ordering::Relaxed) != 0 && FAN.val().pre_watched(path, ino)
+    /// at の ino を開いた口が、中身の前の許しを聞くか (開くときに決める: Linux の FMODE_FSNOTIFY_HSM)。待つ人がいなければ、名前も
+    /// 見ない (大きなロックなしの open から)
+    pub fn pre_watched(at: &crate::home::Spot, ino: &InodeRef) -> bool {
+        PRE_WATCHED.load(core::sync::atomic::Ordering::Relaxed) != 0 && FAN.val().pre_watched(&at.here(), ino)
     }
 
     /// マウントのできごと (fanotify だけ: Linux の fsnotify_mnt)

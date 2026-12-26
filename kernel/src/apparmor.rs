@@ -1490,15 +1490,15 @@ pub fn path_perm(op: &str, full: &str, request: u32, dir: bool, ouid: u32) -> Re
     path_perm_for(&p, op, full, request, dir, ouid)
 }
 
-/// ファイルの決まりでくらべる名前 (Linux の path_name と aa_path_name)。ほかのマウントの namespace のものと、はなれたマウント
-/// (home.rs の印つき) は、いまの根からの名前がないので、記録して EACCES (complain でも)。attach_disconnected のプロファイルなら、
+/// ファイルの決まりでくらべる名前 (Linux の path_name と aa_path_name)。上にかぶせていて見えないものも、名前は同じ。ほかのマウントの
+/// namespace のものと、はなれたマウント (vfs::ours) は、いまの根からの名前がないので、記録して EACCES (complain でも)。attach_disconnected のプロファイルなら、
 /// その根からの名前に、頭に / (disconnected があれば、それも) をつけたもので
 fn name_in(p: &Profile, op: &str, request: u32, full: &str, dir: bool, ouid: u32) -> Result<String, i64> {
     const PATH_CONNECT_PATH: u32 = 0x4;
-    let name = path_name(full, dir);
-    if !full.starts_with('\0') {
-        return Ok(name);
+    if let Some(n) = crate::vfs::ours(full) {
+        return Ok(path_name(&n, dir));
     }
+    let name = path_name(full, dir);
     if p.path_flags & PATH_CONNECT_PATH != 0 {
         return Ok(p.disconnected.clone().unwrap_or_default() + &name);
     }
@@ -1922,7 +1922,7 @@ pub fn exec_transition(full: &str, ouid: u32) -> Result<Bprm, i64> {
     let name = match &cur {
         Some(p) => name_in(p, OP_EXEC, MAY_EXEC, full, false, ouid)?,
         // unconfined が名前のないものを動かすなら、名前でつくプロファイルはない (Linux の profile_transition: ix のまま)
-        None if full.starts_with('\0') && task(c).onexec.is_none() => return Ok(Bprm { label: c.label.clone(), ..Default::default() }),
+        None if crate::vfs::ours(full).is_none() && task(c).onexec.is_none() => return Ok(Bprm { label: c.label.clone(), ..Default::default() }),
         None => path_name(full, false),
     };
     let mut secure = false;

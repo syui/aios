@@ -158,8 +158,11 @@ static void by_proc(pid_t c) {
     has(P("root/m/../m/f", "root" D "/m/../m/f"), AT_FDCWD, p, "inside", D "/m/f");
     has(P("cwd/f", "cwd/f"), AT_FDCWD, p, "inside", D "/m/f");
     has(P("cwd/../m/only-in", "cwd/../m/only-in"), AT_FDCWD, p, "in", D "/m/only-in");
-    T(P("create in its read-only mount", "root" D "/ro/new"), -EROFS, make(AT_FDCWD, p));
-    T(P("run from its noexec mount", "root" D "/m/prog"), 100 + EACCES, run(AT_FDCWD, p, "id", 0));
+    // T の中では P を使わない (引数は、どちらから先に計算するか決まっていない)
+    P("", "root" D "/ro/new");
+    T("create in its read-only mount", -EROFS, make(AT_FDCWD, p));
+    P("", "root" D "/m/prog");
+    T("run from its noexec mount", 100 + EACCES, run(AT_FDCWD, p, "id", 0));
     P("", "root");
     int r = open(p, O_PATH | O_DIRECTORY);
     has("openat(its root, m/f)", r, "tmp/nsfd/m/f", "inside", D "/m/f");

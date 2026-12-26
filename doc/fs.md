@@ -105,12 +105,13 @@ fanotify の FID も同じハンドル。test/fhandle.c は ext4 と tmpfs で L
   (file::fast_getcwd) は、ディレクトリが消えていなければ (vfs::dirs_gone) そのまま。aish の pwd も bash と同じく、消された
   ディレクトリでは -P がしくじり、-L (既定) は $PWD。test/getcwd.c は root で ext4 と tmpfs で Linux と 18 行同じ
 - 名前を変えたとき: Linux は cwd、開いたもの、写したもの、マウント先を dentry で持つので、上のディレクトリの名前が変わっても
-  ついていく。aios はパスの文字でも覚えているので、rename のあとで、その名前を覚えている人の文字をみな書きかえる
-  (vfs::renamed): プロセスの cwd と root、開いたファイル、maps の名前、動かしているプログラム (proc::rename_paths)、マウント先と
-  bind のもと。mount の namespace ごとに、そこから見える名前で。大きなロックなしの道が読んでいる途中で変わらないように、変わる
-  ものがあるときだけ、ほかの CPU を安全なところに止めてから (membarrier::stopped: Linux の stop_machine)。ディレクトリでないものは、
-  だれかが持っているときだけ見る (Inode::others)。写したものは、上のディレクトリのまとめ (PageTable の name_dirs) で、かかわりの
-  ない表を飛ばす。pivot_root と move_mount も同じ書きかえ。ソケットで送っている途中の fd (SCM_RIGHTS) の名前だけは前のまま
+  ついていく。aios は (マウントの番号、マウントの根からのパス) で覚えているので、rename のあとで、そのファイルシステムの同じところを
+  覚えている人のパスをみな書きかえる (vfs::renamed): プロセスの cwd と root、開いたファイル、ソケットで送っている途中の fd、maps の
+  名前、動かしているプログラム (proc::turn)、マウント先と bind のもと。どの namespace のものも、はなれたマウントのものも。大きな
+  ロックなしの道が読んでいる途中で変わらないように、変わるものがあるときだけ、ほかの CPU を安全なところに止めてから
+  (membarrier::stopped: Linux の stop_machine)。ディレクトリでないものは、だれかが持っているときだけ見る (Inode::others)。
+  写したものは、上のディレクトリのまとめ (PageTable の name_dirs) で、かかわりのない表を飛ばす。pivot_root と move_mount も
+  同じ書きかえ (マウントの番号は変わらないので、名前の覚えだけ)
 - cwd が消されたとき (rmdir、rename の上書き): 文字のままだと、同じ名前で作りなおしたほかのディレクトリの中を見て、そこに書く。
   そこを cwd にしている人がいれば (proc::cwd_named)、文字に " (deleted)" をつけ、inode を持たせる (vfs::removed)。相対のパスは
   その inode からたどる (vfs::dead_cwd): stat(".") と open(".") はでき、中に作るのは ENOENT、.. は上のディレクトリ。/proc/PID/cwd も
@@ -534,23 +535,30 @@ vfs.rs。Linux の fs/proc_namespace.c (show_mountinfo) と fs/stat.c と同じ�
 test/mountinfo.c (75 行: 行の形、親、st_dev、statx と fdinfo の番号、namespace の中の tmpfs・bind・ro・umount・空白の名前、
 ほかのプロセスの mountinfo) は Linux 7.4-rc1 と同じ (`test/ldiff.sh mountinfo @home /tmp`。番号はじかに出さず、そろい方を出す)。
 
-### 開いたものは、開いた namespace のマウントで見る
+### マウントの木と、開いたもののマウント
 
-home.rs と vfs.rs の seat。Linux は開いたもの (fd、cwd、根) がマウント (struct path の mnt) を持つ。aios はパスを文字で持ち、
-マウントの印 (読むだけ、nosuid、nodev、noexec、atime) は、その文字でマウントの表を引いて見る。表は namespace ごとなので、
-開いた namespace の名札 (home::Home) もいっしょに持つ (home::Spot)。
+home.rs と vfs.rs の Mount、Spot。Linux の struct mount と struct path と同じで、マウントは (親のマウント、その中のパス) の上にあり、
+開いたもの (fd、cwd、根、map したファイル、実行ファイル) は (マウントの番号、マウントの根からのパス) を持つ。名前のパスは、そこから
+作る覚え。マウントの印 (読むだけ、nosuid、nodev、noexec、atime) は、いつも開いたもののマウントのものを見る。
 
-- ほかの namespace の人が使うとき (渡された fd、/proc/PID/root と cwd、unshare の前に開いた fd) だけ、パスの頭に印
-  (`\0ns:番号/…`。はなれたマウントの `\0mnt:番号/…` と同じ考え) をつけて渡す。パスから引く関数は、印の namespace の表で引く。
-  印がないと、読むだけのマウントで開いたディレクトリの fd が、そこを書けるように見ている namespace では書けてしまう
-- namespace がなくなっても、開いたものがあるあいだは、マウントの印 (home::Stone) がのこる。下のマウントへは行けず、`..` はその
-  マウントの根で止まる。名前 (/proc/PID/fd) はマウントの根から (Linux の umount_tree のあとと同じ)
-- 印つきのものは、bind のもとにも、マウント先にもできない (Linux の check_mnt: EINVAL)。setuid も効かない (mnt_may_suid)。
-  landlock は、文字でなく、ファイルシステムの同じところかでくらべる (vfs::beneath_far)。AppArmor では名前のないもの
-  (disconnected path): attach_disconnected のプロファイルでなければ EACCES
+- 名前をたどるとき、マウント先は (いまのマウントの番号、そのディレクトリ) で引く。bind (MS_REC なし) の先には、もとの下のマウント
+  は見えず、上の階にかぶせると、下の深いマウントは見えない (印も)
+- 名前からマウントを引くのは、(親の番号、根からのマウント先) の索引で、パスの区切りごとに 1 回 (vfs::Table の deepest)。マウントの数に
+  よらない。表を書きかえると索引は捨て、つぎに引くときに作る
+- いまの namespace で、名前のとおりに見えるものは、ふつうのパス。見えないもの (上にかぶせたあと、ほかの namespace の人の
+  fd、/proc/PID/root と cwd、はなれたマウント、外したあと) だけ、パスの頭に印 (`\0mnt:番号/マウントの根からのパス`) をつけて渡す。
+  `..` は Linux の follow_dotdot と同じく、マウントの根からは親のマウントへ
+- 外したマウント (umount -l、なくなった namespace) は、開いたものがあるあいだ、まとまりからはなれてのこる (vfs::LIMBO。Linux の
+  umount_tree)。だれも使わなくなれば片づけ、どこにもマウントしていないファイルシステムには知らせる (Inode::unmounted: FUSE は切る)
+- ユーザーの namespace といっしょに写したマウントは、中では外せない (Mount::fixed。Linux の MNT_LOCKED): umount、MS_MOVE、
+  pivot_root は EINVAL。その下にかくれたものを見せる bind (MS_REC なし) と open_tree も (has_locked_children)
+- いまの namespace のものでなければ、bind のもとにも、マウント先にもできない (Linux の check_mnt: EINVAL)。ほかの namespace の
+  ものは、setuid も効かない (mnt_may_suid)。landlock は、ファイルシステムの同じところかでくらべる (vfs::beneath_far)。AppArmor
+  では名前のないもの (disconnected path): attach_disconnected のプロファイルでなければ EACCES
+- たどるあいだに (ディスクや FUSE で待つ)、マウントの表が変わったら、はじめからたどりなおす (vfs::steady。Linux の mount_lock の版)
 - 人に見せる名前 (/proc、audit、aios health) には印をつけない (home::plain)
 
-test/nsfd.c (91 行) は root で Linux と同じ。
+test/mntparent.c、test/mntlocked.c、test/nsfd.c は root で Linux と同じ。
 
 ### statfs の f_flags
 

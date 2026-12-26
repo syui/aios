@@ -66,12 +66,27 @@ pub fn closed(k: &Kind) {
 /// aios がえらんだちがい unix-gc-now。main.rs が register_release_deferred で unix.rs の gc_check を置く)
 #[inline]
 pub fn release_deferred(force: bool) {
+    crate::vfs::tidy();
     if let Some(f) = RELEASE_DEFERRED.val() {
         f(force);
     }
 }
 
 static RELEASE_DEFERRED: crate::cell::Early<Option<fn(bool)>> = crate::cell::Early::new(None);
+
+/// AF_UNIX のソケットで送っている途中の、まだ受けとられていないファイルをみな f に (main.rs が register_sent で unix.rs のものを置く)
+pub fn each_sent(f: &mut dyn FnMut(&FileRef)) {
+    if let Some(each) = SENT.val() {
+        each(f);
+    }
+}
+
+type EachSent = fn(&mut dyn FnMut(&FileRef));
+static SENT: crate::cell::Early<Option<EachSent>> = crate::cell::Early::new(None);
+
+pub fn register_sent(f: EachSent) {
+    SENT.set(Some(f));
+}
 
 pub fn register_release_deferred(f: fn(bool)) {
     RELEASE_DEFERRED.set(Some(f));
@@ -734,11 +749,11 @@ pub fn new(mut kind: Kind, flags: u32) -> FileRef {
     if let Kind::Inode(ino, path) = &mut kind {
         // nsfs の口は、どのマウントの namespace のものでもない
         if ino.as_any().is::<crate::ns::NsInode>() {
-            path.detach();
+            *path = Spot::nowhere(String::from(path.text()));
         }
         ino.opened();
         vfs::notify::node_opened(ino);
-        hsm = flags & O_PATH == 0 && crate::vfs::notify::pre_watched(&path.here(), ino);
+        hsm = flags & O_PATH == 0 && crate::vfs::notify::pre_watched(path, ino);
     }
     Rc::new(RefCell::new(OpenFile {
         kind,
@@ -832,11 +847,11 @@ fn place_locked(fds: &mut [Option<proc::Fd>], shelf: &Shelf, slot: Slot, file: F
     fd
 }
 
-/// マウントの namespace mnt で開いたものなら、開いたときのパスを map で書きかえる (proc::rename_paths)。変わる (apply なら変えた) なら
-/// true。使っている途中 (借りている) のものはそのまま
-pub fn rename_path(f: &FileRef, mnt: u64, map: proc::Rename, apply: bool) -> bool {
+/// 開いたものの、開いたときのところを、map で書きかえる (proc::turn)。変わる (apply なら変えた) なら true。使っている途中 (借りて
+/// いる) のものはそのまま
+pub fn turn(f: &FileRef, map: &dyn Fn(&Spot, (usize, u64)) -> Option<Spot>, apply: bool) -> bool {
     let Ok(of) = f.try_borrow() else { return false };
-    let Some(new) = of.node().filter(|(_, s)| s.ns() == Some(mnt)).and_then(|(i, s)| map(s.text(), Some(i.id()), false)) else { return false };
+    let Some(new) = of.node().and_then(|(i, s)| map(s, i.id())) else { return false };
     drop(of);
     if !apply {
         return true;
@@ -844,7 +859,7 @@ pub fn rename_path(f: &FileRef, mnt: u64, map: proc::Rename, apply: bool) -> boo
     let Ok(mut of) = f.try_borrow_mut() else { return false };
     let of = &mut *of;
     if let (Kind::Inode(_, p), _) | (_, Some((_, p))) = (&mut of.kind, &mut of.fifo) {
-        p.rename(new);
+        *p = new;
     }
     true
 }
@@ -1092,9 +1107,10 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
         drop(gate);
         return pass(5);
     }
+    let ver = vfs::mounts_ver();
     let i = shelf.iter().position(|s| {
         let of = unsafe { &*s.file.as_ptr() };
-        s.epoch == epoch && of.flags == want && matches!(&of.kind, Kind::Inode(ino, path) if ino.id().1 == st.ino && path.text().as_bytes() == key && path.ns() == Some(vfs::mnt_tag(me)))
+        s.epoch == epoch && of.flags == want && matches!(&of.kind, Kind::Inode(ino, path) if ino.id().1 == st.ino && path.text().as_bytes() == key && path.clear(vfs::mnt_tag(me), ver))
     });
     let Some(i) = i else {
         drop(shelf);
@@ -2520,7 +2536,7 @@ impl OpenFile {
             let d = match dir.readdir_cookies() {
                 Some(r) => Dirents { list: r?.into_iter().map(|(p, e)| (p, e.ino, e.name, e.mode)).collect(), hashed: true, generation },
                 None => {
-                    let parent = vfs::resolve("", &vfs::normalize(&path.here(), ".."), true).unwrap_or_else(|_| dir.clone());
+                    let parent = vfs::dotdot(&path.here(), dir);
                     let mut list = Vec::new();
                     list.push((0, dir.meta().ino, String::from("."), vfs::S_IFDIR));
                     list.push((1, parent.meta().ino, String::from(".."), vfs::S_IFDIR));
@@ -2613,7 +2629,7 @@ impl OpenFile {
             }
         }
         if pos == 1 && !full {
-            let parent = vfs::resolve("", &vfs::normalize(&path, ".."), true).unwrap_or_else(|_| dir.clone());
+            let parent = vfs::dotdot(&path, &dir);
             full = !put(out, parent.meta().ino, "..", vfs::S_IFDIR, 1);
             if !full {
                 pos = 2;
@@ -3024,11 +3040,11 @@ pub fn fast_getcwd(me: &proc::Proc, buf: usize, len: usize) -> Option<i64> {
     let _gate = if files.private() { None } else { Some(files.get().gate.read()?) };
     let t = files.get();
     // chroot の中と、たしかめてからディレクトリが消えたときは大きなロックの道で (sysfile::getcwd)
-    // (印のあるディレクトリ (home.rs) も: 名前がない)
-    if !t.root.is_empty() || t.cwd_seen.get() != crate::vfs::dirs_gone() || t.cwd.starts_with('\0') {
+    // (名前で見えないディレクトリ (home.rs) も)
+    if !t.at_root() || t.cwd_seen.get() != crate::vfs::dirs_gone() || !t.cwd_spot().clear(crate::vfs::mnt_tag(me), crate::vfs::mounts_ver()) {
         return None;
     }
-    let cwd = t.cwd.as_bytes();
+    let cwd = t.cwd_spot().text().as_bytes();
     let n = cwd.len() + 2;
     if n > len {
         return None;

@@ -1242,8 +1242,8 @@ pub fn fast_mmap_file(me: &crate::proc::Proc, fd: u64, len: usize, prot: u64, of
     if of.hsm || of.locked || held(&crate::file::OPEN_WATCHED) || held(&crate::file::LEASES) {
         return None;
     }
-    // ほかのマウントの namespace で開いたものは、名前に印がつく (home.rs)
-    if path.ns() != Some(crate::vfs::mnt_tag(me)) {
+    // 名前で見えないもの (home.rs) は、写しに開いたものを持たせる (Vma::file): ふつうの道
+    if !path.clear(crate::vfs::mnt_tag(me), crate::vfs::mounts_ver()) {
         return None;
     }
     // 実行できるように写すなら、noexec のマウントのものか (EPERM) はふつうの道で
@@ -3318,9 +3318,10 @@ impl PageTable {
         }
     }
 
-    /// 名前を f で書きかえる (proc::rename_paths)。dirs (dir_bit) のどれかの下の名前がなければなめない (空ならいつもなめる)。
+    /// 名前を f で書きかえる (proc::turn)。dirs (dir_bit) のどれかの下の名前がなければなめない (空ならいつもなめる)。
     /// 写しが持っている開いたもの (Vma::file) は open に。変わる (apply なら変えた) ものがあれば true
-    pub fn rename_vmas(&mut self, dirs: &[u8], f: crate::proc::Rename, open: &mut dyn FnMut(&crate::file::FileRef) -> bool, apply: bool) -> bool {
+    #[allow(clippy::type_complexity)]
+    pub fn rename_vmas(&mut self, dirs: &[u8], f: &dyn Fn(&str, (usize, u64)) -> Option<alloc::string::String>, open: &mut dyn FnMut(&crate::file::FileRef) -> bool, apply: bool) -> bool {
         let _m = self.mutating();
         if self.name_dirs.0 != self.named {
             let mut sum = [0u64; 4];
@@ -3335,7 +3336,7 @@ impl PageTable {
         let mut hit = false;
         for v in self.vmas.values_mut() {
             let Backing::File { ino, .. } = &v.back else { continue };
-            if let Some(new) = v.name.as_deref().and_then(|n| f(n, Some(ino.id()), false)) {
+            if let Some(new) = v.name.as_deref().and_then(|n| f(n, ino.id())) {
                 hit = true;
                 if apply {
                     v.name = Some(alloc::rc::Rc::from(new));
@@ -3688,12 +3689,15 @@ impl PageTable {
         self.vmas.iter().filter(|(_, v)| matches!(v.back, Backing::File { .. })).map(|(&s, v)| (s, v.end)).collect()
     }
 
-    /// ちょうど s から e の、ファイルを写した領域 (map_files の 1 つ): (読める, 書ける (共有で書ける), パス, inode)。領域は番地で
-    /// 引く (1 つ見るたびにみなを並べると、写したものの数の 2 乗かかる)
-    pub fn file_map(&self, s: usize, e: usize) -> Option<(bool, bool, alloc::string::String, InodeRef)> {
+    /// ちょうど s から e の、ファイルを写した領域 (map_files の 1 つ): (読める, 書ける (共有で書ける), いまのプロセスの文字でのパス,
+    /// inode)。ns は写している人のマウントの namespace。領域は番地で引く (1 つ見るたびにみなを並べると、写したものの数の 2 乗かかる)
+    pub fn file_map(&self, ns: &Option<alloc::rc::Rc<crate::vfs::MountNs>>, s: usize, e: usize) -> Option<(bool, bool, alloc::string::String, InodeRef)> {
         let v = self.vmas.get(&s).filter(|v| v.end == e)?;
         let Backing::File { ino, .. } = &v.back else { return None };
-        let path = v.name.as_deref().map_or("", |n| n.trim_start_matches('/')).into();
+        let path = match v.file.as_ref().and_then(|f| f.try_borrow().ok()?.node().map(|(_, s)| s.here().into_owned())) {
+            Some(p) => p,
+            None => crate::vfs::from_ns_on(ns, v.name.as_deref().map_or("", |n| n.trim_start_matches('/')), ino.id().0),
+        };
         Some((v.prot & PROT_READ != 0, v.shared && v.prot & PROT_WRITE != 0, path, ino.clone()))
     }
 

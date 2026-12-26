@@ -3,6 +3,7 @@
 //   PT_INTERP (動的リンク) があれば、そのインタプリタ (ld.so) も置いて、そちらから始める
 //   (AT_BASE にその場所、AT_ENTRY にプログラムの入口を渡す。あとは ld.so が共有ライブラリを読む)
 use crate::arch::abi::PLATFORM;
+use crate::home::Spot;
 use crate::memlayout::PGSIZE;
 use crate::vm::{pg_down, pg_up, Backing, PageTable, PROT_EXEC, PROT_READ, PROT_RW, PROT_WRITE};
 use alloc::string::String;
@@ -177,27 +178,28 @@ pub fn exec_target(t: Target, argv: &[Vec<u8>], envp: &[Vec<u8>]) -> Result<Imag
 /// ふつうのファイルで x がある、LSM の移りかた (AppArmor のプロファイル)。execveat の AT_EXECVE_CHECK はここまでで 0。
 /// 開いた口も返す (exec_open。AT_EXECVE_CHECK は捨てて閉じる)
 pub fn check(exe: &str, ino: &crate::vfs::InodeRef) -> Result<(crate::security::Bprm, crate::file::FileRef), i64> {
+    let at = Spot::new(String::from(exe));
     open_exec(exe)?;
     let m = ino.meta();
     if m.mode & crate::vfs::S_IFMT != crate::vfs::S_IFREG || !crate::cred::current().may(&m, crate::cred::X, false) {
         return Err(-EACCES);
     }
     // noexec のマウントのものは実行できない (Linux の do_open_execat の path_noexec)
-    if crate::vfs::mount_flags(exe.trim_start_matches('/')) & crate::vfs::ATTR_NOEXEC != 0 {
+    if crate::vfs::mount_flags(&at.here()) & crate::vfs::ATTR_NOEXEC != 0 {
         return Err(-EACCES);
     }
-    let f = exec_open(exe, ino)?;
+    let f = exec_open(exe, at, ino)?;
     Ok((crate::security::bprm_creds_for_exec(exe, m.uid)?, f))
 }
 
 /// exec で開く (Linux の do_open_execat → do_dentry_open の fsnotify_open_perm: __FMODE_EXEC なので FAN_OPEN_EXEC_PERM、
 /// それから FAN_OPEN_PERM。開けたら vfs_open の fsnotify_open で OPEN | OPEN_EXEC)。読むだけの口 (FMODE_READ |
 /// __FMODE_EXEC): exec の中の読みは kread、閉じると CLOSE_NOWRITE
-fn exec_open(path: &str, ino: &crate::vfs::InodeRef) -> Result<crate::file::FileRef, i64> {
+fn exec_open(path: &str, at: Spot, ino: &crate::vfs::InodeRef) -> Result<crate::file::FileRef, i64> {
     use crate::vfs::notify;
     notify::perm(path, ino, notify::FS_OPEN_EXEC_PERM)?;
     notify::perm(path, ino, notify::FS_OPEN_PERM)?;
-    let f = crate::file::new(crate::file::Kind::Inode(ino.clone(), String::from(path).into()), 0);
+    let f = crate::file::new(crate::file::Kind::Inode(ino.clone(), at), 0);
     notify::file_event(path, ino, notify::IN_OPEN | notify::FS_OPEN_EXEC);
     Ok(f)
 }
@@ -260,6 +262,7 @@ fn exec_depth(
 ) -> Result<Image, i64> {
     let cwd = crate::proc::current_cwd();
     let (exe, ino) = (t.exe, t.ino);
+    let at = Spot::new(exe.clone());
     ino.ready(crate::vfs::Soon::Attr);
     let m = ino.meta();
     let (mut bprm, file) = match bprm {
@@ -268,10 +271,10 @@ fn exec_depth(
             if m.mode & crate::vfs::S_IFMT != crate::vfs::S_IFREG || !crate::cred::current().may(&m, crate::cred::X, false) {
                 return Err(-EACCES);
             }
-            if crate::vfs::mount_flags(exe.trim_start_matches('/')) & crate::vfs::ATTR_NOEXEC != 0 {
+            if crate::vfs::mount_flags(&at.here()) & crate::vfs::ATTR_NOEXEC != 0 {
                 return Err(-EACCES);
             }
-            (b, exec_open(&exe, &ino)?)
+            (b, exec_open(&exe, at.clone(), &ino)?)
         }
         None => check(&exe, &ino)?,
     };
@@ -309,7 +312,7 @@ fn exec_depth(
     // nosuid のマウントのものと、よその特権のない人が作ったファイルシステムのものは setuid / setgid を見ない (Linux の
     // bprm_fill_uid の mnt_may_suid)。ユーザーの namespace の
     // 中では、持ち主と組がどちらもその namespace に写っているときだけ (vfsuid_has_mapping と vfsgid_has_mapping)
-    let suid_ok = crate::vfs::may_suid(exe.trim_start_matches('/'), &ino);
+    let suid_ok = crate::vfs::may_suid(&at.here(), &ino);
     let setid_ok = suid_ok && crate::ns::inode_mapped(crate::cred::current(), m.uid, m.gid);
     let setuid = (m.mode & crate::cred::S_ISUID != 0 && setid_ok).then_some(m.uid);
     let setgid = (m.mode & crate::cred::S_ISGID != 0 && m.mode & 0o010 != 0 && setid_ok).then_some(m.gid);
@@ -349,8 +352,9 @@ fn exec_depth(
     let (entry, interp_base) = match &main.interp {
         Some(ip) => {
             let (ipath, iino) = open_interp(&cwd, ip)?;
+            let iat = Spot::new(ipath.clone());
             open_exec(&ipath)?;
-            let ifile = exec_open(&ipath, &iino)?;
+            let ifile = exec_open(&ipath, iat, &iino)?;
             bprm.fatal |= !crate::security::bprm_mmap_file(&bprm, &ipath, iino.meta().uid);
             let im = iino.meta();
             nondump |= !crate::cred::current().may(&im, crate::cred::R, false);

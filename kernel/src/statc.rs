@@ -351,24 +351,30 @@ fn usable(p: &Proc) -> Option<Cwd<'_>> {
     let files = p.files.as_ref()?;
     let f = files.get();
     let gate = if files.private() { None } else { Some(f.gate.read()?) };
-    // 消したディレクトリや、印のあるディレクトリ (ほかの namespace、はなれたマウント: home.rs) にいるなら、その inode からたどる:
-    // ふつうの道で
-    if !f.root.is_empty() || f.cwd.ends_with(crate::vfs::DELETED) || f.cwd.starts_with('\0') {
+    if !f.at_root() {
         return None;
     }
-    Some(Cwd { cwd: f.cwd.as_str(), _gate: gate })
+    Some(Cwd { cwd: f.cwd_spot(), tag: crate::vfs::mnt_tag(p), ver: crate::vfs::mounts_ver(), _gate: gate })
 }
 
 /// いまのディレクトリと、それを読んでいるあいだの門 (usable)
 struct Cwd<'a> {
-    cwd: &'a str,
+    cwd: &'a crate::home::Spot,
+    tag: u64,
+    ver: u64,
     _gate: Option<crate::proc::GateRead<'a>>,
 }
 
 impl Cwd<'_> {
+    /// path をつなぐ元。消したディレクトリや、名前で見えないディレクトリ (ほかの namespace、はなれたマウント、かくれたもの:
+    /// home.rs) からの相対は、その inode からたどる: ふつうの道で (None)
     // [lockless]
-    fn as_bytes(&self) -> &[u8] {
-        self.cwd.as_bytes()
+    fn base(&self, path: &[u8]) -> Option<&[u8]> {
+        if path.first() == Some(&b'/') {
+            return Some(b"");
+        }
+        let cwd = self.cwd.text();
+        (self.cwd.clear(self.tag, self.ver) && !cwd.ends_with(crate::vfs::DELETED)).then_some(cwd.as_bytes())
     }
 }
 
@@ -406,7 +412,7 @@ fn write(path: &str, follow: bool, found: Option<(&crate::vfs::InodeRef, bool)>)
     let p = crate::proc::current();
     let Some(cwd) = usable(p) else { return };
     let mut norm = [0u8; PATH];
-    let Some((len, tail)) = normalize(cwd.as_bytes(), path.as_bytes(), &mut norm) else { return };
+    let Some((len, tail)) = cwd.base(path.as_bytes()).and_then(|b| normalize(b, path.as_bytes(), &mut norm)) else { return };
     let key = &norm[..len];
     // name/ と . の答えは、たどったディレクトリ (ふつうの道はほかを ENOTDIR に)
     let follow = follow || tail != Tail::Name;
@@ -731,7 +737,7 @@ pub fn lookup_statx(p: &Proc, dirfd: i64, pathp: usize, flags: u64, mask: u32, b
         find(p, dirfd, pathp, follow, false, &mut norm).and_then(|(a, len, base, follow)| match a {
             // マウントがわからなければ、ふつうの道へ
             Answer::Found(_, _, _, _, 0) => None,
-            Answer::Found(s, mg, _, fresh, mnt) => now_stat(p, &norm[..len], follow, s, fresh, base).and_then(|s| p.pt().copy_out_nofault(buf, &s.to_statx(mask, mg, (mnt & !(crate::vfs::WORD_ROOT | crate::vfs::WORD_RO), mnt & crate::vfs::WORD_ROOT != 0))).then_some(0)),
+            Answer::Found(s, mg, _, fresh, mnt) => now_stat(p, &norm[..len], follow, s, fresh, base).and_then(|s| p.pt().copy_out_nofault(buf, &s.to_statx(mask, mg, (mnt & crate::vfs::WORD_ID, mnt & crate::vfs::WORD_ROOT != 0))).then_some(0)),
             Answer::Missing(looked) => Some(missing(p, STATX, &norm[..len], looked)),
         })
     };
@@ -901,17 +907,22 @@ fn find(p: &Proc, dirfd: i64, pathp: usize, follow: bool, ino: bool, norm: &mut 
     let cwd = usable(p)?;
     // 開いているディレクトリからのものは、そのディレクトリのパスから (dir_base)。絶対のパスは dirfd を見ない
     let ((len, tail), base) = if dirfd == AT_FDCWD || path[0] == b'/' {
-        (normalize(cwd.as_bytes(), path, norm)?, None)
+        (normalize(cwd.base(path)?, path, norm)?, None)
     } else {
         let mut buf = [0u8; PATH];
         let (blen, dir) = dir_base(p, dirfd, &mut buf)?;
         (normalize(&buf[..blen], path, norm)?, Some((blen, dir)))
     };
     // cwd と fd の表はもう見ない (門を出る: ほかのスレッドの chdir や close を、ext4 で引くあいだ待たせない)
+    let ver = cwd.ver;
     drop(cwd);
     let follow = follow || tail != Tail::Name;
     // 表になければ (古ければ)、親のディレクトリから名前を 1 つ引いて (learn_lookup)
     let a = check(p, &norm[..len], follow, ino).or_else(|| learn_lookup(p, &norm[..len], follow, base))?;
+    // ディレクトリからの相対なら、引くあいだにマウントの表が変わっていないか (変わると、その名前は、かぶせたものを指すかもしれない)
+    if path[0] != b'/' && crate::vfs::mounts_ver() != ver {
+        return None;
+    }
     // name/ と . は、ディレクトリでなければふつうの道 (ENOTDIR) へ。. は、呼んだ人がそこを通れるときだけ (でなければ
     // ふつうの道が EACCES)
     if tail != Tail::Name
@@ -937,8 +948,8 @@ fn dir_base(p: &Proc, dirfd: i64, out: &mut [u8; PATH]) -> Option<(usize, u64)> 
     let of = unsafe { &*fd.file.as_ptr() };
     let crate::file::Kind::Inode(ino, path) = &of.kind else { return None };
     let key = path.text().as_bytes();
-    // ほかのマウントの namespace で開いたものは、その表で (ふつうの道で)
-    if !ino.fast_stat() || key.len() > PATH || path.ns() != Some(crate::vfs::mnt_tag(p)) {
+    // 名前で見えないもの (ほかのマウントの namespace で開いたもの、かくれたもの) は、ふつうの道で
+    if !ino.fast_stat() || key.len() > PATH || !path.clear(crate::vfs::mnt_tag(p), crate::vfs::mounts_ver()) {
         return None;
     }
     match check(p, key, true, false)? {
@@ -961,9 +972,15 @@ pub fn dir_lookup(p: &Proc, dirfd: i64, dpath: &[u8], norm: &mut [u8; PATH]) -> 
         return None;
     }
     let cwd = usable(p)?;
-    let (len, _) = normalize(cwd.as_bytes(), dpath, norm)?;
+    let (len, _) = normalize(cwd.base(dpath)?, dpath, norm)?;
+    let ver = cwd.ver;
     drop(cwd);
-    match check(p, &norm[..len], true, false)? {
+    let a = check(p, &norm[..len], true, false)?;
+    // find と同じ
+    if dpath.first() != Some(&b'/') && crate::vfs::mounts_ver() != ver {
+        return None;
+    }
+    match a {
         Answer::Found(st, _, _, _, mnt) if st.mode & 0o170000 == 0o040000 => Some((st.ino, len, mnt)),
         _ => None,
     }

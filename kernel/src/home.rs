@@ -1,83 +1,30 @@
-// 開いたもの (fd、cwd、根) がどのマウントの namespace のものか (Linux の struct path の mnt にあたる)
+// 開いたもの (fd、cwd、根) がどのマウントのものか (Linux の struct path: マウントと、その中のもの)
 //
-// aios は開いたもののパスを文字で覚え、マウントの印 (読むだけ、nosuid、nodev、noexec) は、その文字でマウントの表を引いて見る。
-// 表は namespace ごとなので、開いた namespace もいっしょに覚える (Spot)。ほかの namespace の人が使うときだけ、頭に印をつけた文字
-// ("\0ns:番号/…"。はなれたマウントの "\0mnt:番号/…" と同じ考え) にして渡し、パスから引く関数 (vfs) は、印の namespace の表で引く。
-// 印をつけないと、読むだけのマウントで開いたディレクトリの fd が、そこを書けるように見ている namespace では書けてしまう
+// 名前 (文字) だけで覚えると、あとからマウントしたものと区別がつかない: 読むだけのマウントのディレクトリを開いてから、その上に
+// ほかのものをかぶせると、同じ名前が、書けるマウントを指す。なので、開いたときのマウントの番号と、マウントの根からのパスを持つ (Spot)。
+//
+// パスから引く関数 (vfs) に渡すのは文字: いまのプロセスに、その名前で見えるなら、ふつうの名前。ほかのマウントの namespace のもの、
+// 上にかぶせたものの下にかくれたもの、はなれたマウント (fsmount、open_tree) と、外したマウントのものは、印をつけた文字
+// ("\0mnt:番号/マウントの根からのパス")。0 番は、マウントの表にいないもの (memfd など: 書けて、印はない)
 use alloc::borrow::Cow;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 
-/// なくなった namespace にあったマウント 1 つ (印だけ。ファイルシステムは持たない)
-pub struct Stone {
-    /// マウント先 (先頭 / なし。根は "")
-    pub target: String,
-    pub id: u32,
-    pub ro: bool,
-    pub attrs: u32,
-    pub fs: usize,
-    pub root_path: String,
+const MARK: &str = "\0mnt:";
+
+/// マウント mnt の、その根からのパス rel (先頭 / なし) に印をつける
+pub fn mark(mnt: u32, rel: &str) -> String {
+    let sep = if rel.is_empty() { "" } else { "/" };
+    alloc::format!("{}{}{}{}", MARK, mnt, sep, rel)
 }
 
-/// マウントの namespace の名札。その namespace で開いたものが持つ: namespace がなくなっても、持つものがあるあいだは、マウントの印が
-/// のこる (Linux は開いたものがマウントを持つ)
-pub struct Home {
-    pub id: u64,
-    tomb: crate::spinlock::SpinLock<Option<Arc<[Stone]>>>,
-}
-
-/// 名札をみな (番号から引くため)
-static HOMES: crate::spinlock::SpinLock<Vec<Weak<Home>>> = crate::spinlock::SpinLock::new(Vec::new());
-
-impl Home {
-    pub fn new(id: u64) -> Arc<Home> {
-        let h = Arc::new(Home { id, tomb: crate::spinlock::SpinLock::new(None) });
-        let mut all = HOMES.lock();
-        all.retain(|w| w.strong_count() > 0);
-        all.push(Arc::downgrade(&h));
-        h
-    }
-
-    /// 番号 id の名札。だれも持っていなければ None
-    pub fn find(id: u64) -> Option<Arc<Home>> {
-        HOMES.lock().iter().find_map(|w| w.upgrade().filter(|h| h.id == id))
-    }
-
-    /// namespace がなくなる: ほかに持つものがあれば、マウントの印をのこす
-    pub fn bury(self: &Arc<Home>, stones: impl FnOnce() -> Vec<Stone>) {
-        if Arc::strong_count(self) > 1 {
-            *self.tomb.lock() = Some(stones().into());
-        }
-    }
-
-    /// なくなった namespace のマウント (まだあれば None)
-    pub fn stones(&self) -> Option<Arc<[Stone]>> {
-        self.tomb.lock().clone()
-    }
-}
-
-const FAR: &str = "\0ns:";
-
-/// namespace id の中のパス path (先頭 / なし) に印をつける
-pub fn mark(id: u64, path: &str) -> String {
-    let sep = if path.is_empty() || path.starts_with('/') { "" } else { "/" };
-    alloc::format!("{}{}{}{}", FAR, id, sep, path)
-}
-
-/// 印のついたパスなら、(namespace の番号, その中のパス (先頭 / なし))
-pub fn split(path: &str) -> Option<(u64, &str)> {
-    let r = path.strip_prefix(FAR)?;
+/// 印のついたパスなら、(マウントの番号, その根からのパス (先頭 / なし))
+pub fn split(path: &str) -> Option<(u32, &str)> {
+    let r = path.strip_prefix(MARK)?;
     let (id, rest) = r.split_once('/').unwrap_or((r, ""));
     Some((id.parse().ok()?, rest))
 }
 
-/// namespace holder の人が持っている文字 path の、(ほんとうの namespace, その中のパス)
-pub fn whose(holder: u64, path: &str) -> (u64, &str) {
-    split(path).unwrap_or((holder, path))
-}
-
-/// 印のところ ("\0ns:5" か "\0mnt:5") と、そのあとのパス (先頭 / なし)。印がなければ ("", path)
+/// 印のところ ("\0mnt:5") と、そのあとのパス (先頭 / なし)。印がなければ ("", path)
 pub fn head(path: &str) -> (&str, &str) {
     if !path.starts_with('\0') {
         return ("", path);
@@ -85,102 +32,133 @@ pub fn head(path: &str) -> (&str, &str) {
     path.split_once('/').unwrap_or((path, ""))
 }
 
-/// 人に見せるときの文字 (Linux の d_path: その namespace の根、はなれたマウントなら、そのマウントの根からのパス。先頭 / なし)
+/// 印をとった文字 (先頭 / なし): 印つきならマウントの根からのパス
 pub fn plain(path: &str) -> &str {
     head(path).1
 }
 
-/// namespace holder の人が持っている文字 path を、いまのプロセスの文字に: 同じ namespace なら印なし、ちがえば印つき
-pub fn here(holder: u64, path: &str) -> Cow<'_, str> {
-    let me = crate::proc::mnt_id();
-    match split(path) {
-        Some((id, p)) if id == me => Cow::Borrowed(p),
-        None if holder != me && !path.starts_with('\0') => Cow::Owned(mark(holder, path.trim_start_matches('/'))),
-        _ => Cow::Borrowed(path),
-    }
-}
-
-/// どの namespace のものか
-#[derive(Clone)]
-enum At {
-    /// はじめの namespace
-    Init,
-    Ns(Arc<Home>),
-    /// マウントの表にいないもの (nsfs の口、memfd: パスは名前だけ)
-    Nowhere,
-}
-
-/// 開いたもののパスと、その namespace。パスを使う人は、いまのプロセスから見た文字 (here) か、その namespace の中での文字 (text) を選ぶ
+/// 開いたもののところ。名前 (path) は、マウントが動いたり、上のディレクトリの名前が変わったりすると新しくする覚え (proc::turn) で、
+/// ほんとうは mnt と、path の base から先
 #[derive(Clone)]
 pub struct Spot {
+    /// マウントの namespace の根からのパス (先頭 / なし)。はなれたマウントと外したマウントなら、その木の根から
     path: String,
-    at: At,
+    /// マウントの番号。0 はマウントの表にいないもの (nsfs の口、memfd) と、いまの根 (Spot::root)
+    mnt: u32,
+    /// path のうち、マウント先の長さ
+    base: u32,
+    /// マウントがどの namespace にあったか (0 はどこにもない)
+    ns: u64,
+    /// ns の人に、path で見えるのをたしかめたときのマウントの表の版 (vfs::mounts_ver)
+    seen: crate::proc::Seen,
 }
 
 impl Spot {
     /// いまのプロセスの文字 path (たどったあと。印つきでも) のもの
     pub fn new(path: String) -> Spot {
-        if let Some((id, p)) = split(&path) {
-            // 名札がもうなければ (だれも持っていないのに namespace がなくなった)、いちばんきびしい印で見る (vfs::Seat)
-            let at = if id == crate::ns::INIT_MNT { At::Init } else { At::Ns(Home::find(id).unwrap_or_else(|| gone(id))) };
-            return Spot { path: p.into(), at };
-        }
-        Spot { path, at: crate::proc::mnt_home().map_or(At::Init, At::Ns) }
+        crate::vfs::spot(path)
     }
 
-    /// マウントの表にいないもの
+    /// 部品から (vfs::spot)
+    pub fn from_parts(path: String, mnt: u32, base: usize, ns: u64) -> Spot {
+        Spot { path, mnt, base: base as u32, ns, seen: Default::default() }
+    }
+
+    /// マウントの表の版 ver のとき、namespace ns の人に path で見えたもの
+    pub fn seen_at(path: String, mnt: u32, base: usize, ns: u64, ver: u64) -> Spot {
+        let seen = crate::proc::Seen::default();
+        seen.set(ver);
+        Spot { path, mnt, base: base as u32, ns, seen }
+    }
+
+    /// seen_at を大きなロックなしの道から。word は vfs::mount_word、ver は引く前に読んだ vfs::mounts_ver
+    pub fn fast(path: String, word: u64, ns: u64, ver: u64) -> Spot {
+        use crate::vfs::{WORD_BASE, WORD_ID, WORD_LEN};
+        Spot::seen_at(path, (word & WORD_ID) as u32, (word >> WORD_BASE & ((1 << WORD_LEN) - 1)) as usize, ns, ver)
+    }
+
+    /// マウントの表にいないもの (Linux のカーネルの中だけのマウント: memfd、nsfs) と、failfs の根
     pub fn nowhere(name: String) -> Spot {
-        Spot { path: name, at: At::Nowhere }
+        Spot::from_parts(name, 0, 0, 0)
     }
 
-    /// マウントの表にいないものとして
-    pub fn detach(&mut self) {
-        self.at = At::Nowhere;
+    /// 見る人のマウントの namespace の根 (いちばん上のもの)。chroot していない根と、はじめの cwd
+    pub fn root() -> Spot {
+        Spot::nowhere(String::new())
     }
 
     // [lockless]
-    pub fn ns(&self) -> Option<u64> {
-        match &self.at {
-            At::Init => Some(crate::ns::INIT_MNT),
-            At::Ns(h) => Some(h.id),
-            At::Nowhere => None,
-        }
+    pub fn is_root(&self) -> bool {
+        self.mnt == 0 && self.path.is_empty()
     }
 
-    /// その namespace の中での文字
+    /// マウントの番号 (0 は、表にいないもの)
+    pub fn mnt(&self) -> u32 {
+        self.mnt
+    }
+
+    /// マウントの根からのパス
+    pub fn rel(&self) -> &str {
+        self.path[self.base as usize..].trim_start_matches('/')
+    }
+
+    /// 名前 (マウントのある namespace の根から)。人に見せるものと、大きなロックなしの道の鍵 (clear のとき)
     // [lockless]
     pub fn text(&self) -> &str {
         &self.path
     }
 
-    /// いまのプロセスから見た文字 (ほかの namespace のものなら印つき)
+    /// マウントの namespace ns の人に、いま (版 ver) text で見えるのをもうたしかめたか
+    // [lockless]
+    pub fn clear(&self, ns: u64, ver: u64) -> bool {
+        self.mnt == 0 || (self.ns == ns && self.seen.get() == ver)
+    }
+
+    /// いまのプロセスから見た文字 (その名前で見えないものは、印つき)
     pub fn here(&self) -> Cow<'_, str> {
-        match self.ns() {
-            Some(id) => here(id, &self.path),
-            None => Cow::Borrowed(&self.path),
+        if self.mnt == 0 {
+            let plain = self.path.is_empty() || self.path.starts_with('\0');
+            return if plain { Cow::Borrowed(&self.path) } else { Cow::Owned(mark(0, &self.path)) };
+        }
+        let (ns, ver) = (crate::proc::mnt_id(), crate::vfs::mounts_ver());
+        if self.clear(ns, ver) {
+            return Cow::Borrowed(&self.path);
+        }
+        if self.ns == ns && crate::vfs::shows(self.mnt, &self.path, self.base as usize) {
+            self.seen.set(ver);
+            return Cow::Borrowed(&self.path);
+        }
+        Cow::Owned(crate::vfs::name_of(self.mnt, self.rel()))
+    }
+
+    /// もう、この名前と、そのうちマウント先の長さと、マウントの namespace か
+    pub fn is(&self, path: &str, base: usize, ns: u64) -> bool {
+        self.path == path && self.base as usize == base && self.ns == ns
+    }
+
+    /// ほかのマウントのところへ (namespace の写し: vfs::follow)
+    pub fn onto(&mut self, mnt: u32, path: String, base: usize, ns: u64) {
+        *self = Spot::from_parts(path, mnt, base, ns);
+    }
+
+    /// このディレクトリの中の name
+    pub fn child(&self, name: &str) -> Spot {
+        let sep = if self.path.is_empty() { "" } else { "/" };
+        Spot::from_parts(alloc::format!("{}{}{}", self.path, sep, name), self.mnt, self.base as usize, self.ns)
+    }
+
+    /// 消したもの: 名前に印を (vfs::DELETED)
+    pub fn deleted(&self) -> Spot {
+        Spot::from_parts(self.path.clone() + crate::vfs::DELETED, self.mnt, self.base as usize, self.ns)
+    }
+}
+
+/// 外したマウントと、はなれたマウントは、さいごの 1 つを手放すと片づける
+impl Drop for Spot {
+    // [lockless]
+    fn drop(&mut self) {
+        if self.mnt != 0 {
+            crate::vfs::let_go(self.mnt);
         }
     }
-
-    /// 名前が変わった (その namespace の中での文字で)
-    pub fn rename(&mut self, path: String) {
-        self.path = path;
-    }
-}
-
-impl From<String> for Spot {
-    fn from(path: String) -> Spot {
-        Spot::new(path)
-    }
-}
-
-/// だれも持っていない namespace の名札 (マウントの印はわからない)
-fn gone(id: u64) -> Arc<Home> {
-    let h = Home::new(id);
-    *h.tomb.lock() = Some(Arc::new([]));
-    h
-}
-
-/// 印つきの文字 (cwd、根) の namespace の名札: 文字といっしょに持って、印をのこす
-pub fn keep(path: &str) -> Option<Arc<Home>> {
-    split(path).and_then(|(id, _)| Home::find(id))
 }

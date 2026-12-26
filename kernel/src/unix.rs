@@ -2280,6 +2280,17 @@ fn held(s: &UnixRef, mut f: impl FnMut(&FileRef, &UnixRef)) {
     }
 }
 
+/// どのソケットの行列にあるファイルも f に (file::each_sent)
+pub fn each_sent(f: &mut dyn FnMut(&FileRef)) {
+    for s in ALL.get().iter().filter_map(|w| w.upgrade()) {
+        let b = s.borrow();
+        b.q.iter().for_each(|m| m.fds.iter().for_each(&mut *f));
+        for e in &b.embryos {
+            e.borrow().q.iter().for_each(|m| m.fds.iter().for_each(&mut *f));
+        }
+    }
+}
+
 /// メッセージの中のソケットに、輪がのこっているか: だれの行列にもないものから順に外していって、外れないものがあるか
 fn cyclic() -> bool {
     let socks: BTreeMap<usize, UnixRef> = ALL.get().iter().filter_map(|w| w.upgrade()).filter(|s| s.flying.load(Ordering::Relaxed) > 0).map(|s| (key(&s), s)).collect();

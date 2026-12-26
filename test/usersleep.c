@@ -477,6 +477,8 @@ int main(int argc, char **argv) {
     }
     char f[320];
     snprintf(f, sizeof f, "%s/file", work);
+    // 開いたままだと、外してもファイルシステムは残り、終わるときの close の FLUSH が、もういないサーバーを待つ (Linux も)
+    close(fd);
     unlink(f), rmdir(work), umount2(mnt, MNT_DETACH), rmdir(mnt);
     printf("usersleep: %d calls (%d not here, %d made the other thread wait), %d failed\n", count, skipped, waits, bad);
     fflush(stdout);

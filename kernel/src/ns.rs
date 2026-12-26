@@ -1764,7 +1764,7 @@ pub fn listns(reqp: usize, idsp: usize, nr: usize, flags: u64) -> Result<i64, i6
 fn open(w: Which) -> Result<i64, i64> {
     const EMFILE: i64 = 24;
     let name = alloc::format!("{}:[{}]", w.name(), w.id());
-    let f = crate::file::new(crate::file::Kind::Inode(Rc::new(NsInode { which: w }), name.into()), 0);
+    let f = crate::file::new(crate::file::Kind::Inode(Rc::new(NsInode { which: w }), crate::home::Spot::nowhere(name)), 0);
     crate::proc::current().files().add(f, true, 0).map(|fd| fd as i64).ok_or(-EMFILE)
 }
 

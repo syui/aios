@@ -293,7 +293,7 @@ fn source(pathp: usize) -> Result<(Source, String), i64> {
             Ok((Source::Part(p), n))
         }
         vfs::S_IFREG => {
-            let name = if path.starts_with('/') { path } else { alloc::format!("/{}/{}", crate::proc::current().files().cwd, path).replace("//", "/") };
+            let name = if path.starts_with('/') { path } else { alloc::format!("/{}/{}", crate::home::plain(&crate::proc::current().files().cwd()), path).replace("//", "/") };
             Ok((Source::File(ino), name))
         }
         _ => Err(crate::why::inval()),

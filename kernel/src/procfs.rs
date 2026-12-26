@@ -18,6 +18,7 @@
 //   /proc/net/pnp       DHCP でもらった DNS (Linux の ip=dhcp と同じ形。/etc/resolv.conf はここへのリンク)
 //   /proc/driver/...    ドライバの置くもの (NVIDIA: nvidia.rs)
 //   /proc/sys/...       カーネルの値 (sysctl.rs の表。root は書ける)
+use crate::home::Spot;
 use crate::ns::IdFile;
 use crate::proc::{self, Proc, State};
 use crate::vfs::*;
@@ -805,7 +806,7 @@ impl ProcInode {
             // そのプロセスの namespace の表を、そのプロセスの chroot の根から
             Node::MountInfo(pid) => {
                 let p = leader(pid)?;
-                let root = p.files.as_ref().map(|f| f.get().root.trim_start_matches('/').to_string()).unwrap_or_default();
+                let root = p.files.as_ref().map_or_else(Spot::root, |f| f.get().root_spot().into_owned());
                 crate::vfs::mountinfo_text_of(p.cred.ns.mnt.clone(), &root)
             }
             Node::TaskFile(pid, tid, k) => {
@@ -1486,7 +1487,7 @@ impl Inode for ProcInode {
             let l = leader(pid).ok()?;
             let pt = &l.mm().pt;
             let _h = pt.hold();
-            return pt.file_map(s, e).map(|m| (crate::home::here(l.cred.ns.mnt_id(), &m.2).into_owned(), m.3));
+            return pt.file_map(&l.cred.ns.mnt, s, e).map(|m| (m.2, m.3));
         }
         // ns のリンク: nsfs の口 (setns で入れる。開いているあいだ namespace はなくならない)
         if let Node::NsLink(pid, k) = self.node {
@@ -1546,7 +1547,7 @@ impl Inode for ProcInode {
                 let rw = leader(pid).ok().and_then(|l| {
                     let pt = &l.mm().pt;
                     let _h = pt.hold();
-                    pt.file_map(s, e).map(|m| (m.0, m.1))
+                    pt.file_map(&l.cred.ns.mnt, s, e).map(|m| (m.0, m.1))
                 });
                 let (r, w) = rw.unwrap_or((false, false));
                 S_IFLNK | if r { 0o400 } else { 0 } | if w { 0o200 } else { 0 }
@@ -1919,13 +1920,12 @@ impl Inode for ProcInode {
                 let l = leader(pid)?;
                 let pt = &l.mm().pt;
                 let _h = pt.hold();
-                pt.file_map(s, e).map(|m| crate::vfs::seen(&crate::home::here(l.cred.ns.mnt_id(), &m.2))).ok_or(-ENOENT)
+                pt.file_map(&l.cred.ns.mnt, s, e).map(|m| crate::vfs::seen(&m.2)).ok_or(-ENOENT)
             }
             Node::Cwd(pid) => {
                 let l = leader(pid)?;
-                let f = l.files();
-                let name = crate::vfs::seen(&crate::home::here(l.cred.ns.mnt_id(), &f.cwd));
-                Ok(match &f.cwd_ino {
+                let name = crate::vfs::seen(&proc::seats(l).ok_or(-ENOENT)?.0);
+                Ok(match &l.files().cwd_ino {
                     Some(i) => crate::vfs::cwd_name(name, i),
                     None => name,
                 })
@@ -1934,18 +1934,17 @@ impl Inode for ProcInode {
             // failfs の根 (fchroot の FD_FAILFS_ROOT) は Linux の failfs_dname と同じ名前
             Node::RootLink(pid) => {
                 let l = leader(pid)?;
-                let root = &l.files().root;
-                Ok(if root == crate::vfs::FAILFS { "failfs:/".into() } else { crate::vfs::seen(&crate::home::here(l.cred.ns.mnt_id(), root)) })
+                let root = proc::seats(l).ok_or(-ENOENT)?.1;
+                Ok(if root == crate::vfs::FAILFS { "failfs:/".into() } else { crate::vfs::seen(&root) })
             }
             Node::Exe(pid) => {
                 let p = leader(pid)?;
                 // カーネルのスレッドにはプログラムがない (Linux も ENOENT)
                 p.mm.as_ref().filter(|_| !p.kthread).ok_or(-ENOENT)?;
                 // 消した (新しいものに置きかえた) プログラムは " (deleted)" つき (Linux の d_path)
-                let name = crate::vfs::seen(&crate::home::here(p.cred.ns.mnt_id(), &p.mm().exe));
                 Ok(match proc::exe_file(p) {
-                    Some((_, i)) => crate::vfs::cwd_name(name, &i),
-                    None => name,
+                    Some((name, i)) => crate::vfs::cwd_name(crate::vfs::seen(&name), &i),
+                    None => crate::vfs::seen(&crate::vfs::from_ns(&p.cred.ns.mnt, &p.mm().exe)),
                 })
             }
             Node::Fd(pid, n) => fd_target(pid, n),
@@ -2099,7 +2098,7 @@ impl Inode for ProcInode {
                 let l = leader(p)?;
                 let pt = &l.mm().pt;
                 let _h = pt.hold();
-                pt.file_map(s, e).ok_or(-ENOENT)?;
+                pt.file_map(&l.cred.ns.mnt, s, e).ok_or(-ENOENT)?;
                 Node::MapFile(p, s, e)
             }
             (Node::Pid(p), "net") => {

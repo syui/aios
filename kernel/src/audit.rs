@@ -537,7 +537,7 @@ fn names_ctx() -> Option<&'static mut Ctx> {
 fn alloc_name(c: &mut Ctx, typ: NameType) -> usize {
     c.names.push(Name { name: None, len: None, typ, inode: None });
     if c.pwd.is_none() {
-        c.pwd = Some(format!("/{}", crate::home::plain(&proc::current().files().cwd)));
+        c.pwd = Some(format!("/{}", crate::home::plain(&proc::current().files().cwd())));
     }
     c.names.len() - 1
 }
@@ -855,7 +855,7 @@ fn log_exit(ret: Option<i64>) {
 
 /// 本当のパスを、いまのプロセスの根 (chroot) から見たパスに
 fn seen_from_root(path: &str) -> String {
-    let root = format!("/{}", proc::current().files().root.trim_start_matches('/'));
+    let root = format!("/{}", proc::current().files().root().trim_start_matches('/'));
     if root == "/" || !path.starts_with(&root) {
         return String::from(path);
     }
@@ -1477,15 +1477,14 @@ fn audit_parent(dirfd: i64, path: &str) -> Option<vfs::Parent> {
     sysfile::last_at_dead(dirfd, path).ok().filter(|p| p.last == vfs::Last::Norm)
 }
 
-/// 親のパス (Parent の full から)
 fn parent_path(p: &vfs::Parent) -> String {
-    alloc::format!("/{}", sysfile::dir_of(&p.full))
+    alloc::format!("/{}", p.home())
 }
 
 fn audit_lookup(dirfd: i64, path: &str, follow: bool) -> Option<(String, vfs::InodeRef)> {
     match sysfile::base_ino(dirfd, path).ok()? {
         Some((dir, dir_path)) => vfs::lookup_at(&dir, &dir_path, path, follow).ok(),
-        None => vfs::lookup(&proc::current().files().cwd.clone(), path, follow).ok(),
+        None => vfs::lookup(&proc::current().files().cwd(), path, follow).ok(),
     }
 }
 

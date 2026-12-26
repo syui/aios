@@ -19,6 +19,7 @@
 // struct pid の attr にあたる「片づけられたときの exit_code」は、pidfd を開いたことのある番号だけ ATTRS に置き (Linux も
 // pidfd がなかった pid には残さない)、その番号の pidfd がみな閉じたら消す。拡張属性 (trusted.*: Linux の pidfs_attr の xattrs) も
 // そこに: ついていれば、pidfd がみな閉じても、プロセスがいるあいだは残す
+use crate::home::Spot;
 use crate::spinlock::SpinLock;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -213,7 +214,7 @@ pub fn ioctl(pid: u32, thread: bool, req: u64, arg: usize) -> Result<i64, i64> {
         return Err(-EACCES);
     }
     let dead = t.state == crate::proc::State::Zombie;
-    let (path, ino, flags) = if nr <= 10 {
+    let (at, ino, flags) = if nr <= 10 {
         let kind = SPACES[nr as usize - 1];
         // 終わったものは、もう namespace を持たない (Linux の exit_task_namespaces)
         if dead {
@@ -223,7 +224,7 @@ pub fn ioctl(pid: u32, thread: bool, req: u64, arg: usize) -> Result<i64, i64> {
             return Err(-EOPNOTSUPP);
         }
         let (name, ino) = crate::ns::ns_file(kind, t);
-        (name, ino, crate::file::O_RDONLY)
+        (Spot::nowhere(name), ino, crate::file::O_RDONLY)
     } else {
         let what = match nr {
             _ if dead => None,
@@ -232,9 +233,9 @@ pub fn ioctl(pid: u32, thread: bool, req: u64, arg: usize) -> Result<i64, i64> {
             _ => crate::proc::root_dir(t),
         };
         let (path, ino) = what.ok_or(-ENOENT)?;
-        (path, ino, crate::file::O_PATH)
+        (Spot::new(path), ino, crate::file::O_PATH)
     };
-    let f = crate::file::new(crate::file::Kind::Inode(ino, path.into()), flags);
+    let f = crate::file::new(crate::file::Kind::Inode(ino, at), flags);
     crate::proc::current().files().add(f, true, 0).map(|fd| fd as i64).ok_or(-24)
 }
 
