@@ -907,7 +907,7 @@ fn drop_privs_once(ino: &InodeRef, sleep: bool) -> Result<(), i64> {
         return Ok(());
     }
     // ファイルの capability は、だれが書いても消える (Linux の file_remove_privs の security_inode_need_killpriv)
-    if ino.may_have_xattrs() {
+    if if sleep { crate::proc::io_restart(|| ino.may_have_xattrs()) } else { ino.may_have_xattrs() } {
         if sleep {
             ino.ready(Soon::Xattr(false));
         }
@@ -2432,12 +2432,12 @@ pub fn file_accessed(ino: &InodeRef, path: &str, flags: u32) {
     if if attrs & ATTR_ATIME == ATTR_STRICTATIME { m.atime == now } else { until.is_some() } {
         return;
     }
+    ino.ready(Soon::Xattr(false));
     // chattr +A (FS_NOATIME_FL): 印を変えれば inode を書くので、覚えはそのとき古くなる
     if ino.fs_flags().is_ok_and(|f| f & 0x80 != 0) {
         learn(u64::MAX);
         return;
     }
-    ino.ready(Soon::Xattr(false));
     if ino.set_atime(now).is_ok()
         && cached
         && let Some(u) = relatime_until(&Meta { atime: now, ..m }, now)

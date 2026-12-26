@@ -1109,10 +1109,7 @@ fn exec(span: Span, sleep: bool, make: impl FnOnce(*mut u64) -> Cmd) -> Result<(
         issue(d, tag);
     }
     let st = blkq::wait(done, sleep, reap);
-    crate::smp::dev_wait(0, t0);
-    if sleep {
-        crate::smp::DISK_SLEPT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    }
+    crate::smp::disk_wait(t0, sleep);
     if st != 0 {
         IO_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return Err(st);

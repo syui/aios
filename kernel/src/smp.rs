@@ -887,8 +887,11 @@ pub fn account(cause: Cause, ns: u64, slept: bool, now: u64) {
 /// 2 はスケジューラが次を選んでページ表を載せるまで (ロックを持ったまま)。3 は起こされてから走りだすまで (待ち時間)。
 /// 大きなロックを持ったまま待つものがどれだけあるかを /proc/bkl で見るため
 pub static DEV_WAIT: [(AtomicU64, AtomicU64); 4] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 4];
-/// ディスクを眠って待った読みの数。数えるのは装置 (Linux の vm_event の数と同じく、数は core に置く)
+/// ディスクを眠って待った数。数えるのは装置 (Linux の vm_event の数と同じく、数は core に置く)
 pub static DISK_SLEPT: AtomicU64 = AtomicU64::new(0);
+/// ディスクを、眠らずに、大きなロックを持ったまま待った数、合わせた ns、いちばん長い ns。そのあいだ、ほかの CPU はカーネルに
+/// 入れない: 答えの遅いディスク (USB) では、機械がまるごと固まって見える
+pub static DISK_HELD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// AF_UNIX の大きなロックなしの read / write (unix.rs の fast_rw) の数: 書いた、読んだ、ふつうの道へ
 pub static UNIX_FAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -896,6 +899,19 @@ pub static UNIX_FAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub fn dev_wait(i: usize, t0: u64) {
     DEV_WAIT[i].0.fetch_add(1, Ordering::Relaxed);
     DEV_WAIT[i].1.fetch_add(crate::timer::uptime_ns().saturating_sub(t0), Ordering::Relaxed);
+}
+
+/// ディスクを t0 から待ちおわった (sleep: 眠って待った)
+pub fn disk_wait(t0: u64, sleep: bool) {
+    dev_wait(0, t0);
+    if sleep {
+        DISK_SLEPT.fetch_add(1, Ordering::Relaxed);
+    } else if crate::proc::try_current().is_some() {
+        let ns = crate::timer::uptime_ns().saturating_sub(t0);
+        DISK_HELD[0].fetch_add(1, Ordering::Relaxed);
+        DISK_HELD[1].fetch_add(ns, Ordering::Relaxed);
+        DISK_HELD[2].fetch_max(ns, Ordering::Relaxed);
+    }
 }
 
 /// いまの番 (放すたびに 1 つ進む: 同じなら、そのあいだ持ったまま)

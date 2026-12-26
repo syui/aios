@@ -2168,7 +2168,7 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
     } | if flags & O_TRUNC != 0 { PW } else { 0 };
     // 変えられないもの (chattr +i、efivarfs) を書くために開くのは EPERM (Linux の inode_permission: 許可を見る前)。
     // 足すだけのもの (+a) は、書くなら O_APPEND で、O_TRUNC なしで (Linux の may_open: 許可のあと)
-    let guard = if want & PW != 0 { ino.guard_flags() } else { 0 };
+    let guard = if want & PW != 0 { proc::io_restart(|| ino.guard_flags()) } else { 0 };
     if guard & 0x10 != 0 {
         return Err(-vfs::EPERM);
     }
@@ -2974,8 +2974,9 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     vfs::check_writable(&n.full())?;
     o.alive()?;
     o.name_ok()?;
-    o.dir.ready(vfs::Soon::Look(&o.name));
+    // 行き先を先に: 書きだまりを待って、長く眠ることがある (そのあいだに、先に読んだものは捨てられる)
     n.dir.ready(vfs::Soon::Replace(&n.name));
+    o.dir.ready(vfs::Soon::Look(&o.name));
     let moving = o.dir.lookup(&o.name)?;
     n.alive()?;
     n.name_ok()?;
