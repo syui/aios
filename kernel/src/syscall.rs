@@ -3159,7 +3159,7 @@ pub fn pidfd_install(pid: u32, thread: bool, nonblock: bool) -> Result<i32, i64>
     let fl = crate::file::O_RDWR | if thread { crate::file::PIDFD_THREAD } else { 0 } | if nonblock { crate::file::O_NONBLOCK } else { 0 };
     let f = crate::file::new(crate::file::Kind::PidFd(pid), fl);
     crate::pidfd::opened(pid);
-    let fd = proc::current().files().add(f, true, 0).ok_or(-24)?;
+    let fd = proc::current().files().add(f, true, 0)?;
     Ok(fd as i32)
 }
 

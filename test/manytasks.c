@@ -196,6 +196,8 @@ static void limit(void) {
         kill(0, SIGTERM);
         while (wait(0) > 0)
             ;
+        printf("# limit: %d forks, then %s\n", n, strerror(e));
+        fflush(stdout);
         _exit(n > 0 && n < 200 && e == EAGAIN ? 0 : 1);
     }
     int st;

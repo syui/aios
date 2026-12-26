@@ -197,6 +197,7 @@ pub fn check(exe: &str, ino: &crate::vfs::InodeRef) -> Result<(crate::security::
 /// __FMODE_EXEC): exec の中の読みは kread、閉じると CLOSE_NOWRITE
 fn exec_open(path: &str, at: Spot, ino: &crate::vfs::InodeRef) -> Result<crate::file::FileRef, i64> {
     use crate::vfs::notify;
+    crate::home::may_hold(at.text(), 0)?;
     notify::perm(path, ino, notify::FS_OPEN_EXEC_PERM)?;
     notify::perm(path, ino, notify::FS_OPEN_PERM)?;
     let f = crate::file::new(crate::file::Kind::Inode(ino.clone(), at), 0);

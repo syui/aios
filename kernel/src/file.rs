@@ -744,7 +744,61 @@ pub const PIDFD_THREAD: u32 = 0o200;
 /// pidfd の印 (Linux の PIDFD_AUTOKILL = O_TRUNC): 最後に閉じると、そのプロセスを SIGKILL (clone3 の CLONE_PIDFD_AUTOKILL だけ)
 pub const PIDFD_AUTOKILL: u32 = 0o1000;
 
+/// 開いたものの数 (Linux の nr_files)。CPU ごとに数えて、BATCH こたまるたびに合計 (OPENED) へ: 開く・閉じるのたびに、みなで同じ行を
+/// とりあわないように
+#[repr(align(64))]
+struct Near(core::sync::atomic::AtomicIsize);
+static NEAR: [Near; crate::smp::MAXCPU] = [const { Near(core::sync::atomic::AtomicIsize::new(0)) }; crate::smp::MAXCPU];
+static OPENED: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(0);
+const BATCH: isize = 32;
+/// 開いたものの数の上限 (Linux の fs.file-max)。0 なら、はじめの値 (file_max)
+pub static FILE_MAX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn tally(n: isize) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let near = &NEAR[crate::smp::id()].0;
+    if (near.fetch_add(n, Relaxed) + n).abs() >= BATCH {
+        OPENED.fetch_add(near.swap(0, Relaxed), Relaxed);
+    }
+}
+
+/// いま開いているものの数
+pub fn opened() -> usize {
+    use core::sync::atomic::Ordering::Relaxed;
+    (OPENED.load(Relaxed) + NEAR.iter().map(|n| n.0.load(Relaxed)).sum::<isize>()).max(0) as usize
+}
+
+/// 上限 (はじめは Linux の files_maxfiles_init と同じく RAM の 10 KiB に 1 つ)
+pub fn file_max() -> usize {
+    match FILE_MAX.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => (crate::memlayout::ram_size() / 10240).max(8192),
+        n => n,
+    }
+}
+
+/// 数えなくても、上限まで間があるとわかる
+pub fn roomy() -> bool {
+    let most = OPENED.load(core::sync::atomic::Ordering::Relaxed) + BATCH * crate::smp::MAXCPU as isize;
+    most <= isize::try_from(file_max()).unwrap_or(isize::MAX)
+}
+
+/// あと more こ開いてよいか (Linux の alloc_empty_file: 上限に着いていたら、CAP_SYS_ADMIN のほかは ENFILE)
+pub fn room(more: usize) -> Result<(), i64> {
+    const ENFILE: i64 = 23;
+    if roomy() || opened() + more <= file_max() || crate::cred::current().capable_noaudit(crate::cred::CAP_SYS_ADMIN) {
+        return Ok(());
+    }
+    // いちばん多かったときをこえたら、1 行 (Linux と同じ)
+    static MOST: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    let n = opened();
+    if n > MOST.fetch_max(n, core::sync::atomic::Ordering::Relaxed) {
+        crate::println!("VFS: file-max limit {} reached", file_max());
+    }
+    Err(-ENFILE)
+}
+
 pub fn new(mut kind: Kind, flags: u32) -> FileRef {
+    tally(1);
     let mut hsm = false;
     if let Kind::Inode(ino, path) = &mut kind {
         // nsfs の口は、どのマウントの namespace のものでもない
@@ -2681,6 +2735,7 @@ fn dtype(mode: u32) -> u8 {
 
 impl Drop for OpenFile {
     fn drop(&mut self) {
+        tally(-1);
         reuse_off(self);
         use core::sync::atomic::Ordering::Relaxed;
         // flock のロックと OFD ロック、リースは OpenFile ごと (その場所で見分ける): 最後の参照が閉じたら外す

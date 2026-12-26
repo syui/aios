@@ -20,7 +20,6 @@ const EBUSY: i64 = 16;
 const EEXIST: i64 = 17;
 const ENOTDIR: i64 = 20;
 pub const EISDIR: i64 = 21;
-const EMFILE: i64 = 24;
 const ENOTTY: i64 = 25;
 const ERANGE: i64 = 34;
 const ENOTEMPTY: i64 = 39;
@@ -1623,6 +1622,7 @@ fn open_async(r: R) -> R {
 fn open_path(dirfd: i64, pathp: usize, flags: u64, mode: u64) -> R {
     let path = user_str(pathp)?;
     let flags = open_flags(flags)?;
+    proc::current().files().spare()?;
     if path.is_empty() {
         return Err(-ENOENT);
     }
@@ -1646,7 +1646,7 @@ fn open_path(dirfd: i64, pathp: usize, flags: u64, mode: u64) -> R {
                 _ => {}
             }
         }
-        let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+        let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0)?;
         return Ok(fd as i64);
     }
     // O_CREAT: 親までたどってから (そこまでのしくじりが先)、. .. / はもうあるディレクトリ (O_EXCL なら EEXIST、
@@ -1780,7 +1780,7 @@ fn open_tmpfile(full: String, dir: InodeRef, flags: u64, mode: u64) -> R {
     let f = file::new(Kind::Inode(ino.clone(), own), file_flags(flags));
     f.borrow_mut().lsm_deny = lsm_deny;
     inotify::file_event(&name, &ino, inotify::IN_OPEN);
-    let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+    let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0)?;
     Ok(fd as i64)
 }
 
@@ -1837,6 +1837,7 @@ fn openat2_how(dirfd: i64, pathp: usize, howp: usize, size: usize) -> R {
         return open_path(dirfd, pathp, flags, mode);
     }
     let path = user_str(pathp)?;
+    proc::current().files().spare()?;
     if path.is_empty() {
         return Err(-ENOENT);
     }
@@ -1972,7 +1973,7 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
             rw_hint_forget(&f.borrow());
             f.borrow_mut().lsm_deny = lsm_deny;
             f.borrow_mut().created = true;
-            let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+            let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0)?;
             return Ok(fd as i64);
         }
     };
@@ -1983,7 +1984,7 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
             return Err(-ENOTDIR);
         }
         let f = file::new(Kind::Inode(ino, at), file_flags(flags));
-        let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+        let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0)?;
         return Ok(fd as i64);
     }
     let accmode = flags as u32 & file::O_ACCMODE;
@@ -2138,7 +2139,7 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
     if reuse {
         file::reuse_on(&f);
     }
-    let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+    let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0)?;
     Ok(fd as i64)
 }
 
@@ -2911,7 +2912,13 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     // 名前を変えたものを、文字のパスで覚えている人がいるかもしれないか (vfs::renamed): ディレクトリはいつも (中のものも)、ほかは
     // だれかが持っているか、ほかの namespace でのマウント先のときだけ
     let known = |i: &InodeRef, mounted: bool| mounted || i.meta().is_dir() || i.others(alloc::rc::Rc::strong_count(i));
+    if known(&moving, !above.is_empty()) {
+        vfs::may_move(&ofull, &nfull)?;
+    }
     if flags & RENAME_EXCHANGE != 0 {
+        if known(target.as_ref().unwrap(), !mounts.is_empty()) {
+            vfs::may_move(&nfull, &ofull)?;
+        }
         op.exchange(oname, np, nname)?;
         // 2 つの名前の覚えも捨てる (ふつうの rename と同じ。残すと、入れかえる前の inode を持ったままになり、
         // あとで消しても片づかない: orphan のまま残った)
@@ -2983,7 +2990,7 @@ pub fn memfd_create(name: usize, flags: u64) -> R {
     let mode = if flags & MFD_NOEXEC_SEAL != 0 { 0o666 } else { 0o777 };
     let ino = crate::tmpfs::anon_file(c.fsuid, c.fsgid, mode, seals);
     let f = file::new(Kind::Inode(ino, crate::home::Spot::nowhere(alloc::format!("memfd:{} (deleted)", name))), file::O_RDWR);
-    let fd = proc::current().files().add(f, flags & MFD_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+    let fd = proc::current().files().add(f, flags & MFD_CLOEXEC != 0, 0)?;
     Ok(fd as i64)
 }
 
@@ -3615,7 +3622,7 @@ fn statfs_out(mut b: [u8; 120], st: u64, buf: usize) -> R {
 
 pub fn dup(fd: u64) -> R {
     let f = file_of(fd)?;
-    let n = proc::current().files().add(f, false, 0).ok_or(-EMFILE)?;
+    let n = proc::current().files().add(f, false, 0)?;
     Ok(n as i64)
 }
 
@@ -3648,7 +3655,7 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
     match cmd {
         F_DUPFD | F_DUPFD_CLOEXEC => {
             let f = file.clone();
-            let n = p.add(f, cmd == F_DUPFD_CLOEXEC, arg as usize).ok_or(-EMFILE)?;
+            let n = p.add(f, cmd == F_DUPFD_CLOEXEC, arg as usize)?;
             Ok(n as i64)
         }
         F_GETFD => Ok(if entry.cloexec { FD_CLOEXEC as i64 } else { 0 }),
@@ -3894,11 +3901,8 @@ pub fn pipe2(fds: usize, flags: u64) -> R {
         p.borrow_mut().packets = true;
     }
     let p = proc::current().files();
-    let rfd = p.add(file::new(r, file::O_RDONLY | nb), cloexec, 0).ok_or(-EMFILE)?;
-    let Some(wfd) = p.add(file::new(w, file::O_WRONLY | nb | direct), cloexec, 0) else {
-        p.set(rfd, None);
-        return Err(-EMFILE);
-    };
+    let rfd = p.add(file::new(r, file::O_RDONLY | nb), cloexec, 0)?;
+    let wfd = p.add(file::new(w, file::O_WRONLY | nb | direct), cloexec, 0).inspect_err(|_| drop(p.set(rfd, None)))?;
     let mut b = [0u8; 8];
     b[..4].copy_from_slice(&(rfd as i32).to_le_bytes());
     b[4..].copy_from_slice(&(wfd as i32).to_le_bytes());
@@ -4316,6 +4320,7 @@ pub fn chdir(pathp: usize) -> R {
         Some(r) => r?,
         None => cred::current().check(&ino.meta(), PX)?,
     }
+    crate::home::may_hold(&full, 1)?;
     files.set_cwd_at(full, Some(ino));
     Ok(0)
 }
@@ -4337,6 +4342,7 @@ pub fn chroot(pathp: usize) -> R {
     if !may_chroot(cred::current()) {
         return Err(-cred::EPERM);
     }
+    crate::home::may_hold(&full, 1)?;
     files.set_root(full, Some(ino));
     Ok(0)
 }
@@ -4399,7 +4405,7 @@ pub fn may_mount() -> Result<(), i64> {
 /// path と inode の O_PATH の口 (open_tree、fsmount: Linux の dentry_open(path, O_PATH))
 pub fn path_fd(ino: InodeRef, at: Spot, cloexec: bool) -> Result<(i64, FileRef), i64> {
     let f = file::new(Kind::Inode(ino, at), file_flags(O_PATH));
-    let fd = proc::current().files().add(f.clone(), cloexec, 0).ok_or(-EMFILE)?;
+    let fd = proc::current().files().add(f.clone(), cloexec, 0)?;
     Ok((fd as i64, f))
 }
 
@@ -4799,6 +4805,7 @@ pub fn fchdir(fd: u64) -> R {
     if let Some(r) = ino.access(PX) {
         r?;
     }
+    crate::home::may_hold(&path, 1)?;
     proc::current().files().set_cwd_at(vfs::cwd_name(path, &ino), Some(ino));
     Ok(0)
 }

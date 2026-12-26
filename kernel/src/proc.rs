@@ -76,6 +76,7 @@ use crate::memlayout::KSTACK_SIZE;
 const KSTACK_PAGES: u64 = (KSTACK_SIZE / crate::memlayout::PGSIZE) as u64;
 
 pub const EINTR: i64 = 4;
+const EMFILE: i64 = 24;
 pub use crate::signal::{NSIG, SIGKILL};
 use crate::signal::{AltStack, PosixTimer, SigInfo, SigTable};
 
@@ -569,13 +570,30 @@ impl Files {
         (low.max(min)..max).find(|&i| self.fds.get(i).is_none_or(|f| f.is_none()) && !self.shelf.reserved(i))
     }
 
-    /// minfd 以上で空いている一番小さい fd に置く。空きは門の中で選び、ほかのスレッドの大きなロックなしの open がとっておいた
-    /// fd (file::reserve) はとばす
-    pub fn add(&mut self, file: FileRef, cloexec: bool, minfd: usize) -> Option<usize> {
+    /// minfd 以上で空いている一番小さい fd に置く (なければ EMFILE)。空きは門の中で選び、ほかのスレッドの大きなロックなしの open が
+    /// とっておいた fd (file::reserve) はとばす。作ったばかりのもの (ほかに持つ人がいない) なら、開いたものの数 (file::room) と、
+    /// 持つ文字の量 (home::may_hold) も見る
+    pub fn add(&mut self, file: FileRef, cloexec: bool, minfd: usize) -> Result<usize, i64> {
+        if alloc::rc::Rc::strong_count(&file) == 1 {
+            crate::file::room(0)?;
+            file.borrow().node().map_or(Ok(()), |(_, s)| crate::home::may_hold(s.text(), 0))?;
+        }
         let _w = self.gate.write();
-        let i = self.free_fd(minfd, self.nofile)?;
+        let i = self.free_fd(minfd, self.nofile).ok_or(-EMFILE)?;
         self.set(i, Some(Fd { file, cloexec }));
-        Some(i)
+        Ok(i)
+    }
+
+    /// 開く前に: あと 1 つ開けるか (Linux は、パスを引く前に fd をとっておく: だめなら O_CREAT でも作らない)
+    pub fn spare(&self) -> Result<(), i64> {
+        self.free_fd(0, self.nofile).ok_or(-EMFILE)?;
+        crate::file::room(1)
+    }
+
+    /// cwd と根の文字を、もう 1 組持ってよいか (fork、unshare)
+    fn may_copy(&self) -> Result<(), i64> {
+        crate::home::may_hold(self.cwd.text(), 1)?;
+        crate::home::may_hold(self.root.text(), 1)
     }
 
     /// fd i に置く (あったものは閉じる: dup2 と同じ。Linux の replace_fd: RLIMIT_NOFILE をこえれば EBADF)
@@ -2538,7 +2556,7 @@ pub fn user_init() {
     let mut files = Files { fds: Vec::new(), low: Seen::default(), cwd: Spot::root(), root_ino: None, cwd_ino: None, cwd_seen: Seen::default(), root: Spot::root(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false };
     let console = file::new(Kind::Tty(crate::tty::console()), 2);
     for _ in 0..3 {
-        files.add(console.clone(), false, 0);
+        let _ = files.add(console.clone(), false, 0);
     }
     p.files = Some(Shared::new(files));
     p.sigacts = Some(crate::signal::new_table());
@@ -4030,6 +4048,7 @@ pub fn unshare(flags: u64) -> Result<i64, i64> {
     p.cred = cred;
     p.sync_cred_work();
     if flags & CLONE_FILES != 0 {
+        p.files().may_copy()?;
         let f = Shared::new(p.files().clone());
         crate::smp::set_user_files(f.id());
         p.files = Some(f);
@@ -4143,6 +4162,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         parent.files.clone().unwrap()
     } else {
         let _p = crate::debug::span("proc:fork_files");
+        parent.files().may_copy()?;
         let mut f = parent.files().clone();
         if has(CLONE_EMPTY_MNTNS) {
             (f.root, f.root_ino, f.cwd, f.cwd_ino) = (Spot::root(), None, Spot::root(), None);
@@ -4160,7 +4180,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     let pidfd = match pidfd {
         Some(at) => {
             let f = crate::file::new(crate::file::Kind::PidFd(0), crate::file::O_RDWR | if thread { crate::file::PIDFD_THREAD } else { 0 } | if has(CLONE_PIDFD_AUTOKILL) { crate::file::PIDFD_AUTOKILL } else { 0 });
-            let fd = parent.files().add(f.clone(), true, 0).ok_or(-24)?;
+            let fd = parent.files().add(f.clone(), true, 0)?;
             if parent.pt().copy_out(at, &(fd as i32).to_le_bytes()).is_none() {
                 parent.files().set(fd, None);
                 return Err(-14);

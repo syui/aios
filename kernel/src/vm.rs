@@ -1243,7 +1243,7 @@ pub fn fast_mmap_file(me: &crate::proc::Proc, fd: u64, len: usize, prot: u64, of
         return None;
     }
     // 名前で見えないもの (home.rs) は、写しに開いたものを持たせる (Vma::file): ふつうの道
-    if !path.clear(crate::vfs::mnt_tag(me), crate::vfs::mounts_ver()) {
+    if !path.clear(crate::vfs::mnt_tag(me), crate::vfs::mounts_ver()) || path.text().len() > crate::home::LONG {
         return None;
     }
     // 実行できるように写すなら、noexec のマウントのものか (EPERM) はふつうの道で
@@ -3312,8 +3312,11 @@ impl PageTable {
     /// start から始まる領域に名前 (写したファイルのパス) をつける
     pub fn set_name(&mut self, start: usize, name: &str) {
         let _m = self.mutating();
+        // 長い名前は、同じファイルを写したものと分けあう
+        let same = || self.vmas.values().filter_map(|v| v.name.as_ref()).find(|n| ***n == *name).cloned();
+        let name = Some(name).filter(|n| n.len() > crate::home::LONG).and_then(|_| same()).unwrap_or_else(|| alloc::rc::Rc::from(name));
         if let Some(v) = self.vmas.get_mut(&start) {
-            v.name = Some(alloc::rc::Rc::from(name));
+            v.name = Some(name);
             self.named += 1;
         }
     }
@@ -3334,12 +3337,16 @@ impl PageTable {
             return false;
         }
         let mut hit = false;
+        let mut last: alloc::rc::Rc<str> = alloc::rc::Rc::from("");
         for v in self.vmas.values_mut() {
             let Backing::File { ino, .. } = &v.back else { continue };
             if let Some(new) = v.name.as_deref().and_then(|n| f(n, ino.id())) {
                 hit = true;
                 if apply {
-                    v.name = Some(alloc::rc::Rc::from(new));
+                    if *last != *new {
+                        last = alloc::rc::Rc::from(new);
+                    }
+                    v.name = Some(last.clone());
                 }
             }
             if let Some(of) = &v.file {

@@ -227,7 +227,7 @@ impl FileOps for FsCtx {
 /// fs のコンテキストの口を置く
 fn ctx_fd(c: Rc<FsCtx>, cloexec: bool) -> Result<i64, i64> {
     let f = crate::file::new(Kind::Ops(c), crate::file::O_RDWR);
-    crate::proc::current().files().add(f, cloexec, 0).map(|fd| fd as i64).ok_or(-24)
+    crate::proc::current().files().add(f, cloexec, 0).map(|fd| fd as i64)
 }
 
 /// fsopen(fs_name, flags) (Linux の順: マウントしてよいか EPERM、flags は FSOPEN_CLOEXEC だけ EINVAL、名前 EFAULT、
@@ -591,24 +591,6 @@ fn view_root(ns: &Rc<vfs::MountNs>) -> String {
     if Rc::ptr_eq(ns, &vfs::this_mnt_ns()) { vfs::ours(&crate::proc::current().files().root()).unwrap_or_else(|| "\0".into()) } else { String::new() }
 }
 
-/// i が o か、o の下 (親をたどって o に着く) のマウントか
-fn descends(v: &[vfs::MountView], mut i: usize, o: usize) -> bool {
-    for _ in 0..=v.len() {
-        if i == o {
-            return true;
-        }
-        let p = v[i].parent;
-        if p == v[i].id {
-            return false;
-        }
-        match v.iter().position(|m| m.id == p) {
-            Some(j) => i = j,
-            None => return false,
-        }
-    }
-    false
-}
-
 /// 文字を 1 つ足す (Linux の statmount_string): はじめに空の文字を 1 つ置き、空ならなにもしない (印もつけない)。入れ物に
 /// 入らなければ EOVERFLOW。足したところ
 fn sm_string(strs: &mut alloc::vec::Vec<u8>, s: &[u8], bufsize: usize) -> Result<Option<u32>, i64> {
@@ -669,7 +651,7 @@ fn statmount(reqp: usize, bufp: usize, bufsize: usize, flags: u64) -> Result<i64
         Some(id) => {
             let (v, ns) = vfs::detached_views(id);
             // 根のすぐ下のはじめのもの (なければ根) から見る (grab_requested_root)
-            let at = v.iter().skip(1).filter(|m| m.parent == id).min_by_key(|m| m.id).map_or(String::new(), |m| m.target.clone());
+            let at = v.iter().skip(1).filter(|m| m.parent == id).min_by_key(|m| m.id).map_or(String::new(), |m| String::from(&*m.target));
             (v, at, ns)
         }
         None => (vfs::mount_views(&ns), view_root(&ns), ns.id),
@@ -717,20 +699,20 @@ fn statmount(reqp: usize, bufp: usize, bufsize: usize, flags: u64) -> Result<i64
     let mut strs = alloc::vec::Vec::new();
     let opts = vfs::fs_opts(fs);
     let point = if under(&m.target, &root) {
-        let rel = if root.is_empty() { m.target.as_str() } else { m.target[root.len()..].trim_start_matches('/') };
+        let rel = if root.is_empty() { &*m.target } else { m.target[root.len()..].trim_start_matches('/') };
         alloc::format!("/{}", rel)
     } else {
         String::new()
     };
     let opt_list: alloc::vec::Vec<&str> = opts.split(',').filter(|s| !s.is_empty()).collect();
     let strings: [(u64, usize, alloc::vec::Vec<u8>); 7] = [
-        (SM_FS_TYPE, 36, m.fstype.clone().into_bytes()),
-        (SM_MNT_ROOT, 104, m.root_path.clone().into_bytes()),
+        (SM_FS_TYPE, 36, m.fstype.as_bytes().to_vec()),
+        (SM_MNT_ROOT, 104, m.root_path.as_bytes().to_vec()),
         (SM_MNT_POINT, 108, point.into_bytes()),
         (SM_MNT_OPTS, 4, String::from(opts.trim_start_matches(',')).into_bytes()),
         (SM_OPT_ARRAY, 132, opt_list.join("\0").into_bytes()),
         (SM_FS_SUBTYPE, 120, alloc::vec::Vec::new()),
-        (SM_SB_SOURCE, 124, m.source.clone().into_bytes()),
+        (SM_SB_SOURCE, 124, m.source.as_bytes().to_vec()),
     ];
     for (bit, at, s) in strings.iter() {
         if mask & bit != 0 {
@@ -801,8 +783,15 @@ fn listmount(reqp: usize, idsp: usize, nr: usize, flags: u64) -> Result<i64, i64
         if !under(&views[i].target, &root) && !ns_admin(&ns) {
             return Err(-EPERM);
         }
-        (i, views[i].target.clone())
+        (i, String::from(&*views[i].target))
     };
+    // orig と、その下のもの (親はいつも前)
+    let mut below = alloc::collections::BTreeSet::from([views[orig].id]);
+    for m in &views {
+        if below.contains(&m.parent) {
+            below.insert(m.id);
+        }
+    }
     let mut order: alloc::vec::Vec<usize> = (0..views.len()).collect();
     order.sort_by_key(|&i| views[i].id);
     if flags & REVERSE != 0 {
@@ -819,7 +808,7 @@ fn listmount(reqp: usize, idsp: usize, nr: usize, flags: u64) -> Result<i64, i64
             (_, false) => last != u64::MAX && uid > last,
             (_, true) => uid < last,
         };
-        if !after || uid == r.mnt_id || !descends(&views, i, orig) || !under(&views[i].target, &orig_path) {
+        if !after || uid == r.mnt_id || !below.contains(&views[i].id) || !under(&views[i].target, &orig_path) {
             continue;
         }
         out.extend_from_slice(&uid.to_le_bytes());

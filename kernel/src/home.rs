@@ -8,8 +8,75 @@
 // ("\0mnt:番号/マウントの根からのパス")。0 番は、マウントの表にいないもの (memfd など: 書けて、印はない)
 use alloc::borrow::Cow;
 use alloc::string::String;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const MARK: &str = "\0mnt:";
+
+/// これより長い文字は、持っているあいだ数える (Text)
+pub const LONG: usize = 256;
+/// 根からのパスの長さの上限。aios がえらんだちがい (deep-path): Linux の dentry とちがって、パスを文字で持つので
+const DEEPEST: usize = 64 << 10;
+/// いま持っている長い文字の合計 (バイト)
+static HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// 持ちつづける文字 (開いたもの、cwd、マウント)。Linux の dentry は深さによらず 1 つなのに、文字は深いところほど長い: 数えないと、
+/// 深いところで開くだけで、カーネルのメモリを使いきれる
+#[derive(Default)]
+pub struct Text(String);
+
+impl From<String> for Text {
+    // [lockless]
+    fn from(s: String) -> Text {
+        if s.capacity() > LONG {
+            HELD.fetch_add(s.capacity(), Relaxed);
+        }
+        Text(s)
+    }
+}
+
+impl Clone for Text {
+    // [lockless]
+    fn clone(&self) -> Text {
+        Text::from(String::from(&*self.0))
+    }
+}
+
+impl Drop for Text {
+    // [lockless]
+    fn drop(&mut self) {
+        if self.0.capacity() > LONG {
+            HELD.fetch_sub(self.0.capacity(), Relaxed);
+        }
+    }
+}
+
+impl core::ops::Deref for Text {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// パス path をあと n こ持ってよいか: 長すぎれば ENAMETOOLONG、長い文字の合計がカーネルのヒープの 1/8 (CAP_SYS_ADMIN なら 1/4) を
+/// こえるなら ENOMEM
+pub fn may_hold(path: &str, n: usize) -> Result<(), i64> {
+    if path.len() > DEEPEST {
+        return Err(-crate::vfs::ENAMETOOLONG);
+    }
+    if path.len() <= LONG {
+        return Ok(());
+    }
+    may_grow(path.len().saturating_mul(n))
+}
+
+/// 持っている長い文字が、あと n バイトふえてよいか
+pub fn may_grow(n: usize) -> Result<(), i64> {
+    let (all, most) = (HELD.load(Relaxed).saturating_add(n), crate::heap::max_total());
+    if all <= most / 8 || all <= most / 4 && crate::cred::current().capable_noaudit(crate::cred::CAP_SYS_ADMIN) {
+        return Ok(());
+    }
+    Err(-12)
+}
 
 /// マウント mnt の、その根からのパス rel (先頭 / なし) に印をつける
 pub fn mark(mnt: u32, rel: &str) -> String {
@@ -42,7 +109,7 @@ pub fn plain(path: &str) -> &str {
 #[derive(Clone)]
 pub struct Spot {
     /// マウントの namespace の根からのパス (先頭 / なし)。はなれたマウントと外したマウントなら、その木の根から
-    path: String,
+    path: Text,
     /// マウントの番号。0 はマウントの表にいないもの (nsfs の口、memfd) と、いまの根 (Spot::root)
     mnt: u32,
     /// path のうち、マウント先の長さ
@@ -61,14 +128,14 @@ impl Spot {
 
     /// 部品から (vfs::spot)
     pub fn from_parts(path: String, mnt: u32, base: usize, ns: u64) -> Spot {
-        Spot { path, mnt, base: base as u32, ns, seen: Default::default() }
+        Spot { path: path.into(), mnt, base: base as u32, ns, seen: Default::default() }
     }
 
     /// マウントの表の版 ver のとき、namespace ns の人に path で見えたもの
     pub fn seen_at(path: String, mnt: u32, base: usize, ns: u64, ver: u64) -> Spot {
         let seen = crate::proc::Seen::default();
         seen.set(ver);
-        Spot { path, mnt, base: base as u32, ns, seen }
+        Spot { path: path.into(), mnt, base: base as u32, ns, seen }
     }
 
     /// seen_at を大きなロックなしの道から。word は vfs::mount_word、ver は引く前に読んだ vfs::mounts_ver
@@ -133,7 +200,7 @@ impl Spot {
 
     /// もう、この名前と、そのうちマウント先の長さと、マウントの namespace か
     pub fn is(&self, path: &str, base: usize, ns: u64) -> bool {
-        self.path == path && self.base as usize == base && self.ns == ns
+        *self.path == *path && self.base as usize == base && self.ns == ns
     }
 
     /// ほかのマウントのところへ (namespace の写し: vfs::follow)
@@ -144,12 +211,12 @@ impl Spot {
     /// このディレクトリの中の name
     pub fn child(&self, name: &str) -> Spot {
         let sep = if self.path.is_empty() { "" } else { "/" };
-        Spot::from_parts(alloc::format!("{}{}{}", self.path, sep, name), self.mnt, self.base as usize, self.ns)
+        Spot::from_parts(alloc::format!("{}{}{}", &*self.path, sep, name), self.mnt, self.base as usize, self.ns)
     }
 
     /// 消したもの: 名前に印を (vfs::DELETED)
     pub fn deleted(&self) -> Spot {
-        Spot::from_parts(self.path.clone() + crate::vfs::DELETED, self.mnt, self.base as usize, self.ns)
+        Spot::from_parts(alloc::format!("{}{}", &*self.path, crate::vfs::DELETED), self.mnt, self.base as usize, self.ns)
     }
 }
 

@@ -166,7 +166,8 @@ pub fn fast_create(me: &Proc, dirfd: i64, pathp: usize, flags: u64, mode: u64) -
         note(2);
         return None;
     }
-    let Some(fs) = usable(me) else {
+    // 開いたものが多ければ、数えるふつうの道 (file::room)
+    let Some(fs) = usable(me).filter(|_| file::roomy()) else {
         note(2);
         return None;
     };
@@ -238,7 +239,7 @@ pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], ino: u64, flags: u64, 
     let write = perm & crate::cred::W != 0;
     // 読むだけのマウントのものはふつうの道が EROFS を、動かしているかもしれないプログラムは ETXTBSY を。マウントがわからないものも
     // ふつうの道で
-    if mnt == 0 || write && (!writable(mnt) || crate::proc::maybe_executing((fs.fs_id(), ino))) {
+    if mnt == 0 || !file::roomy() || write && (!writable(mnt) || crate::proc::maybe_executing((fs.fs_id(), ino))) {
         return None;
     }
     let (parent, name) = match key.iter().rposition(|&b| b == b'/') {

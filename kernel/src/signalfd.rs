@@ -107,7 +107,7 @@ fn signalfd4(fd: i64, mask: usize, size: usize, flags: u64) -> Result<i64, i64> 
     }
     // Linux と同じく O_RDWR で開く (anon_inode_getfile)。書けば EINVAL
     let fl = file::O_RDWR | if flags & SFD_NONBLOCK != 0 { file::O_NONBLOCK } else { 0 };
-    let fd = proc::current().files().add(file::new(Kind::Ops(Rc::new(SignalFile { mask: Cell::new(m) })), fl), flags & SFD_CLOEXEC != 0, 0).ok_or(-24)?;
+    let fd = proc::current().files().add(file::new(Kind::Ops(Rc::new(SignalFile { mask: Cell::new(m) })), fl), flags & SFD_CLOEXEC != 0, 0)?;
     Ok(fd as i64)
 }
 

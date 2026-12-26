@@ -329,7 +329,7 @@ pub static FORCED: AtomicBool = AtomicBool::new(false);
 static RECLAIMING: [AtomicBool; crate::smp::MAXCPU] = [const { AtomicBool::new(false) }; crate::smp::MAXCPU];
 
 /// ヒープの大きさの上限 (起動のときの分も、動かしたまま足す分も): RAM の 1/4
-fn max_total() -> usize {
+pub fn max_total() -> usize {
     (crate::memlayout::ram_size() / 4).max(HEAP_SIZE)
 }
 

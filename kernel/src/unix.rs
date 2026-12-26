@@ -3013,8 +3013,8 @@ pub fn scm_out(r: &mut Recv, opts: ScmOpts, space: Option<usize>, cloexec: bool)
         let files = proc::current().files();
         for f in fds.iter().take(fdmax) {
             match files.add(f.clone(), cloexec, 0) {
-                Some(fd) => b.extend_from_slice(&(fd as i32).to_le_bytes()),
-                None => break,
+                Ok(fd) => b.extend_from_slice(&(fd as i32).to_le_bytes()),
+                Err(_) => break,
             }
         }
         let n = (b.len() - 16) / 4;

@@ -127,7 +127,7 @@ pub fn init1(flags: u64) -> Result<i64, i64> {
     l.retain(|w| w.strong_count() > 0);
     l.push(Rc::downgrade(&n));
     let fl = file::O_RDONLY | if flags & IN_NONBLOCK != 0 { file::O_NONBLOCK } else { 0 };
-    let fd = proc::current().files().add(file::new(Kind::Ops(Rc::new(InotifyFile(n))), fl), flags & IN_CLOEXEC != 0, 0).ok_or(-24)?;
+    let fd = proc::current().files().add(file::new(Kind::Ops(Rc::new(InotifyFile(n))), fl), flags & IN_CLOEXEC != 0, 0)?;
     Ok(fd as i64)
 }
 

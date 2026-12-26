@@ -1291,7 +1291,7 @@ fn part_busy(p: &Part) -> bool {
         return true;
     }
     let name = part_name(p);
-    let mounted = |ns: alloc::rc::Rc<crate::vfs::MountNs>| crate::vfs::mount_views(&ns).iter().any(|m| m.source == name);
+    let mounted = |ns: alloc::rc::Rc<crate::vfs::MountNs>| crate::vfs::mount_views(&ns).iter().any(|m| **m.source == *name);
     mounted(crate::vfs::init_mnt_ns()) || mounted(crate::vfs::this_mnt_ns()) || crate::swap::uses_part(p)
 }
 

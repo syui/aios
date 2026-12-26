@@ -458,7 +458,7 @@ pub fn renew(c: &mut crate::cred::Cred, flags: u64) -> Result<(), i64> {
         if empty && crate::proc::chrooted() && !ns_capable(c, c.ns.user_id(), crate::cred::CAP_SYS_CHROOT) {
             return Err(-EPERM);
         }
-        c.ns.mnt = Some(crate::vfs::new_mnt_ns(next_id(), Own::new(c, MNT)?, empty));
+        c.ns.mnt = Some(crate::vfs::new_mnt_ns(next_id(), Own::new(c, MNT)?, empty)?);
     }
     if flags & CLONE_NEWUTS != 0 {
         let name = current_name(c);
@@ -1762,10 +1762,9 @@ pub fn listns(reqp: usize, idsp: usize, nr: usize, flags: u64) -> Result<i64, i6
 
 /// namespace の口を開いて fd に (Linux の open_related_ns: O_RDONLY と O_CLOEXEC)
 fn open(w: Which) -> Result<i64, i64> {
-    const EMFILE: i64 = 24;
     let name = alloc::format!("{}:[{}]", w.name(), w.id());
     let f = crate::file::new(crate::file::Kind::Inode(Rc::new(NsInode { which: w }), crate::home::Spot::nowhere(name)), 0);
-    crate::proc::current().files().add(f, true, 0).map(|fd| fd as i64).ok_or(-EMFILE)
+    crate::proc::current().files().add(f, true, 0).map(|fd| fd as i64)
 }
 
 /// 持ち主のユーザーの namespace (ユーザーの namespace なら、ひとつ外のもの)。いまの自分のユーザーの namespace か、その内の

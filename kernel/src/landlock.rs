@@ -430,7 +430,7 @@ pub fn create_ruleset(attr: usize, size: usize, flags: u64) -> R {
     }
     let r = Rc::new(RefCell::new(Ruleset { fs, net, scoped, perms, quiet_fs: qfs, quiet_net: qnet, ..Default::default() }));
     let f = crate::file::new(crate::file::Kind::Landlock(r), crate::file::O_RDWR);
-    let fd = crate::proc::current().files().add(f, true, 0).ok_or(-24)?;
+    let fd = crate::proc::current().files().add(f, true, 0)?;
     Ok(fd as i64)
 }
 

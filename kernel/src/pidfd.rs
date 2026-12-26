@@ -236,7 +236,7 @@ pub fn ioctl(pid: u32, thread: bool, req: u64, arg: usize) -> Result<i64, i64> {
         (Spot::new(path), ino, crate::file::O_PATH)
     };
     let f = crate::file::new(crate::file::Kind::Inode(ino, at), flags);
-    crate::proc::current().files().add(f, true, 0).map(|fd| fd as i64).ok_or(-24)
+    crate::proc::current().files().add(f, true, 0).map(|fd| fd as i64)
 }
 
 /// PIDFD_GET_INFO (Linux の pidfd_info)。usize は呼んだ人の struct の大きさ
@@ -417,7 +417,7 @@ pub fn getfd(pidfd: i64, fd: i64, flags: u64) -> Result<i64, i64> {
     }
     let f = if fd < 0 { None } else { theirs.get().get_other(fd as u64).map(|(f, _)| f) };
     let f = f.ok_or(-EBADF)?;
-    let n = crate::proc::current().files().add(f, true, 0).ok_or(-24)?;
+    let n = crate::proc::current().files().add(f, true, 0)?;
     Ok(n as i64)
 }
 

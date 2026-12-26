@@ -468,7 +468,7 @@ pub fn init(flags: u32, event_f_flags: u32) -> Result<i64, i64> {
     }));
     l.push(Rc::downgrade(&g));
     let fl = file::O_RDWR | if flags & FAN_NONBLOCK != 0 { file::O_NONBLOCK } else { 0 };
-    let fd = proc::current().files().add(file::new(Kind::Ops(Rc::new(FanotifyFile(g))), fl), flags & FAN_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+    let fd = proc::current().files().add(file::new(Kind::Ops(Rc::new(FanotifyFile(g))), fl), flags & FAN_CLOEXEC != 0, 0)?;
     Ok(fd as i64)
 }
 
@@ -1050,7 +1050,9 @@ fn audit(p: &Perm) {
 /// できごとを 1 つためる (Linux の fsnotify_insert_event と fanotify_merge)。あふれていれば FAN_Q_OVERFLOW を 1 つだけ。
 /// まだ読まれていない同じもの (同じファイル、同じプロセス) があれば、それに足す (知らせない)。ためたら true
 fn push(b: &mut Group, e: Event) -> bool {
-    if b.queue.len() >= b.max_events {
+    // 長いパスを持ちすぎるときも、いっぱいと同じ
+    let heavy = e.mask & PERM_EVENTS == 0 && e.obj.as_ref().is_some_and(|(_, s)| crate::home::may_hold(s.text(), 0).is_err());
+    if b.queue.len() >= b.max_events || heavy {
         if b.overflowed {
             return false;
         }
@@ -1449,7 +1451,7 @@ fn create_fd(g: &Group, ino: &InodeRef, at: &Spot) -> Result<i32, i64> {
     }
     let f = file::new(Kind::Inode(ino.clone(), at.clone()), g.f_flags & !(O_CLOEXEC | O_LARGEFILE));
     f.borrow_mut().nonotify = true;
-    let fd = proc::current().files().add(f, g.f_flags & O_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+    let fd = proc::current().files().add(f, g.f_flags & O_CLOEXEC != 0, 0)?;
     Ok(fd as i32)
 }
 

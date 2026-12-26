@@ -16,7 +16,6 @@ use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpVersi
 
 const EAGAIN: i64 = 11;
 const EFAULT: i64 = 14;
-const EMFILE: i64 = 24;
 const EPERM: i64 = 1;
 const EACCES: i64 = 13;
 const ENOTSOCK: i64 = 88;
@@ -1354,7 +1353,7 @@ fn add_fd(s: Socket, cloexec: bool) -> R {
     all.retain(|w| w.strong_count() > 0);
     all.push(Rc::downgrade(&rc));
     let f: FileRef = file::new(Kind::Ops(Rc::new(SockFile(rc))), 2);
-    let fd = proc::current().files().add(f, cloexec, 0).ok_or(-EMFILE)?;
+    let fd = proc::current().files().add(f, cloexec, 0)?;
     Ok(fd as i64)
 }
 
@@ -1377,11 +1376,8 @@ pub fn socketpair(domain: u64, typ: u64, protocol: u64, sv: usize) -> R {
     crate::unix::pair(&a, &b);
     let cloexec = flags & SOCK_CLOEXEC != 0;
     let files = proc::current().files();
-    let fa = files.add(crate::unix::file_of(a, flags), cloexec, 0).ok_or(-EMFILE)?;
-    let Some(fb) = files.add(crate::unix::file_of(b, flags), cloexec, 0) else {
-        files.set(fa, None);
-        return Err(-EMFILE);
-    };
+    let fa = files.add(crate::unix::file_of(a, flags), cloexec, 0)?;
+    let fb = files.add(crate::unix::file_of(b, flags), cloexec, 0).inspect_err(|_| drop(files.set(fa, None)))?;
     let mut v = [0u8; 8];
     v[..4].copy_from_slice(&(fa as i32).to_le_bytes());
     v[4..].copy_from_slice(&(fb as i32).to_le_bytes());
@@ -1432,12 +1428,12 @@ pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
     let cloexec = flags & SOCK_CLOEXEC != 0;
     if domain == AF_NETLINK {
         let n = crate::netlink::create(t, protocol)?;
-        let fd = proc::current().files().add(crate::netlink::file_of(n, flags), cloexec, 0).ok_or(-EMFILE)?;
+        let fd = proc::current().files().add(crate::netlink::file_of(n, flags), cloexec, 0)?;
         return Ok(fd as i64);
     }
     if domain == AF_UNIX {
         let u = crate::unix::create(t, protocol as u32 as u64)?;
-        let fd = proc::current().files().add(crate::unix::file_of(u, flags), cloexec, 0).ok_or(-EMFILE)?;
+        let fd = proc::current().files().add(crate::unix::file_of(u, flags), cloexec, 0)?;
         return Ok(fd as i64);
     }
     // AF_INET6 (inet.rs の TCP と UDP。raw は ICMPv6 だけ。ping6 のソケットは v4 の ping と同じくだれでも)
@@ -1463,7 +1459,7 @@ pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
             return add_fd(s, cloexec);
         }
         let u = crate::inet::create6(t, protocol as u32 as u64);
-        let fd = proc::current().files().add(crate::inet::file_of(u, flags), cloexec, 0).ok_or(-EMFILE)?;
+        let fd = proc::current().files().add(crate::inet::file_of(u, flags), cloexec, 0)?;
         return Ok(fd as i64);
     }
     if domain != AF_INET {
@@ -1489,7 +1485,7 @@ pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
         return Err(-EPROTONOSUPPORT);
     }
     let u = crate::inet::create(t, protocol);
-    let fd = proc::current().files().add(crate::inet::file_of(u, flags), cloexec, 0).ok_or(-EMFILE)?;
+    let fd = proc::current().files().add(crate::inet::file_of(u, flags), cloexec, 0)?;
     Ok(fd as i64)
 }
 
@@ -1614,7 +1610,7 @@ pub fn accept(fd: u64, addr: usize, lenp: usize, flags: u64) -> R {
             if addr != 0 {
                 addr_out(addr, lenp, &name)?;
             }
-            let fd = proc::current().files().add(nf, flags & SOCK_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+            let fd = proc::current().files().add(nf, flags & SOCK_CLOEXEC != 0, 0)?;
             Ok(fd as i64)
         }
         Sock::Inet(f, u) => {
@@ -1625,7 +1621,7 @@ pub fn accept(fd: u64, addr: usize, lenp: usize, flags: u64) -> R {
                 let name = name.map_err(|_| -ECONNABORTED)?;
                 addr_out(addr, lenp, &name)?;
             }
-            let fd = proc::current().files().add(nf, flags & SOCK_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+            let fd = proc::current().files().add(nf, flags & SOCK_CLOEXEC != 0, 0)?;
             Ok(fd as i64)
         }
         Sock::Smol(_) => Err(-EOPNOTSUPP),

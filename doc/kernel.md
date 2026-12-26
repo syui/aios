@@ -269,6 +269,11 @@ membarrier でも、順番のテストはまず落ちないので)。
 やめるが、RAM の 1/8 より多く空いていれば、その前に大きさの 1/8 ずつ足す (上限は同じ)。前はいまの大きさとだけくらべたので、
 tmpfs に大きな木があると、RAM が空いていてもページキャッシュを捨てつづけた (vm-check の ai-heap-crowded)。
 
+特権のない人が長く持てるものには、数か量の上限がある: 開いたもの (fs.file-max: RAM の 10 KiB に 1 つ。こえると ENFILE。CAP_SYS_ADMIN は
+こえてよい。file::room。数は CPU ごとに数えて 32 こずつ合計へ: `fs.file-nr`)、長いパス (home::may_hold)、マウント (vfs::room)、パスの覚え
+(数とバイトの両方。ヒープの 1/16: vfs::paths_full)。どれも、こえた呼び出しがエラーになるだけで、oom も予備も使わない。test/filemax.c、
+test/deeppath.c、test/mountmax.c。
+
 OOM で殺したものがページを返しおわるまで (vm::RELEASING が 0 でないあいだ) は、次を選ばない (Linux の oom_evaluate_task の
 MMF_OOM_SKIP と同じ。test/oomfault は Linux と同じ ok)。tmpfs の inode は上限 (ヒープの大きさ / 1 KiB) で ENOSPC (Linux の
 `nr_inodes`)。

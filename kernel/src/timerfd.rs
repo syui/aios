@@ -139,7 +139,7 @@ pub fn create(clock: u64, flags: u64) -> Result<i64, i64> {
         generation: 0,
     }));
     let fl = file::O_RDWR | if flags & TFD_NONBLOCK != 0 { file::O_NONBLOCK } else { 0 };
-    let fd = proc::current().files().add(file::new(Kind::Ops(Rc::new(TimerFile(t))), fl), flags & TFD_CLOEXEC != 0, 0).ok_or(-24)?;
+    let fd = proc::current().files().add(file::new(Kind::Ops(Rc::new(TimerFile(t))), fl), flags & TFD_CLOEXEC != 0, 0)?;
     Ok(fd as i64)
 }
 

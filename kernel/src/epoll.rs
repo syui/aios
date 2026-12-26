@@ -589,7 +589,7 @@ pub fn create1(flags: u64) -> Result<i64, i64> {
         return Err(crate::why::inval());
     }
     let f = file::new(Kind::Ops(Rc::new(EpollFile(Rc::new(RefCell::new(Epoll::default()))))), file::O_RDWR);
-    let fd = proc::current().files().add(f, flags & EPOLL_CLOEXEC != 0, 0).ok_or(-24)?;
+    let fd = proc::current().files().add(f, flags & EPOLL_CLOEXEC != 0, 0)?;
     Ok(fd as i64)
 }
 
@@ -862,7 +862,7 @@ pub fn eventfd2(initval: u64, flags: u64) -> Result<i64, i64> {
     }
     let e = Rc::new(RefCell::new(EventFd { count: initval & 0xffff_ffff, semaphore: flags & EFD_SEMAPHORE != 0, id: EVENTFD_IDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed), generation: 0 }));
     let fl = file::O_RDWR | if flags & EFD_NONBLOCK != 0 { file::O_NONBLOCK } else { 0 };
-    let fd = proc::current().files().add(file::new(Kind::Ops(Rc::new(EventFdFile(e))), fl), flags & EFD_CLOEXEC != 0, 0).ok_or(-24)?;
+    let fd = proc::current().files().add(file::new(Kind::Ops(Rc::new(EventFdFile(e))), fl), flags & EFD_CLOEXEC != 0, 0)?;
     Ok(fd as i64)
 }
 
