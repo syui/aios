@@ -5330,8 +5330,7 @@ pub fn close_range(first: u64, last: u64, flags: u64) -> R {
     }
     let p = proc::current();
     if flags & UNSHARE != 0 && p.files.as_ref().is_some_and(|f| !f.private()) {
-        let mine = p.files().copy()?;
-        p.files = Some(proc::Shared::new(mine));
+        p.own_files()?;
     }
     let files = p.files();
     let except = flags & EXCEPT != 0;

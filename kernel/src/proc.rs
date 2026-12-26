@@ -290,7 +290,9 @@ pub struct Files {
 impl Drop for Files {
     fn drop(&mut self) {
         // プロセス (スレッドの組) の終わり: その POSIX のレコードロックをみな外す
-        crate::file::locks().release_owner(self as *const Files as usize);
+        if self.posix_locked {
+            crate::file::locks().release_owner(self as *const Files as usize);
+        }
         crate::vfs::notify::closed(self as *const Files as usize, 0);
     }
 }
@@ -467,7 +469,9 @@ impl Files {
         };
         // fd を閉じた (上書きも): そのファイルの、このプロセスの POSIX のレコードロックはみな外れる (locks.rs)
         if let Some(fd) = &old {
-            crate::file::locks().release_posix(self as *const Files as usize, &fd.file.borrow());
+            if self.posix_locked {
+                crate::file::locks().release_posix(self as *const Files as usize, &fd.file.borrow());
+            }
             // F_NOTIFY も外れる (Linux の filp_flush の dnotify_flush)
             crate::vfs::notify::closed(self as *const Files as usize, alloc::rc::Rc::as_ptr(&fd.file) as usize);
         }
@@ -614,7 +618,7 @@ impl Files {
 
     /// fd のない写し
     fn bare(&self) -> Files {
-        let Files { fds: _, low, cwd, cwd_ino, cwd_seen, root, root_ino, nofile, umask, gate, shelf, posix_locked, walked: _ } = self;
+        let Files { fds: _, low, cwd, cwd_ino, cwd_seen, root, root_ino, nofile, umask, gate, shelf, posix_locked: _, walked: _ } = self;
         Files {
             fds: Vec::new(),
             low: low.clone(),
@@ -627,7 +631,8 @@ impl Files {
             umask: *umask,
             gate: gate.clone(),
             shelf: shelf.clone(),
-            posix_locked: *posix_locked,
+            // ロックの持ち主はもとの表 (写しは 1 つも持たない)
+            posix_locked: false,
             walked: 0,
         }
     }
@@ -2177,6 +2182,16 @@ fn pid_add(cg: u64, n: i64) {
 }
 
 impl Proc {
+    /// いま走っている自分の fd の表を、写して自分だけのものにする (Linux の unshare_fd と unshare_files)。大きなロックの持ち主がどの表を使うか
+    /// (set_user_files) もいっしょに: 言わないと、このあとこの表を分けあうスレッドの、大きなロックなしの close (file::fast_close_shared) が、
+    /// 自分が読んでいる fd を外せる
+    pub fn own_files(&mut self) -> Result<(), i64> {
+        let f = Shared::new(self.files().copy()?);
+        crate::smp::set_user_files(f.id());
+        self.files = Some(f);
+        Ok(())
+    }
+
     /// cgroup id に入る
     pub fn join_cgroup(&mut self, id: u64) {
         let i = slot_of(self);
@@ -4302,9 +4317,7 @@ pub fn unshare(flags: u64) -> Result<i64, i64> {
     p.cred = cred;
     p.sync_cred_work();
     if flags & CLONE_FILES != 0 {
-        let f = Shared::new(p.files().copy()?);
-        crate::smp::set_user_files(f.id());
-        p.files = Some(f);
+        p.own_files()?;
     }
     if empty {
         p.files().set_root(String::new(), None);
@@ -4840,10 +4853,7 @@ fn finish_exec(p: &mut Proc, mut img: Image, comm: &str) {
     let own = if p.files.as_ref().is_some_and(|f| f.private()) {
         p.files().shelf = Default::default();
         true
-    } else if let Ok(f) = p.files().copy() {
-        let files = Shared::new(f);
-        crate::smp::set_user_files(files.id());
-        p.files = Some(files);
+    } else if p.own_files().is_ok() {
         true
     } else {
         crate::signal::send_thread(p, crate::signal::SIGSEGV, crate::signal::SigInfo::from(crate::signal::SI_KERNEL));
