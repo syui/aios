@@ -486,7 +486,7 @@ file::fast_pwrite から ExtFs::fast_append)。ext4 のロックをいっしょ�
   sync するまでが、新しいディスクで 223 回から 108 回、使いこんだディスク (ファイルの 3 つに 1 つを消したあと) で 1510 回
   から 140 回。1 回の書きこみに 0.1 秒以上かかる USB メモリでは、これがそのまま待ち時間。test/smallfiles.c
 - kalloc のページは CPU ごとの列で (Linux の pcp)。キャッシュの印は CPU ごとにためて終わりに 1 度だけつける
-  (MarkBatch)。書いていない中身がたまったら、書き出しのスレッドを起こして (vfs::kick_flusher_lockless) そのまま書く
+  (MarkBatch。作る・消すも、いっしょに持っているときは: 4 つの CPU で 20 → 12 us)。書いていない中身がたまったら、書き出しのスレッドを起こして (vfs::kick_flusher_lockless) そのまま書く
 
 守ること:
 
