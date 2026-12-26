@@ -59,6 +59,9 @@ prepare() {
   # pointer created with CPP-style MEM_new or new"、BVHBuild::create_leaf_node)
   sed -i 's/^\(  StackAllocator(.*) : pointer_(0), use_stack_(\)true)/\1false)/' intern/cycles/util/stack_allocator.h
   [ "$(grep -c 'use_stack_(true)' intern/cycles/util/stack_allocator.h)" = 0 ]
+  # fmt 12.2 の fmt/core.h は fmt/base.h だけになり、fmt::format がない (geometry のノード 2 つが止まる)。
+  # それを読むところは fmt/format.h に
+  grep -rlE 'include *[<"]fmt/core\.h' source intern | xargs sed -i 's,\(include *[<"]fmt/\)core\.h,\1format.h,'
   # oiiotool (テストだけで使う) は OpenImageIO のパッケージに入れていないので、あるときだけ見る
   sed -i 's/^get_target_property(OPENIMAGEIO_TOOL OpenImageIO::oiiotool LOCATION)/if(TARGET OpenImageIO::oiiotool)\n  &\nendif()/' \
     build_files/cmake/platform/dependency_targets.cmake
