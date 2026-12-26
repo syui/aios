@@ -1926,7 +1926,7 @@ pub fn mem_oom(over: u16) -> bool {
     if fits() {
         return true;
     }
-    if mem_dirty() && crate::vfs::kick_flusher_clean() {
+    if crate::vm::swap_wait() || mem_dirty() && crate::vfs::kick_flusher_clean() {
         return false;
     }
     mem_event(over, memcg::E_OOM);
@@ -1998,7 +1998,7 @@ fn mem_over_max(c: u16) {
         }
         let got = mem_reclaim(c, over(), false);
         proc::give_way();
-        if got > 0 {
+        if got > 0 || crate::vm::swap_wait() {
             continue;
         }
         if !synced && mem_dirty() {
@@ -2073,7 +2073,7 @@ pub fn mem_high() {
         if ms <= 10 {
             return;
         }
-        if got > 0 {
+        if got > 0 || crate::vm::swap_wait() {
             continue;
         }
         if retries == 0 {
@@ -2190,7 +2190,7 @@ fn mem_high_write(id: u64, text: &str) -> Result<(), i64> {
         }
         let got = mem_reclaim(s, u - v, false);
         proc::give_way();
-        if got == 0 {
+        if got == 0 && !crate::vm::swap_wait() {
             if retries == 0 {
                 break;
             }
@@ -2234,7 +2234,7 @@ fn mem_reclaim_write(id: u64, text: &str) -> Result<(), i64> {
         let batch = (want - got) / 4;
         let r = if s == 0 { crate::vm::shrink_cache(batch.max(32) as usize) as u64 } else { mem_reclaim_as(s, batch, true, anon) };
         proc::give_way();
-        if r == 0 {
+        if r == 0 && !crate::vm::swap_wait() {
             if retries == 0 {
                 return Err(-EAGAIN);
             }

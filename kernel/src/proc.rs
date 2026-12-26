@@ -3500,7 +3500,7 @@ pub trait PerfHooks: Sync {
     fn exec(&self, p: &Proc);
     fn task_enable(&self, on: bool) -> i64;
     /// サンプリングのもの (PERF_SAMPLING が 0 でないときだけ): ページフォルト (config は PERF_COUNT_SW_PAGE_FAULTS か
-    /// MIN)、EL0 で鳴った tick、perf のブレークポイントに当たった
+    /// MIN か MAJ)、EL0 で鳴った tick、perf のブレークポイントに当たった
     fn sw_event(&self, config: u64, tf: &crate::trap::TrapFrame, addr: u64);
     /// real は tick (でなければ perf が置いた期限だけで鳴った: timer::hr_arm)
     fn tick(&self, tf: &crate::trap::TrapFrame, real: bool);

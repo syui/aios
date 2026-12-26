@@ -2184,10 +2184,38 @@ pub trait Swap: Sync {
     fn read(&self, _slot: Slot, _page: *mut u8) -> Result<(), i64> {
         Err(-5)
     }
-    /// ページをスロットへ書く
-    fn write(&self, _slot: Slot, _page: *const u8) -> Result<(), i64> {
-        Err(-5)
+    /// 追い出すページを渡す (ページの参照も)。書き終わったら空く。みな渡したら kick
+    fn put(&self, _slot: Slot, _page: *mut u8) {}
+    fn kick(&self) {}
+    /// いま追い出してよい数と、書き終わるのを待っている (もうすぐ空く) 数
+    fn room(&self) -> usize {
+        0
     }
+    fn leaving(&self) -> usize {
+        0
+    }
+    /// 書き終わるのを、すこし眠って待つ (何も借りていないところから)。待つものがなければ false
+    fn wait_out(&self) -> bool {
+        false
+    }
+    /// だれかを殺す前に: swapoff の途中なら、やめてもらう。やめる途中なら true
+    fn give_up(&self) -> bool {
+        false
+    }
+    /// 眠れないところで: 待っているものを want 枚くらいまでその場で書いて空ける。空けた数
+    fn push_now(&self, _want: usize) -> usize {
+        0
+    }
+    /// まだ (か、もう) メモリにあるスロットのページと、そのまま自分のものにしてよいか
+    fn find(&self, _slot: Slot) -> Option<(*mut u8, bool)> {
+        None
+    }
+    /// 読んだまま写していないページを n 枚まで捨てる。捨てた数
+    fn shrink(&self, _n: usize) -> usize {
+        0
+    }
+    /// 眠って待って、メモリに読んでおく (何も借りていないところから)
+    fn load(&self, _slot: Slot) {}
     /// 追い出す余地があるか
     fn has_room(&self) -> bool {
         false
@@ -2227,8 +2255,32 @@ mod swap {
     pub fn read(slot: Slot, page: *mut u8) -> Result<(), i64> {
         SWAP.val().read(slot, page)
     }
-    pub fn write(slot: Slot, page: *const u8) -> Result<(), i64> {
-        SWAP.val().write(slot, page)
+    pub fn put(slot: Slot, page: *mut u8) {
+        SWAP.val().put(slot, page);
+    }
+    pub fn kick() {
+        SWAP.val().kick();
+    }
+    pub fn room() -> usize {
+        SWAP.val().room()
+    }
+    pub fn leaving() -> usize {
+        SWAP.val().leaving()
+    }
+    pub fn wait_out() -> bool {
+        SWAP.val().wait_out()
+    }
+    pub fn push_now(want: usize) -> usize {
+        SWAP.val().push_now(want)
+    }
+    pub fn find(slot: Slot) -> Option<(*mut u8, bool)> {
+        SWAP.val().find(slot)
+    }
+    pub fn shrink(n: usize) -> usize {
+        SWAP.val().shrink(n)
+    }
+    pub fn load(slot: Slot) {
+        SWAP.val().load(slot);
     }
     pub fn has_room() -> bool {
         SWAP.val().has_room()
@@ -2242,6 +2294,23 @@ mod swap {
 /// スワップの (全体のページ数, 空いているページ数) (sysinfo、/proc/meminfo。Linux の si_swapinfo)
 pub fn swap_totals() -> (usize, usize) {
     SWAP.val().totals()
+}
+
+/// スワップへ追い出しているものが書き終わる (ページが空く) のを、すこし眠って待つ。何も借りていないところから。待つものがないか、
+/// 殺されたなら false
+pub fn swap_wait() -> bool {
+    swap::wait_out()
+}
+
+/// swapoff の途中なら、やめてもらう (oom.rs)。やめる途中なら true
+pub fn swapoff_give_up() -> bool {
+    SWAP.val().give_up()
+}
+
+/// フォルトの前に: スロットを眠って待って読んでおく。フォルトは、それを写すだけになる。読むあいだに、ほかの人がそのページを戻したり
+/// 外したりするかもしれないので、フォルトはまたはじめから見る
+pub fn swap_load(slot: Slot) {
+    swap::load(slot);
 }
 
 /// ページが作れなかったときに回収する数
@@ -2378,6 +2447,7 @@ fn reclaim_from(want: usize, exclude: usize, hard: bool) -> usize {
     // want 枚もあったなら、写していないものはたくさんある
     let mapped = if dropped < want { mapped + shared_file().len() } else { 0 };
     shrink_all(want, mapped + mapped / 4 + 256, want * 64);
+    swap::shrink(want);
     let mut cached = kalloc::nfree().saturating_sub(before);
     if cached >= want {
         return cached;
@@ -2434,7 +2504,12 @@ pub fn free_room(bytes: usize) -> usize {
         if free >= min + need {
             return bytes;
         }
-        if reclaim((min + need - free).max(RECLAIM_BATCH), 0) > 0 {
+        // スワップへ追い出している途中のもので足りるなら、それを待つ (もっと追い出さない)
+        let short = min + need - free;
+        if swap::leaving() >= short && swap::wait_out() {
+            continue;
+        }
+        if reclaim(short.max(RECLAIM_BATCH), 0) > 0 || swap::wait_out() {
             continue;
         }
         // 足りていないのが使うぶんだけなら、書き出しを少し待っても空かなければ、分けて。min も割っているなら、空くまで (殺しても)
@@ -2486,7 +2561,7 @@ static STUCK: Bkl<(u32, u64)> = Bkl::new((0, 0));
 /// カーネルに入ったところで (Linux の kswapd の役): 空きが low を割っていれば、high になるまで回収しておく。何も空かないのが
 /// つづいたら、1 秒に 10 回だけ (Linux は kswapd を止めて、取る人にまかせる)
 pub fn balance() {
-    let free = kalloc::nfree();
+    let free = kalloc::nfree() + swap::leaving();
     if free >= kalloc::wmark_low() {
         return;
     }
@@ -2498,7 +2573,7 @@ pub fn balance() {
     // 写しているページは 1 度だけ: AF を落としてから次に見るまでに、使っているものは、また触れられる (Linux の inactive の列)。
     // それで足りなくなれば、取る人が、空くまで (alloc_page、free_room)
     // 1 回に少なくとも、配るページの 1/64 (4 MiB まで): 1 回ごとに表をみな見るので、小さい機械で high までの何十枚かずつでは重い
-    let want = (kalloc::wmark_high() - free).max((kalloc::managed() / 64).min(1024));
+    let want = kalloc::wmark_high().saturating_sub(free).max((kalloc::managed() / 64).min(1024));
     let got = reclaim_from(want, 0, false);
     // 空けられるものがなければ、書いていないものを書き出してもらう (Linux の kswapd の wakeup_flusher_threads)
     if got == 0 && crate::vfs::dirty_bytes().0 > 0 {
@@ -3309,6 +3384,10 @@ impl PageTable {
         let mut fails = 0;
         while kalloc::nfree() < kalloc::wmark_min() && fails < RECLAIM_RETRIES {
             fails = if reclaim(RECLAIM_BATCH, self.root as usize) == 0 { fails + 1 } else { 0 };
+            // 追い出したものが書き終わるのを、ここでは待てない (この表を借りている): その場で書く
+            if kalloc::nfree() < kalloc::wmark_min() && swap::push_now(RECLAIM_BATCH / 8) > 0 {
+                fails = 0;
+            }
         }
         if kalloc::nfree() < kalloc::wmark_min() / 2 { None } else { kalloc::alloc() }
     }
@@ -4378,6 +4457,12 @@ impl PageTable {
 
     // ---- ページフォールト ----
 
+    /// va がスワップへ追い出したページで、ディスクから読むなら、そのスロット (swap_load に)
+    pub fn fault_swaps(&mut self, va: usize) -> Option<Slot> {
+        let e = self.walk(pg_down(va), false).map(|p| unsafe { *p }).filter(|&e| is_swap(e))?;
+        Some(slot_of(e)).filter(|&s| swap::find(s).is_none())
+    }
+
     /// va が、まだ写していないファイルのページで、キャッシュにもない (フォルトがディスクから読む) なら、その inode と位置
     pub fn fault_reads(&mut self, va: usize) -> Option<(InodeRef, usize)> {
         let page_va = pg_down(va);
@@ -4782,14 +4867,38 @@ impl PageTable {
             return Ok(());
         }
         if is_swap(e) {
-            // スワップから読み戻す。スロットはほかのアドレス空間 (fork) とまだ共有しているかもしれない
+            // スワップから読み戻す。スロットはほかのアドレス空間 (fork) とまだ共有しているかもしれない。まだ書いている途中か、先に
+            // 読んである (entry.rs の fault_wait) ものは、そのページを
             *kind = 4;
-            let page = charged(self.alloc_page().ok_or(FaultErr::NoMem)?)?;
-            if swap::read(slot_of(e), page).is_err() {
-                kalloc::free(page);
-                return Err(FaultErr::NoMem);
-            }
-            swap::free(slot_of(e));
+            let slot = slot_of(e);
+            let page = match swap::find(slot) {
+                Some((page, true)) => {
+                    if !crate::memcg::charge(page, crate::memcg::ANON, crate::memcg::Limit::Max) {
+                        return Err(FaultErr::Memcg(crate::memcg::over_max(crate::proc::current().memcg)));
+                    }
+                    kalloc::get(page);
+                    page
+                }
+                Some((from, false)) => {
+                    // (取るあいだに捨てられないように)
+                    kalloc::get(from);
+                    let page = self.alloc_page().ok_or(FaultErr::NoMem).and_then(charged);
+                    if let Ok(p) = page {
+                        unsafe { core::ptr::copy_nonoverlapping(from, p, PGSIZE) };
+                    }
+                    kalloc::put(from);
+                    page?
+                }
+                None => {
+                    let page = charged(self.alloc_page().ok_or(FaultErr::NoMem)?)?;
+                    if swap::read(slot, page).is_err() {
+                        kalloc::free(page);
+                        return Err(FaultErr::Bus);
+                    }
+                    page
+                }
+            };
+            swap::free(slot);
             let s = crate::proc::current().memcg;
             if s != 0 {
                 crate::memcg::vm_event(s, crate::memcg::V_PSWPIN, 1);
@@ -6362,7 +6471,12 @@ impl PageTable {
 
     /// swap_out の、memory の入れもの only (0 でなければ) と子孫が charge したページだけのもの (入れものの中の回収)。
     /// スロットはページの持ち主の入れものに charge し (memory.swap.current)、memory.swap.max をこえるページは追い出さない
+    /// 追い出したページが空くのは、書き終わってから (swap.rs の kswapd0)。答えは、追い出した数
     pub fn swap_out_of(&mut self, want: usize, only: u16) -> usize {
+        let want = want.min(swap::room());
+        if want == 0 {
+            return 0;
+        }
         let _m = self.mutating();
         // 自分だけの領域を、針のところから一周
         let mut ranges = Bag::new();
@@ -6417,33 +6531,51 @@ impl PageTable {
                 continue;
             }
             self.set_pte(pte, e, swap_pte(slot));
-            out.push((pte, e, slot, owner));
+            out.push((e, slot, owner));
         }
         if aged || !out.is_empty() {
             flush_all(self.root_pa());
             self.quiesce();
         }
-        let mut n = 0;
-        for (pte, e, slot, owner) in out {
-            let page = page_of(e);
-            if swap::write(slot, page).is_err() {
-                self.set_pte(pte, swap_pte(slot), e);
-                swap::free(slot);
-                continue;
-            }
-            kalloc::put(page);
+        let n = out.len();
+        for (e, slot, owner) in out {
+            swap::put(slot, page_of(e));
             if owner != 0 {
                 crate::memcg::vm_event(owner, crate::memcg::V_PSWPOUT, 1);
             }
-            n += 1;
+        }
+        if n > 0 {
+            swap::kick();
         }
         n
     }
 
-    /// スワップの区画 area に追い出したページを、ぜんぶ読み戻す (swapoff)。足りなければ Err
-    pub fn swap_in_area(&mut self, area: usize) -> Result<(), ()> {
+    /// va から先の、スワップの区画 area に追い出したページのスロットを、max こまで out に。もっとあれば、次の番地 (swapoff)
+    pub fn swapped_in_area(&self, area: usize, va: usize, max: usize, out: &mut Vec<Slot>) -> Option<usize> {
+        let mut next = None;
+        for (&s, v) in self.vmas.iter().filter(|(_, v)| v.end > va) {
+            self.each_entry(s.max(va), v.end, |at, pte| {
+                let e = unsafe { *pte };
+                if next.is_some() || !is_swap(e) || swap::area_of(slot_of(e)) != area {
+                    return;
+                }
+                if out.len() < max {
+                    out.push(slot_of(e));
+                } else {
+                    next = Some(at);
+                }
+            });
+            if next.is_some() {
+                break;
+            }
+        }
+        next
+    }
+
+    /// [start, end) の、スワップの区画 area に追い出したページを、ぜんぶ読み戻す (swapoff)。足りなければ Err
+    pub fn swap_in_area(&mut self, area: usize, start: usize, end: usize) -> Result<(), ()> {
         let _m = self.mutating();
-        let vmas: Vec<(usize, usize, u8)> = self.vmas.iter().map(|(&s, v)| (s, v.end, v.prot)).collect();
+        let vmas: Vec<(usize, usize, u8)> = self.vmas.iter().filter(|&(&s, v)| v.end > start && s < end).map(|(&s, v)| (s.max(start), v.end.min(end), v.prot)).collect();
         let mut ok = true;
         for (s, e, prot) in vmas {
             self.each_entry(s, e, |_, pte| unsafe {
@@ -6451,16 +6583,28 @@ impl PageTable {
                 if !ok || !is_swap(e) || swap::area_of(slot_of(e)) != area {
                     return;
                 }
-                let Some(page) = kalloc::alloc() else {
-                    ok = false;
-                    return;
+                let slot = slot_of(e);
+                let page = match swap::find(slot) {
+                    Some((page, true)) => {
+                        kalloc::get(page);
+                        page
+                    }
+                    held => {
+                        let Some(page) = kalloc::alloc() else {
+                            ok = false;
+                            return;
+                        };
+                        if let Some((from, _)) = held {
+                            core::ptr::copy_nonoverlapping(from, page, PGSIZE);
+                        } else if swap::read(slot, page).is_err() {
+                            kalloc::free(page);
+                            ok = false;
+                            return;
+                        }
+                        page
+                    }
                 };
-                if swap::read(slot_of(e), page).is_err() {
-                    kalloc::free(page);
-                    ok = false;
-                    return;
-                }
-                swap::free(slot_of(e));
+                swap::free(slot);
                 self.set_pte(pte, e, make_pte(v2p(page as usize) as u64, prot, false));
             });
         }

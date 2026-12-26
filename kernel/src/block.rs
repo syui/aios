@@ -758,7 +758,28 @@ fn set_read_only(p: &Part, on: bool) {
     }
 }
 
-/// 区画 p の中の sector から読む。virtio、NVMe、SD は回って待つ (呼ぶ人が、眠れないところかもしれない)
+/// 眠らない (大きなロックを放さない) 読み書き: とちゅうでほかの人に見せられないもののため (swap.rs)
+pub fn read_now(p: &Part, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
+    if p.disk != 0 {
+        return if sector + (buf.len() / SECTOR) as u64 > p.len { Err(-5) } else { gd_read(p, sector, buf, false) };
+    }
+    part_read(p, sector, buf, false)
+}
+
+pub fn write_now(p: &Part, sector: u64, buf: &[u8]) -> Result<(), i64> {
+    if p.disk != 0 {
+        return if sector + (buf.len() / SECTOR) as u64 > p.len || crate::debug::should_fail_io() { Err(-5) } else { gd_write(p, sector, buf, false) };
+    }
+    part_write(p, sector, buf, false)
+}
+
+/// 眠って待つ読み
+pub fn read_sleep(p: &Part, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
+    part_read(p, sector, buf, true)
+}
+
+/// 区画 p の中の sector から読む。virtio、NVMe、SD は回って待つ (呼ぶ人が、眠れないところかもしれない)。足したディスク (USB、
+/// SATA) は、いつも眠って待つ (大きなロックを放す)。それでは困るなら read_now
 pub fn read_part(p: &Part, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
     part_read(p, sector, buf, false)
 }
@@ -969,23 +990,27 @@ pub fn write(sector: u64, buf: &[u8]) -> Result<(), i64> {
 /// ファイルの中身: キャッシュのページそのものから)。virtio と NVMe は写さずに 1 つの要求で (入るだけずつ)、SD は 1 つの
 /// バッファに写してから
 pub fn write_pages_wait(sector: u64, pages: &[*const u8], each: usize) -> Result<(), i64> {
-    let p = root();
+    write_pages_part(&root(), sector, pages, each)
+}
+
+/// write_pages_wait の、区画 p に書くもの
+pub fn write_pages_part(p: &Part, sector: u64, pages: &[*const u8], each: usize) -> Result<(), i64> {
     if let Some(g) = gendisk(p.disk) {
         let _p = crate::prof::span("block:write");
         let n = (pages.len() * each / SECTOR) as u64;
         if sector + n > p.len || g.dead || crate::debug::should_fail_io() {
             return Err(-5);
         }
-        if read_only(&p) {
+        if read_only(p) {
             return Err(-30);
         }
         let t0 = crate::timer::uptime_ns();
         let r = (g.write_pages)(g.key, p.start + sector, pages, each, true);
-        gd_count(&p, true, p.start + sector, n, t0, &r);
+        gd_count(p, true, p.start + sector, n, t0, &r);
         return r;
     }
     let d = dev()?;
-    if read_only(&root()) {
+    if read_only(p) {
         return Err(-30);
     }
     // 写さずに渡せるのは virtio でかたまりを 2 つ以上入れられるときと NVMe (ページごとの PRP)。ほかは 1 つのバッファに写して
@@ -1000,7 +1025,6 @@ pub fn write_pages_wait(sector: u64, pages: &[*const u8], each: usize) -> Result
     let mut at = sector;
     for chunk in pages.chunks(per) {
         let _p = crate::prof::span("block:write");
-        let p = root();
         let n = chunk.len() as u64 * spp;
         if at + n > p.len || crate::debug::should_fail_io() {
             return Err(-5);
@@ -1019,7 +1043,7 @@ pub fn write_pages_wait(sector: u64, pages: &[*const u8], each: usize) -> Result
             raw_write_wait(d, p.start + at, &buf)
         };
         crate::trace::blk_done(t0);
-        count(&p, true, p.start + at, n, t0, &r);
+        count(p, true, p.start + at, n, t0, &r);
         r?;
         at += n;
     }

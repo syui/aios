@@ -19,6 +19,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/swap.h>
+#include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -208,6 +209,12 @@ static const char *ask(struct kid *k, char c, int mib) {
   return x == 'k' ? "ok" : "bad";
 }
 
+static void read_back(struct kid *k) {
+  const char *r = ask(k, 'v', 0);
+  bad += strcmp(r, "ok") != 0;
+  printf("%-44s %s\n", "read it back", r);
+}
+
 static void finish(struct kid *k) {
   close(k->cmd);
   close(k->ack);
@@ -223,6 +230,16 @@ static void settle(void) {
     usleep(20000);
 }
 
+// ディスクから読んだフォルトの数 (/proc/PID/stat の majflt)
+static long long majflt(pid_t pid) {
+  char p[64];
+  snprintf(p, sizeof p, "/proc/%d/stat", pid);
+  const char *s = strrchr(rd(p), ')');
+  long long n = -1;
+  if (s) sscanf(s + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %lld", &n);
+  return n;
+}
+
 static void sec_swap(void) {
   puts("== swap");
   wr("m/memory.max", "8M");
@@ -235,8 +252,11 @@ static void sec_swap(void) {
   positive("memory.stat pswpout", val("m/memory.stat", "pswpout") - o0);
   positive("memory.events max", val("m/memory.events", "max") - e0);
   printf("%-44s %lld\n", "memory.events oom_kill", val("m/memory.events", "oom_kill"));
-  printf("%-44s %s\n", "read it back", ask(&k, 'v', 0));
+  long long m0 = majflt(k.pid), g0 = val("m/memory.stat", "pgmajfault");
+  read_back(&k);
   positive("memory.stat pswpin", val("m/memory.stat", "pswpin") - i0);
+  positive("memory.stat pgmajfault", val("m/memory.stat", "pgmajfault") - g0);
+  positive("majflt of the child", majflt(k.pid) - m0);
   range("memory.current (read back)", num("m/memory.current"), 0, 8 * MiB);
   finish(&k);
   settle();
@@ -283,10 +303,27 @@ static void sec_reclaim(void) {
   wr("m/memory.reclaim", "4M");
   range("memory.stat anon (after reclaim)", val("m/memory.stat", "anon"), 3 * MiB, 5 * MiB);
   range("memory.swap.current", num("m/memory.swap.current"), 3 * MiB, 5 * MiB);
-  printf("%-44s %s\n", "read it back", ask(&k, 'v', 0));
+  read_back(&k);
   finish(&k);
   settle();
   range("memory.swap.current (child gone)", num("m/memory.swap.current"), 0, 0);
+}
+
+// sysinfo(2) のスワップの数が /proc/meminfo と同じか
+static void sec_sysinfo(void) {
+  struct sysinfo s;
+  sysinfo(&s);
+  unsigned long total = 0, spare = 0;
+  FILE *f = fopen("/proc/meminfo", "r");
+  char line[200];
+  while (f && fgets(line, sizeof line, f)) {
+    sscanf(line, "SwapTotal: %lu", &total);
+    sscanf(line, "SwapFree: %lu", &spare);
+  }
+  if (f) fclose(f);
+  bad += s.totalswap / 1024 * s.mem_unit != total || s.freeswap / 1024 * s.mem_unit != spare;
+  printf("%-44s %s\n", "sysinfo totalswap", s.totalswap / 1024 * s.mem_unit == total ? "ok" : "not SwapTotal");
+  printf("%-44s %s\n", "sysinfo freeswap", s.freeswap / 1024 * s.mem_unit == spare ? "ok" : "not SwapFree");
 }
 
 int main(int argc, char **argv) {
@@ -304,6 +341,7 @@ int main(int argc, char **argv) {
     return 1;
   }
   printf("%-44s %s\n", "swapon (64 MiB file)", swapon(swapfile, 0) < 0 ? en(errno) : "ok");
+  sec_sysinfo();
   mkdir(M, 0755);
   if (mount("cgroup2", M, "cgroup2", 0, NULL) < 0) {
     printf("mount cgroup2: %s\n", en(errno));

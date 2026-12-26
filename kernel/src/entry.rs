@@ -271,18 +271,26 @@ fn pay() {
 /// フォルトがディスクから読むなら、先に、眠って待って読んでおく (大きなロックを放して。Linux の filemap_fault が mmap_lock を
 /// 放して待ち、やりなおすのと同じ)。フォルトの中はページ表を変えている途中なので眠れず、読みおわるまで大きなロックを持ったまま
 /// になる: USB メモリの 1 回の読みが 200 ms かかって、そのあいだどの CPU もカーネルに入れず、音が途切れた。
+/// スワップへ追い出したページも、同じに。
 /// 読めなくても、書かれてやりなおしになっても (読んだものはキャッシュに入っているので、たいてい次で終わる)、あとは
 /// フォルトが自分で読む
-fn fault_wait(addr: usize) {
-    for _ in 0..16 {
-        let Some((ino, foff)) = proc::current().pt().fault_reads(addr) else { return };
-        match proc::io_sleepable(|| ino.page_frame(foff, false)) {
-            Ok(Some(p)) => return crate::kalloc::put(p),
-            Err(e) if e == -crate::vfs::ERETRY => {}
-            Err(e) if e == -crate::vfs::ENODEV => return ino.ready(crate::vfs::Soon::Read(foff, crate::memlayout::PGSIZE)),
-            _ => return,
-        }
+/// 答えは、メモリになくて読んだか (Linux の VM_FAULT_MAJOR)
+fn fault_wait(addr: usize) -> bool {
+    if let Some(slot) = proc::current().pt().fault_swaps(addr) {
+        crate::vm::swap_load(slot);
+        return true;
     }
+    for n in 0..16 {
+        let Some((ino, foff)) = proc::current().pt().fault_reads(addr) else { return n > 0 };
+        match proc::io_sleepable(|| ino.page_frame(foff, false)) {
+            Ok(Some(p)) => crate::kalloc::put(p),
+            Err(e) if e == -crate::vfs::ERETRY => continue,
+            Err(e) if e == -crate::vfs::ENODEV => ino.ready(crate::vfs::Soon::Read(foff, crate::memlayout::PGSIZE)),
+            _ => {}
+        }
+        break;
+    }
+    true
 }
 
 /// ページがまだない / 共有している (コピーオンライト): 用意して、同じ命令からやりなおす。だめならシグナル
@@ -302,11 +310,17 @@ fn fault(tf: &mut TrapFrame, addr: u64, write: bool, exec: bool) -> Option<(i32,
     if crate::kalloc::below_min() {
         crate::vm::free_room(0);
     }
-    fault_wait(addr as usize);
+    let major = fault_wait(addr as usize);
+    if major {
+        crate::smp::MAJFAULTS.fetch_add(1, Ordering::Relaxed);
+        if proc::current().memcg != 0 {
+            crate::memcg::vm_event(proc::current().memcg, crate::memcg::V_PGMAJFAULT, 1);
+        }
+    }
     let mut r = proc::current().pt().fault(addr as usize, write, exec);
-    // 足りなければ自分のページも回収して (スワップへも)、空くあいだは何度でも (Linux の should_reclaim_retry。足りているのに
-    // NoMem なら、読めなかったのなど: 回収しても同じ)
-    while matches!(r, Err(FaultErr::NoMem)) && crate::kalloc::below_min() && crate::vm::reclaim(crate::vm::RECLAIM_BATCH, 0) > 0 {
+    // 足りなければ自分のページも回収して (スワップへも。追い出している途中のものがあれば、それを待って)、空くあいだは何度でも
+    // (Linux の should_reclaim_retry。足りているのに NoMem なら、読めなかったのなど: 回収しても同じ)
+    while matches!(r, Err(FaultErr::NoMem)) && crate::kalloc::below_min() && (crate::vm::swap_wait() || crate::vm::reclaim(crate::vm::RECLAIM_BATCH, 0) > 0) {
         r = proc::current().pt().fault(addr as usize, write, exec);
     }
     // それでもなければ、いちばん大きいものを殺して空ける (oom::on_fault)。殺したのが自分でなければ、
@@ -316,11 +330,12 @@ fn fault(tf: &mut TrapFrame, addr: u64, write: bool, exec: bool) -> Option<(i32,
     }
     match r {
         Ok(()) => {
-            proc::current().min_flt += 1;
+            let p = proc::current();
+            *(if major { &mut p.maj_flt } else { &mut p.min_flt }) += 1;
             pay();
             proc::cpu_sw(1);
             if sampling && let Some(h) = proc::perf() {
-                h.sw_event(5, tf, addr);
+                h.sw_event(if major { 6 } else { 5 }, tf, addr);
             }
             None
         }

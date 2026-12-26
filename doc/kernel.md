@@ -579,7 +579,7 @@ cgroup。fork とスレッドで受けつぐ)。
 | cg1evt @home (v1 の cgroup.event_control: parse、threshold、oom、pressure、rmdir、root) | 185 |
 | memfile @home (ページキャッシュ: cache、reclaim、max、high、mmap、write。数はおおまかな幅で) | 60 |
 | memstack (カーネルのスタック: thread、fork、move、clone3) | 39 |
-| memswap @home (スワップ: swap.current、swap.max、swap.events、swap.peak、swappiness=0。数はおおまかな幅で) | 46 |
+| memswap @home (スワップ: swap.current、swap.max、swap.events、swap.peak、swappiness=0、majflt、sysinfo。数はおおまかな幅で) | 50 |
 | iocg @home (io: stat、max、throttle。数と時間はおおまかな幅で) | 75 |
 | iocost @home (io.weight、io.latency、io.cost.qos、io.cost.model、io.prio.class: files、weight、qos、model、latency、prio) | 166 |
 

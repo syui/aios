@@ -132,6 +132,11 @@ pub fn relieve() -> bool {
         }
         return v != me;
     }
+    // スワップへ追い出しているものがあれば、書き終わると空く
+    if crate::vm::swap_wait() {
+        DRY.store(0, Relaxed);
+        return true;
+    }
     let now = crate::timer::coarse_ticks().max(1);
     let since = match DRY.load(Relaxed) {
         0 => {
@@ -142,6 +147,9 @@ pub fn relieve() -> bool {
     };
     if now < since + DRY_SECS * crate::timer::HZ && wait_writeback() {
         return true;
+    }
+    if crate::vm::swapoff_give_up() {
+        return crate::proc::sleep_killable_until(0, crate::timer::ticks_after(10_000_000)).is_ok();
     }
     DRY.store(0, Relaxed);
     let Some(best) = biggest() else {

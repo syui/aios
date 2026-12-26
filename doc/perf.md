@@ -769,7 +769,17 @@ fast_mremap_fail。表を変える人がいないときだけ): 古い場所に�
 - 捨てる順: だれも写していないもの、写しているが触れていないもの、スワップ。殺す前には、写しているページをみな見る
   (PageTable::reclaim_file_all)。先読みしたばかりのものは 1 度見のがす (extfs の AHEAD)
 - 使っているファイルのページがみなは入らず、ページは取れるときは、読みなおしつづける (Linux の既定と同じ)
-- たしかめ: test/thrash.py (水位、捨てる順、OOM) と、test/dropcache.py を小さいメモリで
+- スワップの読み書きも、大きなロックを放して、眠って待つ (kernel/src/swap.rs。Linux の swap cache と kswapd と同じ形):
+  - 追い出すページは、PTE を外したら置き場 (CACHE) に置き、カーネルのスレッド kswapd0 が、つづいたスロットを 256 ページまで
+    まとめて書く。書いているあいだに触れた人は、置き場のページをそのまま写す。いちどに待つのは 4 MiB まで
+  - 読むのは、フォルトの前に (entry.rs の fault_wait)、まわりの 8 ページといっしょに
+  - 足りないときに待つ人は、書き終わるのを待つ (vm::swap_wait)。もっと追い出したり、だれかを殺したりする前に
+  - swapoff は、すこしずつ、続いたところをまとめて読み戻す。入りきらなければ、だれかを殺す前にやめて ENOMEM (Linux の
+    oom_origin と同じ考え)
+  - 前は、ロックを持ったまま 1 ページずつ待った: RAM 512 MB にスワップ 300 MB で、大きなプロセスと 8 人の仕事をのせると、
+    50 ms 眠るだけの人が 3.5 秒待ち、`true` を起こすのに 12.6 秒。いまは 0.15 秒と 1.6 秒 (QEMU の TCG)
+- たしかめ: test/thrash.py (水位、捨てる順、OOM) と、test/dropcache.py を小さいメモリで。test/memstorm.py (待ちの長さ。スワップの
+  あるときと、ないとき)、test/memstorm.py swap (もどった中身。fork した子、スレッド、swapoff もいっしょに)
 
 `fail ... page` なら困ったものだけを
 殺す。test/bigmap.c (RAM の 1.5 倍のファイルを写して読む) と test/oomfault.c は、時間がかかるので ctests には入れない。
