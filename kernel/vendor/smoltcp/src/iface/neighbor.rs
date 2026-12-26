@@ -60,6 +60,8 @@ pub struct Cache {
     /// one request silences every other address for a second, and a socket that keeps retrying one unreachable
     /// address starves all the others.
     silent_until: LinearMap<IpAddress, Probe, IFACE_NEIGHBOR_CACHE_COUNT>,
+    /// aios: a lookup may have an answer now (or a failure) that it had not when `take_changed` was last called
+    changed: bool,
 }
 
 impl Cache {
@@ -77,7 +79,18 @@ impl Cache {
         Self {
             storage: LinearMap::new(),
             silent_until: LinearMap::new(),
+            changed: false,
         }
+    }
+
+    /// aios: whether the sockets that wait for neighbor discovery should look again
+    pub(crate) fn take_changed(&mut self) -> bool {
+        core::mem::take(&mut self.changed)
+    }
+
+    /// aios: see `take_changed`
+    pub(crate) fn set_changed(&mut self) {
+        self.changed = true;
     }
 
     pub fn reset_expiry_if_existing(
@@ -92,6 +105,7 @@ impl Cache {
         }) = self.storage.get_mut(&protocol_addr)
         {
             if source_hardware_addr == *hardware_addr {
+                self.changed |= *expires_at <= timestamp;
                 *expires_at = timestamp + Self::ENTRY_LIFETIME;
             }
         }
@@ -106,6 +120,7 @@ impl Cache {
         debug_assert!(protocol_addr.is_unicast());
         debug_assert!(hardware_addr.is_unicast());
 
+        self.changed |= !self.lookup(&protocol_addr, timestamp).found();
         let expires_at = timestamp + Self::ENTRY_LIFETIME;
         self.fill_with_expiration(protocol_addr, hardware_addr, expires_at);
     }

@@ -436,6 +436,8 @@ pub struct Inet {
     minttl: u8,
     /// 外 (eth0 の向こう) とのもの: smoltcp のソケット (TCP のつながり、UDP の口) と、外からつないでくるものを待つ口
     ext: Option<SocketHandle>,
+    /// 分けた NET の中のものなら、そのための外のポート
+    out: Option<OutPort>,
     /// 外との口の知らせ
     wake: Option<Rc<net::Wake>>,
     ext_listen: Option<Vec<SocketHandle>>,
@@ -824,6 +826,7 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         bind_no_port: false,
         minttl: 0,
         ext: None,
+        out: None,
         wake: None,
         ext_listen: None,
         gate: None,
@@ -1235,13 +1238,7 @@ fn port_free(netns: u64, tcp: bool, port: u16) -> bool {
 static OUT_PORTS: Bkl<BTreeMap<(bool, u16), W>> = Bkl::new(BTreeMap::new());
 
 fn out_busy(tcp: bool, port: u16) -> bool {
-    let m = OUT_PORTS.get();
-    let Some(w) = m.get(&(tcp, port)) else { return false };
-    if w.upgrade().is_some_and(|u| u.try_borrow().is_ok_and(|s| s.ext.is_some())) {
-        return true;
-    }
-    m.remove(&(tcp, port));
-    false
+    OUT_PORTS.get().contains_key(&(tcp, port))
 }
 
 /// 外のポート port で話している、分けた NET の中のソケット
@@ -1249,15 +1246,51 @@ fn out_sock(tcp: bool, port: u16) -> Option<InetRef> {
     OUT_PORTS.get().get(&(tcp, port))?.upgrade().filter(|u| u.try_borrow_mut().is_ok_and(|s| s.ext.is_some()))
 }
 
+/// 分けた NET の中のソケットが取っている外のポート (手放すと空く)
+struct OutPort {
+    net: u64,
+    tcp: bool,
+    port: u16,
+}
+
+/// (NET、TCP か) ごとの、取っている外のポートの数
+static OUT_COUNT: Bkl<BTreeMap<(u64, bool), usize>> = Bkl::new(BTreeMap::new());
+
+/// 外のポートは、この機械のものみなで分けて使う。1 つの NET は 4 分の 1 (7058) まで、分けた NET みなで 4 分の 3 まで (閉じて、
+/// 送り終わりを待っているものも数える): 1 つの箱が使いきって、この機械やほかの箱が外へつなげなくならないように
+const OUT_PART: usize = (PORT_HI - PORT_LO + 1) as usize / 4;
+
+impl Drop for OutPort {
+    fn drop(&mut self) {
+        OUT_PORTS.get().remove(&(self.tcp, self.port));
+        let m = OUT_COUNT.get();
+        let k = (self.net, self.tcp);
+        if let Some(n) = m.get_mut(&k) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&k);
+            }
+        }
+    }
+}
+
 /// u のために外のポートを 1 つ (なければ EADDRNOTAVAIL)。閉じたあと送り終わりを待っているもの (net::orphan) のポートも避ける
 fn out_port(u: &InetRef, tcp: bool) -> Result<u16, i64> {
-    let n = net::get().ok_or(-ENETUNREACH)?;
+    let net = u.borrow().net;
+    let m = OUT_COUNT.get();
+    let (left, all_left) = if tcp { net::orphans_of(net) } else { (0, 0) };
+    let mine = m.get(&(net, tcp)).copied().unwrap_or(0) + left;
+    let all = m.iter().filter(|(k, _)| k.1 == tcp).map(|(_, n)| *n).sum::<usize>() + all_left;
+    if mine >= OUT_PART || all >= OUT_PART * 3 {
+        return Err(-EADDRNOTAVAIL);
+    }
     let range = (PORT_HI - PORT_LO) as u32 + 1;
     let start = crate::rand::u32() % range;
-    let draining = |p: u16| n.sockets.iter().any(|(_, s)| matches!(s, smoltcp::socket::Socket::Tcp(t) if t.local_endpoint().is_some_and(|e| e.port == p)));
-    let p = (0..range).map(|i| PORT_LO + ((start + i) % range) as u16).find(|&p| port_free(0, tcp, p) && !(tcp && draining(p))).ok_or(-EADDRNOTAVAIL)?;
-    OUT_PORTS.get().insert((tcp, p), Rc::downgrade(u));
-    Ok(p)
+    let port = (0..range).map(|i| PORT_LO + ((start + i) % range) as u16).find(|&p| port_free(0, tcp, p) && !(tcp && net::closing(p, None, None))).ok_or(-EADDRNOTAVAIL)?;
+    OUT_PORTS.get().insert((tcp, port), Rc::downgrade(u));
+    *m.entry((net, tcp)).or_insert(0) += 1;
+    u.borrow_mut().out = Some(OutPort { net, tcp, port });
+    Ok(port)
 }
 
 /// 分けた NET にわたした外のソケット (GATE_PORT)
@@ -8939,6 +8972,7 @@ fn ext_connect(u: &InetRef) -> Result<(), i64> {
     let ep = if v6 { IpEndpoint::new(ip6(daddr6), dport) } else { IpEndpoint::new(IpAddress::Ipv4(ipv4(daddr)), dport) };
     if n.sockets.get_mut::<tcp::Socket>(h).connect(n.iface.context(), ep, local).is_err() {
         n.sockets.remove(h);
+        u.borrow_mut().out = None;
         return Err(crate::why::inval());
     }
     net::belongs(h, Some(wake_of(u)));
@@ -9343,14 +9377,17 @@ pub fn ext_ts_poll() {
 
 /// smoltcp のものを手放す (TCP は FIN を送り終わるまで net.rs が持つ)
 fn ext_close(u: &InetRef) {
+    let net;
     let (h, l, tcp) = {
         let mut s = u.borrow_mut();
+        net = s.net;
+        s.out = None;
         (s.ext.take(), s.ext_listen.take(), s.tcp)
     };
     let Some(n) = net::get() else { return };
     if let Some(h) = h {
         if tcp {
-            net::orphan(h);
+            net::orphan(h, net);
         } else {
             n.sockets.remove(h);
         }
@@ -9374,6 +9411,9 @@ fn ext_rebind(u: &InetRef) {
     }
     let h = {
         let mut s = u.borrow_mut();
+        if !tcp {
+            s.out = None;
+        }
         if tcp { s.ext_listen.take().unwrap_or_default() } else { s.ext.take().into_iter().collect() }
     };
     if let Some(n) = net::get() {

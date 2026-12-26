@@ -255,7 +255,7 @@ static void errqueue(struct fam *f, const char *when) {
         char data[64], ctl[512];
         struct sockaddr_storage from;
         struct iovec iov = {data, sizeof data};
-        struct msghdr m = {&from, sizeof from, &iov, 1, ctl, sizeof ctl, 0};
+        struct msghdr m = {.msg_name = &from, .msg_namelen = sizeof from, .msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctl, .msg_controllen = sizeof ctl};
         long r = recvmsg(f->a, &m, MSG_ERRQUEUE);
         if (r < 0) {
             if (errno != EAGAIN) printf("  recvmsg: %s\n", ename(errno));
