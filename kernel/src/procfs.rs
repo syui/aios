@@ -232,10 +232,15 @@ struct Sb {
     pid_ns: Option<Rc<crate::ns::Pid>>,
     /// subset=pid: プロセスだけ (self と thread-self も)
     only_pids: bool,
+    /// user の namespace (コンテナ) のもの: aios だけのもの (OURS) は出さない
+    boxed: bool,
     /// hidepid= の番号 (OFF、NO_ACCESS、INVISIBLE、PTRACEABLE) と、それでも見てよいグループ (gid=)
     hide: Cell<u8>,
     gid: Cell<u32>,
 }
+
+/// /proc のすぐ下の、aios だけのもの。Linux のためのプログラムには要らず、箱の外のカーネルのようすが見えるので、箱の中の /proc にはない
+const OURS: [&str; 5] = ["ai", "bkl", "strace", "sysstat", "threads"];
 
 /// hidepid=: 1 は、ほかの人の /proc/PID の中に入れない。2 は、あることも見えない。4 は、ptrace で読める人のほかには見えない (gid= も効かない)
 const NO_ACCESS: u8 = 1;
@@ -328,7 +333,8 @@ impl Options {
         let pid_ns = self.pid_ns.unwrap_or_else(|| proc::try_current().and_then(|p| p.pid_ns.clone()));
         crate::ns::may_mount(pid_ns.as_ref().map(|n| &n.own))?;
         let id = new_fs_id();
-        let sb = Sb { id, pid_ns, only_pids: self.only_pids, hide: Cell::new(self.hide.unwrap_or(0)), gid: Cell::new(self.gid.unwrap_or(0)) };
+        let boxed = pid_ns.as_ref().is_some_and(|n| n.own.id() != crate::ns::INIT_USER);
+        let sb = Sb { id, pid_ns, only_pids: self.only_pids, boxed, hide: Cell::new(self.hide.unwrap_or(0)), gid: Cell::new(self.gid.unwrap_or(0)) };
         sb.show();
         if proc::try_current().is_some() {
             set_fs_owner(id);
@@ -770,11 +776,11 @@ impl ProcInode {
             Node::AiFail => crate::fail::json(),
             Node::AiFw => crate::nftables::ai_json(),
             Node::AiFd(p) => crate::aiproc::fds_json(p)?,
-            Node::AiWhy => crate::whylog::text(if crate::aiproc::allowed() { None } else { Some(crate::cred::current().uid) }),
+            Node::AiWhy => crate::whylog::text(),
             Node::Strace => crate::trace::strace_get(),
             Node::Bkl => crate::lockstat::text(),
             // dmesg_restrict なら、root と wheel の人 (sudo で見られる人) だけ
-            Node::Kmsg if crate::kmsg::dmesg_restrict() && !crate::aiproc::allowed() => return Err(-EACCES),
+            Node::Kmsg if (crate::kmsg::dmesg_restrict() || crate::cred::current().ns.user.is_some()) && !crate::aiproc::allowed() => return Err(-EACCES),
             Node::Kmsg => crate::kmsg::text(),
             Node::Sysstat => crate::trace::sysstat(),
             Node::Modules => crate::module::proc_modules(),
@@ -1861,7 +1867,7 @@ impl Inode for ProcInode {
         }
         // /proc/ai/why も大きい: 同じように
         if self.node == Node::AiWhy {
-            return Ok(crate::whylog::read_at(off, buf, if crate::aiproc::allowed() { None } else { Some(crate::cred::current().uid) }));
+            return Ok(crate::whylog::read_at(off, buf));
         }
         // スタックの写しも (頼まれたところだけ作る)
         if let Node::AiCrash(n) = self.node {
@@ -2166,7 +2172,7 @@ impl Inode for ProcInode {
     fn lookup(&self, name: &str) -> Result<InodeRef, i64> {
         let num = name.parse::<u32>().ok();
         let _v = self.view();
-        if self.sb.only_pids && self.node == Node::Root && num.is_none() && !matches!(name, "self" | "thread-self") {
+        if self.node == Node::Root && (self.sb.only_pids && num.is_none() && !matches!(name, "self" | "thread-self") || self.sb.boxed && OURS.contains(&name)) {
             return Err(-ENOENT);
         }
         let node = match (self.node, name) {
@@ -2400,6 +2406,9 @@ impl Inode for ProcInode {
                     add("ai".into(), Node::AiDir);
                 }
                 add("sys".into(), Node::SysDir(0, 0));
+                if self.sb.boxed {
+                    v.retain(|e| !OURS.contains(&e.name.as_str()));
+                }
             }
             Node::AiDir => {
                 add("threads".into(), Node::AiThreads);

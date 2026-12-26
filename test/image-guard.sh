@@ -78,6 +78,7 @@ p shmem run -m 24m $I sh -c 'exec head -c 60000000 /dev/zero > /tmp/f' &
 p init run --init $I sh -c '(sleep 0.2 &); sleep 0.6; for f in /proc/[0-9]*/stat; do cat $f; done; exit 7' &
 p chroot run $I chroot / true &
 p hostname run $I hostname elsewhere &
+p kernel run $I sh -c 'cd /proc; ls ai 2>/dev/null; cat bkl kmsg strace sysstat threads 2>/dev/null; stat -c %a /sys; (echo x > ai/ctl) 2>/dev/null && echo written; echo end' &
 p nested run $I sh -c 'ls /run/aiosd.sock' &
 p small run -m 1m $I true &
 p bad run -m 5x $I true &
@@ -240,6 +241,7 @@ t memory-limit-tmpfs "$(tail -1 shmem.out)" "rc 137"
 t init "$(grep -c ') Z ' init.out)$(tail -1 init.out)" "0rc 7"
 t no-chroot "$(grep -c 'Operation not permitted' chroot.out)" 1
 t no-hostname "$(grep -c 'Operation not permitted' hostname.out)" 1
+t no-kernel-tools "$(o kernel)" "$(printf '755\nend\nrc 0')"
 t no-aiosd "$(tail -1 nested.out)" "rc 2"
 t too-small "$(tail -1 small.out)" "rc 125"
 t bad-size "$(tail -1 bad.out)" "rc 2"
@@ -265,7 +267,8 @@ if [ -n "$NG" ]; then
   t compose-ps "$(tr -s ' ' < c-ps.out | grep -E '^(db|web|flaky) ' | cut -d ' ' -f 1-3 | sed 's/ [0-9]*s$//')" "$(printf 'db running (healthy)\nflaky exited (3)\nweb running')"
   t compose-restart "$(sed -n 's/.*exited with code //p' c-flaky.out | head -3)" "$(printf '3, starting again in 100ms\n3, starting again in 200ms\n3')"
   t compose-same "$(grep -v 'flaky: was not running' c-again.out)$(grep -v flaky c-same.out)" "rc 0rc 0"
-  t compose-change "$(o c-change)" "$(printf 'aibox compose: extra: new\naibox compose: web: changed\naibox compose: flaky: not in the file any more, and left as it is (--remove-orphans stops it)\naibox compose: db: cannot reach extra until it starts again (aibox compose restart db)\nrc 0')"
+  # (flaky は、しくじって起きなおすところなら、つなげる先の知らせも出る)
+  t compose-change "$(o c-change | grep -v 'flaky: cannot reach')" "$(printf 'aibox compose: extra: new\naibox compose: web: changed\naibox compose: flaky: not in the file any more, and left as it is (--remove-orphans stops it)\naibox compose: db: cannot reach extra until it starts again (aibox compose restart db)\nrc 0')"
   t compose-changed "$(o c-page3)$(o c-kept)" "$(printf 'new\nrc 0/tmp/same\nrc 0')"
   t compose-udp "$(o c-udp)$(o c-udp2)" "$(printf '172.18.0.5\nrc 0172.17.0.1\nrc 0')"
   t compose-orphans "$(tail -1 c-orphans.out)$(grep -c flaky c-ps2.out)$(grep -c running c-ps2.out)" "rc 004"

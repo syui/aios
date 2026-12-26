@@ -8,6 +8,10 @@
 AI が読むので、どれも 1 行 1 つの JSON。読み書きできるのは root と wheel の人だけ (aibox の中でも。`aibox --root` の中
 は不可)。pid はいつも本当の番号。
 
+箱 (ユーザーの namespace) の中でマウントした /proc には、aios だけのもの (ai、bkl、strace、sysstat、threads) がなく、Linux の /proc と
+同じに見える (procfs.rs の OURS)。/proc/kmsg も読めない。外の /proc を箱の中から読んでも、`why` と `crash` は、その箱のものだけ
+(aiproc::Who): 箱の中のものは、箱を動かした人の uid のままなので、uid だけでは、外のその人のものがみな見える。test/boxlogs.c。
+
 | ファイル | 中身 |
 |---|---|
 | `/proc/ai/threads` | すべてのスレッド: 状態、最後のシステムコール、走った回数。眠っていれば `slept_s` (眠りつづけている秒) と `wait`: futex (アドレス、待つ値、いまの値) / poll (見張っている fd) / chan |

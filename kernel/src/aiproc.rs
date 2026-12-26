@@ -74,6 +74,33 @@ pub fn allowed() -> bool {
     (c.euid == 0 || c.in_group(WHEEL)) && c.ns.user.is_none()
 }
 
+/// だれのことを書いたものか (しくじったわけ、落ちたプログラムの記録): 実 uid と、いた user と PID の namespace
+#[derive(Clone, Copy, PartialEq)]
+pub struct Who {
+    uid: u32,
+    user: u32,
+    pid: u32,
+}
+
+impl Who {
+    pub const NONE: Who = Who { uid: 0, user: 0, pid: 0 };
+
+    pub fn of(p: &proc::Proc) -> Who {
+        Who { uid: p.cred.uid, user: p.cred.ns.user_id() as u32, pid: p.pid_ns.as_ref().map_or(0, |n| n.id as u32) }
+    }
+
+    /// いま読む人。None は、みな見てよい人 (allowed)
+    pub fn reader() -> Option<Who> {
+        if allowed() { None } else { proc::try_current().map(|p| Who::of(p)).or(Some(Who::NONE)) }
+    }
+
+    /// r が見てよいか: 同じ uid で、r が箱 (user か PID の namespace) の中の人なら、その箱のもの。箱の中のものは、箱を動かした人の uid の
+    /// ままなので、uid だけでは、外のその人のものがみな見えてしまう (パス、落ちたプログラムのスタックの中身)
+    pub fn seen_by(&self, r: &Who) -> bool {
+        self.uid == r.uid && (r.user == crate::ns::INIT_USER as u32 || r.user == self.user) && (r.pid == 0 || r.pid == self.pid)
+    }
+}
+
 /// /proc/ai/fd/PID
 pub fn fds_json(tgid: u32) -> Result<String, i64> {
     let l = crate::proc::find_leader(tgid).ok_or(-2)?;

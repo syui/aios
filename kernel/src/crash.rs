@@ -6,7 +6,7 @@
 //                      ファイルを写した地図 (/proc/ai/stack/TID と同じ形)、落ちた番地がどこか (addr_is)
 //   /proc/ai/crash/last  いちばん新しい番号 (なければ 0)。ふえると poll の POLLPRI (cgroup.events と同じ: 位置 0 から読むと
 //                      消える)。aiosd はここで待つ
-// 読めるのは root と wheel の人と、そのプロセスの人 (実 uid)。PR_SET_DUMPABLE でない (sudo や su のように、持ち主に中を
+// 読めるのは root と wheel の人と、そのプロセスの人 (実 uid。箱の中の人なら、その箱のものだけ: aiproc::Who)。PR_SET_DUMPABLE でない (sudo や su のように、持ち主に中を
 // 見せない) ものは、スタックとレジスタの指す字を残さず、root と wheel の人だけ。残すのは signal.rs が kmsg に出すものと同じ
 // 種類 (5 秒に 10 こまで)
 use crate::cell::Bkl;
@@ -28,7 +28,7 @@ const CMD: usize = 1024;
 
 struct Rec {
     n: u32,
-    uid: u32,
+    who: crate::aiproc::Who,
     /// 持ち主に中を見せてよい (dumpable)
     open: bool,
     /// スタックのほかの欄 (最後の } のない JSON)
@@ -179,13 +179,13 @@ pub fn record(p: &mut Proc, tf: &TrapFrame, sig: i32, info: &SigInfo) {
             }
         }
     }
-    let uid = p.cred.uid;
+    let who = crate::aiproc::Who::of(p);
     let r = RING.get();
     r.0 += 1;
     if r.1.len() >= N {
         r.1.pop_front();
     }
-    r.1.push_back(Rec { n: r.0, uid, open, head: s, stack });
+    r.1.push_back(Rec { n: r.0, who, open, head: s, stack });
     crate::proc::poll_wake(key());
 }
 
@@ -201,7 +201,7 @@ pub fn event() -> (u64, usize) {
 
 /// いま読む人が見てよいか
 fn visible(r: &Rec) -> bool {
-    crate::aiproc::allowed() || (r.open && crate::cred::current().uid == r.uid)
+    crate::aiproc::Who::reader().is_none_or(|w| r.open && r.who.seen_by(&w))
 }
 
 /// /proc/ai/crash の中 (読む人が見てよいもの)
