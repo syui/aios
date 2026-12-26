@@ -631,6 +631,17 @@ fn service(name: &str, m: &Map<String, Value>, top: &Value, at: &At, vars: Vars)
                 "mem_limit" => arg(&mut s, "-m", text(v)?),
                 "pids_limit" if text(v)? != "-1" => arg(&mut s, "--pids-limit", text(v)?),
                 "cpus" => arg(&mut s, "--cpus", text(v)?),
+                "blkio_config" => {
+                    for (k, v) in map(v)? {
+                        let o = match k.as_str() {
+                            "device_read_bps" | "device_write_bps" | "device_read_iops" | "device_write_iops" => format!("--{}", k.replace('_', "-")),
+                            _ => return Err(format!("{k}: not supported")),
+                        };
+                        for d in v.as_array().ok_or("expected a list")? {
+                            arg(&mut s, &o, format!("{}:{}", text(&d["path"])?, text(&d["rate"])?));
+                        }
+                    }
+                }
                 "deploy" => {
                     for (k, v) in map(v)? {
                         match k.as_str() {
@@ -959,6 +970,7 @@ services:
     depends_on: {db: {condition: service_healthy}}
     networks: [default, edge]
     deploy: {resources: {limits: {cpus: '0.5'}}}
+    blkio_config: {device_write_bps: [{path: /d, rate: 10mb}], device_read_iops: [{path: /dev/sda, rate: 100}]}
 networks: {edge: }
 ";
         let over = "
@@ -977,7 +989,7 @@ services:
         assert_eq!(db.grace, Duration::from_secs(60));
         let Check::On(h) = &db.check else { panic!() };
         assert_eq!(health(h).unwrap().test, ["/bin/sh", "-c", "ok $X"]);
-        assert_eq!(web.args, ["--cpus", "0.5", "-p", "127.0.0.1:80:8080", "-p", "81:8080", "-u", "1:1", "--entrypoint", "/bin/run", "--hostname", "web"]);
+        assert_eq!(web.args, ["--device-read-iops", "/dev/sda:100", "--device-write-bps", "/d:10mb", "--cpus", "0.5", "-p", "127.0.0.1:80:8080", "-p", "81:8080", "-u", "1:1", "--entrypoint", "/bin/run", "--hostname", "web"]);
         assert_eq!(web.command, ["now", "serve", "--all", "x y"]);
         assert_eq!((web.restart, web.build, &web.after[..]), (Restart::OnFailure(3), true, &[("db".into(), When::Healthy)][..]));
     }

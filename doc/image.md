@@ -284,6 +284,7 @@ docker/compose.yml に書いてある守りが、`aibox --image` では何も言
 | `mem_limit`、`memswap_limit` | `-m 256m` | RAM の 3/4。スワップは使わない |
 | `pids_limit` | `--pids-limit 128` | 2048 |
 | `cpus` | `--cpus 1.0` | 限りなし |
+| `blkio_config` の `device_write_bps`、`device_read_bps`、`device_write_iops`、`device_read_iops` | `--device-write-bps PATH:10m` など | 限りなし。PATH はディスク (`/dev/sda`) か、そのディスクにあるファイルやディレクトリ (`/` でもよい)。ふつうの write も数える (書き出すのがカーネルでも、書いた箱のもの) |
 | `ulimits` | `--ulimit nofile=1024[:HARD]` | core だけ 0 |
 | `init: true` | `--init` | なし (CMD が中の 1 番: 中からは KILL でも止められない。TERM や Ctrl-C を受けると言っていない CMD は、aibox がかわりにすぐ止める。docker は 10 秒待つ) |
 | `ports` | `-p [IP:]HOST:PORT` | 外からは入れない |

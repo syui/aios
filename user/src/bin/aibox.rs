@@ -22,7 +22,7 @@
 //   aibox new | shell | clone | ls | stop | rm NAME、aibox use NAME: 残る砂場 (部屋。machinectl のようなもの)。lib/room.rs
 //
 //   aibox [-b HOST:PATH[:ro]]... [-e K[=V]]... [-u USER] [--entrypoint CMD] [--uname aios|linux] [-p [IP:]HOST:PORT]...
-//         [--link [IP:]HOST:PORT]... [--allow IP[/N][:PORT]]... [--net out|host|none] [-n PORT]... [--tmpfs PATH[:size=SIZE,mode=MODE,exec]]... [-m SIZE] [--pids-limit N] [--cpus N] [--ulimit NAME=SOFT[:HARD]]... [--init] [-v] --image IMAGE [ARG]...
+//         [--link [IP:]HOST:PORT]... [--allow IP[/N][:PORT]]... [--net out|host|none] [-n PORT]... [--tmpfs PATH[:size=SIZE,mode=MODE,exec]]... [-m SIZE] [--pids-limit N] [--cpus N] [--device-read-bps|--device-write-bps|--device-read-iops|--device-write-iops PATH:RATE]... [--ulimit NAME=SOFT[:HARD]]... [--init] [-v] --image IMAGE [ARG]...
 //   container image (OCI) をそのまま動かす (docker run のかわり。root も docker もいらない)。IMAGE は
 //   ap image -o X.tar で作ったもの (OCI のアーカイブ。置き場に入れる)、OCI layout のディレクトリ (パスは / ./ ../ で
 //   始めるか .tar で終わる)、置き場の名前
@@ -37,7 +37,7 @@
 //   守りはいつもつく (docker の --cap-drop ALL、no-new-privileges、--read-only、--tmpfs /tmp と同じもの): cap はみな捨て、
 //   システムコールは Docker の既定が止めるものも止め (seccomp.rs の IMAGE_DENY)、書けるところ (/tmp、/dev、家) の
 //   ファイルは動かせない (-b のところは動かせる)。--tmpfs で空の tmpfs をほかにも (/tmp と言えばその大きさなどを)。メモリ、プロセスの数、CPU の上限は aiosd が作る入れもの (cage.rs) で、
-//   -m と --pids-limit と --cpus (docker と同じ名前)。言わなければ RAM の 4 分の 3 と 2048。頼んだ上限がつけられなければ
+//   -m と --pids-limit と --cpus と --device-write-bps など (docker と同じ名前。PATH はディスクか、そこにあるファイル)。言わなければ RAM の 4 分の 3 と 2048。頼んだ上限がつけられなければ
 //   動かさない。--ulimit は nofile、nproc、core、fsize、stack、memlock、as、cpu、data (core は言わなければ 0)。
 //   ネットワークも分ける (netgate.rs と kernel/src/gate.rs)。言わなければ、インターネットへは出られ、この機械のほかのサービスと
 //   LAN にはとどかず、外からは入れない。-p で外の口を中へ (docker の -p と同じ。IP を言わなければ 0.0.0.0)、--link で中の
@@ -107,7 +107,7 @@ fn lo_up() {
 fn usage() -> ! {
     eprintln!("usage: aibox [-w PATH]... [-W PATH]... [-n PORT]... [--no-net] [--tmp] [--root] [--deny SYSCALL,...] [--kill SYSCALL,...] [-v] [--] CMD [ARG]...");
     eprintln!("       aibox new | shell | clone | ls | stop | rm | use | toggle ...   (rooms; a command with such a name: aibox -- ls)");
-    eprintln!("       aibox [-b HOST:PATH[:ro]]... [-e K[=V]]... [-u USER] [--entrypoint CMD] [--uname aios|linux] [-p [IP:]HOST:PORT]... [--link [IP:]HOST:PORT]... [--allow IP[/N][:PORT]]... [--net out|host|none] [-n PORT]... [--tmpfs PATH[:size=SIZE,mode=MODE,exec]]... [-m SIZE] [--pids-limit N] [--cpus N] [--ulimit NAME=SOFT[:HARD]]... [--workdir DIR] [--hostname NAME] [--stop-signal SIG] [--init] [-v] --image IMAGE [ARG]...");
+    eprintln!("       aibox [-b HOST:PATH[:ro]]... [-e K[=V]]... [-u USER] [--entrypoint CMD] [--uname aios|linux] [-p [IP:]HOST:PORT]... [--link [IP:]HOST:PORT]... [--allow IP[/N][:PORT]]... [--net out|host|none] [-n PORT]... [--tmpfs PATH[:size=SIZE,mode=MODE,exec]]... [-m SIZE] [--pids-limit N] [--cpus N] [--device-read-bps|--device-write-bps|--device-read-iops|--device-write-iops PATH:RATE]... [--ulimit NAME=SOFT[:HARD]]... [--workdir DIR] [--hostname NAME] [--stop-signal SIG] [--init] [-v] --image IMAGE [ARG]...");
     eprintln!("       aibox compose [-f FILE]... up | down | restart | ps | logs | exec | config   (compose.yml)");
     std::process::exit(2);
 }
@@ -206,6 +206,14 @@ fn main() {
                 };
                 if !ok {
                     eprintln!("aibox: {} {}: bad value", o, v);
+                    std::process::exit(2);
+                }
+            }
+            o if o.starts_with("--device-") => {
+                i += 1;
+                let v = args.get(i).cloned().unwrap_or_else(|| usage());
+                if let Err(e) = img.limits.device(o, &v) {
+                    eprintln!("aibox: {} {}: {}", o, v, e);
                     std::process::exit(2);
                 }
             }

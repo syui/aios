@@ -67,7 +67,11 @@ p root run $I sh -c 'touch /x; touch /bin/x; (: > /data/x)' &
 p noexec run $I sh -c 'cp /bin/coreutils /tmp/true; chmod 755 /tmp/true; /tmp/true; echo $?; cp /bin/coreutils $HOME/true; $HOME/true; echo $?' &
 p core run $I cat /proc/self/limits &
 p ulimit run --ulimit nofile=64 --ulimit nproc=4000:5000 $I cat /proc/self/limits &
-p limits run -m 64m --pids-limit 20 --cpus 0.5 $I sh -c 'cd /sys/fs/cgroup; cat memory.max memory.swap.max pids.max cpu.max; (echo max > memory.max); ls -d box-*' &
+p limits run -m 64m --pids-limit 20 --cpus 0.5 --device-write-bps /:5m --device-read-iops /:900 $I sh -c 'cd /sys/fs/cgroup; cat memory.max memory.swap.max pids.max cpu.max; cut -d " " -f 2- io.max; (echo max > memory.max); ls -d box-*' &
+# ディスク (家) の外のディレクトリに 12 MiB を、fsync なしで: 書き出すのがカーネルでも、1 秒に 5 MiB
+mkdir -p "$HOME/.ig.$$"
+p disk run --device-write-bps "$HOME:5m" -b "$HOME/.ig.$$:/out" $I sh -c 'cut -d . -f 1 /proc/uptime; dd if=/dev/zero of=/out/f bs=65536 count=192 2>/dev/null; cut -d . -f 1 /proc/uptime' &
+p disk-no run --device-write-bps /proc:5m $I true &
 p default run $I sh -c 'cd /sys/fs/cgroup; cat pids.max; [ "$(cat memory.max)" != max ] && echo limited' &
 p tmpfs run --tmpfs /data:size=1m,mode=700 $I sh -c 'stat -c %a /data; dd if=/dev/zero of=/data/f bs=65536 count=64 2>/dev/null; echo $?; stat -c %s /data/f; df -k /data | tail -1 | tr -s " " | cut -d " " -f 2-4' &
 p tmpdef run --tmpfs /data $I sh -c 'cp /bin/coreutils /data/true; chmod 755 /data/true; /data/true; echo $?' &
@@ -228,8 +232,12 @@ t noexec "$(grep -c '^126$' noexec.out)" 2
 lim() { grep "^Max $2" $1.out | tr -s ' ' | sed 's/^Max [a-z ]*//' | cut -d ' ' -f 1,2; }
 t core "$(lim core 'core file')" "0 0"
 t ulimit "$(lim ulimit processes; lim ulimit 'open files')" "$(printf '4000 5000\n64 64')"
-t limits "$(head -4 limits.out)" "$(printf '67108864\n0\n20\n50000 100000')"
-t limits-ro "$(sed 1,4d limits.out | grep -c 'Read-only file system\|Permission denied')$(grep -c '^box-' limits.out)" 10
+t limits "$(head -5 limits.out)" "$(printf '67108864\n0\n20\n50000 100000\nrbps=max wbps=5242880 riops=900 wiops=max')"
+s=$(tail -2 disk.out | head -1) s0=$(head -1 disk.out)
+t limits-disk "$(stat -c %s "$HOME/.ig.$$/f") $([ $((s - s0)) -ge 1 ] && [ $((s - s0)) -le 15 ] && echo slow)" "12582912 slow"
+t limits-disk-none "$(o disk-no)" "$(printf 'aibox: --device-write-bps /proc:5m: /proc: not on a disk\nrc 2')"
+rm -r "$HOME/.ig.$$"
+t limits-ro "$(sed 1,5d limits.out | grep -c 'Read-only file system\|Permission denied')$(grep -c '^box-' limits.out)" 10
 t limits-default "$(o default)" "$(printf '2048\nlimited\nrc 0')"
 t tmpfs-size "$(o tmpfs)" "$(printf '700\n1\n1048576\n1024 1024 0\nrc 0')"
 t tmpfs-noexec "$(grep -c '^126$' tmpdef.out)" 1
