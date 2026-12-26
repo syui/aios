@@ -350,7 +350,7 @@ fn recv_head() -> String {
 fn comm_exe() -> (String, String) {
     let p = proc::current();
     let n = p.comm.iter().position(|&x| x == 0).unwrap_or(p.comm.len());
-    let exe = if p.mm.is_some() { untrusted(format!("/{}", p.mm().exe).as_bytes()) } else { "(null)".into() };
+    let exe = if p.mm.is_some() { untrusted(format!("/{}", crate::home::plain(&p.mm().exe)).as_bytes()) } else { "(null)".into() };
     (untrusted(&p.comm[..n]), exe)
 }
 
@@ -485,7 +485,7 @@ fn info(i: &vfs::InodeRef, path: &str, walked: bool) -> crate::auditfilter::Name
     let id = i.id();
     let dev = crate::vfs::decode_dev(crate::vfs::st_dev(id.0));
     let rdev = if matches!(m.mode & 0o170000, 0o020000 | 0o060000) { crate::vfs::decode_dev(m.rdev) } else { (0, 0) };
-    let path = format!("/{}", path.trim_start_matches('/'));
+    let path = format!("/{}", crate::home::plain(path.trim_start_matches('/')));
     crate::auditfilter::NameInfo { id, ino: m.ino, dev, rdev, mode: m.mode, uid: m.uid, gid: m.gid, path, walked }
 }
 
@@ -537,7 +537,7 @@ fn names_ctx() -> Option<&'static mut Ctx> {
 fn alloc_name(c: &mut Ctx, typ: NameType) -> usize {
     c.names.push(Name { name: None, len: None, typ, inode: None });
     if c.pwd.is_none() {
-        c.pwd = Some(format!("/{}", proc::current().files().cwd));
+        c.pwd = Some(format!("/{}", crate::home::plain(&proc::current().files().cwd)));
     }
     c.names.len() - 1
 }
@@ -1503,7 +1503,7 @@ fn audit_normal(dirfd: i64, pathp: u64, follow: bool) -> Option<AuditPlan> {
 fn audit_fd(fd: u64) -> Option<AuditPlan> {
     let f = sysfile::file_of(fd).ok()?;
     if let crate::file::Kind::Inode(i, p) = &f.borrow().kind {
-        crate::security::audit_inode(None, None, i, false, p);
+        crate::security::audit_inode(None, None, i, false, &p.here());
     }
     None
 }
@@ -1577,7 +1577,7 @@ fn audit_pre(nr: u64, a: &[u64; 6]) -> Option<AuditPlan> {
                 let an = crate::security::audit_getname("");
                 if let Ok(f) = sysfile::file_of(a[0]) {
                     if let crate::file::Kind::Inode(i, p) = &f.borrow().kind {
-                        crate::security::audit_inode(an, None, i, false, p);
+                        crate::security::audit_inode(an, None, i, false, &p.here());
                     }
                 }
             } else {
@@ -1643,7 +1643,7 @@ fn audit_post(plan: AuditPlan, r: &Result<i64, i64>) {
                     crate::security::audit_inode(an, None, &dir, true, &dp);
                     crate::security::audit_inode_child(&dir, &name, Some(i), NameType::Create, &dp);
                 }
-                None => crate::security::audit_inode(an, None, i, false, p),
+                None => crate::security::audit_inode(an, None, i, false, &p.here()),
             }
         }
         AuditPlan::Create { dir, name, dir_path } => {

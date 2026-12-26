@@ -1310,7 +1310,7 @@ fn fd_target(pid: u32, n: usize) -> Result<String, i64> {
     let (f, _) = p.files().get_other(n as u64).ok_or(-ENOENT)?;
     let f = f.borrow();
     let d = match f.node() {
-        Some((i, p)) if !i.as_any().is::<crate::ns::NsInode>() => crate::vfs::seen(p),
+        Some((i, p)) if !i.as_any().is::<crate::ns::NsInode>() => crate::vfs::seen(&p.here()),
         _ => f.describe(),
     };
     // 消したファイル (リンクが 0) は " (deleted)" つき (Linux の d_path: d_unlinked)
@@ -1486,7 +1486,7 @@ impl Inode for ProcInode {
             let l = leader(pid).ok()?;
             let pt = &l.mm().pt;
             let _h = pt.hold();
-            return pt.file_map(s, e).map(|m| (m.2, m.3));
+            return pt.file_map(s, e).map(|m| (crate::home::here(l.cred.ns.mnt_id(), &m.2).into_owned(), m.3));
         }
         // ns のリンク: nsfs の口 (setns で入れる。開いているあいだ namespace はなくならない)
         if let Node::NsLink(pid, k) = self.node {
@@ -1509,7 +1509,7 @@ impl Inode for ProcInode {
         aa_ptrace(pid, true).ok()?;
         let (f, _) = leader(pid).ok()?.files().get_other(n as u64)?;
         let f = f.borrow();
-        f.node().map(|(ino, path)| (path.clone(), ino.clone()))
+        f.node().map(|(ino, path)| (path.here().into_owned(), ino.clone()))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1919,11 +1919,12 @@ impl Inode for ProcInode {
                 let l = leader(pid)?;
                 let pt = &l.mm().pt;
                 let _h = pt.hold();
-                pt.file_map(s, e).map(|m| crate::vfs::seen(&m.2)).ok_or(-ENOENT)
+                pt.file_map(s, e).map(|m| crate::vfs::seen(&crate::home::here(l.cred.ns.mnt_id(), &m.2))).ok_or(-ENOENT)
             }
             Node::Cwd(pid) => {
-                let f = leader(pid)?.files();
-                let name = crate::vfs::seen(&f.cwd);
+                let l = leader(pid)?;
+                let f = l.files();
+                let name = crate::vfs::seen(&crate::home::here(l.cred.ns.mnt_id(), &f.cwd));
                 Ok(match &f.cwd_ino {
                     Some(i) => crate::vfs::cwd_name(name, i),
                     None => name,
@@ -1934,14 +1935,14 @@ impl Inode for ProcInode {
             Node::RootLink(pid) => {
                 let l = leader(pid)?;
                 let root = &l.files().root;
-                Ok(if root == crate::vfs::FAILFS { "failfs:/".into() } else { crate::vfs::seen(root) })
+                Ok(if root == crate::vfs::FAILFS { "failfs:/".into() } else { crate::vfs::seen(&crate::home::here(l.cred.ns.mnt_id(), root)) })
             }
             Node::Exe(pid) => {
                 let p = leader(pid)?;
                 // カーネルのスレッドにはプログラムがない (Linux も ENOENT)
                 p.mm.as_ref().filter(|_| !p.kthread).ok_or(-ENOENT)?;
                 // 消した (新しいものに置きかえた) プログラムは " (deleted)" つき (Linux の d_path)
-                let name = crate::vfs::seen(&p.mm().exe);
+                let name = crate::vfs::seen(&crate::home::here(p.cred.ns.mnt_id(), &p.mm().exe));
                 Ok(match proc::exe_file(p) {
                     Some((_, i)) => crate::vfs::cwd_name(name, &i),
                     None => name,

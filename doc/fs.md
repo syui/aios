@@ -534,6 +534,30 @@ vfs.rs。Linux の fs/proc_namespace.c (show_mountinfo) と fs/stat.c と同じ�
 test/mountinfo.c (75 行: 行の形、親、st_dev、statx と fdinfo の番号、namespace の中の tmpfs・bind・ro・umount・空白の名前、
 ほかのプロセスの mountinfo) は Linux 7.4-rc1 と同じ (`test/ldiff.sh mountinfo @home /tmp`。番号はじかに出さず、そろい方を出す)。
 
+### 開いたものは、開いた namespace のマウントで見る
+
+home.rs と vfs.rs の seat。Linux は開いたもの (fd、cwd、根) がマウント (struct path の mnt) を持つ。aios はパスを文字で持ち、
+マウントの印 (読むだけ、nosuid、nodev、noexec、atime) は、その文字でマウントの表を引いて見る。表は namespace ごとなので、
+開いた namespace の名札 (home::Home) もいっしょに持つ (home::Spot)。
+
+- ほかの namespace の人が使うとき (渡された fd、/proc/PID/root と cwd、unshare の前に開いた fd) だけ、パスの頭に印
+  (`\0ns:番号/…`。はなれたマウントの `\0mnt:番号/…` と同じ考え) をつけて渡す。パスから引く関数は、印の namespace の表で引く。
+  印がないと、読むだけのマウントで開いたディレクトリの fd が、そこを書けるように見ている namespace では書けてしまう
+- namespace がなくなっても、開いたものがあるあいだは、マウントの印 (home::Stone) がのこる。下のマウントへは行けず、`..` はその
+  マウントの根で止まる。名前 (/proc/PID/fd) はマウントの根から (Linux の umount_tree のあとと同じ)
+- 印つきのものは、bind のもとにも、マウント先にもできない (Linux の check_mnt: EINVAL)。setuid も効かない (mnt_may_suid)。
+  landlock は、文字でなく、ファイルシステムの同じところかでくらべる (vfs::beneath_far)。AppArmor では名前のないもの
+  (disconnected path): attach_disconnected のプロファイルでなければ EACCES
+- 人に見せる名前 (/proc、audit、aios health) には印をつけない (home::plain)
+
+test/nsfd.c (91 行) は root で Linux と同じ。
+
+### statfs の f_flags
+
+マウントの印 (ST_RDONLY、ST_NOSUID、ST_NODEV、ST_NOEXEC、ST_NOATIME、ST_NODIRATIME、ST_RELATIME、ST_NOSYMFOLLOW) と ST_VALID
+(Linux の calculate_f_flags。vfs::mount_st)。コンテナの道具 (runc) は、ここで見た印をつけて bind をマウントしなおす。パイプ、
+ソケット、名前のない inode、pidfd は、それぞれのファイルシステムの f_type で (file::OpenFile::own_fs)。test/nsfd.c。
+
 ### 新しい mount の API (fsopen、fsmount、move_mount、open_tree)
 
 newmount.rs (extra)。

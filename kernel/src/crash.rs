@@ -104,7 +104,7 @@ pub fn record(p: &mut Proc, tf: &TrapFrame, sig: i32, info: &SigInfo) {
         return;
     }
     let Some(mm) = p.mm_get() else { return };
-    let (exe, args, open) = (mm.get().exe.clone(), mm.get().args, mm.get().dumpable == 1);
+    let (exe, args, open) = (String::from(crate::home::plain(&mm.get().exe)), mm.get().args, mm.get().dumpable == 1);
     let (pc, sp) = (tf.pc(), tf.sp());
     let general = crate::arch::regs::general(tf);
     let pt = &mut mm.get().pt;

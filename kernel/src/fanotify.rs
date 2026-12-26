@@ -493,7 +493,7 @@ fn find(dfd: i32, pathp: usize, flags: u32) -> Result<Target, i64> {
                 if flags & FAN_MARK_ONLYDIR != 0 && !i.meta().is_dir() {
                     return Err(-ENOTDIR);
                 }
-                (Some((i.clone(), p.trim_start_matches('/').into())), (0, 0))
+                (Some((i.clone(), p.here().trim_start_matches('/').into())), (0, 0))
             }
             _ => {
                 if flags & FAN_MARK_ONLYDIR != 0 {
@@ -1446,7 +1446,7 @@ fn create_fd(g: &Group, ino: &InodeRef, path: &str) -> Result<i32, i64> {
         }
         vfs::check_writable(path.trim_start_matches('/'))?;
     }
-    let f = file::new(Kind::Inode(ino.clone(), path.into()), g.f_flags & !(O_CLOEXEC | O_LARGEFILE));
+    let f = file::new(Kind::Inode(ino.clone(), String::from(path).into()), g.f_flags & !(O_CLOEXEC | O_LARGEFILE));
     f.borrow_mut().nonotify = true;
     let fd = proc::current().files().add(f, g.f_flags & O_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
     Ok(fd as i32)

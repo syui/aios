@@ -208,7 +208,7 @@ pub fn fast_create(me: &Proc, dirfd: i64, pathp: usize, flags: u64, mode: u64) -
     let id = ino.id();
     let key = core::str::from_utf8(&norm[..klen]).unwrap_or("");
     let full = if key.is_empty() { alloc::string::String::from(name) } else { alloc::format!("{}/{}", key, name) };
-    let f = file::new(Kind::Inode(ino, full), crate::sysfile::file_flags(flags));
+    let f = file::new(Kind::Inode(ino, crate::home::Spot::new(full)), crate::sysfile::file_flags(flags));
     file::fast_install(t, fd, f, flags & O_CLOEXEC != 0);
     drop(guard);
     // 書きかえたあとに (ext4 のロックの外でよい: 版を進めるのは、書きかえたあとならいつでも)
@@ -256,7 +256,7 @@ pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], ino: u64, flags: u64, 
     // O_DIRECTORY (opendir) はディレクトリを (呼ぶ側の file::fast_open が、表でディレクトリと確かめたもの)
     let want_dir = flags & crate::arch::abi::O_DIRECTORY as u64 != 0;
     let ino = fs.fast_open(dir as u32, name, ino as u32, perm, want_dir, &me.cred)?;
-    let f = file::new(Kind::Inode(ino, alloc::string::String::from(path)), crate::sysfile::file_flags(flags));
+    let f = file::new(Kind::Inode(ino, crate::home::Spot::new(alloc::string::String::from(path))), crate::sysfile::file_flags(flags));
     // 閉じたら棚にしまってよいのは、読むだけの口のふつうのファイル (ふつうの道の open_found と同じ)
     if !write && !want_dir {
         file::reuse_on(&f);

@@ -1242,6 +1242,10 @@ pub fn fast_mmap_file(me: &crate::proc::Proc, fd: u64, len: usize, prot: u64, of
     if of.hsm || of.locked || held(&crate::file::OPEN_WATCHED) || held(&crate::file::LEASES) {
         return None;
     }
+    // ほかのマウントの namespace で開いたものは、名前に印がつく (home.rs)
+    if path.ns() != Some(crate::vfs::mnt_tag(me)) {
+        return None;
+    }
     // 実行できるように写すなら、noexec のマウントのものか (EPERM) はふつうの道で
     if prot & PROT_EXEC as u64 != 0 && crate::vfs::NOEXEC_SEEN.load(core::sync::atomic::Ordering::Relaxed) {
         return None;
@@ -1255,7 +1259,7 @@ pub fn fast_mmap_file(me: &crate::proc::Proc, fd: u64, len: usize, prot: u64, of
         return None;
     }
     // lockless-ok: 新しい Rc<str> (まだだれも持っていない)
-    let name: alloc::rc::Rc<str> = alloc::rc::Rc::from(path.as_str());
+    let name: alloc::rc::Rc<str> = alloc::rc::Rc::from(path.text());
     let len = pg_up(len);
     // ファイルの終わりはふれたときの大きさで見る (sys_mmap と同じく fend は終わりなし)
     let back = Backing::File { ino: dup, off, fend: usize::MAX, ver: meta_ver(&meta) };
@@ -3413,7 +3417,7 @@ impl PageTable {
                 p(PROT_WRITE, 'w'),
                 p(PROT_EXEC, 'x'),
                 if v.shared { 's' } else { 'p' },
-                v.name.as_deref().unwrap_or("(anon)")
+                v.name.as_deref().map_or("(anon)", crate::home::plain)
             )
         };
         if let Some((s, v)) = self.find(va) {
@@ -3460,7 +3464,7 @@ impl PageTable {
                 Backing::Anon => (s as u64, (0, 0), 0, None),
             };
             let name = match v.name.as_deref() {
-                Some(f) => alloc::format!("/{}", f.trim_start_matches('/')),
+                Some(f) => alloc::format!("/{}", crate::home::plain(f.trim_start_matches('/'))),
                 None if s < n.brk && v.end > n.start_brk => "[heap]".into(),
                 None if s <= n.start_stack && v.end >= n.start_stack && n.start_stack != 0 => "[stack]".into(),
                 None if s == n.vdso && n.vdso != 0 => "[vdso]".into(),
@@ -3689,7 +3693,7 @@ impl PageTable {
     pub fn file_map(&self, s: usize, e: usize) -> Option<(bool, bool, alloc::string::String, InodeRef)> {
         let v = self.vmas.get(&s).filter(|v| v.end == e)?;
         let Backing::File { ino, .. } = &v.back else { return None };
-        let path = v.name.as_deref().map_or(alloc::string::String::new(), |n| alloc::format!("/{}", n.trim_start_matches('/')));
+        let path = v.name.as_deref().map_or("", |n| n.trim_start_matches('/')).into();
         Some((v.prot & PROT_READ != 0, v.shared && v.prot & PROT_WRITE != 0, path, ino.clone()))
     }
 

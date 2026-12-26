@@ -329,7 +329,7 @@ fn path_of(dfd: i64, path: &str, follow: bool, empty: bool) -> Result<(String, I
         }
         let f = file_of(dfd as u64)?;
         let (p, i) = match &f.borrow().kind {
-            Kind::Inode(i, p) => (String::from(p.trim_start_matches('/')), i.clone()),
+            Kind::Inode(i, p) => (String::from(p.here().trim_start_matches('/')), i.clone()),
             _ => return Err(crate::why::inval()),
         };
         return Ok((p, i, Some(f)));
@@ -429,7 +429,7 @@ fn move_mount(fdfd: i64, fpathp: usize, tdfd: i64, tpathp: usize, flags: u64) ->
             if let Some(f) = ffile
                 && let Kind::Inode(_, p) = &mut f.borrow_mut().kind
             {
-                *p = to;
+                *p = to.into();
             }
         }
         None => vfs::move_mount(&from, &to)?,
@@ -648,7 +648,7 @@ fn statmount(reqp: usize, bufp: usize, bufsize: usize, flags: u64) -> Result<i64
         let f = file_of(r.fd as u64)?;
         let b = f.borrow();
         match &b.kind {
-            Kind::Inode(_, p) => Some(String::from(p.trim_start_matches('/'))),
+            Kind::Inode(_, p) => Some(String::from(p.here().trim_start_matches('/'))),
             _ => return Err(crate::why::inval()),
         }
     } else {

@@ -1960,12 +1960,13 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
                     return Err(-EACCES);
                 }
                 // LSM (AppArmor): 実行して写すなら m (security_mmap_file)
-                crate::security::mmap_file(p, prot, flags & MAP_SHARED == 0, ino.meta().uid)?;
+                let p = p.here();
+                crate::security::mmap_file(&p, prot, flags & MAP_SHARED == 0, ino.meta().uid)?;
                 // noexec のマウントのものは実行できるように写せない (Linux の do_mmap の path_noexec: EPERM)
-                if prot & crate::vm::PROT_EXEC as u64 != 0 && crate::vfs::mount_flags(p) & crate::vfs::ATTR_NOEXEC != 0 {
+                if prot & crate::vm::PROT_EXEC as u64 != 0 && crate::vfs::mount_flags(&p) & crate::vfs::ATTR_NOEXEC != 0 {
                     return Err(-EPERM);
                 }
-                path = Some(p.clone());
+                path = Some(p.into_owned());
                 pre = Some(fr.clone());
                 // 写したファイルの atime (Linux の generic_file_mmap と shmem_mmap の file_accessed)。開いたファイルを
                 // 借りたまま書かない (ext4 は書き出しで眠ることがある) ので、あとで

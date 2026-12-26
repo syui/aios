@@ -1490,9 +1490,25 @@ pub fn path_perm(op: &str, full: &str, request: u32, dir: bool, ouid: u32) -> Re
     path_perm_for(&p, op, full, request, dir, ouid)
 }
 
+/// ファイルの決まりでくらべる名前 (Linux の path_name と aa_path_name)。ほかのマウントの namespace のものと、はなれたマウント
+/// (home.rs の印つき) は、いまの根からの名前がないので、記録して EACCES (complain でも)。attach_disconnected のプロファイルなら、
+/// その根からの名前に、頭に / (disconnected があれば、それも) をつけたもので
+fn name_in(p: &Profile, op: &str, request: u32, full: &str, dir: bool, ouid: u32) -> Result<String, i64> {
+    const PATH_CONNECT_PATH: u32 = 0x4;
+    let name = path_name(full, dir);
+    if !full.starts_with('\0') {
+        return Ok(name);
+    }
+    if p.path_flags & PATH_CONNECT_PATH != 0 {
+        return Ok(p.disconnected.clone().unwrap_or_default() + &name);
+    }
+    let _ = audit_file(p, &Perms::default(), op, request, name.trim_start_matches('/'), None, ouid, Some("Failed name lookup - disconnected path"), -EACCES);
+    Err(-EACCES)
+}
+
 /// path_perm を p の決まりで (AF_UNIX の相手の側のファイルの決まり)
 fn path_perm_for(p: &Profile, op: &str, full: &str, request: u32, dir: bool, ouid: u32) -> Result<(), i64> {
-    let name = path_name(full, dir);
+    let name = name_in(p, op, request, full, dir, ouid)?;
     let (_, perms) = p.file_perms(p.file_start(), name.as_bytes(), fsuid() == ouid);
     let e = if request & !perms.allow != 0 { -EACCES } else { 0 };
     audit_file(p, &perms, op, request, &name, None, ouid, None, e)
@@ -1549,7 +1565,7 @@ pub fn mmap_perm(op: &str, full: &str, prot: u64, private: bool, ouid: u32) -> R
 /// link (profile_path_link): 新しい名前に l、ペアの古い名前にも l。subset なら、新しい名前の許しは古い名前の許しの中
 pub fn link_perm(lfull: &str, tfull: &str, ouid: u32) -> Result<(), i64> {
     let Some(p) = current_profile() else { return Ok(()) };
-    let (lname, tname) = (path_name(lfull, false), path_name(tfull, false));
+    let (lname, tname) = (name_in(&p, OP_LINK, MAY_LINK, lfull, false, ouid)?, name_in(&p, OP_LINK, MAY_LINK, tfull, false, ouid)?);
     let owner = fsuid() == ouid;
     let mut request = MAY_LINK;
     let mut info = None;
@@ -1762,8 +1778,8 @@ pub fn exec_map_ok(e: &Bprm, full: &str, ouid: u32) -> bool {
         return true;
     }
     let Some(p) = e.label.as_ref().and_then(|l| l.profile()).filter(|p| p.mode != Mode::Unconfined) else { return true };
-    let name = path_name(full, false);
     let request = MAY_READ | EXEC_MMAP;
+    let Ok(name) = name_in(&p, OP_FMMAP, request, full, false, ouid) else { return false };
     let (_, perms) = p.file_perms(p.file_start(), name.as_bytes(), fsuid() == ouid);
     let error = if request & !perms.allow != 0 { -EACCES } else { 0 };
     audit_file(&p, &perms, OP_FMMAP, request, &name, None, ouid, None, error).is_ok()
@@ -1902,8 +1918,13 @@ pub fn exec_transition(full: &str, ouid: u32) -> Result<Bprm, i64> {
     if off() {
         return Ok(Bprm { label: c.label.clone(), ..Default::default() });
     }
-    let name = path_name(full, false);
     let cur = c.label.as_ref().and_then(|l| l.profile()).filter(|p| p.mode != Mode::Unconfined);
+    let name = match &cur {
+        Some(p) => name_in(p, OP_EXEC, MAY_EXEC, full, false, ouid)?,
+        // unconfined が名前のないものを動かすなら、名前でつくプロファイルはない (Linux の profile_transition: ix のまま)
+        None if full.starts_with('\0') && task(c).onexec.is_none() => return Ok(Bprm { label: c.label.clone(), ..Default::default() }),
+        None => path_name(full, false),
+    };
     let mut secure = false;
     let new = if let Some(on) = task(c).onexec {
         // change_onexec: 決まりがついていれば、このプログラムで onexec が許され、その組で行き先が許されること

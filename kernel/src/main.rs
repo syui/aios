@@ -72,6 +72,7 @@ mod lockstat;
 mod fs;
 mod futex;
 mod heap;
+mod home;
 mod fasync;
 mod tlsf;
 mod initrd;

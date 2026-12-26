@@ -3,6 +3,7 @@ use crate::arch::abi;
 use crate::tty::{self, TtyRef};
 use crate::memlayout::PGSIZE;
 use crate::vfs::{self, InodeRef, S_IFMT};
+use crate::home::Spot;
 use crate::proc;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -37,7 +38,7 @@ pub enum Kind {
     Zero,
     Random,
     /// ファイルシステムの inode と、開いたときのパス (dirfd の基準に使う)
-    Inode(InodeRef, String),
+    Inode(InodeRef, Spot),
     PipeRead(Rc<PipeCell>),
     PipeWrite(Rc<PipeCell>),
     /// O_RDWR で開いた FIFO (読み書き両方の口)
@@ -571,7 +572,7 @@ impl Kind {
     pub fn class(&self) -> usize {
         match self {
             Kind::Inode(_, p) => {
-                let p = p.trim_start_matches('/');
+                let p = p.text().trim_start_matches('/');
                 let top = p.split('/').next().unwrap_or("");
                 if top == "proc" || top == "sys" { 1 } else { 0 }
             }
@@ -657,7 +658,7 @@ pub struct OpenFile {
     /// 名前つきのパイプ (FIFO) を開いたもの: そのファイルシステムの inode と開いたパス (Linux の FIFO の file の
     /// f_inode と f_path。中身のパイプは kind で、fstat や fchmod、xattr、/proc/PID/fd、inotify はこの inode と
     /// パス: node)
-    pub fifo: Option<(InodeRef, String)>,
+    pub fifo: Option<(InodeRef, Spot)>,
     /// この口の読み書きと閉じるのは知らせない (inotify にも fanotify にも: Linux の FMODE_NONOTIFY)。fanotify が渡す fd
     /// (見張る人が読んでも、できごとが続かないように) と O_PATH のもの
     pub nonotify: bool,
@@ -728,12 +729,16 @@ pub const PIDFD_THREAD: u32 = 0o200;
 /// pidfd の印 (Linux の PIDFD_AUTOKILL = O_TRUNC): 最後に閉じると、そのプロセスを SIGKILL (clone3 の CLONE_PIDFD_AUTOKILL だけ)
 pub const PIDFD_AUTOKILL: u32 = 0o1000;
 
-pub fn new(kind: Kind, flags: u32) -> FileRef {
+pub fn new(mut kind: Kind, flags: u32) -> FileRef {
     let mut hsm = false;
-    if let Kind::Inode(ino, path) = &kind {
+    if let Kind::Inode(ino, path) = &mut kind {
+        // nsfs の口は、どのマウントの namespace のものでもない
+        if ino.as_any().is::<crate::ns::NsInode>() {
+            path.detach();
+        }
         ino.opened();
         vfs::notify::node_opened(ino);
-        hsm = flags & O_PATH == 0 && crate::vfs::notify::pre_watched(path, ino);
+        hsm = flags & O_PATH == 0 && crate::vfs::notify::pre_watched(&path.here(), ino);
     }
     Rc::new(RefCell::new(OpenFile {
         kind,
@@ -827,11 +832,11 @@ fn place_locked(fds: &mut [Option<proc::Fd>], shelf: &Shelf, slot: Slot, file: F
     fd
 }
 
-/// 開いたときのパスを map で書きかえる (proc::rename_paths)。変わる (apply なら変えた) なら true。使っている途中 (借りている) のものは
-/// そのまま
-pub fn rename_path(f: &FileRef, map: proc::Rename, apply: bool) -> bool {
+/// マウントの namespace mnt で開いたものなら、開いたときのパスを map で書きかえる (proc::rename_paths)。変わる (apply なら変えた) なら
+/// true。使っている途中 (借りている) のものはそのまま
+pub fn rename_path(f: &FileRef, mnt: u64, map: proc::Rename, apply: bool) -> bool {
     let Ok(of) = f.try_borrow() else { return false };
-    let Some(new) = of.node().and_then(|(i, p)| map(p, Some(i.id()), false)) else { return false };
+    let Some(new) = of.node().filter(|(_, s)| s.ns() == Some(mnt)).and_then(|(i, s)| map(s.text(), Some(i.id()), false)) else { return false };
     drop(of);
     if !apply {
         return true;
@@ -839,7 +844,7 @@ pub fn rename_path(f: &FileRef, map: proc::Rename, apply: bool) -> bool {
     let Ok(mut of) = f.try_borrow_mut() else { return false };
     let of = &mut *of;
     if let (Kind::Inode(_, p), _) | (_, Some((_, p))) = (&mut of.kind, &mut of.fifo) {
-        *p = new;
+        p.rename(new);
     }
     true
 }
@@ -1089,7 +1094,7 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
     }
     let i = shelf.iter().position(|s| {
         let of = unsafe { &*s.file.as_ptr() };
-        s.epoch == epoch && of.flags == want && matches!(&of.kind, Kind::Inode(ino, path) if ino.id().1 == st.ino && path.as_bytes() == key)
+        s.epoch == epoch && of.flags == want && matches!(&of.kind, Kind::Inode(ino, path) if ino.id().1 == st.ino && path.text().as_bytes() == key && path.ns() == Some(vfs::mnt_tag(me)))
     });
     let Some(i) = i else {
         drop(shelf);
@@ -1448,7 +1453,7 @@ pub fn access_perm(f: &FileRef) -> Result<(), i64> {
             return Ok(());
         }
         match &b.kind {
-            Kind::Inode(i, p) => (i.clone(), p.clone()),
+            Kind::Inode(i, p) => (i.clone(), p.here().into_owned()),
             _ => return Ok(()),
         }
     };
@@ -1467,7 +1472,7 @@ pub fn rw_perm(f: &FileRef, write: bool, pos: u64, count: usize) -> Result<(), i
             return Ok(());
         }
         match &b.kind {
-            Kind::Inode(i, p) => (i.clone(), p.clone(), b.hsm),
+            Kind::Inode(i, p) => (i.clone(), p.here().into_owned(), b.hsm),
             _ => return Ok(()),
         }
     };
@@ -1491,7 +1496,7 @@ pub fn mmap_perm(f: &FileRef, off: usize, len: usize) -> Result<(), i64> {
             return Ok(());
         }
         match &b.kind {
-            Kind::Inode(i, p) => (i.clone(), p.clone()),
+            Kind::Inode(i, p) => (i.clone(), p.here().into_owned()),
             _ => return Ok(()),
         }
     };
@@ -1553,7 +1558,7 @@ pub fn read_opt(f: &FileRef, dst: &mut [u8], dontwait: bool) -> Result<usize, i6
             let inode = {
                 let b = f.borrow();
                 match &b.kind {
-                    Kind::Inode(ino, path) if ino.page_cacheable() || ino.sleeps() => Some((ino.clone(), path.clone())),
+                    Kind::Inode(ino, path) if ino.page_cacheable() || ino.sleeps() => Some((ino.clone(), path.here().into_owned())),
                     _ => None,
                 }
             };
@@ -1716,7 +1721,7 @@ pub fn write_opt2(f: &FileRef, src: &[u8], dontwait: bool, append: Option<bool>)
         None => {
             // 答えを待って眠るもの (FUSE): 借りたまま眠らない
             let sleepy = match &f.borrow().kind {
-                Kind::Inode(ino, path) if ino.sleeps() => Some((ino.clone(), path.clone())),
+                Kind::Inode(ino, path) if ino.sleeps() => Some((ino.clone(), path.here().into_owned())),
                 _ => None,
             };
             if let Some((ino, path)) = sleepy {
@@ -1781,6 +1786,7 @@ fn fifo_used(f: &OpenFile, n: usize, write: bool) {
     if n == 0 {
         return;
     }
+    let path = &*path.here();
     if !write {
         vfs::file_accessed(ino, path, f.flags);
     } else {
@@ -1982,12 +1988,12 @@ impl OpenFile {
                     self.seen_event = ev;
                 }
                 if n > 0 && !self.nonotify {
-                    crate::vfs::notify::file_event(path, ino, crate::vfs::notify::IN_ACCESS);
+                    crate::vfs::notify::file_event(&path.here(), ino, crate::vfs::notify::IN_ACCESS);
                 }
                 // atime (ext4 はふつう read_inode_file で。ここは開いたファイルを借りたままなので、書くと眠るかもしれない
                 // ext4 は見ない: module.rs の finit_module)
                 if !dst.is_empty() && !ino.page_cacheable() {
-                    vfs::file_accessed(ino, path, self.flags);
+                    vfs::file_accessed(ino, &path.here(), self.flags);
                 }
                 Ok(n)
             }
@@ -2058,7 +2064,7 @@ impl OpenFile {
                 };
                 self.offset += n;
                 if !self.nonotify {
-                    crate::vfs::notify::file_event(path, ino, crate::vfs::notify::IN_MODIFY);
+                    crate::vfs::notify::file_event(&path.here(), ino, crate::vfs::notify::IN_MODIFY);
                 }
                 Ok(n)
             }
@@ -2132,10 +2138,10 @@ impl OpenFile {
     /// マウントの表で (vfs::mount_of)。名前のないもの (パイプ、ソケット、anon_inode、pidfd) は Linux の中のマウントの番号
     pub fn mount(&self) -> (u64, bool) {
         if let Some((_, path)) = &self.fifo {
-            return vfs::mount_of(path.trim_start_matches('/'));
+            return vfs::mount_of(&path.here());
         }
         match &self.kind {
-            Kind::Inode(_, path) => vfs::mount_of(path.trim_start_matches('/')),
+            Kind::Inode(_, path) => vfs::mount_of(path.here().trim_start_matches('/')),
             Kind::PidFd(_) => (vfs::PIDFS_MNT, false),
             Kind::PipeRead(_) | Kind::PipeWrite(_) | Kind::PipeRw(_) => (vfs::PIPE_MNT, false),
             Kind::Landlock(_) | Kind::SeccompNotify(_) => (vfs::ANON_MNT, false),
@@ -2179,6 +2185,22 @@ impl OpenFile {
         }
     }
 
+    /// マウントの表にいないファイルシステムのもの (パイプ、ソケット、名前のない inode) の、statfs の f_type。ほかは None
+    pub fn own_fs(&self) -> Option<u64> {
+        const PIPEFS: u64 = 0x5049_5045;
+        const SOCKFS: u64 = 0x534f_434b;
+        const PIDFS: u64 = 0x5049_4446;
+        const ANON_INODE: u64 = 0x0904_1934;
+        match &self.kind {
+            _ if self.fifo.is_some() => None,
+            Kind::PipeRead(_) | Kind::PipeWrite(_) | Kind::PipeRw(_) => Some(PIPEFS),
+            Kind::PidFd(_) => Some(PIDFS),
+            _ if self.anon() => Some(ANON_INODE),
+            Kind::Ops(o) if o.stat().mode & S_IFMT == vfs::S_IFSOCK => Some(SOCKFS),
+            _ => None,
+        }
+    }
+
     /// 名前のない inode のもの (Linux の anon_inode と pidfs: inotify、eventfd、timerfd、signalfd、epoll、fanotify、
     /// pidfd など。/proc/PID/fd が anon_inode:...)。属性は変えられない (anon_inode_setattr と pidfs_setattr が
     /// EOPNOTSUPP)
@@ -2192,7 +2214,7 @@ impl OpenFile {
 
     /// ファイルシステムの inode と開いたときのパス: Kind::Inode と、名前つきのパイプ (FIFO) を開いたもの (fifo)。
     /// fd で inode の属性を見る・変えるもの (fstatfs、fchmod、fchown、futimens、xattr、AT_EMPTY_PATH) はこれで
-    pub fn node(&self) -> Option<(&InodeRef, &String)> {
+    pub fn node(&self) -> Option<(&InodeRef, &Spot)> {
         match (&self.kind, &self.fifo) {
             (Kind::Inode(i, p), _) | (_, Some((i, p))) => Some((i, p)),
             _ => None,
@@ -2202,7 +2224,7 @@ impl OpenFile {
     /// 何を開いているか (/proc/PID/fd/N の readlink)
     pub fn describe(&self) -> String {
         if let Some((_, path)) = &self.fifo {
-            return alloc::format!("/{}", path);
+            return alloc::format!("/{}", crate::home::plain(path.text()));
         }
         match &self.kind {
             Kind::Tty(t) => tty::name(t, false),
@@ -2211,8 +2233,8 @@ impl OpenFile {
             Kind::Zero => "/dev/zero".into(),
             Kind::Random => "/dev/urandom".into(),
             // nsfs の口は "uts:[N]" (Linux の ns_dname)
-            Kind::Inode(ino, path) if ino.as_any().is::<crate::ns::NsInode>() => path.clone(),
-            Kind::Inode(_, path) => alloc::format!("/{}", path),
+            Kind::Inode(ino, path) if ino.as_any().is::<crate::ns::NsInode>() => path.text().into(),
+            Kind::Inode(_, path) => alloc::format!("/{}", crate::home::plain(path.text())),
             Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => alloc::format!("pipe:[{}]", p.ino),
             Kind::Ops(o) => o.describe(),
             Kind::PidFd(_) => "anon_inode:[pidfd]".into(),
@@ -2479,7 +2501,7 @@ impl OpenFile {
             return Err(-vfs::ENOENT);
         }
         // tmpfs: 全部をコピーせずに、名前の位置 (offset) から (Linux 6.18 の tmpfs と同じ位置と順)
-        let (d, p) = (dir.clone(), path.clone());
+        let (d, p) = (dir.clone(), path.here().into_owned());
         if let Some(r) = self.getdents_stream(d, p, out, max) {
             return r;
         }
@@ -2498,7 +2520,7 @@ impl OpenFile {
             let d = match dir.readdir_cookies() {
                 Some(r) => Dirents { list: r?.into_iter().map(|(p, e)| (p, e.ino, e.name, e.mode)).collect(), hashed: true, generation },
                 None => {
-                    let parent = vfs::resolve("", &vfs::normalize(path, ".."), true).unwrap_or_else(|_| dir.clone());
+                    let parent = vfs::resolve("", &vfs::normalize(&path.here(), ".."), true).unwrap_or_else(|_| dir.clone());
                     let mut list = Vec::new();
                     list.push((0, dir.meta().ino, String::from("."), vfs::S_IFDIR));
                     list.push((1, parent.meta().ino, String::from(".."), vfs::S_IFDIR));
@@ -2655,7 +2677,7 @@ impl Drop for OpenFile {
         {
             use crate::vfs::notify::{IN_CLOSE_NOWRITE, IN_CLOSE_WRITE};
             let ev = if self.writable() { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE };
-            crate::vfs::notify::file_event(path, ino, ev);
+            crate::vfs::notify::file_event(&path.here(), ino, ev);
         }
         if let Some((ino, _)) = &self.fifo {
             crate::vfs::notify::node_closed(ino);
@@ -2672,7 +2694,7 @@ impl Drop for OpenFile {
             Kind::Inode(ino, path) => {
                 if !self.nonotify && OPEN_WATCHED.load(Relaxed) != 0 {
                     let ev = if self.writable() { crate::vfs::notify::IN_CLOSE_WRITE } else { crate::vfs::notify::IN_CLOSE_NOWRITE };
-                    crate::vfs::notify::file_event(path, ino, ev);
+                    crate::vfs::notify::file_event(&path.here(), ino, ev);
                 }
                 crate::vfs::notify::node_closed(ino);
                 ino.released();
@@ -3002,7 +3024,8 @@ pub fn fast_getcwd(me: &proc::Proc, buf: usize, len: usize) -> Option<i64> {
     let _gate = if files.private() { None } else { Some(files.get().gate.read()?) };
     let t = files.get();
     // chroot の中と、たしかめてからディレクトリが消えたときは大きなロックの道で (sysfile::getcwd)
-    if !t.root.is_empty() || t.cwd_seen.get() != crate::vfs::dirs_gone() {
+    // (印のあるディレクトリ (home.rs) も: 名前がない)
+    if !t.root.is_empty() || t.cwd_seen.get() != crate::vfs::dirs_gone() || t.cwd.starts_with('\0') {
         return None;
     }
     let cwd = t.cwd.as_bytes();

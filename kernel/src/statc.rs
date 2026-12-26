@@ -351,8 +351,9 @@ fn usable(p: &Proc) -> Option<Cwd<'_>> {
     let files = p.files.as_ref()?;
     let f = files.get();
     let gate = if files.private() { None } else { Some(f.gate.read()?) };
-    // 消したディレクトリにいるなら (vfs::removed)、その inode からたどる: ふつうの道で
-    if !f.root.is_empty() || f.cwd.ends_with(crate::vfs::DELETED) {
+    // 消したディレクトリや、印のあるディレクトリ (ほかの namespace、はなれたマウント: home.rs) にいるなら、その inode からたどる:
+    // ふつうの道で
+    if !f.root.is_empty() || f.cwd.ends_with(crate::vfs::DELETED) || f.cwd.starts_with('\0') {
         return None;
     }
     Some(Cwd { cwd: f.cwd.as_str(), _gate: gate })
@@ -935,8 +936,9 @@ fn dir_base(p: &Proc, dirfd: i64, out: &mut [u8; PATH]) -> Option<(usize, u64)> 
     // 借りずに (ほかのプロセスと分けている OpenFile かもしれない: 位置などを書きかえていても、kind は読める)
     let of = unsafe { &*fd.file.as_ptr() };
     let crate::file::Kind::Inode(ino, path) = &of.kind else { return None };
-    let key = path.as_bytes();
-    if !ino.fast_stat() || key.len() > PATH {
+    let key = path.text().as_bytes();
+    // ほかのマウントの namespace で開いたものは、その表で (ふつうの道で)
+    if !ino.fast_stat() || key.len() > PATH || path.ns() != Some(crate::vfs::mnt_tag(p)) {
         return None;
     }
     match check(p, key, true, false)? {

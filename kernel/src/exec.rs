@@ -197,7 +197,7 @@ fn exec_open(path: &str, ino: &crate::vfs::InodeRef) -> Result<crate::file::File
     use crate::vfs::notify;
     notify::perm(path, ino, notify::FS_OPEN_EXEC_PERM)?;
     notify::perm(path, ino, notify::FS_OPEN_PERM)?;
-    let f = crate::file::new(crate::file::Kind::Inode(ino.clone(), String::from(path)), 0);
+    let f = crate::file::new(crate::file::Kind::Inode(ino.clone(), String::from(path).into()), 0);
     notify::file_event(path, ino, notify::IN_OPEN | notify::FS_OPEN_EXEC);
     Ok(f)
 }

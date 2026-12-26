@@ -234,7 +234,7 @@ pub fn ioctl(pid: u32, thread: bool, req: u64, arg: usize) -> Result<i64, i64> {
         let (path, ino) = what.ok_or(-ENOENT)?;
         (path, ino, crate::file::O_PATH)
     };
-    let f = crate::file::new(crate::file::Kind::Inode(ino, path), flags);
+    let f = crate::file::new(crate::file::Kind::Inode(ino, path.into()), flags);
     crate::proc::current().files().add(f, true, 0).map(|fd| fd as i64).ok_or(-24)
 }
 

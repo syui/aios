@@ -1067,7 +1067,7 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
                         // だれが送ったかと、abort の文 (レジスタの指す文字列) だけ
                         let fault = info.code > 0;
                         if let Some((name, off)) = p.mm.as_ref().filter(|_| fault).and_then(|_| p.mm().pt.name_at(pc as usize)) {
-                            println!("pid {}: pc {:#x} is {} + {:#x}", p.pid, pc, name, off);
+                            println!("pid {}: pc {:#x} is {} + {:#x}", p.pid, pc, crate::home::plain(&name), off);
                         }
                         if p.mm.as_ref().is_some() {
                             for (r, v) in crate::trap::NOTE_REGS.iter().zip(p.last_regs) {
@@ -1081,7 +1081,7 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
                             }
                         }
                         if let Some((name, off)) = p.mm.as_ref().filter(|_| fault).and_then(|_| p.mm().pt.name_at(p.last_lr as usize)) {
-                            println!("pid {}: lr {:#x} is {} + {:#x}", p.pid, p.last_lr, name, off);
+                            println!("pid {}: lr {:#x} is {} + {:#x}", p.pid, p.last_lr, crate::home::plain(&name), off);
                         }
                         if fault && p.mm.as_ref().is_some() {
                             // 落ちたアドレスとスタックがどこか (スタックのあふれと、外を読んだのを見分ける)
