@@ -1,24 +1,25 @@
 # aihex: バイトを 16 進の字に、また元に (xxd -p と同じ形。-d で戻す)。ailang で書いたはじめのツール
-#   作り方と、動く CPU (AVX2 のあるもの) は ../build.sh
+#   配るのは、証明の判定が作った実行ファイル。../aisum と同じ形で、PROVED=フォルダ で渡す。動く CPU (AVX2 のあるもの) は ../build.sh
 # epoch=1: はじめ 0.1.0 で出していたものを、ほかの ai のものにそろえて 0.0.1 にしたので
 pkgname=aihex
 epoch=1
 pkgver=0.0.1
-pkgrel=1
+pkgrel=2
 pkgdesc='Turn bytes into hexadecimal and back (ailang, for aios)'
 arch=('x86_64')
 url='https://git.syui.ai/ai/lang'
 license=('custom' 'Apache-2.0')
-source=("git+https://git.syui.ai/ai/lang")
+_commit=d7307d8890b696b45b526309963dd32a2a658eb8
+_aihex=d47fc99a85e3b30d05f99adf0f4d3c517f8ea950aa51b25f7f22137dd0a25459
+source=("git+https://git.syui.ai/ai/lang#commit=$_commit")
 sha256sums=('SKIP')
 
 build() {
-  . "$startdir/../build.sh"
-  lang_build aihex
+  echo "$_aihex  ${PROVED:?}/aihex" | sha256sum -c
 }
 
 package() {
-  install -Dm755 aihex "$pkgdir/opt/lang/bin/aihex"
+  install -Dm755 "$PROVED/aihex" "$pkgdir/opt/lang/bin/aihex"
   install -d "$pkgdir/usr/bin"
   ln -s ../../opt/lang/bin/aihex "$pkgdir/usr/bin/aihex"
   . "$startdir/../build.sh"

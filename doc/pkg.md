@@ -222,8 +222,9 @@ publish.sh も、CI を待ったり作ったりしているあいだに、ほか
 
 x86_64 でも作れるのは、PKGBUILD の arch にあるもの。土台 (base aikernel aiboot aiwm と、openssh curl-static less) は、aarch64 と同じ静的な
 musl のもので、Arch Linux のものは 1 つもない。
-lang は ailang (ai/lang) で書いたもので、/opt/lang/bin に置いて /usr/bin からリンクする (PATH には足さない)。x86_64 の Linux か aios で、
-コンパイラのパッケージ ailang を入れて作る (pkg/lang/build.sh。ほかのコンパイラなら `AILANG=` で渡す)。AVX2 のある CPU (x86-64-v3) が要り、ないと Illegal instruction で止まる。
+lang は ailang (ai/lang) で書いたもので、/opt/lang/bin に置いて /usr/bin からリンクする (PATH には足さない)。ツールは、ai/lang の
+`tool/prove.sh verdict NAME` が作った実行ファイルのフォルダを `PROVED=` で渡して包む (PKGBUILD のハッシュと合わなければ止まる)。
+AVX2 のある CPU (x86-64-v3) が要り、ないと Illegal instruction で止まる。
 重いもの (pkg/ci.json の arch に x86_64 があるもの: uv、ffmpeg) は CI (.github/workflows/pkg.yml) が ubuntu-24.04 で作ってリリース
 pkg-NAME-x86_64 に置き、`CARCH=x86_64 bin/cipkg.sh NAME` で取ってくる (SHA256SUMS をたしかめて repo/x86_64/KIND に)。
 たしかめは、rootfs を作って QEMU で起こし、ssh で入って道具を 1 つずつ動かす:
