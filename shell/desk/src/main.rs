@@ -628,6 +628,14 @@ fn appears(text: &str, win: Option<&str>, secs: f64) -> Res<Option<Word>> {
     }
 }
 
+/// 字を伝えない窓があれば、そう言うことば (そこにあるのかもしれない)
+fn mute() -> String {
+    let Ok(v) = ask("see\nread\n") else { return String::new() };
+    let quiet = |w: &&Value| v["silent"].as_array().is_some_and(|q| q.contains(&w["id"])) && s(w, "app") != "aiterm";
+    let names: Vec<String> = v["windows"].as_array().into_iter().flatten().filter(quiet).map(|w| format!("{} {}", s(w, "id"), s(w, "app"))).collect();
+    if names.is_empty() { String::new() } else { format!(". these windows do not tell their letters, look with shot: {}", names.join(", ")) }
+}
+
 /// 字 text が、画面 (win なら、その窓) のどこにあるか。画面の画素で。出たばかりの字も待つ
 fn written(text: &str, win: Option<&str>, view: &View) -> Res<Word> {
     let t0 = Instant::now();
@@ -638,7 +646,7 @@ fn written(text: &str, win: Option<&str>, view: &View) -> Res<Word> {
             0 if t0.elapsed() < APPEARS => std::thread::sleep(Duration::from_millis(100)),
             0 if ask("since\n").is_err_and(|e| old(&e)) => return Err(format!("find: {:?} is not in a terminal on the screen. {}", text, OLD)),
             0 if !some => return Err("find: no window on the screen that can be read (another app, a window on another workspace, or one opened before it was updated: open it again). use shot and a place".into()),
-            0 => return Err(format!("find: {:?} is not on the screen (not shown now, or spelled another way: see read)", text)),
+            0 => return Err(format!("find: {:?} is not on the screen (not shown now, or spelled another way: see read){}", text, mute())),
             n => {
                 let at = hit.iter().take(8).map(|w| format!("{} {:?} {:?}", w.of(), view.rect(w.at), w.text)).collect::<Vec<_>>().join(", ");
                 return Err(format!("find: {:?} is in {} places: say more of it, win, or click one of these: {}", text, n, at));

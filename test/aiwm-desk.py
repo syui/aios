@@ -240,7 +240,7 @@ def steps(q):
     of = p.get('at', [0] * 4)
     check('  a picture of what changed, only', p.get('size') == [320, 160] and of[0] <= at[0] and of[1] <= at[1] and at[0] + 60 <= of[0] + of[2] and r.get('pic') == 0, r)
     r = [desk(find='なまえ').get('error', ''), desk(find='ない字').get('error', ''), desk(until='ない字', wait=1).get('found')]
-    check('  a word in two places, or nowhere', '2 places' in r[0] and 'not on the screen' in r[1] and r[2] is False, r)
+    check('  a word in two places, or nowhere', '2 places' in r[0] and 'not on the screen' in r[1] and re.search(r'do not tell their letters.* s\b', r[1]) and r[2] is False, r)
     sh('pkill -STOP -f "wlprobe [w]"')
     r = desk(find='おす', click=[])
     sh('pkill -CONT -f "wlprobe [w]"')
