@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # aiwm のバーの右のアイコンと、押すと出る小さな窓を、aivol (音量) で確かめる (aarch64 の VM。画面は virtio-gpu)
 #   test/aiwm-items.py [--kernel .|FILE|COMMIT]      alsa-utils を ap で入れる (ネットが要る)
-# カード 0 は virtio-sound (音量の control がない。aivol が softvol のものを作る)、カード 1 は HD Audio (Master がある)。見ること:
+# カード 0 は virtio-sound (音量の control がない。aivol が softvol のものを作る)、カード 1 は HD Audio (Master がある)。
+# ディスクにあるほかのアイコンのプログラムは、はじめに消す (書き残さない)。見ること:
 #   - バーの左の ai のアイコンを押すと、このコンピュータについての窓。右の端はワークスペースの番号
 #   - プログラムが入っていなければアイコンは出ず、入れると数秒で出る。/etc/aiwm/config に item と書かなくても
 #   - 押すとアイコンの下に窓。つまみで音量が変わり、外を押すか、アイコンをもう一度押すか、Esc で消える。キーボードは前の窓へもどる
@@ -35,7 +36,8 @@ bindsym Mod1+s exec /tmp/wlprobe w 406040 > /tmp/w.log
 wall.BINS.append('aivol')
 wall.ARGS = '-device intel-hda,id=hda -device hda-output,bus=hda.0,audiodev=w -audiodev wav,id=w,path=%s,out.frequency=48000,out.fixed-settings=on' % snd.REC
 wall.PREP = '''[ -e /usr/lib/modules/snd_hda_intel.ko ] || sudo sh -c 'echo aios-module snd_hda_intel > /usr/lib/modules/snd_hda_intel.ko'
-sudo modprobe snd_hda_intel; sudo ap -Sy > /dev/null 2>&1; sudo ap -S alsa-utils 2>&1 | tail -1
+sudo modprobe virtio_snd; sudo modprobe snd_hda_intel; sudo ap -Sy > /dev/null 2>&1; sudo ap -S alsa-utils 2>&1 | tail -1
+sudo rm -f /usr/bin/ailog /usr/bin/aibox /usr/bin/aime
 rm -rf ~/.config/ai.syui.os/vol ~/.config/alsa; cat /proc/asound/cards; which aplay aivol'''
 
 
