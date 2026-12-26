@@ -50,6 +50,8 @@ fn start(nth: usize) -> Result<(), i64> {
     let mut q = Queue::new(&mmio, 0, 2).ok_or(-ENOMEM)?;
     // 答えは回って待つ (read) ので、割り込みは頼まない (gpu.rs と同じ)
     q.no_interrupt();
+    // QEMU は、頼まなくても、はじめて使い終えたときだけは割り込む (virtio_split_should_notify の signalled_used_valid)
+    crate::irqact::request(mmio.irq, |_| {});
     virtio::ready(&mmio);
     let k = virtio::index_of(mmio.base).unwrap_or(0);
     *RNG.lock() = Some(Rng { k, mmio, q, buf: [0; 64], dead: false });
