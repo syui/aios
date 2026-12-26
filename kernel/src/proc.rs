@@ -594,8 +594,9 @@ impl Files {
     pub fn copy(&self) -> Result<Files, i64> {
         crate::home::may_hold(self.cwd.text(), 1)?;
         crate::home::may_hold(self.root.text(), 1)?;
+        // (子がはじめに開くもののために、少しゆとりを: ぴったりだと、その 1 つめで必ず表を取りなおす)
         let mut fds = Vec::new();
-        crate::heap::room_in(&mut fds, self.fds.len())?;
+        crate::heap::room_in(&mut fds, (self.fds.len() | 7) + 1)?;
         fds.extend(self.fds.iter().cloned());
         let mut new = self.bare();
         new.fds = fds;
