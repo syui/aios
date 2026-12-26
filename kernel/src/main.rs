@@ -96,11 +96,13 @@ mod nftables;
 mod nfhook;
 mod conntrack;
 mod ctnetlink;
+mod pagelist;
 mod parts;
 mod pidfd;
 mod posix_timers;
 mod proc;
 mod procvm;
+mod psi;
 mod smp;
 mod rt;
 mod sched;
@@ -164,6 +166,7 @@ mod watchdog;
 mod why;
 mod usb;
 mod whylog;
+mod workingset;
 
 // CPU の種類ごとの部品は、どこからも crate::NAME で
 use arch::{cpuvuln, hwdebug, irq, memlayout, mmio, pmu, trap, vdso};
@@ -230,6 +233,7 @@ pub extern "C" fn kmain() -> ! {
     heap::init(early);
     // 大きなロックなしの stat の表の大きさを RAM から (ほかの CPU とユーザーの前に)
     statc::init();
+    workingset::init();
     println!("kalloc: {} pages free", kalloc::nfree());
     // UEFI のランタイムサービス (efivarfs が使う)
     efirt::init();

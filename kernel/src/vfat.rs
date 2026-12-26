@@ -442,7 +442,7 @@ impl FatFs {
     fn lock(&self) -> Held<'_> {
         let me = crate::proc::try_current().map_or(0, |p| p.pid);
         while self.depth.get() != 0 && self.owner.get() != me {
-            crate::proc::sleep_nointr(self.chan());
+            crate::proc::sleep_io(self.chan());
         }
         self.owner.set(me);
         self.depth.set(self.depth.get() + 1);

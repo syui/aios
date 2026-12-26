@@ -438,6 +438,8 @@ struct PrivPage {
     synced: bool,
     /// 大きなロックなしの pwrite (write_fast) が書いて、ファイルシステムにまだ渡していない (PageCache の written にある)
     written: bool,
+    /// 入れものごとの列 (PageCache::rows) の鍵。入れもののないページは (0, 0)
+    row: (u16, u64),
 }
 
 /// 大きなロックなしの pwrite (write_fast) を許すしるし。ファイルシステムが大きなロックの中で書いたあと (ext4 の write_at)、
@@ -465,8 +467,12 @@ struct PageCache {
     /// ので、RWF_NOWAIT の読みは、一度読んだ穴を EAGAIN にしない。版は vers (穴だけのファイルも vers を持つ)。書いた
     /// ところ (file_written)、捨てたところ (uncache、file_changed、drop_caches) は外す。pages とかさならない
     holes: alloc::collections::BTreeSet<FileKey>,
-    /// memory の入れものごとの列 (shrink_cache_memcg)
-    groups: crate::memcg::Lists<FileKey>,
+    /// memory の入れものに charge したページの列 (shrink_cache_memcg): (入れもの, 入った順の番号) → 鍵。番号は PrivPage の row にも
+    rows: BTreeMap<(u16, u64), FileKey>,
+    /// つぎの番号
+    turn: u64,
+    /// shrink_cache の針: つぎに見る鍵
+    hand: FileKey,
 }
 
 /// holes に入れるのはここまで (ページを持たないので、捨てるのは drop_caches と書いたときだけ)
@@ -481,14 +487,47 @@ unsafe impl Send for Written {}
 impl PageCache {
     /// key のページを入れる。前のもの (参照は呼んだほうが返す)
     // [lockless]
-    fn put(&mut self, key: FileKey, p: PrivPage) -> Option<PrivPage> {
-        self.groups.add(p.page, key);
+    fn put(&mut self, key: FileKey, mut p: PrivPage) -> Option<PrivPage> {
+        p.row = self.join(key, p.page);
         let old = self.pages.insert(key, p);
-        if self.groups.crowded(self.pages.len()) {
-            let pages = &self.pages;
-            self.groups.tidy(|k| pages.get(k).map(|p| p.page));
+        if let Some(o) = &old {
+            self.rows.remove(&o.row);
         }
         old
+    }
+
+    /// 入れもの (memcg.rs) の列の後ろへ
+    // [lockless]
+    fn join(&mut self, key: FileKey, page: *mut u8) -> (u16, u64) {
+        let g = crate::memcg::owner(page);
+        if g == 0 {
+            return (0, 0);
+        }
+        self.turn += 1;
+        self.rows.insert((g, self.turn), key);
+        (g, self.turn)
+    }
+
+    /// key のページを外す (参照は呼んだほうが返す)
+    // [lockless]
+    fn take(&mut self, key: &FileKey) -> Option<PrivPage> {
+        let p = self.pages.remove(key)?;
+        self.rows.remove(&p.row);
+        Some(p)
+    }
+
+    /// keys の範囲のページを、n 枚まで外す (木からまとめて抜く: 1 つずつ外すと、大きなファイルで木を何万回もたどる)
+    // [lockless]
+    fn take_range(&mut self, keys: core::ops::RangeInclusive<FileKey>, n: usize) -> Vec<*mut u8> {
+        let PageCache { pages, rows, .. } = self;
+        pages
+            .extract_if(keys, |_, _| true)
+            .take(n)
+            .map(|(_, p)| {
+                rows.remove(&p.row);
+                p.page
+            })
+            .collect()
     }
 
     /// key のページ (ファイルの版が ver のとき)
@@ -511,8 +550,7 @@ impl PageCache {
     /// ファイル id のページをみな外す (参照は呼んだほうが返す)
     // [lockless]
     fn remove_file(&mut self, id: (usize, u64), freed: &mut Vec<*mut u8>) {
-        // そのファイルのページを木からまとめて抜く (1 つずつ remove すると、大きなファイルで木を何万回もたどる)
-        freed.extend(self.pages.extract_if((id.0, id.1, 0)..=(id.0, id.1, usize::MAX), |_, _| true).map(|(_, p)| p.page));
+        freed.extend(self.take_range((id.0, id.1, 0)..=(id.0, id.1, usize::MAX), usize::MAX));
         self.drop_holes(id, 0, usize::MAX);
         self.vers.remove(&id);
         self.permits.remove(&id);
@@ -552,13 +590,13 @@ unsafe impl Send for PrivPage {}
 /// こことは別にスワップの側から捨てる (swap.rs)
 // [lockless]
 fn priv_max() -> usize {
-    // 表は 1 枚につきヒープを 100 バイトほど使う (BTreeMap)。ヒープは決まった大きさなので、その 1/4 まで
+    // 表は 1 枚につきヒープを 160 バイトほど使う (入れもののもの。でなければ 100) (BTreeMap)。ヒープは決まった大きさなので、その 1/4 まで
     // (メモリの多いマシンでも、表がヒープを使いきらないように: 2 GiB で 340 MB ほど)
     (crate::memlayout::ram_size() / PGSIZE / 4).max(16384).min(crate::heap::size() / 4 / PRIV_ENTRY_BYTES)
 }
 
 /// 表の 1 枚がヒープを使うおおよそのバイト (はかったもの)
-const PRIV_ENTRY_BYTES: usize = 96;
+const PRIV_ENTRY_BYTES: usize = 160;
 
 /// 次に捨てる (表をなめる) のは、表がこの数をこえたとき。捨てても減らなければ (みな写されている)、
 /// しばらく (priv_max / 8 枚ふえるまで) なめない: 読みこむたびに表をなめると、それだけで重い
@@ -571,7 +609,9 @@ static PRIV: SpinLock<PageCache> = SpinLock::new(PageCache {
     written: Vec::new(),
     written_since: 0,
     holes: alloc::collections::BTreeSet::new(),
-    groups: crate::memcg::Lists::new(),
+    rows: BTreeMap::new(),
+    turn: 0,
+    hand: (0, 0, 0),
 });
 
 /// ファイル id を写した領域のうち want に合うものの数 (アドレス空間ごとに 1 度: スレッドは同じ空間を持つ)
@@ -588,9 +628,9 @@ pub fn file_maps(id: (usize, u64), want: impl Fn(&Vma) -> bool) -> usize {
     n
 }
 
-/// ino のページ at から last (含む) のうち、メモリにあるもの、汚れたもの、書いているものの数を、まど (CacheBits) 1 つぶん
+/// ino のページ at から last (含む) のうち、メモリにあるもの、汚れたもの、書いているもの、捨てたもの、さっき捨てたものの数を、まど (CacheBits) 1 つぶん
 /// sum に足す (cachestat)。答えは次に見るところ (なければ None)
-pub fn cache_step(ino: &InodeRef, first: u64, last: u64, at: u64, sum: &mut [u64; 3]) -> Option<u64> {
+pub fn cache_step(ino: &InodeRef, first: u64, last: u64, at: u64, sum: &mut [u64; crate::vfs::CacheBits::KINDS]) -> Option<u64> {
     use crate::vfs::CacheBits;
     let mut w = CacheBits::new(at, first, last);
     let mut next = ino.cache_bits(&mut w);
@@ -616,7 +656,7 @@ pub fn cache_step(ino: &InodeRef, first: u64, last: u64, at: u64, sum: &mut [u64
     c.pages.range(ahead.clone()).next().map(|(k, _)| seen(k));
     c.holes.range(ahead).next().map(seen);
     drop(c);
-    (0..3).for_each(|k| sum[k] += w.count(k));
+    (0..CacheBits::KINDS).for_each(|k| sum[k] += w.count(k));
     (next <= last && next != u64::MAX).then_some(next)
 }
 
@@ -679,7 +719,7 @@ pub fn uncache(ino: &InodeRef, off: usize, len: usize) {
         let mut c = PRIV.lock();
         let some: Vec<(FileKey, bool)> = c.pages.range((id.0, id.1, at)..=(id.0, id.1, last)).take(SOME).map(|(k, p)| (*k, p.idle())).collect();
         for (k, _) in some.iter().filter(|x| x.1) {
-            if let Some(p) = c.pages.remove(k) {
+            if let Some(p) = c.take(k) {
                 kalloc::put(p.page);
             }
         }
@@ -713,24 +753,35 @@ pub fn uncache(ino: &InodeRef, off: usize, len: usize) {
 /// だれも写していないページを捨てる (n 枚まで)。捨てた数
 // [lockless]
 pub fn shrink_cache(n: usize) -> usize {
-    shrink_cache_mapped(n).0
+    shrink_cache_look(n, usize::MAX).0
 }
 
-/// shrink_cache と、だれかが写しているファイルシステムのページの数 (n 枚捨てたところで見るのをやめるので、そこまでの)
+/// shrink_cache の、針のところから look 枚まで見るものと、だれかが写しているファイルシステムのページのおよその数 (見たところの
+/// 割合から)。前は毎回はじめから見たので、大きなモデルを写したままメモリが足りなくなると、回収のたびに何十万枚もめぐった
 // [lockless]
-fn shrink_cache_mapped(n: usize) -> (usize, usize) {
+fn shrink_cache_look(n: usize, look: usize) -> (usize, usize) {
     let mut freed = Vec::new();
-    let mut mapped = 0;
+    let (mut mapped, mut seen) = (0, 0);
     {
         let mut c = PRIV.lock();
-        let mut idle = |p: &PrivPage| {
-            let idle = p.idle();
-            mapped += (!idle && p.owned) as usize;
-            idle
-        };
-        let victims: Vec<FileKey> = c.pages.iter().filter(|(_, p)| idle(p)).map(|(k, _)| *k).take(n).collect();
+        let hand = c.hand;
+        let (mut victims, mut next) = (Vec::new(), (0, 0, 0));
+        for (k, p) in c.pages.range(hand..).chain(c.pages.range(..hand)) {
+            if victims.len() >= n || seen >= look {
+                next = *k;
+                break;
+            }
+            seen += 1;
+            if p.idle() {
+                victims.push(*k);
+            } else {
+                mapped += p.owned as usize;
+            }
+        }
+        c.hand = next;
+        mapped = (mapped as u64 * c.pages.len() as u64 / seen.max(1) as u64) as usize;
         for k in &victims {
-            if let Some(p) = c.pages.remove(k) {
+            if let Some(p) = c.take(k) {
                 freed.push(p.page);
             }
         }
@@ -750,27 +801,40 @@ fn shrink_cache_mapped(n: usize) -> (usize, usize) {
 
 /// 入れもの s (memcg.rs の番号) と子孫が charge したページを、だれも写していなければ表から n 枚まで外す (入れものの中の
 /// 回収: reclaim_memcg)。ファイルシステムのページそのもの (ext4) はファイルシステムがまだ持つので、その shrinker が
-/// あとで捨てる。外して空いた (読んだ写しの) 数
-fn shrink_cache_memcg(s: u16, n: usize) -> usize {
+/// あとで捨てる。列は look こまで見る。外して空いた (読んだ写しの) 数
+fn shrink_cache_memcg(s: u16, n: usize, look: usize) -> usize {
     let mut gone = Vec::new();
     {
         let mut c = PRIV.lock();
-        let PageCache { pages, groups, .. } = &mut *c;
         let mut files = alloc::collections::BTreeSet::new();
-        groups.walk(s, |g, k| {
-            use crate::memcg::Next;
-            if gone.len() >= n {
-                return Next::Stop;
+        let mut from = 0;
+        // 列のある入れものを、番号の順に
+        while let Some(g) = c.rows.range((from, 0)..).next().map(|(r, _)| r.0) {
+            from = g + 1;
+            if !crate::memcg::descends(g, s) {
+                continue;
             }
-            let Some(p) = pages.get(&k).filter(|p| crate::memcg::owner(p.page) == g) else { return Next::Drop };
-            if !p.idle() || p.written {
-                return Next::Keep;
+            // 後ろへ回すと番号が変わる (turn): いまあるものだけを、1 度ずつ
+            let row: Vec<((u16, u64), FileKey)> = c.rows.range((g, 0)..=(g, c.turn)).take(look).map(|(r, k)| (*r, *k)).collect();
+            for (r, k) in row {
+                if gone.len() >= n {
+                    break;
+                }
+                let Some(p) = c.pages.get(&k) else { continue };
+                if p.idle() && !p.written && crate::memcg::owner(p.page) == g {
+                    gone.push((p.page, p.owned));
+                    c.take(&k);
+                    files.insert((k.0, k.1));
+                } else {
+                    let page = p.page;
+                    c.rows.remove(&r);
+                    let row = c.join(k, page);
+                    if let Some(p) = c.pages.get_mut(&k) {
+                        p.row = row;
+                    }
+                }
             }
-            gone.push((p.page, p.owned));
-            pages.remove(&k);
-            files.insert((k.0, k.1));
-            Next::Drop
-        });
+        }
         for id in files {
             c.forget_if_empty(id);
         }
@@ -781,6 +845,42 @@ fn shrink_cache_memcg(s: u16, n: usize) -> usize {
     }
     SHRUNK.fetch_add(freed, Ordering::Relaxed);
     freed
+}
+
+/// 写しを外したページ (鍵とそのページ。同じファイルのものは並ぶ) を、もうだれも写していなければ、表からも、ファイルシステムの
+/// キャッシュからもすぐ捨てる。前は、外したあとで表と ext4 の列をはじめからさがした: 写したページの多い小さな入れものでは、32 枚
+/// 空けるたびに何千枚もめぐり、列の順で先に見つかる、先読みしたばかりのページのほうを捨てた
+fn drop_unmapped_pages(gone: &[(FileKey, *mut u8)]) {
+    if gone.is_empty() {
+        return;
+    }
+    let mut freed = Vec::new();
+    {
+        let mut c = PRIV.lock();
+        for (i, (k, page)) in gone.iter().enumerate() {
+            if c.pages.get(k).is_some_and(|p| p.page == *page && p.idle() && !p.written) {
+                c.take(k);
+                freed.push(*page);
+            }
+            if gone.get(i + 1).is_none_or(|(n, _)| (n.0, n.1) != (k.0, k.1)) {
+                c.forget_if_empty((k.0, k.1));
+            }
+        }
+    }
+    for &p in &freed {
+        kalloc::put(p);
+    }
+    SHRUNK.fetch_add(freed.len(), Ordering::Relaxed);
+    let f = DROPPER.load(Ordering::Acquire);
+    if f == 0 {
+        return;
+    }
+    // SAFETY: register_dropper が fn(usize, &[*mut u8]) だけを置く
+    let f: fn(usize, &[*mut u8]) = unsafe { core::mem::transmute::<usize, fn(usize, &[*mut u8])>(f) };
+    for run in gone.chunk_by(|a, b| a.0.0 == b.0.0) {
+        let ps: Vec<*mut u8> = run.iter().map(|g| g.1).collect();
+        f(run[0].0.0, &ps);
+    }
 }
 
 /// ヒープの遅い道 (heap::reclaim) から: 表のロックが取れれば、だれも写していないページを n 枚まで捨てる。
@@ -795,7 +895,7 @@ pub fn shrink_cache_try(n: usize) -> usize {
             Some(k) => c.pages.range(k..).find(|(_, p)| p.idle()).map(|(k, _)| *k),
         };
         let Some(k) = next else { break };
-        if let Some(p) = c.pages.remove(&k) {
+        if let Some(p) = c.take(&k) {
             kalloc::put(p.page);
             freed += 1;
         }
@@ -816,7 +916,7 @@ const SOME: usize = 512;
 /// 入ったものは、file_changed が捨てる
 pub fn forget_file(id: (usize, u64)) {
     loop {
-        let some: Vec<*mut u8> = PRIV.lock().pages.extract_if((id.0, id.1, 0)..=(id.0, id.1, usize::MAX), |_, _| true).take(SOME).map(|(_, p)| p.page).collect();
+        let some: Vec<*mut u8> = PRIV.lock().take_range((id.0, id.1, 0)..=(id.0, id.1, usize::MAX), SOME);
         some.iter().for_each(|&p| kalloc::put(p));
         if some.len() < SOME {
             break;
@@ -829,7 +929,7 @@ pub fn forget_file(id: (usize, u64)) {
 pub fn forget_fs(fs: usize) {
     let all = (fs, 0, 0)..=(fs, u64::MAX, usize::MAX);
     loop {
-        let some: Vec<*mut u8> = PRIV.lock().pages.extract_if(all.clone(), |_, _| true).take(SOME).map(|(_, p)| p.page).collect();
+        let some: Vec<*mut u8> = PRIV.lock().take_range(all.clone(), SOME);
         some.iter().for_each(|&p| kalloc::put(p));
         if some.len() < SOME {
             break;
@@ -1115,7 +1215,7 @@ pub fn file_written(id: (usize, u64), ver: (u64, u64), first: usize, last: usize
             if !room || c.pages.len() >= max || crate::heap::tight() {
                 if !c.pages.get(&key).is_some_and(|p| p.page == page) {
                     // 表に入れられない。前の版のページが残っていたら (ないはず) それも
-                    if let Some(o) = c.pages.remove(&key) {
+                    if let Some(o) = c.take(&key) {
                         freed.push(o.page);
                     }
                 }
@@ -1123,7 +1223,7 @@ pub fn file_written(id: (usize, u64), ver: (u64, u64), first: usize, last: usize
                 continue;
             }
             c.holes.remove(&key);
-            if let Some(o) = c.put(key, PrivPage { page, owned: true, synced: false, written: false }) {
+            if let Some(o) = c.put(key, PrivPage { page, owned: true, synced: false, written: false, row: (0, 0) }) {
                 freed.push(o.page);
             }
         }
@@ -1141,7 +1241,7 @@ pub fn file_written(id: (usize, u64), ver: (u64, u64), first: usize, last: usize
         let keys: Vec<FileKey> = c.pages.range((id.0, id.1, first)..=(id.0, id.1, last)).filter(|(_, p)| p.idle()).map(|(k, _)| *k).collect();
         let mut gone = Vec::new();
         for k in keys {
-            if let Some(p) = c.pages.remove(&k) {
+            if let Some(p) = c.take(&k) {
                 gone.push(p.page);
             }
         }
@@ -1501,7 +1601,7 @@ fn keep_page(key: FileKey, ver: (u64, u64), page: *mut u8, owned: bool, exec: bo
         c.vers.insert(id, ver);
         c.holes.remove(&key);
         // ほかが先に入れたものは外す。写しているところは自分の参照を持っている
-        if let Some(o) = c.put(key, PrivPage { page, owned, synced: exec, written: false }) {
+        if let Some(o) = c.put(key, PrivPage { page, owned, synced: exec, written: false, row: (0, 0) }) {
             freed.push(o.page);
         }
     }
@@ -2477,22 +2577,36 @@ fn shrink_all(n: usize, keep: usize, look: usize) {
 }
 
 /// memory の入れもの (memcg.rs の番号) ごとにキャッシュを捨てるもの (Linux の memcg_aware な shrinker と、入れものの
-/// LRU の回収): (入れもの, n) で、その入れものと子孫が charge したページを n 枚くらいまで捨てて、捨てた数を返す。ext4 の
+/// LRU の回収): (入れもの, n, look) で、その入れものと子孫が charge したページを n 枚くらいまで (古いものから look 枚まで見て)
+/// 捨てて、捨てた数を返す。ext4 の
 /// ルートをマウントしたときに置く (1 つ)
 static MEMCG_SHRINKER: AtomicUsize = AtomicUsize::new(0);
 
-pub fn register_memcg_shrinker(f: fn(u16, usize) -> usize) {
+pub fn register_memcg_shrinker(f: fn(u16, usize, usize) -> usize) {
     MEMCG_SHRINKER.store(f as usize, Ordering::Release);
 }
 
-fn shrink_memcg(s: u16, n: usize) -> usize {
+/// (ファイルシステムの番号, ページ) で、写しを外したばかりのページを、だれも持っていなければキャッシュから捨てるもの (extfs)
+static DROPPER: AtomicUsize = AtomicUsize::new(0);
+
+pub fn register_dropper(f: fn(usize, &[*mut u8])) {
+    DROPPER.store(f as usize, Ordering::Release);
+}
+
+fn shrink_memcg(s: u16, n: usize, look: usize) -> usize {
     let f = MEMCG_SHRINKER.load(Ordering::Acquire);
     if f == 0 || n == 0 {
         return 0;
     }
-    // SAFETY: register_memcg_shrinker が fn(u16, usize) -> usize だけを置く
-    let f: fn(u16, usize) -> usize = unsafe { core::mem::transmute::<usize, fn(u16, usize) -> usize>(f) };
-    f(s, n)
+    // SAFETY: register_memcg_shrinker が fn(u16, usize, usize) -> usize だけを置く
+    let f: fn(u16, usize, usize) -> usize = unsafe { core::mem::transmute::<usize, fn(u16, usize, usize) -> usize>(f) };
+    f(s, n, look)
+}
+
+/// 入れもの s と子孫の、だれも写していないキャッシュのページ (表と ext4) を want 枚まで、列を古いものから look こまで見て捨てる
+fn shrink_unmapped_memcg(s: u16, want: usize, look: usize) -> usize {
+    let got = shrink_cache_memcg(s, want, look);
+    got + shrink_memcg(s, want.saturating_sub(got), look)
 }
 
 /// memory.max をこえたフォルトの回収 (cgroup.rs の mem_oom) のあいだ、そのフォルトの表 (ルート): reclaim_memcg が触らない
@@ -2503,8 +2617,9 @@ static FAULTING: Bkl<usize> = Bkl::new(0);
 /// 写しを外して (AF を落とすだけのことが多いので何周か) 捨てる。それでも足りなくて anon (memory.reclaim の swappiness=0
 /// でない) なら、その入れもののページを中のプロセスの表からスワップへ追い出す (memory.swap.max ののこりがあれば)。空けた数
 pub fn reclaim_memcg(s: u16, want: usize, anon: bool) -> usize {
-    let mut freed = shrink_cache_memcg(s, want);
-    freed += shrink_memcg(s, want.saturating_sub(freed));
+    let _s = crate::proc::memstall();
+    // はじめは古いものからすこしだけ見る: みな写しているページなら、いくら見ても空かない
+    let mut freed = shrink_unmapped_memcg(s, want, want * 4);
     if freed >= want {
         return freed;
     }
@@ -2519,23 +2634,25 @@ pub fn reclaim_memcg(s: u16, want: usize, anon: bool) -> usize {
         },
     );
     if pts.is_empty() {
-        // 先読みしたばかりのものは、はじめは見のがす (extfs.rs の evict_memcg)
-        return freed + shrink_memcg(s, want - freed);
+        // 先読みしたばかりのものは、はじめは見のがす (extfs.rs の evict_memcg) ので、2 周
+        for _ in 0..2 {
+            freed += shrink_unmapped_memcg(s, want.saturating_sub(freed), usize::MAX);
+        }
+        return freed;
     }
-    for _ in 0..3 {
+    // 外したページはその場で捨てる (drop_unmapped_pages)。空かなければ、列をだんだん深く、おわりはみな
+    for look in [want * 16, want * 128, usize::MAX, usize::MAX] {
         for &p in &pts {
             // SAFETY: 大きなロックを持って (each_pagetable_of が集めた、生きているプロセスの表)
             let pt = unsafe { &mut *p };
             let had = crate::memcg::usage(s);
-            pt.reclaim_file_all((want - freed).min(RECLAIM_BATCH));
-            // 写しの表だけが持っていたもの (穴、読んだ写し) は、もう空いた
+            pt.reclaim_file_all((want - freed).min(RECLAIM_BATCH), s);
             freed += had.saturating_sub(crate::memcg::usage(s)) as usize;
             if freed >= want {
                 return freed;
             }
         }
-        freed += shrink_cache_memcg(s, want - freed);
-        freed += shrink_memcg(s, want.saturating_sub(freed));
+        freed += shrink_unmapped_memcg(s, want.saturating_sub(freed), look);
         if freed >= want {
             return freed;
         }
@@ -2580,14 +2697,15 @@ pub fn reclaim(want: usize, exclude: usize) -> usize {
 
 /// hard なら、写しているファイルのページを、空くまで何周も (reclaim_file)
 fn reclaim_from(want: usize, exclude: usize, hard: bool) -> usize {
+    let _s = crate::proc::memstall();
     // まずだれも写していないものから (読みなおせばよいので、スワップより安い)。表から外しても、ページはまだファイルシステムの
     // キャッシュのもの (ext4) なので、そこからも。前は、そこを見る前に、動いているプログラムのページを捨てていた。
     // 写していないものがすこし (写しているものの 1/4 と 1 MiB まで) なら残す: 先読みしたばかりで、これから使うもの
     let before = kalloc::nfree();
-    let (dropped, mapped) = shrink_cache_mapped(want);
+    let (dropped, mapped) = shrink_cache_look(want, want * 8);
     // want 枚もあったなら、写していないものはたくさんある
     let mapped = if dropped < want { mapped + shared_file().len() } else { 0 };
-    shrink_all(want, mapped + mapped / 4 + 256, want * 64);
+    shrink_all(want, mapped + mapped / 4 + 256, want * 16);
     swap::shrink(want);
     let mut cached = kalloc::nfree().saturating_sub(before);
     if cached >= want {
@@ -2668,6 +2786,9 @@ pub fn free_room(bytes: usize) -> usize {
 /// free_room が、足りなくても使ってよいというバイト数 (min ののこりから)
 const ROOM_LEAST: usize = 64 << 10;
 
+/// 次に reclaim_file がはじめるページ表
+static FHAND: Bkl<usize> = Bkl::new(0);
+
 /// 写しているファイルのページを外して空ける (PageTable::reclaim_file を順に)。hard なら、AF を落とすだけのことが多いので何周か
 /// (空かなければ、だれかを殺すことになるので、みな見てから)。でなければ、すこしだけ見る。空いた数 (空きのページの数のふえた分)
 fn reclaim_file(want: usize, exclude: usize, hard: bool) -> usize {
@@ -2678,23 +2799,33 @@ fn reclaim_file(want: usize, exclude: usize, hard: bool) -> usize {
             pts.push(pt as *mut PageTable);
         }
     });
+    let got = || crate::kalloc::nfree().saturating_sub(before);
     let rounds = if hard { 3 } else { 1 };
-    for round in 1..=rounds {
-        let mut shared = 0;
-        for &p in &pts {
+    for _ in 0..rounds {
+        // 前にやめたつぎの表から、足りるまで (前は、足りても残りの表からも同じだけ外した)
+        for _ in 0..pts.len() {
+            let hand = FHAND.get();
+            *hand = hand.wrapping_add(1);
+            let p: *mut PageTable = pts[*hand % pts.len()];
+            // SAFETY: 大きなロックを持って (each_pagetable が集めた、生きているプロセスの表)
             let pt = unsafe { &mut *p };
-            shared += if hard { pt.reclaim_file_all(want.min(RECLAIM_BATCH)) } else { pt.reclaim_file(want.min(4 * RECLAIM_BATCH)).1 };
-        }
-        // 外したページキャッシュのページは、だれも写していなければ捨てられる。どちらの表も手放したページは、
-        // ファイルシステムのキャッシュ (ext4 のブロックのキャッシュ) がまだ持っているので、そこからも (shrinker)。手放した
-        // ぶんだけ: それより多く捨てると、先読みしたばかりのもの (これから使う) がなくなる。さいごの周は、それも
-        let gone = shrink_cache(want) + shared;
-        shrink_all(if hard && round == rounds { want } else { gone }, 0, if hard { usize::MAX } else { gone * 8 });
-        if crate::kalloc::nfree().saturating_sub(before) >= want {
-            break;
+            // 外したページは、だれも写していなければ、その場で捨てる (drop_unmapped_pages)
+            if hard {
+                pt.reclaim_file_all(want.min(RECLAIM_BATCH), 0);
+            } else {
+                pt.reclaim_file(want.min(4 * RECLAIM_BATCH), 0);
+            }
+            if got() >= want {
+                return got();
+            }
         }
     }
-    crate::kalloc::nfree().saturating_sub(before)
+    // 空かなければ、だれも写していないものをみなさがす。先読みしたばかりのもの (これから使う) も
+    if hard {
+        shrink_cache(want);
+        shrink_all(want, 0, usize::MAX);
+    }
+    got()
 }
 
 /// つづけて何も空かなかったら、空けられるものはないとみる回数 (Linux の MAX_RECLAIM_RETRIES)
@@ -4883,19 +5014,18 @@ impl PageTable {
     /// ところで charge がしくじる)
     fn reclaim_own(&mut self, over: u16) {
         const WANT: usize = 32;
-        let mut got = shrink_cache_memcg(over, WANT);
-        got += shrink_memcg(over, WANT.saturating_sub(got));
+        let _s = crate::proc::memstall();
+        let mut got = shrink_unmapped_memcg(over, WANT, WANT * 4);
         // 前は、ここを見なかった: 写したファイルで上限までいった 1 つのプロセスが、ほかのページを触ると、捨てられるものがあるのに
         // 殺された
-        for _ in 0..3 {
+        for look in [WANT * 16, WANT * 128, usize::MAX, usize::MAX] {
             if got >= WANT {
                 break;
             }
             let had = crate::memcg::usage(over);
-            self.reclaim_file_all(WANT - got);
+            self.reclaim_file_all(WANT - got, over);
             got += had.saturating_sub(crate::memcg::usage(over)) as usize;
-            got += shrink_cache_memcg(over, WANT.saturating_sub(got));
-            got += shrink_memcg(over, WANT.saturating_sub(got));
+            got += shrink_unmapped_memcg(over, WANT.saturating_sub(got), look);
         }
         if got < WANT && swap::has_room() && crate::memcg::may_swap(over) {
             if crate::memcg::swap_room(over) == 0 {
@@ -5306,6 +5436,25 @@ impl PageTable {
         self.user_page(va, write, force, false)
     }
 
+    /// ユーザーのメモリを写しているとちゅうのフォルトが、メモリ (か入れものの上限) が足りなくてできなかったとき、空くのを少し待つ:
+    /// true ならやりなおす。待つのは、ユーザーが自分でさわったとき (entry.rs) と同じ。前は EFAULT にしていて、上限までいった入れものの
+    /// 中では、スワップへ追い出されたバッファからの write が「Bad address」になった
+    fn wait_room(&self, e: &FaultErr) -> bool {
+        let own = crate::proc::try_current().is_some_and(|p| p.pt().id() == self.id() && !p.killed && !crate::signal::fatal_pending(p));
+        if !own || !crate::proc::may_throttle() {
+            return false;
+        }
+        let _s = crate::proc::memstall();
+        match e {
+            FaultErr::Killed => {
+                let _ = crate::proc::sleep_killable_until(0, crate::timer::ticks_after(10_000_000));
+                true
+            }
+            FaultErr::NoMem => crate::kalloc::below_min() && (swap::wait_out() || crate::oom::on_fault()),
+            _ => false,
+        }
+    }
+
     /// user_pa。wait なら、ディスクを眠って待ってよい (fault)
     fn user_page(&mut self, va: usize, write: bool, force: bool, wait: bool) -> Option<usize> {
         let ready = |e: u64| e & PTE_VALID != 0 && e & PTE_USER != 0 && (!write || writable(e) || (force && sharers(page_of(e)) == 1));
@@ -5313,7 +5462,11 @@ impl PageTable {
             if force {
                 self.fault_page(va, true, true, wait).ok()?;
             } else {
-                self.fault_as(va, write, false, wait).ok()?;
+                while let Err(e) = self.fault_as(va, write, false, wait) {
+                    if !(wait && self.wait_room(&e)) {
+                        return None;
+                    }
+                }
             }
         }
         let e = self.entry(va);
@@ -6655,12 +6808,14 @@ impl PageTable {
     /// 捨てる: ディスクにあるので、書いていなければ書き出さずに捨てられる)。選ぶのは swap_out と同じ clock: AF の
     /// 立っているものは落とすだけ、次に見てまだ落ちていれば外す。外すのは、写しの表にあって書いていないページ (穴の 0 の
     /// ページも) と、MAP_PRIVATE で書きこみ禁止のまま写したページキャッシュのページ (同じ鍵の同じページ) だけ。
-    /// 外したページは、ほかに写しているものがなければ表からも捨てる (写しの表は release_shared、ページキャッシュは
-    /// 続けて shrink_cache)。次に触れればフォルトで読みなおす。前は写しているあいだ捨てなかったので、3.4 GB の
+    /// 外したページは、ほかに写しているものがなければ、その場で捨てる (写しの表は release_shared、ページキャッシュと
+    /// ファイルシステムのキャッシュは drop_unmapped_pages)。次に触れればフォルトで読みなおす。前は写しているあいだ捨てなかったので、3.4 GB の
     /// モデルを写した llama-server が RAM を使いきり、init のスタックのページも取れずにカーネルが止まった。
-    /// 1 回に見る PTE は want の 64 倍まで (大きな写しの AF を落とすだけで長くかからないように。続きは針から)。(1 枚も
-    /// 外さずにそこで止まった (まだ見るところがある) か、写しの表 (MAP_SHARED) から外した数)
-    pub fn reclaim_file(&mut self, want: usize) -> (bool, usize) {
+    /// 1 回に見る PTE は want の 64 倍まで (大きな写しの AF を落とすだけで長くかからないように。続きは針から)。1 枚も
+    /// 外さずにそこで止まった (まだ見るところがある) なら true。only が 0 でなければ、その memory の入れものと子孫が charge したページだけ
+    /// (Linux の入れものの LRU)。前は、よその入れものにつけた、自分のプログラムのページまで捨てて、memory.high をこえているあいだ、
+    /// 読みなおすたびに 2 秒待った
+    pub fn reclaim_file(&mut self, want: usize, only: u16) -> bool {
         let _m = self.mutating();
         let hand = self.fclock;
         let file = |v: &Vma| matches!(v.back, Backing::File { .. }) && !v.locked && !v.shmem;
@@ -6676,8 +6831,8 @@ impl PageTable {
                 ranges.push((s, s, v.end.min(hand)));
             }
         }
-        // (PTE, 外す前の PTE, 写しの表の鍵 (そのページのとき))
-        let mut victims: Vec<(*mut u64, u64, Option<FileKey>)> = Vec::new();
+        // (PTE, 外す前の PTE, 鍵, 写しの表のものか)
+        let mut victims: Vec<(*mut u64, u64, FileKey, bool)> = Vec::new();
         let (mut aged, mut next, mut seen) = (false, 0, 0);
         let budget = want * 64;
         for (vs, s, e) in ranges {
@@ -6694,6 +6849,15 @@ impl PageTable {
                 if ent & PTE_VALID == 0 || writable(ent) {
                     return;
                 }
+                if only != 0 && !crate::memcg::descends(crate::memcg::owner(page_of(ent)), only) {
+                    return;
+                }
+                // 使われているページは、どの表のものかを見なくてよい (みな使われていれば、ほとんどがこれ)
+                if ent & PTE_AF != 0 && ent & PTE_KIND == PTE_FILE {
+                    *pte = ent & !PTE_AF;
+                    aged = true;
+                    return;
+                }
                 let page = page_of(ent);
                 let key = file_key(ino, off + (va - vs));
                 // 穴の 0 のページは、MAP_PRIVATE でも写しの表のもの (hole_page)
@@ -6705,7 +6869,7 @@ impl PageTable {
                     *pte = ent & !PTE_AF;
                     aged = true;
                 } else {
-                    victims.push((pte, ent, table.then_some(key)));
+                    victims.push((pte, ent, key, table));
                 }
             });
             if victims.len() >= want || seen >= budget {
@@ -6714,7 +6878,7 @@ impl PageTable {
         }
         // 一周したら針は先頭へ
         self.fclock = if victims.len() >= want || seen >= budget { next } else { 0 };
-        for &(pte, ent, _) in &victims {
+        for &(pte, ent, ..) in &victims {
             self.set_pte(pte, ent, 0);
         }
         // PTE を外してから (ほかの CPU のスレッドがもう触れないようにして) 参照を返す
@@ -6722,29 +6886,27 @@ impl PageTable {
             flush_all(self.root_pa());
             self.quiesce();
         }
-        let mut keys = Vec::new();
-        for &(_, ent, key) in &victims {
-            kalloc::put(page_of(ent));
-            keys.extend(key);
+        let keys: Vec<FileKey> = victims.iter().filter(|v| v.3).map(|v| v.2).collect();
+        let gone: Vec<(FileKey, *mut u8)> = victims.iter().map(|v| (v.2, page_of(v.1))).collect();
+        for &(_, page) in &gone {
+            kalloc::put(page);
         }
         release_shared(&keys);
-        (victims.is_empty() && seen >= budget, keys.len())
+        drop_unmapped_pages(&gone);
+        victims.is_empty() && seen >= budget
     }
 
     /// reclaim_file を、1 枚でも外すか、みな 2 周見るまで (はじめの周は、AF を落とすだけのことが多い)。前は、写したページが
     /// 1 回に見る数より多くてみな使われていると、空けられるものはないとみて、いちばん大きいものを殺すことがあった。
-    /// 写しの表から外した数
-    fn reclaim_file_all(&mut self, want: usize) -> usize {
+    fn reclaim_file_all(&mut self, want: usize, only: u16) {
         let mut ends = 0;
         while ends < 3 {
             let from = self.fclock;
-            let (more, shared) = self.reclaim_file(want);
-            if !more {
-                return shared;
+            if !self.reclaim_file(want, only) {
+                return;
             }
             ends += (self.fclock <= from) as u32;
         }
-        0
     }
 
     pub fn swap_out(&mut self, want: usize) -> usize {

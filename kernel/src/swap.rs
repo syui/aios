@@ -492,6 +492,7 @@ pub fn wait_out() -> bool {
         return false;
     }
     kick();
+    let _s = crate::proc::memstall();
     crate::proc::sleep_killable_until(done_chan(), crate::timer::ticks() + crate::timer::HZ / 10).is_ok()
 }
 
@@ -603,8 +604,10 @@ fn follows(s: Slot) -> bool {
 /// slot を、眠って待って置き場に読む (何も借りていないところから。フォルトの前に)。足りていれば、まわりのスロットも
 /// (Linux の swap_cluster_readahead)。読めなければ何もしない: フォルトがまた読んで、しくじりを知る
 pub fn load(slot: Slot) {
+    let _s = crate::proc::memstall();
     while let Some(h) = CACHE.get().get(&slot) {
-        if h.state != State::Reading || crate::proc::sleep_killable_until(done_chan(), crate::timer::ticks() + crate::timer::HZ).is_err() {
+        let end = crate::timer::ticks() + crate::timer::HZ;
+        if h.state != State::Reading || crate::proc::as_io(|| crate::proc::sleep_killable_until(done_chan(), end)).is_err() {
             return;
         }
     }

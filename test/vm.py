@@ -220,7 +220,9 @@ class Serve:
         os.write(self.m, ('mkdir -p "$(dirname %s)" 2>/dev/null; %s > %s; echo %s $?\r' % (q, dec, q, tag)).encode())
         # 行を描き終わって base64 が動きだす (出力がしずかになる) まで待つ。決まった時間だけ待つと、
         # 重いときに中身が行の編集のほうへ入ってしまう (長い行は画面の幅で切って描くので、こだまの文字では待てない)
-        time.sleep(0.3)
+        # aish は、端末をふつうの行の入力に戻してから、コマンドのはじまりの印 (OSC 133;C) を出す。箱が重いと、しずかなだけではまだ
+        # 戻っていないことがある: そこへ流すと、終わりの Ctrl-D がただの字になって、base64 がいつまでも待つ
+        self.wait_for(re.compile(rb'\x1b\]133;C\x07'), 60)
         self.wait_quiet(1.0, 120)
         for i in range(0, len(b64), 4096):
             os.write(self.m, b64[i:i + 4096].replace('\n', '\r').encode())

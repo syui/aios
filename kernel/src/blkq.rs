@@ -122,7 +122,7 @@ pub fn enter<T: 'static>(q: impl Fn() -> &'static mut BlkQ<T>, span: Span, done:
     }
     q().waiting.push((turn, span));
     loop {
-        crate::proc::sleep_nointr(q().chan());
+        crate::proc::sleep_io(q().chan());
         if let Some(tag) = q().pick(span, done, Some(turn)) {
             q().waiting.retain(|w| w.0 != turn);
             return tag;
@@ -139,7 +139,7 @@ pub fn wait<T: Copy>(done: *mut Option<T>, sleep: bool, reap: impl Fn() -> bool)
             return st;
         }
         if sleep {
-            crate::proc::sleep_nointr(done as usize);
+            crate::proc::sleep_io(done as usize);
         } else if !reap() {
             core::hint::spin_loop();
         }

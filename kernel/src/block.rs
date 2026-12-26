@@ -54,7 +54,7 @@ pub fn flush_cache<'a>(state: impl Fn() -> Result<&'a mut Unflushed, i64>, sleep
     let s = state()?;
     let (upto, chan) = (s.written, s as *const Unflushed as usize);
     while sleep && state()?.out && state()?.flushed < upto {
-        crate::proc::sleep_nointr(chan);
+        crate::proc::sleep_io(chan);
     }
     let s = state()?;
     if s.flushed >= upto {

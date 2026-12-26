@@ -115,6 +115,7 @@ pub fn wait_writeback() -> bool {
     if dirty + writing < 32 * crate::memlayout::PGSIZE as u64 || crate::proc::current().killed || !crate::vfs::kick_flusher_clean() {
         return false;
     }
+    let _s = crate::proc::memstall();
     crate::proc::sleep_killable_until(crate::vfs::flush_done_chan(), crate::timer::ticks() + crate::timer::HZ / 10).is_ok()
 }
 
@@ -126,6 +127,7 @@ pub fn relieve() -> bool {
         DRY.store(0, Relaxed);
         return true;
     }
+    let _s = crate::proc::memstall();
     if let Some(v) = dying() {
         if v != me {
             let _ = crate::proc::sleep_killable_until(0, crate::timer::ticks_after(10_000_000));

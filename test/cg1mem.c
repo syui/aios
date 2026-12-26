@@ -558,7 +558,8 @@ static void sec_limit(void) {
   cat("a/b/memory.memsw.failcnt");
   long long kills = stat_of("a/b/memory.oom_control", "oom_kill");
   show("a/b oom_control", rd(at(M, "a/b/memory.oom_control")));
-  range("a/b max_usage (KiB)", num("a/b/memory.max_usage_in_bytes") / 1024, 3072, 4096);
+  // aios は、ページ表やカーネルのもののページを上限を見ずに足すので、1 枚か 2 枚こえることがある
+  range("a/b max_usage (KiB)", num("a/b/memory.max_usage_in_bytes") / 1024, 3072, 4096 + 16);
   wr("a/b/memory.failcnt", "0", NULL);
   cat("a/b/memory.failcnt");
   // memsw の上限が先に当たる

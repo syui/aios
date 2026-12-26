@@ -587,6 +587,16 @@ fn fs_errors(kmsg: &str) -> Option<String> {
     Some(format!("a file system is damaged ({} times in the kernel log): {}", hits.len(), hits.last()?.trim_start_matches("extfs: ")))
 }
 
+/// 待ちの目もり (/proc/pressure の cpu、io、memory の中身): この 1 分のうち、待たされた割合。メモリの回収でだれも進めないのが 2 割を
+/// こえたら warn (固まって見える)、ディスクは 6 割をこえたら info (大きな写しでもなる)
+fn pressure(cpu: &str, io: &str, mem: &str) -> Option<(&'static str, String)> {
+    let avg60 = |t: &str, line: &str| t.lines().find(|l| l.starts_with(line))?.split("avg60=").nth(1)?.split(' ').next()?.parse::<f64>().ok();
+    let (c, i, m) = (avg60(cpu, "some")?, avg60(io, "some")?, avg60(mem, "some")?);
+    let (i_full, m_full) = (avg60(io, "full")?, avg60(mem, "full")?);
+    let st = if m_full >= 20.0 { "warn" } else if i_full >= 60.0 { "info" } else { "ok" };
+    Some((st, format!("in the last minute, something waited for a cpu {c:.0}%, the disk {i:.0}% and memory {m:.0}% of the time; nothing could run for the disk {i_full:.0}%, for memory {m_full:.0}%")))
+}
+
 fn health() -> Value {
     let mut cs: Vec<Value> = Vec::new();
 
@@ -673,6 +683,11 @@ fn health() -> Value {
         what.push_str(&format!(", swap {} of {} used", kib(st - sf), kib(st)));
     }
     cs.push(check("mem", ms, what, "aios get proc (rss_kib); aish: mem"));
+    if let [Some(c), Some(i), Some(m)] = ["cpu", "io", "memory"].map(|n| read(&format!("/proc/pressure/{n}")))
+        && let Some((st, what)) = pressure(&c, &i, &m)
+    {
+        cs.push(check("pressure", st, what, "cat /proc/pressure/*; the same per cgroup: /sys/fs/cgroup/*/*.pressure; aish: procs"));
+    }
 
     // カーネル (aios のものだけ): BKL の取りわすれ、ヒープ、oom
     if let Some(b) = read("/proc/bkl") {
@@ -809,7 +824,7 @@ fn health() -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{fs_errors, gpu, io_errors};
+    use super::{fs_errors, gpu, io_errors, pressure};
 
     const LOCKED: &str = "\
 [   31.017501] nvidia-modeset: ERROR: GPU:0: Failed to initialize DMA.
@@ -818,6 +833,18 @@ mod tests {
 [  109.677834] NVRM: kwdtWatchdog_IMPL: RC watchdog: GPU is probably locked!  Notify Timeout Seconds: 7
 [  157.681504] NVRM: kwdtWatchdog_IMPL: RC watchdog: GPU is probably locked!  Notify Timeout Seconds: 7
 ";
+
+    #[test]
+    fn waits() {
+        let t = |some: &str, full: &str| format!("some avg10=0.00 avg60={some} avg300=0.00 total=1\nfull avg10=99.00 avg60={full} avg300=0.00 total=1\n");
+        let on = |i: &str, m: &str| pressure(&t("3.20", "0.00"), &t("70.00", i), &t("41.50", m)).unwrap();
+        assert_eq!(on("12.00", "3.00").0, "ok");
+        assert_eq!(on("60.00", "3.00").0, "info");
+        let (st, what) = on("60.00", "20.00");
+        assert_eq!(st, "warn");
+        assert!(what.contains("a cpu 3%, the disk 70% and memory 42%"), "{what}");
+        assert!(pressure("", "", "").is_none());
+    }
 
     fn at(lines: usize, now: f64) -> Option<(&'static str, String)> {
         gpu(&LOCKED.split_inclusive('\n').take(lines).collect::<String>(), now)
