@@ -2777,8 +2777,11 @@ impl Drop for OpenFile {
         tally(-1);
         reuse_off(self);
         use core::sync::atomic::Ordering::Relaxed;
+        // 大きなロックなしで落とすとき (fast_drop) は、リースも見張りもないのを先に見た。そのあと置かれたものは、このファイルの
+        // ものではない (表にもうない) ので見ない: 見ると、大きなロックなしで、その表をさわる
+        let alone = crate::smp::holding();
         // flock のロックと OFD ロック、リースは OpenFile ごと (その場所で見分ける): 最後の参照が閉じたら外す
-        if self.locked || LEASES.load(Relaxed) != 0 {
+        if self.locked || alone && LEASES.load(Relaxed) != 0 {
             locks().release_file(self);
         }
         // 名前つきのパイプ (FIFO) を閉じた (Linux の __fput の fsnotify_close: f_op->release の前)
@@ -2802,7 +2805,7 @@ impl Drop for OpenFile {
                 crate::pidfd::closed(*pid);
             }
             Kind::Inode(ino, path) => {
-                if !self.nonotify && OPEN_WATCHED.load(Relaxed) != 0 {
+                if alone && !self.nonotify && OPEN_WATCHED.load(Relaxed) != 0 {
                     let ev = if self.writable() { crate::vfs::notify::IN_CLOSE_WRITE } else { crate::vfs::notify::IN_CLOSE_NOWRITE };
                     crate::vfs::notify::file_event(&path.here(), ino, ev);
                 }

@@ -139,8 +139,8 @@ enum Mark {
     Time(u64),
     /// modify_data_block: 中身として書く (dirty から外して data に)
     Data(u64),
-    /// ext_extend_leaf: extent の葉 (ino, generation) のチェックサムは写すときに
-    Lazy(u64, u32, u32),
+    /// ディレクトリか extent の葉 (ino, generation) のチェックサムは写すときに
+    Lazy(u64, u32, u32, Later),
 }
 
 const MARKS_MAX: usize = 48;
@@ -171,6 +171,12 @@ impl<'a> MarkBatch<'a> {
         m.on = true;
         m.n = 0;
         MarkBatch(fs)
+    }
+
+    /// いっしょに持っているときだけためる (作る・消す): ひとりで持つものは、ブロックを返して印を外し、きれいなブロックを表から捨てる
+    // [lockless]
+    fn shared(fs: &'a ExtFs) -> Option<Self> {
+        shared_here().then(|| MarkBatch::new(fs))
     }
 }
 
@@ -1070,8 +1076,8 @@ impl Cache {
                     crate::blkcg::dirtied(self.disk, b, self.bsize);
                 }
             }
-            Mark::Lazy(b, ino, generation) => {
-                self.lazy_csum.insert(b, (ino, generation, Later::Extent));
+            Mark::Lazy(b, ino, generation, what) => {
+                self.lazy_csum.insert(b, (ino, generation, what));
             }
         }
     }
@@ -1291,6 +1297,8 @@ pub struct ExtFs {
     bsize: usize,
     inode_size: usize,
     ipg: u32,
+    /// はじめのふつうの inode (s_first_ino)
+    first_ino: u32,
     bpg: u32,
     first_data_block: u64,
     groups: u32,
@@ -1961,6 +1969,7 @@ impl ExtFs {
             backups,
             was_valid: u32_at(&sb, 92) & COMPAT_HAS_JOURNAL == 0 && u16_at(&sb, 0x3a) & VALID_FS != 0,
             unclean: Cell::new(false),
+            first_ino: u32_at(&sb, 84).max(11),
             sb_disk: Shared::new(sb.clone()),
             sb: Shared::with(sb, &ALLOC),
             gdt: Shared::with(Vec::new(), &ALLOC),
@@ -2160,7 +2169,7 @@ impl ExtFs {
 
     // [lockless]
     fn first_ino(&self) -> u32 {
-        u32_at(&self.sb.borrow(), 84).max(11)
+        self.first_ino
     }
 
     /// 起動のときに読んだルートの、根の inode
@@ -2750,6 +2759,13 @@ impl ExtFs {
     fn mark(&self, x: Mark) {
         let m = my_marks();
         if m.on {
+            // 同じ inode 表のブロックやビットマップに、続けてつけることが多い
+            if let Mark::Meta(b) = x
+                && m.m[..m.n].iter().any(|y| matches!(y, Mark::Meta(c) if *c == b))
+                && !m.m[..m.n].iter().any(|y| matches!(y, Mark::Lazy(c, ..) | Mark::Data(c) if *c == b))
+            {
+                return;
+            }
             if m.n < MARKS_MAX {
                 m.m[m.n] = x;
                 m.n += 1;
@@ -6078,7 +6094,7 @@ impl ExtFs {
         }
         self.modify_block(b, |_| ())?;
         // チェックサムのない ext4 でも (set_extent_csum は何もしない): だれの葉かを書き出しが見る (Cache::nodes)
-        self.mark(Mark::Lazy(b, ino, r.gen_no()));
+        self.mark(Mark::Lazy(b, ino, r.gen_no(), Later::Extent));
         Ok(true)
     }
 
@@ -6727,7 +6743,7 @@ impl ExtFs {
     fn modify_dir_block(&self, dir: u32, generation: u32, b: u64, f: impl FnOnce(&mut [u8])) -> Result<(), i64> {
         self.modify_block(b, f)?;
         if self.csum {
-            self.cache.borrow_mut().lazy_csum.insert(b, (dir, generation, Later::Dir));
+            self.mark(Mark::Lazy(b, dir, generation, Later::Dir));
         }
         Ok(())
     }
@@ -7025,11 +7041,11 @@ impl ExtFs {
         if self.quotas.on() && pr.heir().is_some_and(|p| self.quotas.left(p).1 == 0) {
             return Err(-crate::quota::EDQUOT);
         }
-        let (all, free) = {
-            let sb = self.sb.borrow();
-            (u32_at(&sb, 0), u32_at(&sb, 16))
-        };
-        if free < all / 20 && crate::cred::current().ns.user.is_some() { Err(-ENOSPC) } else { Ok(()) }
+        if crate::cred::current().ns.user.is_none() {
+            return Ok(());
+        }
+        let sb = self.sb.borrow();
+        if u32_at(&sb, 16) < u32_at(&sb, 0) / 20 { Err(-ENOSPC) } else { Ok(()) }
     }
 
     /// 作るものの inode の中身 (create_node と fast_create。project の割りあての inode の数にも足す: 返すのは release): mode (種類のビットこみ)、持ち主 (pr は親)、時刻、generation
@@ -7427,6 +7443,7 @@ impl ExtFs {
                 return None;
             }
             let slot = self.new_slot(dir, &pr, name).ok()??;
+            let _marks = MarkBatch::shared(self);
             // inode を選んで印をつける (選んでから印をつけるまで、ほかが同じものを選ばないように)
             let ino = {
                 let _a = ALLOC.take();
@@ -7521,6 +7538,7 @@ impl ExtFs {
             // 答えにしない: statc::now_stat)
             crate::statc::name_bump((self.fs, dir as u64), crate::vfs::name_hash(name));
             // ここから書きかえる (ふつうの道の unlink_node と同じ)
+            let _marks = MarkBatch::shared(self);
             self.fast_write(|| {
                 if self.remove_at(dir, dr, at, name).is_err() {
                     println!("extfs: fast unlink of {} in {} broke off", name, dir);
