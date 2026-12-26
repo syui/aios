@@ -783,10 +783,7 @@ fn exec(k: usize, t: &Task, segs: &[(u64, u32)], ms: u64, span: Span, sleep: boo
     p.queued |= (queued as u32) << tag;
     p.issue(tag, t, segs, queued);
     let r = blkq::wait(done, sleep, reap);
-    crate::smp::dev_wait(0, t0);
-    if sleep {
-        crate::smp::DISK_SLEPT.fetch_add(1, Ordering::Relaxed);
-    }
+    crate::smp::disk_wait(t0, sleep);
     r
 }
 

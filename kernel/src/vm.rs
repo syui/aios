@@ -1955,6 +1955,12 @@ pub enum FaultErr {
 /// やりなおす
 #[derive(Default)]
 struct Sleepy {
+    /// ext4 のファイルのページと、スワップのページも、眠って読んでよい
+    wait: bool,
+    /// メモリになくて読んだ (Linux の VM_FAULT_MAJOR)
+    major: bool,
+    /// ページは足りなかったが、すこし空いたか、もうすぐ空く: ゆずって、やりなおす (alloc_page)
+    again: bool,
     /// ほしいもの: ファイルの版だけか (None)、このページも
     want: Option<(InodeRef, Option<(usize, FaultRa)>)>,
     /// 読んだ版 (更新時刻と大きさ。vfat は、大きさを知るのにもディスクを読むことがある)
@@ -1980,12 +1986,12 @@ impl Drop for SleepyPage {
 impl Sleepy {
     /// want を読む (眠る)。ファイルの終わりのあとは 0
     fn fetch(&mut self) -> Result<(), FaultErr> {
-        let Some((ino, page)) = self.want.take() else { return Err(FaultErr::Bus) };
-        self.have = None;
         let p = crate::proc::current();
         if p.killed || crate::signal::fatal_pending(p) {
             return Err(FaultErr::Killed);
         }
+        let Some((ino, page)) = self.want.take() else { return Err(FaultErr::Bus) };
+        self.have = None;
         let changes = CHANGES.load(Ordering::SeqCst);
         let ver = file_ver(&ino);
         self.ver = Some((ino.id(), ver));
@@ -2355,12 +2361,6 @@ pub fn swapoff_give_up() -> bool {
     SWAP.val().give_up()
 }
 
-/// フォルトの前に: スロットを眠って待って読んでおく。フォルトは、それを写すだけになる。読むあいだに、ほかの人がそのページを戻したり
-/// 外したりするかもしれないので、フォルトはまたはじめから見る
-pub fn swap_load(slot: Slot) {
-    swap::load(slot);
-}
-
 /// ページが作れなかったときに回収する数
 pub const RECLAIM_BATCH: usize = 256;
 
@@ -2566,6 +2566,8 @@ pub fn free_room(bytes: usize) -> usize {
             continue;
         }
         if reclaim(short.max(RECLAIM_BATCH), 0) > 0 || swap::wait_out() {
+            // 1 回に数枚しか空かないこともある: そのあいだ大きなロックを持ちつづけない
+            crate::proc::give_way();
             continue;
         }
         // 足りていないのが使うぶんだけなら、書き出しを少し待っても空かなければ、分けて。min も割っているなら、空くまで (殺しても)
@@ -3443,18 +3445,32 @@ impl PageTable {
     /// 空かなければ、min の半分までは取る: ユーザーのフォルトは min まで空けてから来る (entry::fault) ので、来るのはカーネルが
     /// ユーザーのメモリに写すとちゅうで、待つことも殺すこともできず、取れなければ EFAULT になる。のこりはカーネルが、ディスクや
     /// ページ表に使う。殺されて片づけているもの (と、ほかに殺すもののない init) は、みな取ってよい (Linux の ALLOC_OOM)
-    fn alloc_page(&self) -> Option<*mut u8> {
+    /// sleepy.wait なら、回収するのは 1 回だけ: まだ足りなくても、すこし空いたか、スワップへ追い出しているものがあれば、呼ぶ人が
+    /// ページ表から手をはなし、ほかの人にゆずるか書き終わるのを待つかして、やりなおす (again。fault_page_awake)
+    fn alloc_page(&self, sleepy: &mut Sleepy) -> Option<*mut u8> {
         if !kalloc::below_min() || crate::oom::may_dip() {
             if let Some(p) = kalloc::alloc() {
                 return Some(p);
             }
         }
-        let mut fails = 0;
-        while kalloc::nfree() < kalloc::wmark_min() && fails < RECLAIM_RETRIES {
-            fails = if reclaim(RECLAIM_BATCH, self.root as usize) == 0 { fails + 1 } else { 0 };
+        // 空けられるものがなければ、くりかえさない: 大きなロックを持ったままなので、だれも返せず、書き出しも進まない (前は 16 回
+        // くりかえして、空けられるもののない機械では、キャッシュをみな何十周も見るあいだ、だれもが何秒も待った)
+        while kalloc::nfree() < kalloc::wmark_min() {
+            if sleepy.wait && kalloc::nfree() + swap::leaving() >= kalloc::wmark_min() {
+                sleepy.again = true;
+                return None;
+            }
+            let got = reclaim(RECLAIM_BATCH, self.root as usize);
+            if kalloc::nfree() >= kalloc::wmark_min() {
+                break;
+            }
+            if sleepy.wait && (got > 0 || swap::leaving() > 0) {
+                sleepy.again = true;
+                return None;
+            }
             // 追い出したものが書き終わるのを、ここでは待てない (この表を借りている): その場で書く
-            if kalloc::nfree() < kalloc::wmark_min() && swap::push_now(RECLAIM_BATCH / 8) > 0 {
-                fails = 0;
+            if (sleepy.wait || swap::push_now(RECLAIM_BATCH / 8) == 0) && got == 0 {
+                break;
             }
         }
         if kalloc::nfree() < kalloc::wmark_min() / 2 { None } else { kalloc::alloc() }
@@ -4534,14 +4550,56 @@ impl PageTable {
 
     // ---- ページフォールト ----
 
-    /// va がスワップへ追い出したページで、ディスクから読むなら、そのスロット (swap_load に)
-    pub fn fault_swaps(&mut self, va: usize) -> Option<Slot> {
+    /// va がスワップへ追い出したページで、ディスクから読むなら、そのスロット
+    fn fault_swaps(&mut self, va: usize) -> Option<Slot> {
         let e = self.walk(pg_down(va), false).map(|p| unsafe { *p }).filter(|&e| is_swap(e))?;
         Some(slot_of(e)).filter(|&s| swap::find(s).is_none())
     }
 
+    /// va のフォルトがディスクから読むなら、先に、眠って待って読んでおく (大きなロックを放して。Linux の filemap_fault が mmap_lock を
+    /// 放して待ち、やりなおすのと同じ)。フォルトの中はページ表を変えている途中なので眠れず、読みおわるまで大きなロックを持ったまま
+    /// になる: USB メモリの 1 回の読みが 200 ms かかって、そのあいだどの CPU もカーネルに入れず、音が途切れた。
+    /// 読めなくても、書かれてやりなおしになっても (読んだものはキャッシュに入っているので、たいてい次で終わる)、あとは
+    /// フォルトが自分で読む。スワップへ追い出したページも同じに (フォルトは、置き場のものを写すだけになる)。読んだら major。返すのは、読んだファイルのページ
+    fn read_first(&mut self, va: usize, write: bool, major: &mut bool) -> Option<Held> {
+        if let Some(slot) = self.fault_swaps(va) {
+            *major = true;
+            swap::load(slot);
+            return None;
+        }
+        let mut page = None;
+        for _ in 0..16 {
+            let Some((ino, foff, ra)) = self.fault_reads(va) else { break };
+            *major = true;
+            match crate::proc::io_sleepable(|| ino.page_frame(foff, false, &ra)) {
+                // 眠っているあいだに inode のブロックが捨てられていないかも、もう 1 度見る
+                Ok(Some(p)) => page = Some(Held(p)),
+                Err(e) if e == -crate::vfs::ERETRY => {}
+                Err(e) if e == -crate::vfs::ENODEV => {
+                    ino.ready(crate::vfs::Soon::Read(foff, ra));
+                    break;
+                }
+                _ => break,
+            }
+        }
+        // 穴に書くなら、ブロックをとる (page_frame の alloc) のに読むものも
+        if write && let Some((ino, foff)) = self.fault_fills(va) {
+            ino.ready(crate::vfs::Soon::Write(Some(foff), PGSIZE));
+        }
+        page
+    }
+
+    /// va に書くフォルトが、MAP_SHARED のファイルの穴を埋めるかもしれないなら、その inode と位置
+    fn fault_fills(&mut self, va: usize) -> Option<(InodeRef, usize)> {
+        let page_va = pg_down(va);
+        let (start, v) = self.find(va)?;
+        let Backing::File { ino, off, .. } = &v.back else { return None };
+        let foff = off + (page_va - start);
+        (v.shared && !v.shmem && ino.page_cacheable() && shared_file().get(&file_key(ino, foff)).is_none_or(|c| c.hole)).then(|| (ino.clone(), foff))
+    }
+
     /// va が、まだ写していないファイルのページで、キャッシュにもない (フォルトがディスクから読む) なら、その inode と位置
-    pub fn fault_reads(&mut self, va: usize) -> Option<(InodeRef, usize, FaultRa)> {
+    fn fault_reads(&mut self, va: usize) -> Option<(InodeRef, usize, FaultRa)> {
         let page_va = pg_down(va);
         if self.walk(page_va, false).is_some_and(|p| unsafe { *p } != 0) {
             return None;
@@ -4564,8 +4622,13 @@ impl PageTable {
         }
     }
 
-    /// ユーザーが va で write / exec しようとして止まった
+    /// ユーザーが va で write / exec しようとして止まった。ext4 のファイルのページがキャッシュになければ、眠って読む (fault_page_awake):
+    /// 呼ぶのは、借りも、変わるものへの参照も持っていないところ (フォルト、populate)
     pub fn fault(&mut self, va: usize, write: bool, exec: bool) -> Result<(), FaultErr> {
+        self.fault_as(va, write, exec, true)
+    }
+
+    fn fault_as(&mut self, va: usize, write: bool, exec: bool, wait: bool) -> Result<(), FaultErr> {
         crate::debug::trace_fault(va, write);
         let (_, v) = self.find(va).ok_or(FaultErr::NoMap)?;
         let ok = if write {
@@ -4578,7 +4641,7 @@ impl PageTable {
         if !ok {
             return Err(FaultErr::Access);
         }
-        self.fault_page(va, write, false)
+        self.fault_page(va, write, false, wait)
     }
 
     /// ファイルを読むフォルトで page_va を写したあと: まど (around) の、まだ何もない PTE に、キャッシュにあるページを
@@ -4692,15 +4755,17 @@ impl PageTable {
     }
 
     /// va のページを用意する。write なら自分だけのものにして書けるように。
-    /// force はカーネルが書く (exec で読み取り専用の領域に読み込む): 権限は変えずに自分だけのものに
-    fn fault_page(&mut self, va: usize, write: bool, force: bool) -> Result<(), FaultErr> {
+    /// force はカーネルが書く (exec で読み取り専用の領域に読み込む): 権限は変えずに自分だけのものに。wait なら、ディスクを眠って
+    /// 待ってよい (fault)
+    fn fault_page(&mut self, va: usize, write: bool, force: bool, wait: bool) -> Result<(), FaultErr> {
         // 時間は SAMPLE 回に 1 回だけ時計で測って SAMPLE 倍 (大きなロックの統計と同じ。TCG では時計を読むのが重く、
         // いくつもの CPU が同時に読むと 1 つずつになる: timer の粗い時計)
         let _p = crate::debug::span("vm:fault");
         let timed = crate::smp::draw_here();
         let t0 = if timed { crate::timer::uptime_ns() } else { 0 };
         let mut kind = 0usize;
-        let mut sleepy = Sleepy::default();
+        // ほかの人の表 (ptrace など) は、眠っているあいだになくなるかもしれない
+        let mut sleepy = Sleepy { wait: wait && crate::proc::try_current().is_some_and(|p| p.pt().id() == self.id()), ..Sleepy::default() };
         let mut r = self.fault_page_awake(va, write, force, &mut kind, &mut sleepy);
         // cgroup の memory.max をこえた: 回収するか、入れものの中のものを OOM で殺して、やりなおす (Linux の try_charge の
         // retry。いまのタスクが殺されたか、殺せるものがなければ Killed)
@@ -4765,16 +4830,39 @@ impl PageTable {
         }
     }
 
-    /// fault_page_inner を、眠って読むページがいるあいだは、外で読んではやりなおす
+    /// fault_page_inner を、眠って読むページがいるあいだは、外で読んではやりなおす。ext4 も (sleepy.wait なら): 先に read_first が
+    /// 読んでおき、それでもなかったもの (眠っているあいだに、足りなくて捨てられた inode のブロックなど) は io_restart が読む
     fn fault_page_awake(&mut self, va: usize, write: bool, force: bool, kind: &mut usize, sleepy: &mut Sleepy) -> Result<(), FaultErr> {
+        let (wait, turn) = (sleepy.wait, crate::smp::turn());
         loop {
-            match self.fault_page_inner(va, write, force, kind, sleepy) {
+            // 終わるまで持っている (読んだそばから捨てられないように)
+            let _page = if wait { self.read_first(va, write || force, &mut sleepy.major) } else { None };
+            let mut go = || {
+                // 眠っているあいだに領域が変わったかもしれない (書けなくなっていれば、書くフォルトではない)
+                if write && !force && crate::smp::turn() != turn && self.find(va).is_some_and(|(_, v)| v.prot & PROT_WRITE == 0) {
+                    return Err(FaultErr::Access);
+                }
+                self.fault_page_inner(va, write, force, kind, sleepy)
+            };
+            match if wait { crate::proc::io_restart(go) } else { go() } {
                 Err(FaultErr::Sleep) => sleepy.fetch()?,
-                r => return r,
-            }
-            // 眠っているあいだに領域が変わったかもしれない (書けなくなっていれば、書くフォルトではない)
-            if write && !force && self.find(va).is_some_and(|(_, v)| v.prot & PROT_WRITE == 0) {
-                return Err(FaultErr::Access);
+                // 追い出しているものが書き終わるまで、眠って待つ。なければ、大きなロックを持ちつづけないように、ゆずって
+                Err(FaultErr::NoMem) if core::mem::take(&mut sleepy.again) => {
+                    if !swap::wait_out() {
+                        crate::proc::give_way();
+                    }
+                }
+                r => {
+                    if r.is_ok() && sleepy.major {
+                        let p = crate::proc::current();
+                        p.maj_flt += 1;
+                        crate::smp::MAJFAULTS.fetch_add(1, Ordering::Relaxed);
+                        if p.memcg != 0 {
+                            crate::memcg::vm_event(p.memcg, crate::memcg::V_PGMAJFAULT, 1);
+                        }
+                    }
+                    return r;
+                }
             }
         }
     }
@@ -4957,7 +5045,7 @@ impl PageTable {
         }
         if is_swap(e) {
             // スワップから読み戻す。スロットはほかのアドレス空間 (fork) とまだ共有しているかもしれない。まだ書いている途中か、先に
-            // 読んである (entry.rs の fault_wait) ものは、そのページを
+            // 読んである (read_first) ものは、そのページを
             *kind = 4;
             let slot = slot_of(e);
             let page = match swap::find(slot) {
@@ -4971,7 +5059,7 @@ impl PageTable {
                 Some((from, false)) => {
                     // (取るあいだに捨てられないように)
                     kalloc::get(from);
-                    let page = self.alloc_page().ok_or(FaultErr::NoMem).and_then(charged);
+                    let page = self.alloc_page(sleepy).ok_or(FaultErr::NoMem).and_then(charged);
                     if let Ok(p) = page {
                         unsafe { core::ptr::copy_nonoverlapping(from, p, PGSIZE) };
                     }
@@ -4979,7 +5067,7 @@ impl PageTable {
                     page?
                 }
                 None => {
-                    let page = charged(self.alloc_page().ok_or(FaultErr::NoMem)?)?;
+                    let page = charged(self.alloc_page(sleepy).ok_or(FaultErr::NoMem)?)?;
                     if swap::read(slot, page).is_err() {
                         kalloc::free(page);
                         return Err(FaultErr::Bus);
@@ -5010,7 +5098,7 @@ impl PageTable {
             self.map_around(start, &back, prot, page_va, pte, ver);
         } else if !has_page(e) {
             *kind = 6;
-            let page = charged(self.alloc_page().ok_or(FaultErr::NoMem)?)?;
+            let page = charged(self.alloc_page(sleepy).ok_or(FaultErr::NoMem)?)?;
             if let Backing::File { ino, off, fend, .. } = &back {
                 *kind = 7;
                 let foff = off + (page_va - start);
@@ -5058,7 +5146,7 @@ impl PageTable {
             if !shared && sharers(old) > 1 {
                 // 共有しているので写す
                 *kind = 8;
-                let page = charged(self.alloc_page().ok_or(FaultErr::NoMem)?)?;
+                let page = charged(self.alloc_page(sleepy).ok_or(FaultErr::NoMem)?)?;
                 unsafe { core::ptr::copy_nonoverlapping(old, page, PGSIZE) };
                 if prot & PROT_EXEC != 0 {
                     sync_icache(page as usize, PGSIZE);
@@ -5114,18 +5202,23 @@ impl PageTable {
                     return Some(());
                 }
             }
-            self.user_pa(va, write, false)?;
+            self.user_page(va, write, false, true)?;
         }
     }
 
     /// ユーザーの va の物理アドレス。まだページがなければ作る (write なら書けるように)
     fn user_pa(&mut self, va: usize, write: bool, force: bool) -> Option<usize> {
+        self.user_page(va, write, force, false)
+    }
+
+    /// user_pa。wait なら、ディスクを眠って待ってよい (fault)
+    fn user_page(&mut self, va: usize, write: bool, force: bool, wait: bool) -> Option<usize> {
         let ready = |e: u64| e & PTE_VALID != 0 && e & PTE_USER != 0 && (!write || writable(e) || (force && sharers(page_of(e)) == 1));
         if !ready(self.entry(va)) {
             if force {
-                self.fault_page(va, true, true).ok()?;
+                self.fault_page(va, true, true, wait).ok()?;
             } else {
-                self.fault(va, write, false).ok()?;
+                self.fault_as(va, write, false, wait).ok()?;
             }
         }
         let e = self.entry(va);
@@ -6291,7 +6384,7 @@ impl PageTable {
         const ENOMEM: i64 = 12;
         const EFAULT: i64 = 14;
         for va in (start..end).step_by(PGSIZE) {
-            if self.user_pa(va, write, false).is_none() {
+            if self.user_page(va, write, false, true).is_none() {
                 match self.fault(va, write, false) {
                     Ok(()) => {}
                     Err(FaultErr::Bus | FaultErr::Access | FaultErr::Guard) => return Err(-EFAULT),
@@ -6331,7 +6424,7 @@ impl PageTable {
                     // 装置に見せているページは、子のほうを今写す (Linux の copy_present_page): COW にすると、親が書いたときに
                     // 親のページが、装置の見ているものと分かれてしまう
                     // lockless-ok: unlocked ならやめて、大きなロックの中の fork で
-                    let mine = if unlocked { None } else { self.alloc_page().and_then(|p| charged(p).ok()) };
+                    let mine = if unlocked { None } else { self.alloc_page(&mut Sleepy::default()).and_then(|p| charged(p).ok()) };
                     let (Some(mine), Some(np)) = (mine, new.walk(va, true)) else {
                         if let Some(p) = mine {
                             kalloc::put(p);
