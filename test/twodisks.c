@@ -107,7 +107,7 @@ int main(int argc, char **argv) {
     for (int k = 0; k < 2; k++) {
         struct got two = measure(argv[1]);
         printf("the other slow: %7.1f MB/s, a small file %6.1f ms, on the disk after %5.1f s\n", two.rate, two.worst * 1e3, two.late);
-        // 速さは見せるだけに近い (QEMU の TCG では、カーネルの置き場所だけで 10 倍ちがう): 止まってしまわないか
+        // 速さは見せるだけに近い (QEMU の TCG では、同じカーネルでも回ごとに何倍もちがう): 止まってしまわないか
         int r = two.rate >= one.rate / 100, w = two.worst < 3, l = two.late < one.late + 10;
         printf("%s the speed\n%s small files\n%s the time to the disk\n", r ? "ok  " : "FAIL", w ? "ok  " : "FAIL", l ? "ok  " : "FAIL");
         bad += !r + !w + !l;
