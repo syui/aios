@@ -993,7 +993,7 @@ impl Inode for TmpInode {
                 let same = d.len() == len;
                 if len < d.len() {
                     // 写しているところから、なくなるページを外す (vm.rs)
-                    crate::vm::drop_file_pages(self.id(), len.div_ceil(PGSIZE), usize::MAX);
+                    crate::vm::drop_file_pages(self.id(), len.div_ceil(PGSIZE), usize::MAX, true);
                 }
                 d.owned(&self.sb)?.truncate(len);
                 same
@@ -1030,7 +1030,7 @@ impl Inode for TmpInode {
         let drop_pages = |from: usize, to: usize| {
             let (first, last) = (from.div_ceil(PGSIZE), to / PGSIZE);
             if from < to && first < last {
-                crate::vm::drop_file_pages(self.id(), first, last - 1);
+                crate::vm::drop_file_pages(self.id(), first, last - 1, false);
             }
         };
         match &mut *self.node.borrow_mut() {

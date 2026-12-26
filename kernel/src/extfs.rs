@@ -7476,7 +7476,7 @@ impl ExtInode {
             let mut cut = Ok(());
             if len < size {
                 // 写しているところから、なくなるページを外す (vm.rs。残るページの終わりの先は下で 0 に: 写しにも映る)
-                crate::vm::drop_file_pages(self.id(), len.div_ceil(PGSIZE), usize::MAX);
+                crate::vm::drop_file_pages(self.id(), len.div_ceil(PGSIZE), usize::MAX, true);
                 // 残るブロックの末尾を 0 にしておく (あとで伸ばしたとき用)。読めなければ、まだ何も変えていない
                 if len % bs != 0 {
                     let b = self.fs.map(self.ino, &mut r, (len / bs) as u64, false)?;
@@ -8098,7 +8098,7 @@ impl Inode for ExtInode {
                 if from < to {
                     let (first, last) = ((from as usize).div_ceil(PGSIZE), (to as usize) / PGSIZE);
                     if first < last {
-                        crate::vm::drop_file_pages(self.id(), first, last - 1);
+                        crate::vm::drop_file_pages(self.id(), first, last - 1, false);
                     }
                 }
             };

@@ -402,13 +402,14 @@ pub fn adopt_hole(id: (usize, u64), index: usize) -> Option<*mut u8> {
 }
 
 /// ファイル id のページ [first, last] がなくなる (切りつめ、穴あけ。ファイルシステムが、ブロックを外す前に呼ぶ): 写している
-/// ところからみな外し (private の写しに書いたものも: Linux の unmap_mapping_range。次に触れたら SIGBUS か作りなおし)、
-/// 表のページも捨てる (書いたものも: 切りつめたところは消える)
-pub fn drop_file_pages(id: (usize, u64), first: usize, last: usize) {
+/// ところからみな外し (次に触れたら SIGBUS か作りなおし)、表のページも捨てる (書いたものも: 切りつめたところは消える)。
+/// private の写しに書いたものは、切りつめ (cows) のときだけ (Linux の unmap_mapping_range の even_cows): 穴をあけても残る
+/// (前は消えた: ファイルに書ける人が、それを private に写しているほかの人のメモリを 0 にできた)
+pub fn drop_file_pages(id: (usize, u64), first: usize, last: usize, cows: bool) {
     if first > last {
         return;
     }
-    crate::proc::each_pagetable(|pt| pt.drop_file_range(id, first, last));
+    crate::proc::each_pagetable(|pt| pt.drop_file_range(id, first, last, cows));
     let keys: Vec<FileKey> = shared_file().range((id.0, id.1, first)..=(id.0, id.1, last)).map(|(k, _)| *k).collect();
     for k in keys {
         if let Some(c) = shared_file().remove(&k) {
@@ -3268,7 +3269,7 @@ impl PageTable {
 
     /// ファイル id のページ [first, last] を写しているところを外す (領域は残す。次に触れたら作りなおすか SIGBUS)。
     /// drop_file_pages から、すべてのアドレス空間に
-    fn drop_file_range(&mut self, id: (usize, u64), first: usize, last: usize) {
+    fn drop_file_range(&mut self, id: (usize, u64), first: usize, last: usize, cows: bool) {
         let _m = self.mutating();
         let mut ranges = Bag::new();
         for (&s, v) in &self.vmas {
@@ -3284,7 +3285,7 @@ impl PageTable {
                 };
                 let (lo, hi) = (lo.max(s), hi.min(v.end));
                 if lo < hi {
-                    ranges.push((lo, hi));
+                    ranges.push((lo, hi, v.shared || cows));
                 }
             }
         }
@@ -3293,8 +3294,12 @@ impl PageTable {
         }
         self.update_hiwater();
         let mut g = Gather::new(self.root_pa());
-        for (lo, hi) in ranges {
+        for (lo, hi, all) in ranges {
             self.each_entry(lo, hi, |va, pte| unsafe {
+                // private に書いたもの (無名のページか、スワップ)
+                if !all && (is_swap(*pte) || *pte & PTE_KIND == 0) {
+                    return;
+                }
                 if is_swap(*pte) {
                     swap::free(slot_of(*pte));
                     self.recount(*pte, 0);
