@@ -1,8 +1,8 @@
 // 画面のコンソールのキーボード (Linux の drivers/tty/vt/keyboard.c と defkeymap.map の、US の並び): コンソールが画面にあるあいだ
 // (fbcon.rs。シリアルの口のない PC)、キーを字にしてコンソールの端末の入力に。GPU のドライバが画面を持つか、だれかが EVIOCGRAB
-// したら渡さない。まだ: ほかの並び、CapsLock の明かり
+// したら渡さない。CapsLock の明かりは、どのキーボードにもつける (input.rs の caps_led)。まだ: ほかの並び
 use crate::tty;
-use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 /// 押しているもの: 左右の Shift (1、2)、Ctrl (4、8)、Alt (16、32)。CapsLock (64) は入っているか
 static MODS: AtomicU8 = AtomicU8::new(0);
@@ -10,6 +10,8 @@ const SHIFT: u8 = 3;
 const CTRL: u8 = 12;
 const ALT: u8 = 48;
 const CAPS: u8 = 64;
+/// CapsLock が変わって、まだ明かりをつけたり消したりしていない (key は、装置のできごとを配っている途中に呼ばれる)
+static CHANGED: AtomicBool = AtomicBool::new(false);
 
 /// KEY_ESC (1) から KEY_SPACE (57) まで。0 は字のないキー
 const PLAIN: &[u8; 57] = b"\x1b1234567890-=\x7f\tqwertyuiop[]\r\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
@@ -36,6 +38,16 @@ fn sequence(code: u16) -> &'static [u8] {
     }
 }
 
+/// CapsLock が入っているか
+pub fn caps() -> bool {
+    MODS.load(Relaxed) & CAPS != 0
+}
+
+/// まえに聞いてから、CapsLock が変わったか
+pub fn caps_changed() -> bool {
+    CHANGED.load(Relaxed) && CHANGED.swap(false, Relaxed)
+}
+
 /// evdev のキー (v は 1 が押した、2 がくり返し、0 が放した)
 pub fn key(code: u16, v: i32) {
     let held = match code {
@@ -57,6 +69,7 @@ pub fn key(code: u16, v: i32) {
     if code == 58 {
         if v == 1 {
             MODS.fetch_xor(CAPS, Relaxed);
+            CHANGED.store(true, Relaxed);
         }
         return;
     }

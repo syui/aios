@@ -7,7 +7,8 @@
 #         initrd には、AMD と Intel のどの CPU にも当たる、にせのマイクロコード (本物の CPU は署名のないものをことわるし、KVM は
 #         書きこみをすてる)。CPU は、TCG なら Zen 3 のふり、どちらもハイパーバイザーの印なし (Intel は AIOS_CPU=SandyBridge,-hypervisor)
 #         画面 (QEMU の VGA) にもシリアルと同じ字が出るか (kernel/src/fbcon.rs) も、画面を撮って font.txt で読みもどして見る。
-#         SH のとなりに modprobe (user/) があれば、USB のキーボードで打った字がコンソールに届くか (kernel/src/kbd.rs) も
+#         SH のとなりに modprobe (user/) があれば、USB のキーボードで打った字がコンソールに届くか (kernel/src/kbd.rs) と、
+#         CapsLock の明かりも
 #   どちらも書かなければ両方。カーネルと aiboot はここでビルドし (build/x86-boot/)、起きたらシェルに打って答えを見る。
 #   USB のコントローラは AIOS_USB (qemu-xhci。usb-ehci で EHCI)。
 #   AIOS_QEMU_ARGS は QEMU にそのまま足す。AIOS_SMP (4)、AIOS_MEM (2G)、AIOS_CPU、AIOS_ARGS (コマンドラインに足す)。/dev/kvm が使えれば KVM で (AIOS_ACCEL で決められる)。
@@ -23,6 +24,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+import vncled
 
 top = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 out = os.path.join(top, "build", "x86-boot")
@@ -165,10 +168,12 @@ def screen(mon):
 
 
 def keyboard(mon, until, length):
-    """QEMU の USB のキーボードで打つ: Shift、記号、Backspace、Ctrl (行を捨てる)、矢印 (1 つ前の行)"""
+    """QEMU の USB のキーボードで打つ: Shift、記号、Backspace、Ctrl (行を捨てる)、矢印 (1 つ前の行)、CapsLock (明かりも)"""
+    seen = vncled.watch(mon + ".vnc")
     keys = [("e c h o spc shift-k b d shift-minus 1 2 shift-equal 3 x backspace ret", "Kbd_12+3"),
             ("e c h o spc n o ctrl-u e c h o spc shift-4 shift-9 shift-9 6 shift-8 7 shift-0 shift-0 ret", "42"),
-            ("up up ret", "Kbd_12+3")]
+            ("up up ret", "Kbd_12+3"),
+            ("e c h o spc caps_lock o shift-n 1 caps_lock o f f ret", "On1off")]
     bad = 0
     for k, want in keys:
         at = length()
@@ -181,7 +186,9 @@ def keyboard(mon, until, length):
         ok = until(b"\n" + want.encode() + b"\n", 10, at)
         print("%s uefi: the USB keyboard types: %s" % ("ok" if ok else "FAIL", want))
         bad += not ok
-    return bad
+    ok = seen == [0, 4, 0]
+    print("%s uefi: the CapsLock light: %s" % ("ok" if ok else "FAIL", seen))
+    return bad + (not ok)
 
 
 def check(name, args):
@@ -197,7 +204,7 @@ def check(name, args):
     mon = None
     if name == "uefi":
         mon = os.path.join(tempfile.mkdtemp(), "mon")
-        args = args + ["-vga", "std", "-monitor", "unix:%s,server,nowait" % mon, "-device", os.environ.get("AIOS_USB", "qemu-xhci"), "-device", "usb-kbd"]
+        args = args + ["-vga", "std", "-monitor", "unix:%s,server,nowait" % mon, "-vnc", "unix:" + mon + ".vnc", "-device", os.environ.get("AIOS_USB", "qemu-xhci"), "-device", "usb-kbd"]
     p = subprocess.Popen(qemu + args + os.environ.get("AIOS_QEMU_ARGS", "").split(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     buf = b""
 

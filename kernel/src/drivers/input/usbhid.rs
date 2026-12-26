@@ -5,10 +5,9 @@
 // 決まり: キーは変わったときだけ、その前に MSC_SCAN、相対の軸は 0 でないときだけ、絶対の軸は変わったときだけ、ホイールは
 // 120 の細かさのものも)。あてるのは Keyboard (0x07)、Button (0x09)、Consumer (0x0c: 音の大きさなどのキーと、AC Pan の
 // 横のホイール)、Generic Desktop の X、Y、Z、Rx、Ry、Rz、Slider、Dial、Wheel、出力の LED (0x08)。uhid.rs (Bluetooth の
-// 装置) もこれで読む
+// 装置) もこれで読む。LED をつける出力の report も作る (Linux の hidinput_led_worker)
 //
-// まだ: ジョイスティックとゲームパッドの決まり、デジタイザ (ペンとタッチ)、ハットスイッチ、
-// 出力の report (LED をつける)、キーのくり返し (EV_REP の soft repeat)
+// まだ: ジョイスティックとゲームパッドの決まり、デジタイザ (ペンとタッチ)、ハットスイッチ
 use alloc::vec::Vec;
 
 pub const EV_SYN: u16 = 0x00;
@@ -26,11 +25,10 @@ const REL_HWHEEL_HI_RES: u16 = 0x0c;
 const KEY_UNKNOWN: u16 = 240;
 const BTN_MISC: u16 = 0x100;
 const BTN_MOUSE: u16 = 0x110;
-/// それぞれの種類のビットの数の上限 (Linux の KEY_MAX、REL_MAX、ABS_MAX、MSC_MAX、LED_MAX)
+/// それぞれの種類のビットの数の上限 (Linux の KEY_MAX、REL_MAX、ABS_MAX)
 const KEY_MAX: u16 = 0x2ff;
 const REL_MAX: u16 = 0x0f;
 const ABS_MAX: u16 = 0x3f;
-const LED_MAX: u16 = 0x0f;
 
 const PAGE_GD: u32 = 0x01;
 const PAGE_KEYBOARD: u32 = 0x07;
@@ -133,6 +131,11 @@ pub struct Report {
     pub abs: Vec<(u16, i32, i32)>,
     /// 縦と横のホイールの 120 にたりないぶん (Linux の wheel_accumulated)
     wheel: [i32; 2],
+    /// LED: evdev の番号と、出力の report の中のビットの位置。LED のあるはじめの report のものだけ (Linux の hidinput_get_led_field)
+    leds: Vec<(u16, u32)>,
+    /// その report の番号と、長さ (ID もふくむ)
+    led_id: u8,
+    led_len: usize,
 }
 
 /// HID の short item の中身 (符号なし)
@@ -185,8 +188,7 @@ pub fn parse(desc: &[u8]) -> Option<Report> {
     let mut colls: Vec<(u8, u32)> = Vec::new();
     // report の種類 (Input、Output) と ID ごとの次のビットの位置 (Linux の hid_report の size: 種類ごとに別)
     let mut next: Vec<(u8, u8, u32)> = Vec::new();
-    let mut r = Report { fields: Vec::new(), ids: false, len: 0, bits: Default::default(), abs: Vec::new(), wheel: [0; 2] };
-    let mut leds: Vec<u32> = Vec::new();
+    let mut r = Report { fields: Vec::new(), ids: false, len: 0, bits: Default::default(), abs: Vec::new(), wheel: [0; 2], leds: Vec::new(), led_id: 0, led_len: 0 };
     let (mut i, mut total) = (0, 0);
     while i < desc.len() {
         let b = desc[i];
@@ -228,8 +230,11 @@ pub fn parse(desc: &[u8]) -> Option<Report> {
                     return None;
                 }
                 if tag == 9 {
-                    // 出力の LED (EV_LED)
-                    leds.extend(list.iter().filter(|u| *u >> 16 == PAGE_LED).take(MAX_TOTAL - leds.len()));
+                    if flags & MAIN_CONSTANT == 0 && g.size > 0 {
+                        for (k, &u) in list.iter().enumerate().take(g.count as usize) {
+                            led(&mut r, u, g.id, offset + k as u32 * g.size);
+                        }
+                    }
                 } else if flags & MAIN_CONSTANT == 0 && !list.is_empty() && g.size > 0 && g.size <= 32 && g.count > 0 {
                     total += list.len().max(g.count as usize);
                     if total > MAX_TOTAL {
@@ -306,32 +311,44 @@ pub fn parse(desc: &[u8]) -> Option<Report> {
             _ => {}
         }
     }
-    // LED (Linux の hidinput_configure_usage の HID_UP_LED)
-    for u in leds {
-        let code = match u & 0xffff {
-            0x01..=0x05 => (u & 0xffff) as u16 - 1,
-            0x27 => 5,
-            0x4c => 6,
-            0x09 => 7,
-            0x4b => 8,
-            0x19 => 9,
-            0x4d => 10,
-            _ => continue,
-        };
-        if code <= LED_MAX && !set(&mut r.bits[EV_LED as usize], code) {
-            set(&mut r.bits[0], EV_LED);
-        }
-    }
     if r.bits[0].is_empty() {
         return None;
     }
     r.len = next.iter().filter(|e| e.0 == 8).map(|e| e.2.div_ceil(8)).max().unwrap_or(0) as usize + r.ids as usize;
+    r.led_len = next.iter().find(|e| (e.0, e.1) == (9, r.led_id)).map_or(0, |e| e.2.div_ceil(8) as usize + (r.led_id != 0) as usize);
     // input の芯がいつもつけるもの (Linux の input_register_device: EV_SYN、KEY_RESERVED は消す)
     set(&mut r.bits[0], EV_SYN);
     if let Some(b) = r.bits[EV_KEY as usize].first_mut() {
         *b &= !1;
     }
     Some(r)
+}
+
+/// 出力の欄の usage u が LED なら、evdev の EV_LED に (Linux の hidinput_configure_usage の HID_UP_LED。同じものの 2 つめは使わない)
+fn led(r: &mut Report, u: u32, id: u8, bit: u32) {
+    if u >> 16 != PAGE_LED {
+        return;
+    }
+    let code = match u & 0xffff {
+        n @ 0x01..=0x05 => n as u16 - 1,
+        0x27 => 5,
+        0x4c => 6,
+        0x09 => 7,
+        0x4b => 8,
+        0x19 => 9,
+        0x4d => 10,
+        _ => return,
+    };
+    if set(&mut r.bits[EV_LED as usize], code) {
+        return;
+    }
+    set(&mut r.bits[0], EV_LED);
+    if r.leds.is_empty() {
+        r.led_id = id;
+    }
+    if r.led_id == id {
+        r.leds.push((code, bit));
+    }
 }
 
 /// 番号 (Report ID) のある report の種類 (Linux の UHID_DEV_NUMBERED_*: FEATURE 1、OUTPUT 2、INPUT 4)
@@ -357,6 +374,22 @@ pub fn numbered(desc: &[u8]) -> u8 {
 }
 
 impl Report {
+    /// LED を on (evdev の番号のビット) のようにする出力の report (番号と中身。番号があれば、中身のはじめにも)。LED がなければ None
+    pub fn led_report(&self, on: u16) -> Option<(u8, Vec<u8>)> {
+        if self.leds.is_empty() {
+            return None;
+        }
+        let mut b = alloc::vec![0u8; self.led_len];
+        let head = (self.led_id != 0) as usize;
+        if head != 0 {
+            b[0] = self.led_id;
+        }
+        for &(_, bit) in self.leds.iter().filter(|l| on >> l.0 & 1 != 0) {
+            b[head + bit as usize / 8] |= 1 << (bit % 8);
+        }
+        Some((self.led_id, b))
+    }
+
     /// いちばん長い report のバイト数 (番号もふくむ)
     pub fn max_bytes(&self) -> usize {
         self.fields.iter().map(|f| (f.offset + f.size * f.count).div_ceil(8) as usize + 1).max().unwrap_or(0)

@@ -7,7 +7,7 @@
 //   usbhid.rs が report descriptor を読んで (hid-generic) /dev/input/eventN にする。/sys では devices/virtual/input の下
 // - 閉じると消える
 // まだ: hidraw、/sys の HID の装置 (/sys/devices/virtual/misc/uhid/BBBB:VVVV:PPPP.NNNN)、CREATE (ポインタの入った古い形)、
-// LED の出力、SET_REPORT を出すもの、GET_REPORT の 5 秒の期限
+// SET_REPORT を出すもの、GET_REPORT の 5 秒の期限
 use crate::cell::Bkl;
 use crate::file::{FileOps, Kind};
 use crate::input::{self, Ask, Caps};
@@ -95,7 +95,7 @@ pub fn init() {
     crate::fs::add_dev("uhid", 0o600, false, 10, MINOR);
 }
 
-/// input.rs から: 開いたか閉じた、震え
+/// input.rs から: 開いたか閉じた、震え、LED
 fn ask(id: usize, what: Ask) {
     let Some(d) = DEVS.get().get_mut(&id) else { return };
     match what {
@@ -104,6 +104,15 @@ fn ask(id: usize, what: Ask) {
             if let Some(Hid { driver: Driver::Ps(p), .. }) = &mut d.hid {
                 let out = p.rumble(strong, weak);
                 d.output(id, &out);
+            }
+        }
+        Ask::Leds(on) => {
+            if let Some(Hid { driver: Driver::Generic(r), .. }) = &d.hid
+                && let Some((_, b)) = r.led_report(on).filter(|(_, b)| b.len() <= DATA_MAX)
+            {
+                // まだ読まれていないものは、いまの様子のものに (Linux の led_work も、つづいたものは 1 つにまとまる)
+                d.queue.pop_back_if(|q| q.0 == OUTPUT);
+                d.output(id, &b);
             }
         }
     }
