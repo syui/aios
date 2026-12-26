@@ -351,7 +351,7 @@ fn interrupt(tf: &mut TrapFrame, raw: u32, user: bool) {
     let nobody = crate::heap::as_tag(0);
     let id = irq::id(raw);
     crate::debug::trace_irq(id);
-    // tick (perf の期限だけで鳴ったものでない)
+    // tick (perf の期限か、番の終わりだけで鳴ったものでない)
     let mut real_tick = false;
     let mut pmu = false;
     match id {
@@ -387,7 +387,7 @@ fn interrupt(tf: &mut TrapFrame, raw: u32, user: bool) {
     }
     // ユーザーで走っていて、タイムスライスを使いきったなら順番をゆずる。起こされたものにゆずる印がついていても
     // (ほかの CPU からの IPI か、この CPU の割り込みで起こした)
-    if (real_tick && proc::slice_expired()) | proc::take_resched() {
+    if (id == timer::IRQ && proc::slice_expired(real_tick)) | proc::take_resched() {
         proc::yield_now();
     }
     proc::check_killed();

@@ -1181,9 +1181,6 @@ pub struct Proc {
     woken_ns: u64,
     /// sched_yield で順番をゆずった (CPU からおりるときに、後ろに回す)
     pub yielded: bool,
-    /// いま走りはじめてから来たタイマの割り込みの数。タイムスライス (sysctl kernel.sched_timeslice_ms) に
-    /// 着いたらゆずる
-    slice: u32,
     /// 回収した子 (とその子孫) の utime
     pub cutime: u64,
     /// 作った tick (/proc/PID/stat の starttime)
@@ -1412,7 +1409,6 @@ impl Proc {
         read_hint: crate::vfs::FaultRa::NONE,
         woken_ns: 0,
         yielded: false,
-        slice: 0,
         cutime: 0,
         chan: 0,
         last_sys: (0, 0, 0),
@@ -2815,7 +2811,6 @@ pub fn scheduler() -> ! {
                 crate::smp::dev_wait(3, p.woken_ns);
                 p.woken_ns = 0;
             }
-            p.slice = 0;
             // 前の印は、選びなおしたので要らない
             take_resched();
             // ほかの CPU から移った (Linux の set_task_cpu の nr_migrations。はじめて走るときは数えない)
@@ -2854,6 +2849,7 @@ pub fn scheduler() -> ! {
                 // 切りかえはいつもカーネルの中なので、走りはじめはカーネルの時間から
                 let t = crate::timer::uptime_ns().max(1);
                 (p.ran_at, p.kern_at, p.charged_at) = (t, t, t);
+                crate::timer::turn(if rt::prio(p) == 0 && sched::waiting(crate::smp::id()) { SCHED_TIMESLICE.load(Relaxed) } else { 0 });
                 // 走れるようになってから待った時間と、走らせた回数 (Linux の sched_info_arrive: /proc/PID/schedstat)
                 if p.queued_at != 0 {
                     p.run_delay += t.saturating_sub(p.queued_at);
@@ -3299,6 +3295,13 @@ fn make_way(n: usize, woken: usize, cpus: u64) {
     if n == 0 || crate::smp::wake_idle_in(n, cpus) || SCHED_WAKEUP_PREEMPT.load(Ordering::Relaxed) == 0 {
         return;
     }
+    // ここで走っているものに、いままで待つものがいなかったなら、番の終わりを
+    if let Some(i) = cur()
+        && !crate::timer::has_turn()
+        && rt::prio(&procs()[i]) == 0
+    {
+        turn_over(&procs()[i]);
+    }
     // SCHED_BATCH と SCHED_IDLE は割りこまない
     if matches!(procs()[woken].policy, 3 | 5) {
         return;
@@ -3323,8 +3326,8 @@ fn make_way(n: usize, woken: usize, cpus: u64) {
     }
 }
 
-/// タイムスライス (tick)。走りはじめてからタイマの割り込みがこれだけ来たら、ほかに順番をゆずる (/proc/sys は sysctl.rs)
-pub static SCHED_TIMESLICE_TICKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+/// タイムスライス (ns)。走りはじめてからこれだけたったら、待つものに順番をゆずる (/proc/sys は sysctl.rs)
+pub static SCHED_TIMESLICE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(sched::SLICE);
 /// 起こされたものが、走っているものに割りこむか
 pub static SCHED_WAKEUP_PREEMPT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
 
@@ -4836,7 +4839,6 @@ pub fn account_tick() {
         let p = &mut procs()[i];
         p.utime += 1;
         account(p);
-        p.slice = p.slice.saturating_add(1);
     }
 }
 
@@ -4994,14 +4996,26 @@ pub fn slice_ns(p: &Proc) -> u64 {
     700_000 * (1 + (63 - cpus.leading_zeros() as u64))
 }
 
-/// タイマの割り込みから: いま動いているものがタイムスライスを使いきって、この CPU で走れるものが待っているか (ゆずるか)
-pub fn slice_expired() -> bool {
-    let (ticks, cpu) = (SCHED_TIMESLICE_TICKS.load(core::sync::atomic::Ordering::Relaxed) as u32, crate::smp::id());
+/// タイマの割り込みから (real は tick か): いま動いているものがタイムスライスを使いきって、この CPU で走れるものが待っているか (ゆずるか)
+pub fn slice_expired(real: bool) -> bool {
     let Some(p) = cur().map(|i| &mut procs()[i]) else { return false };
     if rt::prio(p) != 0 {
-        return rt::tick(p);
+        return real && rt::tick(p);
     }
-    p.slice >= ticks && sched::waiting(cpu) || rt::over_fair(cpu)
+    turn_over(p) || real && rt::over_fair(crate::smp::id())
+}
+
+/// 走っているふつうのもの p が、番を使いきったか。番の終わりを決めていなければ (走りはじめたときは、待つものがいなかった)、決める:
+/// もう使いきっていれば、いま待ちはじめたもののために 1 ms ののちに
+fn turn_over(p: &Proc) -> bool {
+    if !sched::waiting(crate::smp::id()) {
+        return false;
+    }
+    let left = SCHED_TIMESLICE.load(core::sync::atomic::Ordering::Relaxed).saturating_sub(crate::timer::uptime_ns().saturating_sub(p.ran_at));
+    if !crate::timer::has_turn() {
+        crate::timer::turn(left.max(1_000_000));
+    }
+    left == 0
 }
 
 /// sched_yield: 順番をゆずる (1 スライスぶん後ろに。FIFO / RR は、同じ優先度のもののうしろに)。この CPU で待っているものがいなければ、

@@ -389,7 +389,7 @@ Linux と同じ場所と形。書けるのは root。値の表は kernel/src/sys
 | `kernel.panic` `kernel.softlockup_panic` | 落ちたとき起こしなおすまでの秒数 (既定は 10。0 なら止まったまま、負ならすぐ) と、止まった CPU を見つけたら落ちたことにするか (既定は 1)。はじめの値はコマンドラインの同じ名前 (doc/debug.md) |
 | `kernel.ostype` `kernel.osrelease` | 読むだけ。uname の sysname と release (`kernel.uname` で変わる) |
 | `kernel.uname` | uname の形 (aios が足したもの)。`aios` (既定。`uname -a` は `aios HOST <aios の版> #1 aikernel aarch64 aios`: はじめとおしりは OS、`#1` のあとはカーネルの名前。おしりは pkg/rust/coreutils の uname-aios.patch) か `linux` (sysname Linux、release `7.4.0-aios-<aios の版>`、/proc/version も Linux の形)。UTS の namespace ごと (子は親のものを受けつぐ。自分で分けた UTS の中の人も書ける)。glibc を静的につないだ Linux のプログラム (公式の protoc など) は release が 3.7.0 より古いと「FATAL: kernel too old」で止まるので、それを動かすところを linux に。aibox --image の中は既定で linux。test/uname.c |
-| `kernel.sched_timeslice_ms` | ほかに順番をゆずるまで走る長さ (既定 10 = 1 tick。10 ms の倍数に切り上げ、1 秒まで)。長くすると切りかえが減り、短いほど返事が速い |
+| `kernel.sched_timeslice_ms` | ほかに順番をゆずるまで走る長さ (既定 3。1 から 1000)。長くすると切りかえが減り、短いほど返事が速い |
 | `kernel.sched_autogroup_enabled` | 1 (既定) なら、CPU をセッションごとに分ける (Linux と同じ。`/proc/PID/autogroup`)。0 ならスレッドごと。cpu の cgroup の中のものは、いつもその cgroup で |
 | `kernel.sched_wakeup_preempt` | 1 (既定) なら、起こされたもの (音、入力、aiwm など) が CPU を使い続けているものに割りこむ。0 ならタイムスライスの終わりまで待つ |
 | `kernel.random.entropy_avail` `kernel.random.poolsize` | 読むだけ。乱数のもとのビット (256 なら ready) と 256。乱数は Linux と同じ作り (BLAKE2s の池と ChaCha20: kernel/src/rand.rs) |
