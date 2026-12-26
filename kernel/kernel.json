@@ -52,7 +52,7 @@
   {"name": "kmsg", "type": "core", "src": "src/kmsg.rs", "what": "カーネルのメッセージを覚えておく (Linux の dmesg と同じ。/proc/kmsg)"},
   {"name": "lastwords", "type": "core", "src": "src/lastwords.rs", "what": "カーネルが落ちたときの最後: ほかの CPU を止め、わけを出し、記録の終わりを起こしなおしても消えない RAM に残し (/proc/ai/crash/kernel)、LAN に流し (netconsole=)、起こしなおす (panic=)。止まった CPU の見張り (softlockup_panic=)"},
   {"name": "tty", "type": "core", "src": "src/tty.rs", "what": "端末 (tty) と行規律 (termios)。コンソールと疑似端末 (pty) で同じものを使う"},
-  {"name": "sched", "type": "core", "src": "src/sched.rs", "what": "つぎにどのスレッドを走らせるか (Linux の fair.c と autogroup.c): 使った時間 ÷ 重みの順。組 (cgroup の cpu の入れもの、セッション) ごとに分けてから、その中で"},
+  {"name": "sched", "type": "core", "src": "src/sched.rs", "what": "つぎにどのスレッドを走らせるか (Linux の fair.c と autogroup.c): 使った時間 ÷ 重みの順。組 (cgroup の cpu の入れもの、人、その中のセッション) ごとに分けてから、その中で"},
   {"name": "rt", "type": "core", "src": "src/rt.rs", "what": "SCHED_FIFO と SCHED_RR (Linux の rt.c): いつもふつうのものより先に、優先度の高い順。割りこむ CPU の決め方、PI で上げた優先度、ふつうのものに 1 秒のうち 50 ms は渡す"},
   {"name": "psi", "type": "core", "src": "src/psi.rs", "what": "待ちの目もり (Linux の psi.c): CPU の空き、ディスク、メモリの回収を待たされた時間の割合。/proc/pressure と cgroup の *.pressure、しらせ (poll)"},
   {"name": "pagelist", "type": "core", "src": "src/pagelist.rs", "what": "キャッシュのページの列 (Linux の struct page の lru と lruvec): ページどうしが前と次の番号を持つ。古い順と、memory の入れものごと"},

@@ -429,7 +429,9 @@ pub fn renew(c: &mut crate::cred::Cred, flags: u64) -> Result<(), i64> {
         let deny = c.ns.user.as_ref().is_some_and(|u| u.maps.deny());
         let setfcap = c.cap_eff >> crate::cred::CAP_SETFCAP & 1 != 0;
         let max = core::array::from_fn(|_| Cell::new(i32::MAX as u32));
-        let u = Rc::new(User { id: next_id(), by, level, setfcap, max, maps: Maps::new(deny) });
+        let (id, payer) = (next_id(), payer(c));
+        let payer = if payer == 0 { 1 << 63 | id } else { payer };
+        let u = Rc::new(User { id, by, level, payer, setfcap, max, maps: Maps::new(deny) });
         USERS.get().insert(u.id, Rc::downgrade(&u));
         c.ns.user = Some(u);
         c.enter_user_ns();
@@ -819,6 +821,7 @@ pub struct User {
     /// ひとつ外のユーザーの namespace と、そこで作った人 (euid。はじめの namespace の番号)
     by: Count,
     level: u32,
+    payer: u64,
     /// 作った人が CAP_SETFCAP を持っていた (外の 0 を、自分で地図に書ける: Linux の parent_could_setfcap)
     setfcap: bool,
     /// ここと、この内で作れるものの数 (user.max_*)
@@ -833,6 +836,12 @@ impl User {
     fn has(&self, uid: u32, gid: u32) -> bool {
         up(&self.maps.uid, uid).is_some() && up(&self.maps.gid, gid).is_some()
     }
+}
+
+/// CPU をだれの分にするか (sched.rs の人ごとの組): root は 0、ほかの人は uid。ユーザーの namespace の中は、いちばん外のものを作った人の分で、
+/// 作ったのが root なら、その namespace がまとめて 1 人 (中の uid は、作った人がいくつでも使えるので数えない)
+pub fn payer(c: &crate::cred::Cred) -> u64 {
+    c.ns.user.as_ref().map_or(c.uid as u64, |u| u.payer)
 }
 
 /// ユーザーの namespace を番号から (ns_capable が、持ち主の namespace を作った人を見る)
@@ -1680,6 +1689,7 @@ pub fn setns(fd: i64, flags: u64) -> Result<i64, i64> {
     drop(b);
     me.cred = c;
     me.sync_cred_work();
+    crate::proc::regroup(me);
     if mnt {
         let files = me.files();
         files.set_root(alloc::string::String::new(), None);

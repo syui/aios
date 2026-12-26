@@ -3,7 +3,9 @@
 //   use     マウントして、書いて、同期して、キャッシュを捨てて読む。スワップファイル。外して付けなおす
 //   silent  ディスクがときどき 6 秒黙る: そのあいだ、ルートの ext4 とほかのことをする人が、いちばん長く待った時間
 //   pull    同期したあとで引きぬかれる: 書きは EIO になり、外せて、ルートは動きつづける。さし直せば、同期したものがある
-//   off     同期も umount もしないで、reboot(2) で電源を切る。その上の loop の ext4 も。off2 で、みなあることを確かめる
+//   off     同期も umount もしないで、reboot(2) で電源を切る。その上の loop の ext4 も。off2 で、みなあることを確かめ、こんどは同期して
+//           少しおいてから切る (loop の上のものをきれいに止める書きが、下のディスクのファイルの時刻を変える)
+//   sysrq   off のかわりに、SysRq の u (みな読むだけに) と o で。外のディスクだけが、べつのマウントの namespace にもある
 //   limit   箱 (cgroup) の io.max と io.stat が、このディスクにも効く: 速さはこのディスクだけ遅く、数はディスクごと。その上の loop の ext4 に
 //           書いたものは、このディスクに 1 度だけ
 //   cut     とちゅうで電源が切れる (外から)。cut2 で、もう 1 度マウントして、同期したと言ったものを確かめる
@@ -12,6 +14,7 @@
 #include <fcntl.h>
 #include <linux/loop.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -229,12 +232,37 @@ static void off(int again) {
     struct statfs s;
     mkdir("/in", 0755);
     NEED(mount(dev(), "/mnt", "ext4", 0, "") == 0);
+    if (has("dd.sysrq")) {
+        int p[2];
+        char c;
+        pipe(p);
+        if (fork() == 0)
+            NEED(unshare(CLONE_NEWNS) == 0), write(p[1], "", 1), pause();
+        read(p[0], &c, 1);
+    }
     NEED(mount(loop("/mnt/inner.img"), "/in", "ext4", 0, "") == 0), close(keep);
     for (int i = 0; i < 100; i++) {
         sprintf(p, "/mnt/o%d", i), NEED(again ? same(p, 20000 + i, i) : put(p, 20000 + i, i, 0) == 0);
         sprintf(p, "/in/o%d", i), NEED(again ? same(p, 20000 + i, i) : put(p, 20000 + i, i, 0) == 0);
     }
     NEED(statfs("/in", &s) == 0);
+    if (again)
+        sync(), usleep(50000);
+}
+static void sysrq(void) {
+    struct statfs s = {0};
+    off(0);
+    int f = open("/proc/sysrq-trigger", O_WRONLY | O_CLOEXEC);
+    NEED(write(f, "u", 1) == 1);
+    for (const char *const *d = (const char *const[]){"/in", "/mnt", "/", NULL}; *d; d++)
+        for (long end = ms() + 20000; statfs(*d, &s) == 0 && !(s.f_flags & 1);)
+            if (ms() > end) {
+                SAY("WRONG %s is not read-only", *d);
+                break;
+            } else
+                usleep(10000);
+    SAY("done"), write(f, "o", 1);
+    pause();
 }
 
 #define BOX "/cg/box/"
@@ -332,7 +360,7 @@ int main(void) {
     mkdir("/mnt", 0755);
     /* ルートが USB でなければ、だれかが modprobe するまで USB は動かない (いつもは aiosd) */
     syscall(SYS_init_module, "aios-module usb_storage", 23, "");
-    has("dd.use") ? use() : has("dd.silent") ? silent() : has("dd.pull") ? pull() : has("dd.limit") ? limit() : has("dd.off") ? off(has("dd.off2")) : has("dd.cut2") ? cut2() : cut();
+    has("dd.use") ? use() : has("dd.silent") ? silent() : has("dd.pull") ? pull() : has("dd.limit") ? limit() : has("dd.sysrq") ? sysrq() : has("dd.off") ? off(has("dd.off2")) : has("dd.cut2") ? cut2() : cut();
     SAY("done");
     reboot(RB_POWER_OFF);
     pause();

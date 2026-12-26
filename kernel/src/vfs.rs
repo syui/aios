@@ -2350,10 +2350,9 @@ pub fn remount_sb(root: &InodeRef, ro: bool) -> Result<(), i64> {
 /// ディスクのファイルシステムをみな、使っている人がいても、書き出してから読むだけに (SysRq の u: Linux の do_emergency_remount)。
 /// あたらしいものから
 pub fn emergency_remount() {
-    let mut seen = alloc::collections::BTreeSet::new();
-    for r in all_roots().into_iter().rev() {
+    for r in newest_first() {
         let fs = r.id().0;
-        if seen.insert(fs) && !sb_ro(fs) {
+        if !sb_ro(fs) {
             let _ = sync_one_wait(&r, None);
             if r.seal(true) {
                 set_sb_ro(fs, true);
@@ -3534,14 +3533,18 @@ pub fn sync_all() {
     let _ = sync_roots(&[]);
 }
 
-/// 電源を切る前に (sync_all のあと): どのファイルシステムも、きれいに止めた印をつける
+/// 電源を切る前に (sync_all のあと): どのファイルシステムも、きれいに止めた印をつける。loop の上のものの印は、下のもののファイルへの
+/// 書きなので (ファイルの時刻が変われば、下のもののジャーナルにまた「回復がいる」印が立つ)、上のものから
 pub fn settle_all() {
-    let mut seen = alloc::collections::BTreeSet::new();
-    for r in all_roots() {
-        if seen.insert(r.id().0) {
-            r.settle();
-        }
+    for r in newest_first() {
+        r.settle();
     }
+}
+
+/// マウントしているファイルシステムの根を、あとからつけたものから (loop の上のものは、下のものよりあと)。同じものは 1 度
+fn newest_first() -> impl Iterator<Item = InodeRef> {
+    let m: alloc::collections::BTreeMap<usize, InodeRef> = all_roots().into_iter().map(|r| (r.id().0, r)).collect();
+    m.into_values().rev()
 }
 
 /// マウントしているファイルシステムの根 (どの namespace のものも、はなれたマウントと、外したのにまだ使っているものも。同じものが

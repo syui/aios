@@ -345,6 +345,7 @@ static const struct {
     {"deep-path", "根からのパスが 64 KiB より長いディレクトリは cwd、根、マウント先にできず、そこのものは開けない (ENAMETOOLONG)。長いパスを持ちすぎると ENOMEM。Linux は dentry なので、深さに上限がない。aios はパスを文字で持つ (test/chosen.c と test/deeppath.c がたしかめる)"},
     {"mount-total", "特権のない人のマウントは、どの namespace のものも合わせて、カーネルのヒープの 4 KiB に 1 つまで (ENOSPC)。Linux の上限は 1 つの namespace ごと (fs.mount-max) だけで、合わせた数は cgroup の memory.max に任せる (test/chosen.c がたしかめる)"},
     {"pipe-hard", "fs.pipe-user-pages-hard は、はじめから RAM の 1/8 のページ (特権のない人がこえると pipe は ENFILE)。Linux のはじめは 0 (限りなし)。ロボットはそんなに作らない (test/chosen.c がたしかめる)"},
+    {"user-share", "CPU は、まず人 (uid。root のほか) ごとに同じだけ分け、その中をセッションごとに分ける。ユーザーの namespace の中は、作った人の分 (root が作ったものは、その namespace がまとめて 1 人)。Linux の autogroup はセッションごとだけなので、セッションをたくさん作る人が、その数だけ多く取る。ロボットは CPU の取り分を見ない (test/chosen.c がたしかめる)"},
     {"sysrq-grab", "キーボードを EVIOCGRAB でつかんだプログラムがいても、Alt + SysRq + 字は効く。Linux では、つかまれているあいだ SysRq は効かない。ロボットはつかまない (test/chosen.c がたしかめる)"},
     {"project-no-feature", "ext4 の project の番号 (i_projid) と割りあては、ファイルシステムに project / quota の機能の印がなくても使えて、印も立てない。Linux は EOPNOTSUPP (番号) と ESRCH (割りあて)。ロボットは project を変えない (test/quota.c がたしかめる)"},
     {"box-disk-reserve", "ext4 で、はじめのでないユーザーの namespace の人 (箱) は、中の root でも、root のためにとってあるブロック (mkfs の -m) を使えず、もう同じだけ残して ENOSPC になる。Linux は、ふつうの人と同じだけ残す。ロボットはディスクを埋めない (test/diskreserve.c がたしかめる)"},

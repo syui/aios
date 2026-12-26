@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ルートのほかのディスク (USB か、--bus なら 2 台めの NVMe か virtio-blk。ext4) を、ふつうに使えるか、黙っても引きぬいても電源を切っても、ルートと中身が無事か (test/datadisk.c)
-#   python3 test/datadisk.py KERNEL [--bus=nvme|virtio] [use] [silent] [pull] [limit] [off] [cut[:回数]]     KERNEL は Image (aarch64) か ELF (x86_64)。なければみな (pull は USB だけ)
+#   python3 test/datadisk.py KERNEL [--bus=nvme|virtio] [use] [silent] [pull] [limit] [off] [sysrq] [cut[:回数]]     KERNEL は Image (aarch64) か ELF (x86_64)。なければみな (pull は USB だけ)
 #     AIOS_SHOW=1 で、カーネルの言ったことも。AIOS_SEED で、黙るところと切るときが変わる
 # しくじった数を終了コードで
 import os
@@ -82,9 +82,9 @@ def one(kernel, what):
                 break
             os.unlink(img), make(name)
         says = ["%d cuts (synced files + lost writes: %s)" % (len(says), " ".join(says))]
-    elif name == "off":
+    elif name in ("off", "sysrq"):
         inner = inside(img)
-        for step in ("off", "off2"):
+        for step in (name, "off2"):
             disk, sock, m = start(kernel, name, img, " dd." + step)
             text = m.wait(60)
             os.unlink(sock), dump(img, "inner.img", inner)
@@ -97,7 +97,7 @@ def one(kernel, what):
             if bad:
                 break
         os.unlink(inner)
-        says = ["two mounted disks, one on the other, stopped cleanly by reboot(2)"]
+        says = ["two mounted disks, one on the other, stopped cleanly by " + ("reboot(2)" if name == "off" else "SysRq u and o")]
     else:
         if name == "limit":
             os.unlink(inside(img))
@@ -138,7 +138,7 @@ def main():
     global BUS
     kernel, names = sys.argv[1], [a for a in sys.argv[2:] if not a.startswith("--bus=")]
     BUS = next((a[6:] for a in sys.argv[2:] if a.startswith("--bus=")), "usb")
-    names = names or ["use", "silent", *["pull"] * (BUS == "usb"), "limit", "off", "cut"]
+    names = names or ["use", "silent", *["pull"] * (BUS == "usb"), "limit", "off", "sysrq", "cut"]
     d.ROOT = "192M"
     d.prog, d.out = "datadisk", os.path.join(d.top, "build", "datadisk-%d" % os.getpid())
     os.makedirs(d.out)

@@ -1568,6 +1568,37 @@ static void pipe_hard(void) {
     check("pipe-hard", n > 0, n == 0, got);
 }
 
+// 1 つの CPU で、uid 1001 の 1 つのセッションが、uid 1000 の 8 つのセッションの横で使えた割合
+static void user_share(void) {
+    if (geteuid()) {
+        printf("skip user-share: not root\n");
+        return;
+    }
+    pid_t kid[9];
+    for (int i = 0; i < 9; i++)
+        if (!(kid[i] = fork())) {
+            cpu_set_t s;
+            CPU_ZERO(&s);
+            CPU_SET(0, &s);
+            sched_setaffinity(0, sizeof s, &s);
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
+            if (setsid() < 0 || setuid(i ? 1000 : 1001)) _exit(1);
+            for (;;) {}
+        }
+    usleep(1000000);
+    double used[2] = {0, 0};
+    for (int i = 0; i < 9; i++) kill(kid[i], SIGKILL);
+    for (int i = 0; i < 9; i++) {
+        struct rusage r;
+        wait4(kid[i], NULL, 0, &r);
+        used[i > 0] += r.ru_utime.tv_sec + r.ru_utime.tv_usec / 1e6;
+    }
+    int v = used[0] * 100 / (used[0] + used[1] + 1e-9);
+    char got[80];
+    snprintf(got, sizeof got, "one session against eight of another user: %d%% of the CPU", v);
+    check("user-share", v >= 35 && v <= 65, v <= 25, got);
+}
+
 static void hid_put(int fd, struct uhid_event *e) {
     if (write(fd, e, sizeof *e) < 0) perror("uhid");
 }
@@ -1684,6 +1715,7 @@ int main(int argc, char **argv) {
             deep_path();
             mount_total();
             pipe_hard();
+            user_share();
             sysrq_grab();
         }
     }

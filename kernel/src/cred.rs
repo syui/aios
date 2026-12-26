@@ -526,6 +526,9 @@ fn set_ids(uid: bool, f: impl FnOnce(&mut Cred) -> Result<(), i64>) -> Res {
     }
     changed(p, &c);
     p.cred = c;
+    if uid {
+        proc::regroup(p);
+    }
     crate::heap::renamed();
     Ok(0)
 }

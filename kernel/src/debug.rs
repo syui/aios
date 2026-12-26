@@ -332,6 +332,20 @@ pub fn uaccess_yield() {
     }
 }
 
+/// 試し用のビルドだけ: 大きなロックなしの道が ext4 のロックを取る前に、ときどき 6 us まで待つ。道に入るときに見た印 (見張り、リース) が、
+/// そのあいだに変わっても困らないか (test/togglerace.c: ふつうのビルドでは、窓は 0.1 us もない)
+#[cfg(aios_yield)]
+// [lockless]
+pub fn race_wait() {
+    static N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+    let r = N.fetch_add(0x9e37_79b9_7f4a_7c15, Relaxed);
+    let r = (r ^ r >> 29).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 40;
+    if r & 7 == 0 {
+        let end = crate::timer::uptime_ns() + (r >> 3) % 6000;
+        while crate::timer::uptime_ns() < end {}
+    }
+}
+
 /// ディスクへの書き出しを EIO にするか (Linux の should_fail_request: fail_make_request。block.rs の書くところ)
 pub fn should_fail_io() -> bool {
     FAIL_ON.load(Relaxed) && FAULT.val().io()

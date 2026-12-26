@@ -3846,13 +3846,16 @@ pub fn register_cpu_hooks(h: CpuHooks) {
     CPU_HOOKS.set(Some(h));
 }
 
-/// p を、いまの cgroup とセッションの組に (Linux の sched_move_task。cgroup を移った、cpu の入れものができた・なくなった、setsid)
+/// p を、いまの cgroup と、人とセッションの組に (Linux の sched_move_task。cgroup を移った、cpu の入れものができた・なくなった、setsid、
+/// uid やユーザーの namespace が変わった)
 pub fn regroup(p: &mut Proc) {
+    let old = sched::Auto::fit(slot_of(p), &mut p.auto, crate::ns::payer(&p.cred));
     let mut g = CPU_HOOKS.get().map_or(sched::ROOT, |h| (h.group)(p));
     if g == sched::ROOT && sched::AUTO.load(core::sync::atomic::Ordering::Relaxed) {
         g = p.auto.as_ref().map_or(sched::ROOT, |a| a.g);
     }
     sched::enter(slot_of(p), g);
+    drop(old);
 }
 
 pub fn regroup_all() {
@@ -4308,6 +4311,7 @@ fn killed_now() {
         (p.nice, p.affinity, p.policy, p.rt_priority) = (t.nice, t.affinity, t.policy, t.rt_priority);
         rt::changed(p, old);
         weight_changed(p);
+        regroup(p);
         (p.slice_ns, p.reset_on_fork) = (t.slice_ns, t.reset_on_fork);
         (p.personality, p.timer_slack_ns, p.default_slack_ns, p.mce_kill) = (t.personality, t.timer_slack_ns, t.default_slack_ns, t.mce_kill);
         (p.ptracer, p.pt_opts, p.pt_seized, p.pt_syscall) = (t.ptracer, t.pt_opts, t.pt_seized, t.pt_syscall);
@@ -4372,6 +4376,7 @@ pub fn unshare(flags: u64) -> Result<i64, i64> {
     crate::ns::renew(&mut cred, flags)?;
     p.cred = cred;
     p.sync_cred_work();
+    regroup(p);
     if flags & CLONE_FILES != 0 {
         p.own_files()?;
     }
@@ -4690,7 +4695,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         parent.pt().copy_out(ptid, &seen.to_le_bytes());
         child.nointr = false;
     }
-    if cgroup.is_some() {
+    if cgroup.is_some() || flags & crate::ns::CLONE_NEWUSER != 0 {
         regroup(child);
     }
     make_runnable(child);
