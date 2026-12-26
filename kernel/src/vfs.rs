@@ -3525,13 +3525,13 @@ pub fn sync_all() {
     let _ = sync_roots(&[]);
 }
 
-/// 電源を切る前に (sync_all のあと): どのファイルシステムも、きれいに止めた印をつける
+/// 電源を切る前に (sync_all のあと): どのファイルシステムも、きれいに止めた印をつける。あとからマウントしたもの (番号の大きいもの)
+/// から: ほかのファイルシステムの中の像 (loop) に印をつけると、その像のファイルに書くので、外のものを先に止めると、また書きかけに
+/// もどることがあった (像のファイルの時刻が、ちょうど進んだとき)
 pub fn settle_all() {
-    let mut seen = alloc::collections::BTreeSet::new();
-    for r in all_roots() {
-        if seen.insert(r.id().0) {
-            r.settle();
-        }
+    let roots: alloc::collections::BTreeMap<usize, InodeRef> = all_roots().into_iter().map(|r| (r.id().0, r)).collect();
+    for r in roots.values().rev() {
+        r.settle();
     }
 }
 
