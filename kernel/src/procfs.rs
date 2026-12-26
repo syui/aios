@@ -426,7 +426,7 @@ const NET_STUBS: [(&str, &str); 13] = [
 
 /// プロセス pid のスレッド。代表は、終わっていても回収されるまで (Linux の nr_threads と proc_task_readdir)
 fn threads(pid: u32) -> Vec<&'static mut Proc> {
-    proc::live().filter(|t| t.tgid == pid && (t.state != State::Zombie || t.is_leader())).collect()
+    proc::group(pid).filter(|t| t.state != State::Zombie || t.is_leader()).collect()
 }
 
 /// 終わって回収されていないもの (ゾンビ)。アドレス空間とファイルはもうない
@@ -1052,7 +1052,7 @@ impl ProcInode {
                     let v = proc::LOAD[i].load(Relaxed) + 2048 / 200;
                     format!("{}.{:02}", v >> 11, ((v & 2047) * 100) >> 11)
                 };
-                let total = proc::nr_threads();
+                let total = proc::nprocs();
                 format!("{} {} {} {}/{} {}\n", f(0), f(1), f(2), proc::nr_running(), total, proc::last_pid())
             }
             Node::Version => match crate::ns::uname() {
@@ -1416,7 +1416,7 @@ impl ProcInode {
     fn dir_nlink(&self) -> u32 {
         let sub = match self.node {
             Node::SysDir(..) => return 1,
-            Node::Root => 4 + proc::all_leader_procs().len(),
+            Node::Root => 4 + proc::nr_processes(),
             Node::AiDir => 2,
             Node::Driver(i, d) => driver_dir(i, d).iter().filter(|(_, n)| matches!(n, Node::Driver(j, e) if driver_is_dir(*j, *e))).count(),
             // task、fd、fdinfo、map_files、ns、attr、net と、スレッドの fd、fdinfo、ns、attr、net

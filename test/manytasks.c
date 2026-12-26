@@ -128,8 +128,8 @@ static double cut(void) {
 
 static void procs(int n) {
     pid_t *p = calloc(n, sizeof *p);
-    int fd[2], made = 0, e = 0, wrongst = 0;
-    if (pipe(fd))
+    int fd[2], up[2], made = 0, e = 0, wrongst = 0;
+    if (pipe(fd) || pipe(up))
         exit(2);
     double few = cut(), t0 = now();
     for (; made < n; made++) {
@@ -139,15 +139,24 @@ static void procs(int n) {
             break;
         }
         if (!p[made]) {
-            char c;
+            char c = 0;
             close(fd[1]);
+            if (write(up[1], &c, 1) != 1)
+                _exit(255);
             while (read(fd[0], &c, 1) > 0)
                 ;
             _exit(made % 251);
         }
     }
-    double t1 = now(), many = cut(), t2 = now();
-    close(fd[0]), close(fd[1]);
+    double t1 = now();
+    // みなが走りだして、眠ってから測る (走りだすさいちゅうの混みぐあいは見ない)
+    char c;
+    for (int i = 0; i < made; i++)
+        if (read(up[0], &c, 1) != 1)
+            exit(2);
+    usleep(20000);
+    double many = cut(), t2 = now();
+    close(fd[0]), close(fd[1]), close(up[0]), close(up[1]);
     for (int i = 0; i < made; i++) {
         int st;
         if (waitpid(p[i], &st, 0) != p[i] || !WIFEXITED(st) || WEXITSTATUS(st) != i % 251)

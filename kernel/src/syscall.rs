@@ -1433,7 +1433,7 @@ fn prio_targets(which: i32, who: i32) -> Result<Vec<&'static mut proc::Proc>, i6
         1 => {
             let pg = if who == 0 { Some(me.pgid) } else { crate::ns::arg_pid(who as i64).ok().filter(|&g| g > 0).map(|g| g as u32) };
             match pg {
-                Some(pg) => proc::live().filter(|p| p.state != proc::State::Unused && p.state != proc::State::Zombie && p.pgid == pg).collect(),
+                Some(pg) => proc::pgrp_threads(pg).collect(),
                 None => Vec::new(),
             }
         }

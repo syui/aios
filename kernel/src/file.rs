@@ -104,8 +104,8 @@ pub fn register_fast_rw_sock(f: FastRw) {
 /// いなければ、外すものはなにもせず、fcntl のロック (F_GETLK など) は EINVAL (Linux のないときと同じ。flock は locks.rs が
 /// syscall::register で置くので ENOSYS)
 pub trait FileLocks: Sync {
-    /// 開いたものの最後の参照が閉じた (file は OpenFile の場所): その flock と OFD ロックを外す
-    fn release_file(&self, _file: usize) {}
+    /// 開いたものの最後の参照が閉じた: その flock と OFD ロックを外す
+    fn release_file(&self, _file: &OpenFile) {}
     /// プロセス (ファイルの表 files) が f の fd を 1 つ閉じた: そのファイルの、そのプロセスの POSIX のロックをみな外す
     fn release_posix(&self, _files: usize, _f: &OpenFile) {}
     /// プロセスのファイルの表がなくなる: その POSIX のロックをみな外す
@@ -2726,7 +2726,7 @@ impl Drop for OpenFile {
         use core::sync::atomic::Ordering::Relaxed;
         // flock のロックと OFD ロック、リースは OpenFile ごと (その場所で見分ける): 最後の参照が閉じたら外す
         if self.locked || LEASES.load(Relaxed) != 0 {
-            locks().release_file(self as *const OpenFile as usize);
+            locks().release_file(self);
         }
         // 名前つきのパイプ (FIFO) を閉じた (Linux の __fput の fsnotify_close: f_op->release の前)
         if let Some((ino, path)) = &self.fifo

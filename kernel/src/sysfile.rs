@@ -5062,7 +5062,7 @@ pub fn poll_until(fds: usize, nfds: usize, deadline: Option<u64>) -> R {
                     Some(f) => {
                         // ファイルシステムに聞くもの (FUSE): 聞くビットは頼まれたものと ERR と HUP (Linux の do_pollfd)
                         let want = events as u16 as u32 | 0x18;
-                        if let Some(m) = fsp.ask(&f, want, count) {
+                        if let Some(m) = fsp.ask(&f, want, count, &poller) {
                             rev = (m & want) as u16 as i16;
                             e[6..8].copy_from_slice(&rev.to_le_bytes());
                             if rev != 0 {
@@ -5148,8 +5148,10 @@ impl FsPoll {
     }
 
     /// f がファイルシステムに聞くものなら聞いて、いまのビット (眠る: f は借りずに)。found はこの見回りで見つけた数
-    fn ask(&mut self, f: &FileRef, events: u32, found: i64) -> Option<u32> {
+    fn ask(&mut self, f: &FileRef, events: u32, found: i64, poller: &proc::Poller) -> Option<u32> {
         let ino = f.borrow().fs_poll()?;
+        // 答えを待って眠るので、もう見たものが、そのあいだに変わるかもしれない
+        poller.watch();
         if self.first && !self.peek && found == 0 {
             self.waiters.push(vfs::PollWaiter::new(&ino));
         }
@@ -5223,7 +5225,7 @@ pub fn select_until(nfds: usize, rd: usize, wr: usize, ex: usize, deadline: Opti
             const OUT_SET: u32 = 0x4 | 0x100 | 0x200 | 0x8;
             const EX_SET: u32 = 0x2 | 0x20;
             let key = EX_SET | if r_ { IN_SET } else { 0 } | if w_ { OUT_SET } else { 0 };
-            let mask = match fsp.ask(&f, key, count) {
+            let mask = match fsp.ask(&f, key, count, &poller) {
                 Some(m) => Some(m),
                 None => f.borrow().poll_mask(),
             };
@@ -5328,8 +5330,7 @@ pub fn close_range(first: u64, last: u64, flags: u64) -> R {
     }
     let p = proc::current();
     if flags & UNSHARE != 0 && p.files.as_ref().is_some_and(|f| !f.private()) {
-        let mine = p.files().copy()?;
-        p.files = Some(proc::Shared::new(mine));
+        p.own_files()?;
     }
     let files = p.files();
     let except = flags & EXCEPT != 0;

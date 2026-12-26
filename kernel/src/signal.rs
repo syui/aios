@@ -1757,10 +1757,10 @@ pub fn setpgid(pid: u32, pgid: u32) -> R {
         return Err(-EPERM);
     }
     for th in proc::threads_of(target) {
-        th.pgid = pgid;
+        th.join_pgrp(pgid);
     }
     if let Some(l) = proc::find_leader_any(target) {
-        l.pgid = pgid;
+        l.join_pgrp(pgid);
     }
     Ok(0)
 }
@@ -1785,7 +1785,7 @@ pub fn setsid() -> R {
     // 走る順番の組も新しく (Linux の sched_autogroup_create_attach)
     let auto = crate::sched::Auto::new(me.slot());
     for th in proc::threads_of(tgid) {
-        th.pgid = tgid;
+        th.join_pgrp(tgid);
         th.sid = tgid;
         let old = th.auto.replace(auto.clone());
         proc::regroup(th);

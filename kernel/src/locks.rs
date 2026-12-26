@@ -16,7 +16,7 @@
 use crate::cell::Bkl;
 use crate::file::{FileRef, Kind, OpenFile};
 use crate::proc;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
@@ -25,7 +25,7 @@ pub struct Locks;
 pub static OPS: Locks = Locks;
 
 impl crate::file::FileLocks for Locks {
-    fn release_file(&self, file: usize) {
+    fn release_file(&self, file: &OpenFile) {
         release_file(file)
     }
     fn release_posix(&self, files: usize, f: &OpenFile) {
@@ -79,7 +79,7 @@ const F_UNLCK: i16 = 2;
 pub type Key = (usize, u64);
 
 /// レコードロックの持ち主: プロセス (ファイルの表の場所) か、開いたファイル (OFD)
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Owner {
     Posix(usize),
     Ofd(usize),
@@ -118,8 +118,10 @@ struct Flock {
 /// ファイル (鍵) ごとのレコードロックの並び (持ち主がはじめて置いた順。Linux の flc_posix と同じ)
 static RECS: Bkl<BTreeMap<Key, Vec<Held>>> = Bkl::new(BTreeMap::new());
 static FLOCKS: Bkl<BTreeMap<Key, Vec<Flock>>> = Bkl::new(BTreeMap::new());
-/// 待っている人 (持ち主) と、待たれている持ち主 (行きどまりを見る)
-static WAITING: Bkl<Vec<(Owner, Owner)>> = Bkl::new(Vec::new());
+/// レコードロックを持つ (持ち主, 鍵): 持ち主がなくなるとき、ほかの人のロックを見て回らないように
+static OWNED: Bkl<BTreeSet<(Owner, Key)>> = Bkl::new(BTreeSet::new());
+/// 待っている人 (持ち主) ごとの、待たれている持ち主 (行きどまりを見る)
+static WAITING: Bkl<BTreeMap<Owner, Vec<Owner>>> = Bkl::new(BTreeMap::new());
 
 #[track_caller]
 fn recs() -> &'static mut BTreeMap<Key, Vec<Held>> {
@@ -132,13 +134,16 @@ fn flocks() -> &'static mut BTreeMap<Key, Vec<Flock>> {
 }
 
 #[track_caller]
-fn waiting() -> &'static mut Vec<(Owner, Owner)> {
+fn waiting() -> &'static mut BTreeMap<Owner, Vec<Owner>> {
     WAITING.get()
 }
 
-/// 待っている人をみな起こす (ロックが外れた、変わった)
-fn chan() -> usize {
-    (&raw const RECS) as usize
+/// ファイル key のロックを待つ人が眠るところ (外れた、変わったら、みな起こす)。ファイルごと: 前は 1 つだったので、だれかが何かのロックを
+/// 外すたびに、機械じゅうの待つ人がみな起きて見なおした (hash が同じほかのファイルのものは、起きて、見て、また眠る)
+fn chan(key: Key) -> usize {
+    static BEDS: [u8; 4096] = [0; 4096];
+    let h = (key.1 ^ (key.0 as u64).rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52;
+    &raw const BEDS[h as usize] as usize
 }
 
 /// 開いたファイルのロックの鍵。ないもの (ロックのかけられないもの) はない
@@ -161,74 +166,69 @@ fn ptr_of(f: &OpenFile) -> usize {
     f as *const OpenFile as usize
 }
 
-/// 開いたファイルの最後の参照が閉じられた: その flock のロックと OFD ロックを外す
-fn release_file(file: usize) {
-    let mut changed = false;
-    for (_, v) in flocks().iter_mut() {
-        let n = v.len();
-        v.retain(|l| l.file != file);
-        changed |= v.len() != n;
-    }
-    for (_, v) in recs().iter_mut() {
-        let n = v.len();
-        v.retain(|h| h.owner != Owner::Ofd(file));
-        changed |= v.len() != n;
-    }
-    if changed {
-        tidy();
-        proc::wakeup(chan());
-    }
+/// 開いたファイルの最後の参照が閉じられた: その flock のロックと OFD ロックを外す (そのファイルのものだけを見る)
+fn release_file(f: &OpenFile) {
+    let (file, Some(key)) = (ptr_of(f), key(f)) else { return };
+    unflock(key, file);
+    release(key, Owner::Ofd(file));
     // リースも外れる (Linux の locks_remove_lease)
-    if crate::file::LEASES.load(core::sync::atomic::Ordering::Relaxed) != 0 {
-        let mut gone = false;
-        leases().retain(|_, v| {
-            let n = v.len();
-            v.retain(|l| l.ptr != file);
-            gone |= v.len() != n;
-            !v.is_empty()
-        });
-        if gone {
-            lease_count();
-            proc::wakeup(lease_chan());
+    if crate::file::LEASES.load(core::sync::atomic::Ordering::Relaxed) != 0
+        && let Some(v) = leases().get_mut(&key)
+        && let Some(i) = v.iter().position(|l| l.ptr == file)
+    {
+        v.remove(i);
+        if v.is_empty() {
+            leases().remove(&key);
+        }
+        lease_count();
+        proc::wakeup(lease_chan(key));
+    }
+}
+
+/// 開いたファイル file の flock を外す。持っていたか
+fn unflock(key: Key, file: usize) -> bool {
+    let Some(v) = flocks().get_mut(&key) else { return false };
+    let Some(i) = v.iter().position(|l| l.file == file) else { return false };
+    v.remove(i);
+    if v.is_empty() {
+        flocks().remove(&key);
+    }
+    proc::wakeup(chan(key));
+    true
+}
+
+/// 持ち主 o の、ファイル key のレコードロックをみな外す
+fn release(key: Key, o: Owner) {
+    if !OWNED.get().remove(&(o, key)) {
+        return;
+    }
+    if let Some(v) = recs().get_mut(&key) {
+        v.retain(|h| h.owner != o);
+        if v.is_empty() {
+            recs().remove(&key);
         }
     }
+    proc::wakeup(chan(key));
 }
 
 /// プロセス (ファイルの表 files) が、f の fd を 1 つ閉じた: そのファイルの POSIX のロックをみな外す
 fn release_posix(files: usize, f: &OpenFile) {
-    let Some(key) = key(f) else { return };
-    if let Some(v) = recs().get_mut(&key) {
-        let n = v.len();
-        v.retain(|h| h.owner != Owner::Posix(files));
-        if v.len() != n {
-            tidy();
-            proc::wakeup(chan());
-        }
+    if let Some(key) = key(f) {
+        release(key, Owner::Posix(files));
     }
 }
 
 /// プロセスのファイルの表がなくなる (終わり): その POSIX のロックをみな外す
 fn release_owner(files: usize) {
-    let mut changed = false;
-    for (_, v) in recs().iter_mut() {
-        let n = v.len();
-        v.retain(|h| h.owner != Owner::Posix(files));
-        changed |= v.len() != n;
+    let o = Owner::Posix(files);
+    while let Some(&(_, key)) = OWNED.get().range((o, (0, 0))..=(o, (usize::MAX, u64::MAX))).next() {
+        release(key, o);
     }
-    if changed {
-        tidy();
-        proc::wakeup(chan());
-    }
-}
-
-fn tidy() {
-    recs().retain(|_, v| !v.is_empty());
-    flocks().retain(|_, v| !v.is_empty());
 }
 
 /// (ロックの数, 待っている数): /proc/ai/fs
 pub fn stats() -> (usize, usize) {
-    (recs().values().flatten().map(|h| h.recs.len()).sum::<usize>() + flocks().values().map(|v| v.len()).sum::<usize>(), waiting().len())
+    (recs().values().flatten().map(|h| h.recs.len()).sum::<usize>() + flocks().values().map(|v| v.len()).sum::<usize>(), waiting().values().map(|v| v.len()).sum())
 }
 
 /// struct flock (arm64 / x86_64: l_type i16, l_whence i16, l_start i64, l_len i64, l_pid i32) の範囲を [start, end] に
@@ -278,7 +278,7 @@ fn deadlock(me: Owner, mut blocker: Owner) -> bool {
         if !stuck(blocker, 0) {
             return false;
         }
-        let Some(&(_, next)) = waiting().iter().find(|(w, _)| *w == blocker) else { return false };
+        let Some(&next) = waiting().get(&blocker).and_then(|v| v.first()) else { return false };
         if next == me {
             return true;
         }
@@ -291,7 +291,9 @@ fn deadlock(me: Owner, mut blocker: Owner) -> bool {
 /// waiting に 1 つずつ
 fn stuck(o: Owner, extra: usize) -> bool {
     let Owner::Posix(files) = o else { return true };
-    waiting().iter().filter(|(w, _)| *w == o).count() + extra >= proc::files_users(files)
+    let n = waiting().get(&o).map_or(0, |v| v.len()) + extra;
+    // 1 人も待っていなければ、使う人を数えるまでもない
+    n > 0 && n >= proc::files_users(files)
 }
 
 /// fcntl の F_GETLK (5) / F_SETLK (6) / F_SETLKW (7) と F_OFD_GETLK (36) / F_OFD_SETLK (37) / F_OFD_SETLKW (38)。
@@ -382,9 +384,16 @@ fn fcntl(file: &FileRef, files: usize, cmd: u64, arg: usize) -> Result<i64, i64>
             if !ofd && deadlock(owner, b) {
                 return Err(-EDEADLK);
             }
-            waiting().push((owner, b));
-            let r = proc::sleep(chan());
-            waiting().retain(|w| *w != (owner, b));
+            waiting().entry(owner).or_default().push(b);
+            let r = proc::sleep(chan(key));
+            if let Some(v) = waiting().get_mut(&owner) {
+                if let Some(i) = v.iter().position(|x| *x == b) {
+                    v.remove(i);
+                }
+                if v.is_empty() {
+                    waiting().remove(&owner);
+                }
+            }
             r?;
         }
     }
@@ -422,6 +431,8 @@ fn apply(key: Key, owner: Owner, pid: u32, typ: i16, start: i64, end: i64) -> Re
             right = Some(Rec { start: r.start.max(end + 1), ..*r });
         }
     }
+    // 外れたか、種類が変わったかもしれない (どれにも重ならず、新しくかけただけなら、待つ人の答えは変わらない)
+    let touched = i < j;
     let put = [left, lock.then_some(new), right];
     let r = crate::heap::room_in(v, put.iter().flatten().count()).map_err(|_| -ENOLCK);
     if r.is_ok() {
@@ -432,8 +443,13 @@ fn apply(key: Key, owner: Owner, pid: u32, typ: i16, start: i64, end: i64) -> Re
         if all.is_empty() {
             recs().remove(&key);
         }
+        OWNED.get().remove(&(owner, key));
+    } else {
+        OWNED.get().insert((owner, key));
     }
-    proc::wakeup(chan());
+    if touched {
+        proc::wakeup(chan(key));
+    }
     r
 }
 
@@ -480,34 +496,32 @@ fn flock(f: Result<crate::file::FileRef, i64>, op: u64) -> Result<i64, i64> {
     // 閉じるときに外すものがあるかもしれない: 大きなロックなしの close (棚) はもうしない
     f.borrow_mut().locked = true;
     loop {
-        let v = flocks().entry(key).or_default();
-        if let Some(i) = v.iter().position(|l| l.file == me) {
-            if !un && v[i].excl == excl {
+        let v = flocks().get(&key).map_or(&[][..], |v| v);
+        let clash = v.iter().any(|l| l.file != me && (excl || l.excl));
+        if let Some(l) = v.iter().find(|l| l.file == me) {
+            if !un && l.excl == excl {
                 return Ok(0);
             }
             // 切りかえる: 外してから取りなおす。
             // aios がえらんだちがい (flock-convert): LOCK_NB で取れなければ、もとのロックを持ったまま EWOULDBLOCK。
             // Linux は外してから見るので、取れなければもとのロックもなくなっている。待つ切りかえは Linux と同じく
             // 外してから待つ (共有を持つふたりが同時に上げると行きどまるので)
-            if !un && op & LOCK_NB != 0 && v.iter().any(|l| l.file != me && (excl || l.excl)) {
+            if !un && op & LOCK_NB != 0 && clash {
                 return Err(-EAGAIN);
             }
-            v.remove(i);
-            proc::wakeup(chan());
+            unflock(key, me);
         }
         if un {
-            tidy();
             return Ok(0);
         }
-        if !v.iter().any(|l| l.file != me && (excl || l.excl)) {
-            v.push(Flock { file: me, excl });
+        if !clash {
+            flocks().entry(key).or_default().push(Flock { file: me, excl });
             return Ok(0);
         }
         if op & LOCK_NB != 0 {
-            tidy();
             return Err(-EAGAIN);
         }
-        proc::sleep(chan())?;
+        proc::sleep(chan(key))?;
     }
 }
 
@@ -544,8 +558,9 @@ fn leases() -> &'static mut BTreeMap<Key, Vec<Lease>> {
 }
 
 /// リースが変わった (外した、下げた、時間切れ): 開くのを待っている人を起こす
-fn lease_chan() -> usize {
-    (&raw const LEASES) as usize
+fn lease_chan(key: Key) -> usize {
+    static BEDS: [u8; 256] = [0; 256];
+    chan(key) % BEDS.len() + &raw const BEDS as usize
 }
 
 /// リースのシグナルの表の鍵 (fasync.rs): 開いたファイルの場所 + 3 (ほかのものの鍵とぶつからない)
@@ -622,7 +637,7 @@ fn time_out_leases(key: Key) {
     }
     if changed {
         lease_count();
-        proc::wakeup(lease_chan());
+        proc::wakeup(lease_chan(key));
     }
 }
 
@@ -710,7 +725,7 @@ fn setlease(fd: i32, f: &FileRef, arg: i64, deleg: bool) -> Result<i64, i64> {
         }
         lease_unlock(&l);
         lease_count();
-        proc::wakeup(lease_chan());
+        proc::wakeup(lease_chan(k));
         return Ok(0);
     }
     let _placing = Placing::new();
@@ -745,7 +760,7 @@ fn setlease(fd: i32, f: &FileRef, arg: i64, deleg: bool) -> Result<i64, i64> {
         if arg == F_RDLCK {
             l.downgrade = None;
         }
-        proc::wakeup(lease_chan());
+        proc::wakeup(lease_chan(k));
     } else {
         if LEASES_ENABLE.load(core::sync::atomic::Ordering::Relaxed) == 0 {
             if v.is_empty() {
@@ -803,9 +818,9 @@ fn break_lease(k: Key, write: bool, nonblock: bool, deleg: bool) -> Result<(), i
             return Err(-EWOULDBLOCK);
         }
         if deadline == 0 {
-            proc::sleep(lease_chan())?;
+            proc::sleep(lease_chan(k))?;
         } else {
-            proc::sleep_until(lease_chan(), deadline)?;
+            proc::sleep_until(lease_chan(k), deadline)?;
         }
         time_out_leases(k);
     }
