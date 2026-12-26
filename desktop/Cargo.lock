@@ -11,12 +11,12 @@ checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 [[package]]
 name = "aikit-keys"
 version = "0.0.1"
-source = "git+https://git.syui.ai/ai/kit?rev=e21ee3dedff7#e21ee3dedff743ef5fa07d70cd9f6f074b43f7d6"
+source = "git+https://git.syui.ai/ai/kit?rev=a873c557ec1e#a873c557ec1eee6f5846af101b829146784edd37"
 
 [[package]]
 name = "aikit-text"
 version = "0.0.1"
-source = "git+https://git.syui.ai/ai/kit?rev=e21ee3dedff7#e21ee3dedff743ef5fa07d70cd9f6f074b43f7d6"
+source = "git+https://git.syui.ai/ai/kit?rev=a873c557ec1e#a873c557ec1eee6f5846af101b829146784edd37"
 dependencies = [
  "ab_glyph_rasterizer",
  "skrifa",
@@ -27,7 +27,7 @@ dependencies = [
 [[package]]
 name = "aikit-window"
 version = "0.0.1"
-source = "git+https://git.syui.ai/ai/kit?rev=e21ee3dedff7#e21ee3dedff743ef5fa07d70cd9f6f074b43f7d6"
+source = "git+https://git.syui.ai/ai/kit?rev=a873c557ec1e#a873c557ec1eee6f5846af101b829146784edd37"
 dependencies = [
  "aikit-keys",
  "aikit-text",
@@ -38,7 +38,7 @@ dependencies = [
 [[package]]
 name = "aikit-wl"
 version = "0.0.1"
-source = "git+https://git.syui.ai/ai/kit?rev=e21ee3dedff7#e21ee3dedff743ef5fa07d70cd9f6f074b43f7d6"
+source = "git+https://git.syui.ai/ai/kit?rev=a873c557ec1e#a873c557ec1eee6f5846af101b829146784edd37"
 dependencies = [
  "libc",
 ]

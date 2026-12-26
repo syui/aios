@@ -7,6 +7,7 @@
 //   (パスワードの印つき) をクリップボードに入れ、v でクリップボードの字を読む (wl_data_device)
 //   text は入力欄 (zwp_text_input_v3) を持ち、来た下書きと確定した字を書く。カーソルの場所は言わない (Unreal Engine の
 //   Linux 版と同じ)。caret なら、場所 (40 30 から 2x20) を言う
+//   words は、描いた字を伝える窓 (ai_words_manager_v1): 「おす」(20 40 から 60x20。押すと色と字がかわる) と、2 つの「なまえ」
 //   wlprobe im は窓のかわりに入力メソッドになり、キーをつかんで、そのまま仮想キーボードで戻す (aime が使わないキーと同じ)。
 //   wlprobe im draft なら、n で下書き、m で長い下書き、space で変換 (候補の窓は 120x60 の ff00ff)、enter で確定
 //   wlprobe shot OUTPUT FILE [COUNT] は、画面を録る口 (ai_capture_manager_v1) から COUNT (既定 1) 枚受けとり、さいごのものを
@@ -94,7 +95,7 @@ fn main() {
                     "wl_compositor" => 4,
                     "wl_seat" => 5,
                     "wl_data_device_manager" => 3,
-                    "wl_shm" | "xdg_wm_base" | "zwp_text_input_manager_v3" | "zwp_input_method_manager_v2" | "zwp_virtual_keyboard_manager_v1" | "zwp_relative_pointer_manager_v1" | "zwp_pointer_constraints_v1" => 1,
+                    "wl_shm" | "xdg_wm_base" | "zwp_text_input_manager_v3" | "zwp_input_method_manager_v2" | "zwp_virtual_keyboard_manager_v1" | "zwp_relative_pointer_manager_v1" | "zwp_pointer_constraints_v1" | "ai_words_manager_v1" => 1,
                     _ => continue,
                 };
                 let id = p.id();
@@ -137,6 +138,7 @@ fn main() {
     let mut buf = None;
     let (mut lock, mut frame, mut frames, mut last) = (0, 0, 0u32, wl::now_ms());
     let mut keymaps = 0;
+    let (teller, mut pushed, mut at) = (if has("words") { of(&p, "ai_words_manager_v1") } else { 0 }, false, (0, 0));
     loop {
         p.wait();
         while let Some(mut m) = p.conn.next() {
@@ -171,6 +173,9 @@ fn main() {
                         unsafe { std::slice::from_raw_parts_mut(mem as *mut u32, n / 4) }.fill(color);
                         buf = Some((b, size.0, size.1, mem));
                     }
+                    if teller != 0 {
+                        tell(&mut p, teller, surface, pushed);
+                    }
                     draw(&mut p, surface, buf, &mut frame, !has("still"));
                 }
                 (id, 0) if id == frame => {
@@ -178,6 +183,9 @@ fn main() {
                     if wl::now_ms().wrapping_sub(last) >= 1000 {
                         say(&format!("frames {}", frames));
                         last = wl::now_ms();
+                    }
+                    if teller != 0 {
+                        tell(&mut p, teller, surface, pushed);
                     }
                     draw(&mut p, surface, buf, &mut frame, true);
                 }
@@ -227,6 +235,7 @@ fn main() {
                 (id, 0) if id == ptr => {
                     let (s, _, x, y) = (m.uint(), m.uint(), m.fixed(), m.fixed());
                     say(&format!("ptr enter {} {}", x, y));
+                    at = (x as i32, y as i32);
                     if has("nocursor") {
                         p.conn.send(ptr, 0, &[Arg::U(s), Arg::O(0), Arg::I(0), Arg::I(0)]);
                     }
@@ -240,10 +249,17 @@ fn main() {
                 (id, 2) if id == ptr => {
                     let (_, x, y) = (m.uint(), m.fixed(), m.fixed());
                     say(&format!("motion {} {}", x, y));
+                    at = (x as i32, y as i32);
                 }
                 (id, 3) if id == ptr => {
                     let (_, _, b, s) = (m.uint(), m.uint(), m.uint(), m.uint());
                     say(&format!("button {:#x} {}", b, s));
+                    if let Some((_, w, _, mem)) = buf.filter(|_| teller != 0 && s == 1 && (20..80).contains(&at.0) && (40..60).contains(&at.1)) {
+                        pushed = !pushed;
+                        for y in 40..60 {
+                            unsafe { std::slice::from_raw_parts_mut((mem as *mut u32).add((y * w + 20) as usize), 60) }.fill(if pushed { !color } else { color });
+                        }
+                    }
                 }
                 (id, 4) if id == ptr => say("axis"),
                 // zwp_text_input_v3: enter (0)、leave (1)、preedit_string (2)、commit_string (3)、done (5)
@@ -363,6 +379,14 @@ fn input_method(p: &mut Probe, seat: u32, draft: Option<(u32, u32)>) -> ! {
 }
 
 /// 同じ絵をもう一度 commit する (frame コールバックもたのむ)
+/// つぎの絵の字を伝える
+fn tell(p: &mut Probe, teller: u32, surface: u32, pushed: bool) {
+    p.conn.send(teller, 1, &[Arg::O(surface)]);
+    for (y, w, t) in [(40, 60, if pushed { "おした" } else { "おす" }), (100, 80, "なまえ"), (140, 80, "なまえ")] {
+        p.conn.send(teller, 2, &[Arg::O(surface), Arg::I(20), Arg::I(y), Arg::I(w), Arg::I(20), Arg::S(t)]);
+    }
+}
+
 fn draw(p: &mut Probe, surface: u32, buf: Option<(u32, i32, i32, *mut u8)>, frame: &mut u32, again: bool) {
     let Some((b, w, h, _)) = buf else { return };
     p.conn.send(surface, 1, &[Arg::O(b), Arg::I(0), Arg::I(0)]);

@@ -434,6 +434,7 @@ fn paint(p: &mut Panel, s: &State, l: &Layout, over: Option<Hit>, sure: Option<&
         if d.paired && (mine || asked) {
             let c = cross(&r);
             p.icon(if asked { CHECK } else { CLOSE }, c.x + c.w / 2, mid, 14.0, if over == Some(Hit::Forget(i)) { panel::FG } else { panel::DIM });
+            p.name(c, if asked { say("Yes, forget", "はい、忘れる") } else { say("Forget", "忘れる") });
         }
     }
     if l.search.w != 0 {

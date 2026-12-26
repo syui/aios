@@ -12,7 +12,8 @@
 //   クリップボード (wl_data_device と、作業中の窓でなくても読み書きできる ext_data_control_manager_v1: aiclip など。ドラッグはまだ)、
 //   zwlr_foreign_toplevel_manager_v1 (窓の一覧と、どれが作業中か: aikey など)、
 //   ai_capture_manager_v1 (画面を録る。aiwm のもの: lib/capture.rs。aivideo が使う)、
-//   ai_place_manager_v1 (自分の窓を、浮かせて画面のどこに出すか。aiwm のもの: aiterm --at)。
+//   ai_place_manager_v1 (自分の窓を、浮かせて画面のどこに出すか。aiwm のもの: aiterm --at)、
+//   ai_words_manager_v1 (窓に描いた字と、その場所。aiwm のもの: AI が、絵を撮らずに読んで押せるように)。
 //   GPU のバッファを plane に出せる装置 (NVIDIA) では、ほかに zwp_linux_dmabuf_v1、wp_linux_drm_syncobj_manager_v1 (explicit sync)、
 //   wp_presentation: Vulkan や EGL の窓 (lib/dma.rs)
 // クライアントの絵が wl_shm のバッファなら、commit のときに写して、すぐ release する。
@@ -49,6 +50,8 @@ mod door;
 mod peer;
 #[path = "../lib/hand.rs"]
 mod hand;
+#[path = "../lib/feel.rs"]
+mod feel;
 #[path = "../lib/shot.rs"]
 mod shot;
 
@@ -130,12 +133,15 @@ const SAY_LINES: usize = 3;
 const SAY_WIDE: i32 = 72;
 /// 光の輪と波の色 (ai の黄色)
 const HAND: u32 = 0xf6e717;
+/// 1 つの窓の字 (ai_words_manager_v1) の数と、1 つの長さ (バイト) の上限
+const WORDS: usize = 4000;
+const WORD: usize = 2000;
 const SMALLEST: (i32, i32) = (120, 64);
 /// 浮いた窓を端へ動かしても、これだけは画面に残す (帯をつかめるように)
 const KEEP: i32 = 64;
 
 // グローバル (wl_registry で見せるもの): (名前, インターフェース, 版)
-const GLOBALS: [(u32, &str, u32); 21] = [
+const GLOBALS: [(u32, &str, u32); 22] = [
     (1, "wl_compositor", 4),
     (2, "wl_shm", 1),
     (3, "wl_seat", 5),
@@ -165,6 +171,8 @@ const GLOBALS: [(u32, &str, u32); 21] = [
     (20, capture::MANAGER, 1),
     // 窓の場所
     (21, "ai_place_manager_v1", 1),
+    // 窓に描いた字と、その場所
+    (22, "ai_words_manager_v1", 1),
 ];
 const OUTPUT: u32 = 4;
 const DMABUF: u32 = 11;
@@ -254,6 +262,7 @@ enum Obj {
     VirtualKeyboard,
     CaptureManager,
     PlaceManager,
+    WordsManager,
     /// ai_capture_v1 (中身は Wm::captures)
     Capture,
 }
@@ -315,6 +324,7 @@ enum K {
     VirtualKeyboard,
     CaptureManager,
     PlaceManager,
+    WordsManager,
     Capture,
 }
 
@@ -374,6 +384,7 @@ fn kind(o: &Obj) -> K {
         Obj::VirtualKeyboard => K::VirtualKeyboard,
         Obj::CaptureManager => K::CaptureManager,
         Obj::PlaceManager => K::PlaceManager,
+        Obj::WordsManager => K::WordsManager,
         Obj::Capture => K::Capture,
     }
 }
@@ -422,6 +433,8 @@ struct Commit {
     content: Option<Content>,
     frames: Vec<u32>,
     feedback: Vec<u32>,
+    /// この絵の字 (None は前のまま)
+    words: Option<Vec<(Rect, String)>>,
     /// 読めるようになったら、GPU が描き終わっている
     wait: Option<OwnedFd>,
 }
@@ -514,6 +527,9 @@ struct Surface {
     pending: Option<u32>,
     pending_frames: Vec<u32>,
     pending_feedback: Vec<u32>,
+    pending_words: Option<Vec<(Rect, String)>>,
+    /// ai_words_manager_v1 で伝えた、いまの絵の字 (surface の中の場所)。伝えない窓は None
+    words: Option<Vec<(Rect, String)>>,
     /// explicit sync (wp_linux_drm_syncobj_surface_v1) を使う。次の commit の acquire と release の点
     sync: bool,
     acquire: Option<Point>,
@@ -633,6 +649,9 @@ struct Client {
     vk_down: Vec<u16>,
     /// サーバーがつくったオブジェクトの数
     server_ids: u32,
+    /// さいごに送った ping と、返ってきた pong の番号
+    pinged: u32,
+    ponged: u32,
     dead: bool,
 }
 
@@ -1038,6 +1057,8 @@ struct Wm {
     /// AI の頼みが来る口と、その手 (lib/hand.rs)
     door: Option<door::Door>,
     hand: Hand,
+    /// 頼まれてから少しのあいだの、窓の絵の変わったところ (lib/feel.rs)
+    feel: feel::Feel,
 }
 
 /// 画面を開く。NVIDIA の GPU は起きるのに 3 秒ほどかかり、起動のときに始めると間に合わないので、ドライバがついていて
@@ -1163,6 +1184,7 @@ fn main() {
         turn: 0,
         door,
         hand: Hand::default(),
+        feel: Default::default(),
     };
     wm.start_bar();
     wm.mark_all();
@@ -1766,7 +1788,7 @@ impl Wm {
             objs.insert(1, Obj::Display);
             let id = self.next_client;
             self.next_client += 1;
-            self.clients.insert(id, Client { conn: Conn::new(fd), pid: peer_pid(fd), objs, vers: HashMap::new(), surfaces: HashMap::new(), keyboards: vec![], pointers: vec![], text_inputs: BTreeMap::new(), constraints: BTreeMap::new(), devices: vec![], watching: None, windows: vec![], vk_down: vec![], server_ids: 0, dead: false });
+            self.clients.insert(id, Client { conn: Conn::new(fd), pid: peer_pid(fd), objs, vers: HashMap::new(), surfaces: HashMap::new(), keyboards: vec![], pointers: vec![], text_inputs: BTreeMap::new(), constraints: BTreeMap::new(), devices: vec![], watching: None, windows: vec![], vk_down: vec![], server_ids: 0, pinged: 0, ponged: 0, dead: false });
         }
     }
 
@@ -1893,6 +1915,7 @@ impl Wm {
                     19 => Obj::WindowManager,
                     20 => Obj::CaptureManager,
                     21 => Obj::PlaceManager,
+                    22 => Obj::WordsManager,
                     DMABUF if offers(name) => Obj::DmabufManager,
                     SYNCOBJ if offers(name) => Obj::SyncManager,
                     PRESENTATION if offers(name) => Obj::Presentation,
@@ -2097,6 +2120,23 @@ impl Wm {
                 }
             }
             (K::PlaceManager, _) => {}
+            // ai_words_manager_v1: destroy (0)、begin (1: surface)、word (2: surface, x, y, 幅, 高さ, 字)。begin から次の commit までのものが、
+            // その絵の字のすべて (絵といっしょにかわる)。begin のない commit では、前のまま
+            (K::WordsManager, 0) => self.destroy(cid, m.id),
+            (K::WordsManager, 1) => {
+                let sid = m.uint();
+                if let Some(s) = c.surfaces.get_mut(&sid) {
+                    s.pending_words = Some(vec![]);
+                }
+            }
+            (K::WordsManager, 2) => {
+                let (sid, at, text) = (m.uint(), Rect { x: m.int(), y: m.int(), w: m.int(), h: m.int() }, m.string());
+                let all = c.surfaces.get_mut(&sid).and_then(|s| s.pending_words.as_mut());
+                if let Some(all) = all.filter(|all| all.len() < WORDS && text.len() <= WORD && !text.trim().is_empty()) {
+                    all.push((at, text));
+                }
+            }
+            (K::WordsManager, _) => {}
             (K::Compositor, 0) => {
                 let sid = new_obj!(Obj::Surface);
                 if c.surfaces.insert(sid, Surface::default()).is_some() {
@@ -2457,6 +2497,7 @@ impl Wm {
                     s.xdg = Some(nid);
                 }
             }
+            (K::WmBase, 3) => c.ponged = m.uint(),
             (K::WmBase, _) => {}
             (K::XdgSurface(_), 0) => self.destroy(cid, m.id),
             (K::XdgSurface(sid), 1) => {
@@ -3096,7 +3137,7 @@ impl Wm {
         let c = self.clients.get_mut(&cid).unwrap();
         let Some(s) = c.surfaces.get_mut(&sid) else { return };
         let (acquire, release) = (s.acquire.take(), s.release.take());
-        let mut q = Commit { content: None, frames: std::mem::take(&mut s.pending_frames), feedback: std::mem::take(&mut s.pending_feedback), wait: None };
+        let mut q = Commit { content: None, frames: std::mem::take(&mut s.pending_frames), feedback: std::mem::take(&mut s.pending_feedback), words: s.pending_words.take(), wait: None };
         if let Some(bid) = s.pending.take() {
             q.content = match c.objs.get(&bid) {
                 Some(Obj::Buffer(b)) => Some(Content::Shm(bid, b.clone())),
@@ -3146,6 +3187,11 @@ impl Wm {
             }
         }
         self.outs[out].feedback.extend(q.feedback.into_iter().map(|f| (cid, sid, f)));
+        if q.words.is_some() {
+            s.words = q.words;
+        }
+        let now = wl::now_ms();
+        let watched = self.feel.on(now);
         // plane の窓の中身だけが変わるか (枠や、ほかの絵はそのまま)
         let mut same = self.outs.iter().any(|o| o.shows(cid, sid));
         match q.content {
@@ -3155,7 +3201,19 @@ impl Wm {
                 (s.iw, s.ih, s.gpu, same) = (0, 0, None, false);
             }
             Some(Content::Shm(bid, b)) => {
+                // 見ているあいだは、前の絵とくらべる (feel.rs)
+                if watched {
+                    std::mem::swap(&mut s.image, &mut self.feel.spare);
+                } else if !self.feel.spare.is_empty() {
+                    self.feel.spare = vec![];
+                }
                 if b.copy(&mut s.image) {
+                    if watched {
+                        let at = feel::diff(if s.iw == b.w { &self.feel.spare } else { &[] }, &s.image, b.w);
+                        if !at.is_empty() {
+                            self.feel.changed((cid, sid), at, now);
+                        }
+                    }
                     (s.iw, s.ih, s.opaque, s.gpu, same) = (b.w, b.h, b.format != 0, None, false);
                 } else {
                     eprintln!("aiwm: client {}: the shm pool is too small for the buffer {} (closing it)", cid, bid);
@@ -3172,6 +3230,9 @@ impl Wm {
                 same &= (s.iw, s.ih) == (w, h) && g.dma.opaque && s.gpu.is_some();
                 (s.iw, s.ih, s.opaque, s.loaded) = (w, h, g.dma.opaque, false);
                 s.gpu = Some(g);
+                if watched {
+                    self.feel.drew((cid, sid));
+                }
             }
         }
         if s.im_popup {
@@ -4334,14 +4395,17 @@ impl Wm {
     /// 口からの頼み: 上から順にして、答えの 1 行
     fn asked(&mut self, b: &[u8]) -> String {
         self.hand.asked(wl::now_ms());
+        self.feel.keep(wl::now_ms());
         let mut v = serde_json::Map::new();
         let done = hand::asks(b).and_then(|asks| {
             asks.into_iter().try_for_each(|a| {
-                if a == Ask::See {
-                    v = self.see();
-                    return Ok(());
+                match a {
+                    Ask::See => v.append(&mut self.see()),
+                    Ask::Read => v.append(&mut self.read()),
+                    Ask::Since(n) => v.append(&mut self.since(n)),
+                    a => return self.hand_do(a),
                 }
-                self.hand_do(a)
+                Ok(())
             })
         });
         if let Err(e) = done {
@@ -4354,8 +4418,9 @@ impl Wm {
 
     fn hand_do(&mut self, a: Ask) -> Result<(), String> {
         let now = wl::now_ms();
+        let to_win = matches!(a, Ask::Button(..) | Ask::Wheel(_) | Ask::Key(..) | Ask::Text(_));
         match a {
-            Ask::See => {}
+            Ask::See | Ask::Read | Ask::Since(_) => {}
             Ask::Do(id, act) => {
                 let w = match id {
                     Some((client, surface)) => Some(self.known(client, surface)?),
@@ -4410,7 +4475,25 @@ impl Wm {
             Ask::Said(n, s) => self.hand.spoken(n, &s, now),
             Ask::Mark(at) => self.hand.mark(at, now),
         }
+        if to_win {
+            for cid in [self.focus, self.ptr_win].into_iter().flatten().map(|w| w.client) {
+                self.ping(cid);
+            }
+        }
         Ok(())
+    }
+
+    /// ここまでのものを読んだら返事をしてもらう (xdg_wm_base の ping。since の waiting)。見ているときだけ
+    fn ping(&mut self, cid: usize) {
+        if !self.feel.on(wl::now_ms()) {
+            return;
+        }
+        let serial = self.next_serial();
+        let Some(c) = self.clients.get_mut(&cid) else { return };
+        if let Some((&id, _)) = c.objs.iter().find(|(_, o)| matches!(o, Obj::WmBase)) {
+            c.pinged = serial;
+            c.conn.send(id, 0, &[Arg::U(serial)]);
+        }
     }
 
     /// 番号の窓が、出ているか
@@ -4522,6 +4605,108 @@ impl Wm {
         if let Some(ms) = self.hand.idle(wl::now_ms()) {
             v.insert("person_idle_ms".into(), ms.into());
         }
+        v
+    }
+
+    /// surface が入っている窓 (子の窓や popup なら、もとの窓) と、絵の左上が画面のどこか
+    fn within(&self, (cid, sid): feel::Id) -> Option<(Win, (i32, i32))> {
+        let c = self.clients.get(&cid)?;
+        let (mut top, mut at) = (sid, (0, 0));
+        while let Some(s) = c.surfaces.get(&top)
+            && let Some(p) = s.parent
+        {
+            (top, at) = (p, (at.0 + s.pos.0, at.1 + s.pos.1));
+        }
+        let o = self.surface_origin(Win { client: cid, surface: top })?;
+        while let Some(p) = c.surfaces.get(&top).and_then(|s| s.popup) {
+            top = p.parent;
+        }
+        Some((Win { client: cid, surface: top }, (o.0 + at.0, o.1 + at.1)))
+    }
+
+    /// 番号 n のあとに変わったところ (なければ、いまの番号だけ)。場所は画面の画素で、GPU が描いた窓なら空
+    fn since(&mut self, n: Option<u32>) -> serde_json::Map<String, serde_json::Value> {
+        let now = wl::now_ms();
+        let mut v = serde_json::Map::new();
+        v.insert("turn".into(), self.feel.watch(now).into());
+        let Some(n) = n else { return v };
+        let mut all: Vec<serde_json::Value> = vec![];
+        for (id, m) in self.feel.since(n) {
+            let Some((w, (ox, oy))) = self.within(id) else { continue };
+            let popup = self.clients[&id.0].surfaces.get(&id.1).is_some_and(|s| s.popup.is_some());
+            let clip = if popup { Some(self.outs[self.out_of(id.0, id.1)].rect) } else { self.rect_of(w) };
+            let Some(clip) = clip else { continue };
+            let at: Vec<_> = m.at.iter().map(|r| clip.and(Rect { x: r[0] + ox, y: r[1] + oy, w: r[2], h: r[3] })).filter(|r| r.w > 0 && r.h > 0).map(|r| [r.x, r.y, r.w, r.h]).collect();
+            if m.gpu || !at.is_empty() {
+                all.push(serde_json::json!({ "id": format!("{}.{}", w.client, w.surface), "at": at }));
+            }
+        }
+        v.insert("changed".into(), all.into());
+        if let Some(ms) = self.feel.still(n, now) {
+            v.insert("still_ms".into(), ms.into());
+        }
+        // 渡したキーやボタンを、まだ読んでいない窓 (読むと、描いてから pong を返す)
+        let late = self.focus.into_iter().chain(self.ptr_win).chain(self.panel.map(|p| p.win));
+        let mut late: Vec<_> = late.filter(|w| self.clients.get(&w.client).is_some_and(|c| c.pinged != c.ponged)).map(|w| format!("{}.{}", w.client, w.surface)).collect();
+        late.sort();
+        late.dedup();
+        v.insert("waiting".into(), late.into());
+        // 押したアイコンの窓が、まだ出ていない
+        if self.opening.is_some() {
+            v.insert("opening".into(), true.into());
+        }
+        v
+    }
+
+    /// いま見えている字と、その場所 (画面の画素): バーのものと、窓が ai_words_manager_v1 で伝えたもの。ほかの窓の下のものは入れない
+    fn read(&mut self) -> serde_json::Map<String, serde_json::Value> {
+        use serde_json::json;
+        let row = |r: Rect, t: &str| json!([r.x, r.y, r.w, r.h, t]);
+        let (mut all, mut silent) = (vec![], vec![]);
+        for i in 0..self.outs.len() {
+            let Some(b) = self.bar_rect(i).filter(|_| !self.full(i)) else { continue };
+            let name = self.app_name(i);
+            let (clock, x) = self.bar_right(i);
+            let wide = |t: &str| self.text.as_ref().map_or(0, |f| f.width(t, BAR_FONT));
+            // アイコンは、プログラムの名前で (ことばがあれば、そのあとに)
+            let icon = |n: usize| if n == 0 { "ai".into() } else { format!("{} {}", self.items[n].name, tinted(&self.items[n].icon).1).trim_end().to_string() };
+            let mut words: Vec<_> = self.item_rects(i).into_iter().map(|(n, r)| row(r, &icon(n))).collect();
+            words.insert(1.min(words.len()), row(Rect { x: b.x + AI_W, w: wide(&name), ..b }, &name));
+            words.push(row(Rect { x, w: wide(clock), ..b }, clock));
+            words.extend(self.bar_labels(i).into_iter().map(|(n, r)| row(r, &n.to_string())));
+            all.push(json!({ "in": "bar", "screen": self.outs[i].name, "words": words }));
+        }
+        let card = |w: &Win| self.cards.contains(w);
+        let over = |x: i32, y: i32| match self.target_at(x, y) {
+            Some((w, _)) if self.popups.contains(&w) => Some(w),
+            _ => self.part_at(x, y).map(|p| p.0),
+        };
+        let wins = self.walls.last().copied().into_iter().chain((0..self.outs.len()).flat_map(|i| self.wins_on(i))).chain(self.cards.iter().copied());
+        for w in wins.chain(self.panel.map(|p| p.win)).chain(self.popups.iter().copied()) {
+            let Some(s) = self.clients.get(&w.client).and_then(|c| c.surfaces.get(&w.surface)) else { continue };
+            let Some((top, (ox, oy))) = self.within((w.client, w.surface)) else { continue };
+            let id = format!("{}.{}", top.client, top.surface);
+            let Some(words) = &s.words else {
+                if !silent.contains(&id) {
+                    silent.push(id);
+                }
+                continue;
+            };
+            let clip = self.rect_of(w);
+            let seen = words.iter().filter_map(|(r, t)| {
+                let r = Rect { x: r.x + ox, y: r.y + oy, ..*r };
+                let (x, y) = (r.x + r.w / 2, r.y + r.h / 2);
+                (clip.is_none_or(|c| c.contains(x, y)) && (card(&w) || over(x, y) == Some(w))).then(|| row(clip.map_or(r, |c| c.and(r)), t))
+            });
+            let mut v = json!({ "id": id, "app": self.clients[&top.client].surfaces[&top.surface].app_id, "words": seen.collect::<Vec<_>>() });
+            if card(&w) {
+                v["card"] = true.into();
+            }
+            all.push(v);
+        }
+        let mut v = serde_json::Map::new();
+        v.insert("read".into(), all.into());
+        v.insert("silent".into(), silent.into());
         v
     }
 

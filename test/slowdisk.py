@@ -2,6 +2,7 @@
 # おそいディスクに、たくさんの人が書きつづけても、ほかの人は止まらず、機械も落ちないか (test/slowdisk.c)。x86_64 のカーネルを
 # QEMU で、書きこみをしぼったディスクに。
 #   python3 test/slowdisk.py [SECS (既定 50)] [人 (既定 128)]     先に python3 test/x86-vm.py build (busybox)
+#     そのあと、大きなファイルを書きつづける 4 人 (wide) で、SECS の半分
 #     AIOS_KERNEL に ELF があればそれを。AIOS_SLOWDISK に QEMU の -drive へ足すもの (既定 10 MB/s、1 秒に 150 回)。
 #     しくじった数を終了コードで
 # 前は、書く人が書き出しを待つのを 1 秒であきらめ、3 倍までたまると大きなロックを持ったまま自分でぜんぶ書いた: 26 秒で
@@ -25,9 +26,11 @@ export PATH=/bin
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t tmpfs tmpfs /tmp
 mkdir -p /w
 /t/slowdisk /w %d %d %d
+rm -r /w/*
+/t/slowdisk /w %d 4 %d wide
 echo "slowdisk: end"
 poweroff -f
-""" % (secs, who, 1000 if kvm else 5000)
+""" % (secs, who, 1000 if kvm else 5000, secs // 2, 1000 if kvm else 2000)
 
 
 def main():
@@ -35,15 +38,16 @@ def main():
     kernel, img = lc.vm.kernel(), lc.build("slowdisk", junk=0)
     slow = os.environ.get("AIOS_SLOWDISK", "throttling.bps-write=10000000,throttling.iops-write=150")
     drive = lambda d: ["-drive", "if=none,id=d,format=raw,file=%s,%s" % (d, slow), "-device", "virtio-blk-pci,drive=d"]
-    text = lc.boot(kernel, img, drive, lambda b: b"slowdisk: end" in b or b"end Kernel panic" in b, secs + 240)
+    text = lc.boot(kernel, img, drive, lambda b: b"slowdisk: end" in b or b"end Kernel panic" in b, secs + secs // 2 + 300)
     open(os.path.join(lc.out, "run.log"), "w").write(text)
     os.remove(img)
     print("\n".join(re.findall(r"^(?:ok|FAIL|  +\d+ s:|slowdisk:|panic|watchdog).*", text, re.M)))
-    m = re.search(r"^slowdisk: (\d+) failed", text, re.M)
-    if not m:
+    m = re.findall(r"^slowdisk: (\d+) failed", text, re.M)
+    if len(m) != 2:
         print("FAIL the machine stopped: " + lc.last_words(text))
         print("slowdisk: 1 failed")
-    return int(m[1]) if m else 1
+        return 1
+    return sum(map(int, m))
 
 
 sys.exit(main())

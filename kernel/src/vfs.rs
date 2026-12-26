@@ -552,6 +552,12 @@ pub trait Inode {
     fn fs_dirty(&self) -> (u64, u64) {
         (0, 0)
     }
+    /// まだ書いていないものがたまりすぎているので、wrote ブロック書いた人を待たせるか (balance_dirty)
+    fn brake(&self, _wrote: u32) -> Option<Brake> {
+        None
+    }
+    /// たまりすぎて上限をこえていれば、減るまで待つ。だれも書き出していなければ、自分で眠って書く (balance_dirty)
+    fn make_room(&self) {}
     /// ファイルの大きさの上限 (Linux の s_maxbytes。fallocate の EFBIG、sendfile の EOVERFLOW)。既定は
     /// MAX_LFS_FILESIZE (tmpfs、パイプなど)
     fn max_bytes(&self) -> u64 {
@@ -3490,34 +3496,109 @@ pub fn flush_done_chan() -> usize {
     &FLUSH_PASSES as *const _ as usize
 }
 
-/// いまのスレッドに、システムコールの終わりで書き出しを待たせる印をつける (書き出しのスレッドが追いつかないほど書いた。
-/// ext4 の maybe_flush から)。カーネルのスレッドは待たない
-pub fn throttle_me() {
+/// 書いた人を待たせる長さ (Inode::brake の答え)
+pub struct Brake {
+    pub ns: u64,
+    /// 上限をこえている: 下がるまで
+    pub full: bool,
+    /// 書き出しがしくじっている (上限をこえていても、下がらないかもしれない)
+    pub failing: bool,
+    /// いま、だれも書き出していない
+    pub idle: bool,
+}
+
+/// 書いたのがこのブロックの数までなら、上限をこえていても待たせない (Linux の balance_dirty_pages_ratelimited_flags の 32 KiB)
+const FEW: u32 = 8;
+/// 待つ前に終わったスレッドの書いたぶん (ファイルシステム, ブロックの数)。次に書いた人のぶんに (Linux の dirty_throttle_leaks: 短い
+/// プロセスがたくさん書くだけで、だれも待たないことがないように)
+static LEAKS: Bkl<(usize, u32)> = Bkl::new((0, 0));
+
+/// いまのスレッドに、ファイルシステム fs に blocks 書いたので待たせる印をつける (書き出しのスレッドが追いつかないほど
+/// 書いた。ext4 の maybe_flush から)。もう書いていない印のあったところに書いただけなら (0)、待たせない。カーネルのスレッドも
+pub fn throttle_me(fs: usize, blocks: usize) {
     if let Some(p) = crate::proc::try_current()
         && !p.kthread
+        && blocks > 0
     {
-        p.dirtied = true;
+        let had = p.dirtied.map_or(0, |(f, n)| if f == fs { n } else { 0 });
+        let mut n = had.saturating_add(blocks as u32);
+        let leaks = LEAKS.get();
+        if n < FEW && leaks.0 == fs {
+            let k = leaks.1.min(FEW - n);
+            (n, leaks.1) = (n + k, leaks.1 - k);
+        }
+        p.dirtied = Some((fs, n));
     }
 }
 
-/// システムコールの終わり (trap.rs。何も借りていない) で、印 (throttle_me) のついたスレッドを、書き出しのスレッドが
-/// 次の回を終えるまで眠らせる (Linux の balance_dirty_pages: 書く速さをディスクに合わせる。待つのはたくさん書いた
-/// ものだけで、ほかは止まらない)。待たないと、スレッドが書いているあいだにたまるものに上限がない (書けないページは
-/// キャッシュから捨てられず、メモリがなくなる)。シグナルが来るか 1 秒で、待つのをやめる
-pub fn balance_dirty() {
+/// 同じく、大きなロックなしの書きたし (ExtFs::fast_append) から。待つのは、ユーザーへ戻る前に (entry.rs の throttled)
+// [lockless]
+pub fn throttle_fast(fs: usize, blocks: usize) {
     let p = crate::proc::current();
-    p.dirtied = false;
-    // いま書いている回は、印をつけるまでに書いたものを入れていないかもしれない: その次の回が終わるまで
-    let target = FLUSH_PASSES.get().0 + 1;
-    if !kick_flusher() {
+    let had = p.dirtied.map_or(0, |(f, n)| if f == fs { n } else { 0 });
+    if blocks > 0 {
+        p.dirtied = Some((fs, had.saturating_add(blocks as u32)));
+    }
+}
+
+/// いまのスレッドは、balance_dirty を見に行くほど書いたか
+pub fn throttle_due() -> bool {
+    let p = crate::proc::current();
+    p.dirtied.is_some_and(|d| d.1 > p.dirtied_look)
+}
+
+/// スレッド p が、待つ前に終わる
+pub fn throttle_exit(p: &mut crate::proc::Proc) {
+    if let Some((fs, n)) = p.dirtied.take() {
+        let leaks = LEAKS.get();
+        *leaks = (fs, if leaks.0 == fs { leaks.1.saturating_add(n) } else { n });
+    }
+}
+
+/// 印 (throttle_me) のついたスレッドを眠らせて、書く速さをディスクに合わせる (Linux の balance_dirty_pages。同じく、SIGKILL でだけ
+/// やめる)。何も借りていないところ (システムコールの終わりと、長い書きのあいま) から。上限に近づくほど、書いたぶんより長く眠り、上限を
+/// こえたら下がるまで。待つのはそこへ書いた人だけで、少しだけ書く人は待たない
+pub fn balance_dirty() {
+    const MIN: u64 = 10_000_000;
+    const MAX: u64 = 200_000_000;
+    if !throttle_due() || !kick_flusher() {
         return;
     }
-    let deadline = crate::timer::ticks() + crate::timer::HZ;
-    while FLUSH_PASSES.get().1 < target {
-        if !matches!(crate::proc::sleep_until(flush_done_chan(), deadline), Ok(true)) {
+    crate::proc::current().dirtied_look = 0;
+    // いま書いている回は、印をつけるまでに書いたものを入れていないかもしれない: その次の回
+    let target = FLUSH_PASSES.get().0 + 1;
+    let mut waited = false;
+    while let Some((fs, blocks)) = crate::proc::current().dirtied {
+        let brake = |i: &InodeRef| i.brake(blocks);
+        let Some(b) = all_roots().iter().find(|r| r.id().0 == fs).and_then(brake) else { break };
+        // すこしずつ書くなら、まとめて眠る
+        if if b.full { blocks < FEW } else { b.ns < MIN } {
+            // (MIN になるころに、また見る。上限に近づけば、すこし早く)
+            crate::proc::current().dirtied_look = if b.full { 0 } else { (blocks as u64 * MIN / b.ns.max(1) / 2).min(FEW as u64 * 128) as u32 }.max(blocks);
+            return;
+        }
+        if b.failing && FLUSH_PASSES.get().1 >= target {
             break;
         }
+        // 書き出しのスレッドは 1 つなので、ほかのファイルシステム (遅いディスク) で止まっていることがある
+        if b.full && b.idle && waited {
+            let root = all_roots().into_iter().find(|r| r.id().0 == fs);
+            root.inspect(|r| r.make_room());
+            break;
+        }
+        let ns = b.ns.clamp(MIN, MAX);
+        if crate::proc::sleep_killable_until(if b.full { flush_done_chan() } else { 0 }, crate::timer::ticks_after(ns)).is_err() {
+            break;
+        }
+        kick_flusher();
+        waited = true;
+        // 眠ったぶんを引いて、のこりはまたいまのたまりぐあいで
+        if !b.full {
+            let left = blocks.saturating_sub((blocks as u128 * ns as u128 / b.ns as u128) as u32 + 1);
+            crate::proc::current().dirtied = Some((fs, left)).filter(|_| left > 0);
+        }
     }
+    crate::proc::current().dirtied = None;
 }
 
 /// 書き出しのスレッドを作る (init のあと: pid 2。Linux の kthreadd と同じところ)

@@ -528,7 +528,9 @@ impl ExtFs {
         while !todo.is_empty() && r.is_ok() {
             r = self.data_round(&mut todo);
             // みなを書くのが長くかかるあいだも、5 秒ごとにコミットする (Linux の jbd2 の j_commit_interval)
-            if r.is_ok() && who.is_none() && !todo.is_empty() && crate::timer::coarse_ticks() >= last + 5 * crate::timer::HZ {
+            // (メタデータがたまって、書く人が待っているなら、もっと早く)
+            let every = if self.backlog(&self.journal.borrow(), &self.cache.borrow(), 0).0 >= 2 { crate::timer::HZ / 5 } else { 5 * crate::timer::HZ };
+            if r.is_ok() && who.is_none() && !todo.is_empty() && crate::timer::coarse_ticks() >= last + every {
                 self.late.writers.dec();
                 r = self.flush_inner(true, false, &Times { max: 0, ..Times::all() }).map(|_| ());
                 self.late.writers.inc();
@@ -539,6 +541,11 @@ impl ExtFs {
         // 中身だけの回が終わるのを待っているコミットへ (このあとすぐ自分もコミットする)
         crate::proc::wakeup(self.flush_chan());
         r
+    }
+
+    /// 中身だけの回をつづけている人がいるか
+    pub(super) fn late_writing(&self) -> bool {
+        self.late.writers.get() > 0
     }
 
     /// todo のはじめから ROUND ブロックまでの、まだ書いていない中身を、眠って書く。コミットはしない。書いたものは todo から外す。
@@ -584,6 +591,7 @@ impl ExtFs {
         }
         self.flushing.set(1);
         let spb = (self.bsize / crate::block::SECTOR) as u64;
+        let t0 = crate::timer::uptime_ns();
         let mut done = 0;
         let mut r = Ok(());
         while done < pages.len() && (done == 0 || self.late.waiters.get() == 0 || crate::timer::uptime_ns() < self.late.until.get()) {
@@ -594,6 +602,11 @@ impl ExtFs {
                 break;
             }
             done += n;
+        }
+        if done > 0 {
+            // ディスクの速さ (Linux の wb_update_write_bandwidth): 8 回ほどでならす
+            let ns = (crate::timer::uptime_ns() - t0) / done as u64;
+            self.block_ns.set(if self.block_ns.get() == 0 { ns } else { (self.block_ns.get() * 7 + ns) / 8 }.max(1));
         }
         self.flushing.set(0);
         if crate::timer::uptime_ns() >= self.late.until.get() {

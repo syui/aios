@@ -1046,8 +1046,11 @@ pub struct Proc {
     thread: bool,
     /// カーネルの中だけで動くスレッド (kthread: 書き出しの flush)。ユーザー空間へ戻らず、シグナルを受けない
     pub kthread: bool,
-    /// 書き出しのスレッドが追いつかないほど書いた: システムコールの終わりで待つ (vfs::balance_dirty)
-    pub dirtied: bool,
+    /// 書き出しのスレッドが追いつかないほど書いた: (ファイルシステム, まだ待っていないブロックの数)。システムコールの終わりと、長い
+    /// 書きのあいまに待つ (vfs::balance_dirty)
+    pub dirtied: Option<(usize, u32)>,
+    /// dirtied の数がこれをこえるまで、待つか (vfs::Inode::brake) を見ない (Linux の nr_dirtied_pause)
+    pub dirtied_look: u32,
     /// 取れなくても耐える区間 (heap::fallible) の深さ: この中でヒープが取れなければ null (ENOMEM)。予備は使わない
     pub fallible: u32,
     /// 終了時に 0 を書いて futex で起こす場所 (CLONE_CHILD_CLEARTID)
@@ -1337,7 +1340,8 @@ impl Proc {
         trace_mark: 0,
         thread: false,
         kthread: false,
-        dirtied: false,
+        dirtied: None,
+        dirtied_look: 0,
         fallible: 0,
         clear_tid: 0,
         robust_list: 0,
@@ -3697,6 +3701,7 @@ fn exit_mm_release(p: &mut Proc) {
 fn exit_status(status: i32) -> ! {
     exit_begin(status);
     let p = current();
+    crate::vfs::throttle_exit(p);
     if !p.thread {
         ptrace_exit(p.tgid);
     }
