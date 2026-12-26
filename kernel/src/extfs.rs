@@ -1350,6 +1350,8 @@ pub struct ExtFs {
     users: Shared<BTreeMap<u32, usize>>,
     /// リンクが 0 になったが、まだ使われているので残してある inode (最後の利用者がいなくなったら片付ける)
     orphans: Shared<BTreeSet<u32>>,
+    /// 切りつめのとちゅうの inode: 大きさはもう変えて orphan の並びに入れ、その先のブロックをすこしずつ外している (ExtInode::cut)
+    cutting: Shared<BTreeSet<u32>>,
     /// O_TMPFILE で O_EXCL なしに作った、まだ名前のない inode (link で一度だけ名前をつけられる)
     linkable: Shared<BTreeSet<u32>>,
     /// スワップに使っているファイル (書きかえさせない)
@@ -1974,6 +1976,7 @@ impl ExtFs {
             flush_kicked: core::sync::atomic::AtomicBool::new(false),
             users: Shared::new(BTreeMap::new()),
             orphans: Shared::new(BTreeSet::new()),
+            cutting: Shared::new(BTreeSet::new()),
             linkable: Shared::new(BTreeSet::new()),
             swapfiles: Shared::new(BTreeSet::new()),
             names: Shared::with(Names { dirs: BTreeMap::new(), len: 0 }, &NAME_BOOK),
@@ -2809,7 +2812,7 @@ impl ExtFs {
     }
 
     // ---- orphan リスト ----
-    // 消したがまだ使われている inode は、superblock の s_last_orphan から i_dtime でつないでおく
+    // 消したがまだ使われている inode と、切りつめのとちゅうのものは、superblock の s_last_orphan から i_dtime でつないでおく
     // (ext4 と同じ)。いきなり電源が切れても、次のマウント (や e2fsck) で片付けられる
 
     fn last_orphan(&self) -> u32 {
@@ -2821,8 +2824,11 @@ impl ExtFs {
         self.adirty.borrow_mut().sb = true;
     }
 
-    /// リストの頭に足す (r は呼ぶ側が書く)
+    /// リストの頭に足す (r は呼ぶ側が書く)。切りつめのとちゅうのものは、もう入っている
     fn orphan_add(&self, ino: u32, r: &mut Raw) {
+        if self.cutting.borrow().contains(&ino) {
+            return;
+        }
         put32(&mut r.0, 20, self.last_orphan());
         self.set_last_orphan(ino);
     }
@@ -2850,23 +2856,44 @@ impl ExtFs {
         Ok(())
     }
 
+    /// 切りつめおわった (r は呼ぶ側が書く)。そのあいだに消したもの (orphans) は、リストに残す
+    fn cut_done(&self, ino: u32, r: &mut Raw) -> Result<(), i64> {
+        if self.cutting.borrow_mut().remove(&ino) && !self.orphans.borrow().contains(&ino) {
+            self.orphan_del(ino)?;
+            put32(&mut r.0, 20, 0);
+        }
+        Ok(())
+    }
+
+    /// len で切るとき、残るブロックの、その先を 0 にしておく (あとで伸ばしたとき用)
+    fn zero_tail(&self, ino: u32, r: &mut Raw, len: usize) -> Result<(), i64> {
+        let bs = self.bsize;
+        let b = if len % bs != 0 { self.map(ino, r, (len / bs) as u64, false)? } else { 0 };
+        if b != 0 {
+            self.modify_data_block(b, |d| d[len % bs..].fill(0))?;
+            self.cache.borrow_mut().must.insert(b);
+        }
+        Ok(())
+    }
+
     /// マウントのとき: 前に残った orphan を片付ける
     fn process_orphans(&self) -> Result<(), i64> {
         if self.last_orphan() == 0 {
             return Ok(());
         }
-        let mut n = 0;
+        let mut n = [0; 2];
         // こわれた並びは、そこまでで捨てる (Linux の ext4_orphan_cleanup。残すと、次に消すものがその先につながる)
         let done = self.walk_orphans(&mut n);
         self.set_last_orphan(0);
         self.flush()?;
-        println!("extfs: freed {} orphan inode(s)", n);
+        println!("extfs: freed {} orphan inode(s), finished {} truncate(s)", n[0], n[1]);
         done
     }
 
-    fn walk_orphans(&self, n: &mut u32) -> Result<(), i64> {
+    /// n: 消した数と、切りつめおわった数
+    fn walk_orphans(&self, n: &mut [u32; 2]) -> Result<(), i64> {
         let mut cur = self.last_orphan();
-        while cur != 0 && *n < self.inodes {
+        while cur != 0 && n[0] + n[1] < self.inodes {
             // 番号がおかしいか、使っていないもの (Linux の ext4_orphan_get。もう放したものをまた指す輪も、ここで終わる)
             let (g, bit) = (self.group_of(cur), (cur - 1) % self.ipg);
             if cur == ROOT_INO || !self.valid_ino(cur) || !self.with_block(self.inode_bitmap(g), |d| d[bit as usize / 8] >> (bit % 8) & 1 != 0)? {
@@ -2875,14 +2902,19 @@ impl ExtFs {
             }
             let mut r = self.read_inode(cur)?;
             let next = u32_at(&r.0, 20);
-            if r.links() == 0 {
-                self.release(cur, &mut r)?;
-            } else {
+            let live = r.links() != 0;
+            if live {
+                // 切りつめのとちゅうだった: 大きさの先を外しおわる (Linux の ext4_orphan_cleanup の ext4_truncate)
+                let len = r.size() as usize;
+                let res = if r.mode() & S_IFMT == S_IFREG && r.flags() & INLINE_DATA_FL == 0 { self.zero_tail(cur, &mut r, len).and_then(|_| self.trunc_blocks(cur, &mut r, len.div_ceil(self.bsize) as u64)) } else { Ok(()) };
                 put32(&mut r.0, 20, 0);
                 self.write_inode(cur, &r)?;
+                res?;
+            } else {
+                self.release(cur, &mut r)?;
             }
             cur = next;
-            *n += 1;
+            n[live as usize] += 1;
         }
         Ok(())
     }
@@ -4039,6 +4071,9 @@ impl ExtFs {
                     return Ok(());
                 }
                 let bs = self.bsize;
+                if self.cutting.borrow().contains(&ino) {
+                    return self.tail(&r, r.size().div_ceil(bs as u64)).map(|_| ());
+                }
                 if len as u64 > r.size() {
                     // 伸ばす: いまの終わりのブロックの場所 (zero_gap)
                     let end = r.size() / bs as u64;
@@ -6781,8 +6816,8 @@ impl ExtFs {
         let Some(r) = crate::proc::noio(|| self.read_inode(ino).ok()) else { return refuse(1) };
         let size = r.size() as usize;
         let off = off.unwrap_or(size);
-        if r.mode() & S_IFMT != S_IFREG || r.mode() & 0o6000 != 0 || self.has_xattrs(&r) || r.links() == 0 || off != size || r.flags() & (IMMUTABLE_FL | APPEND_FL | INLINE_DATA_FL) != 0 || r.flags() & EXTENTS_FL == 0 || !self.cached(self.inode_loc(ino).0) || unsafe { &*self.swapfiles.0.as_ptr() }.contains(&ino) {
-            // スワップの印 (swapfiles) を変えるのはひとりで持つときだけ (set_swapfile) なので、帳簿のロックなしで見る
+        if r.mode() & S_IFMT != S_IFREG || r.mode() & 0o6000 != 0 || self.has_xattrs(&r) || r.links() == 0 || off != size || r.flags() & (IMMUTABLE_FL | APPEND_FL | INLINE_DATA_FL) != 0 || r.flags() & EXTENTS_FL == 0 || !self.cached(self.inode_loc(ino).0) || [&self.swapfiles, &self.cutting].iter().any(|s| unsafe { &*s.0.as_ptr() }.contains(&ino)) {
+            // スワップの印 (swapfiles) と切りつめの印 (cutting) を変えるのはひとりで持つときだけなので、帳簿のロックなしで見る
             return refuse(1);
         }
         // ふつうの道の write_at と同じく、書く前に: 大きなロックなしの pwrite (vm::write_fast) の許しを落とし、ページ
@@ -7147,7 +7182,7 @@ impl ExtFs {
             }
             {
                 let _b = book();
-                if self.users.borrow().get(&child).is_some_and(|&n| n > 0) || self.orphans.borrow().contains(&child) || self.linkable.borrow().contains(&child) || self.swapfiles.borrow().contains(&child) {
+                if self.users.borrow().get(&child).is_some_and(|&n| n > 0) || self.orphans.borrow().contains(&child) || self.linkable.borrow().contains(&child) || self.swapfiles.borrow().contains(&child) || self.cutting.borrow().contains(&child) {
                     return FastUnlink::No;
                 }
             }
@@ -7418,12 +7453,12 @@ pub struct ExtInode {
 impl crate::vfs::Later for ExtInode {
     fn shed(&self, until: u64) -> bool {
         self.shed.set(true);
-        while let Ok(false) = self.cut(0) {
+        while let Ok(false) = self.cut(Some(0)) {
             if crate::timer::uptime_ns() >= until {
                 return false;
             }
             crate::proc::give_way();
-            self.ready(crate::vfs::Soon::Truncate(0));
+            self.touch(Soon::Truncate(0));
         }
         true
     }
@@ -7481,6 +7516,7 @@ impl ExtInode {
             // 消したファイルの後片づけ (ブロックと inode を返す)。最後の参照がなくなったところ (unlinkat の中など) で動く
             let _p = crate::prof::span("extfs:release");
             let fs = &self.fs;
+            fs.cutting.borrow_mut().remove(&self.ino);
             let res = fs.orphan_del(self.ino).and_then(|_| fs.read_inode(self.ino)).and_then(|mut r| if r.links() == 0 { fs.release(self.ino, &mut r) } else { Ok(()) });
             if res.is_err() || fs.maybe_flush(0).is_err() {
                 println!("extfs: could not free orphan inode {}", self.ino);
@@ -7636,6 +7672,7 @@ impl ExtInode {
             if r.mode() & S_IFMT != S_IFREG {
                 return Err(-EOPNOTSUPP);
             }
+            self.cut_now(&mut r)?;
             r.touch();
             let (size, bs) = (r.size(), self.fs.bsize as u64);
             // extent のないファイル (ブロックの表) は、穴あけだけ
@@ -7931,7 +7968,7 @@ impl ExtInode {
             // パスの覚えも (unlinkat が引けなかった書きかたのもの: 名前を変えたディレクトリの下の古いパスなど)
             crate::vfs::forget_ino((fs.fs, child as u64));
             let used = fs.users.borrow().get(&child).is_some_and(|&n| n > 0);
-            if used || fs.heavy(&r) && crate::smp::holding() {
+            if used || fs.heavy(&r) && crate::smp::holding() || fs.cutting.borrow().contains(&child) {
                 // まだ開かれている (実行中のプログラムなど): 最後に閉じられたときに片付ける。大きいものは、呼び出しの終わりに
                 fs.orphans.borrow_mut().insert(child);
                 fs.orphan_add(child, &mut r);
@@ -8087,9 +8124,8 @@ impl ExtInode {
         r
     }
 
-    /// len バイトに切りつめる (伸ばす) の 1 回分: 切りつめは後ろから、HOLD_NS くらいまで (Linux の ext4_truncate も、葉ごとに
-    /// トランザクションを分ける)。とちゅうの大きさは、そこまで切りつめたときのもの。終わったら true
-    fn cut(&self, len: usize) -> Result<bool, i64> {
+    /// len バイトに切りつめる (伸ばす) の 1 回分。切りつめは HOLD_NS くらいまでで、のこりは cut(None) で (cut_blocks)。終わったら true
+    fn cut(&self, len: Option<usize>) -> Result<bool, i64> {
         let id = self.id();
         // ページキャッシュ (vm.rs) のこのファイルのページは、ext4 のロックを取る前にいちど捨てておく (8 MiB で 2048 枚を表から
         // 抜くのに 0.9 ms: ロックの中でしていたとき、切りつめのあいだの 8 割)。ロックの中の file_changed はそのまま (書きこみの
@@ -8106,63 +8142,114 @@ impl ExtInode {
         })
     }
 
-    /// cut の中身 (ext4 のロックの中で)
-    fn cut_blocks(&self, len: usize) -> Result<bool, i64> {
+    /// cut の中身 (ext4 のロックの中で)。大きな切りつめは、先に大きさを変えて orphan の並びに入れてから、後ろからすこしずつ外す
+    /// (Linux の ext4_setattr と ext4_truncate): 見えるのは前か後の大きさだけで、電源が切れても、次のマウントが外しおわる
+    fn cut_blocks(&self, len: Option<usize>) -> Result<bool, i64> {
         let (fs, ino) = (&self.fs, self.ino);
         let mut r = self.raw()?;
         if r.mode() & S_IFMT != S_IFREG {
             return Err(if r.mode() & S_IFMT == S_IFDIR { -EISDIR } else { -EINVAL });
         }
-        let bs = fs.bsize;
         let size = r.size() as usize;
-        let keep = len.div_ceil(bs) as u64;
-        let (mut at, mut done) = (len, Ok(true));
+        let len = len.unwrap_or(size);
+        if len != size {
+            self.cut_now(&mut r)?;
+        }
+        let on = fs.cutting.borrow().contains(&ino);
+        let mut done = Ok(true);
         // 大きさが同じでも、終わりの先にとってあるもの (FALLOC_FL_KEEP_SIZE) は外す (Linux の ext4_setattr と同じ)
-        if len < size || len == size && r.flags() & EXTENTS_FL != 0 && fs.tail(&r, keep)?.is_some() {
-            // 残るブロックの末尾を 0 にしておく (あとで伸ばしたとき用)。読めなければ、まだ何も変えていない
-            if len % bs != 0 {
-                let b = fs.map(ino, &mut r, (len / bs) as u64, false)?;
-                if b != 0 {
-                    fs.modify_data_block(b, |d| d[len % bs..].fill(0))?;
-                    fs.cache.borrow_mut().must.insert(b);
-                }
+        if on || len < size || len == size && r.flags() & EXTENTS_FL != 0 && fs.tail(&r, len.div_ceil(fs.bsize) as u64)?.is_some() {
+            if !on {
+                // 読めなければ、まだ何も変えていない
+                fs.zero_tail(ino, &mut r, len)?;
+                fs.late_cut(ino, len as u64);
             }
-            let until = crate::timer::uptime_ns() + HOLD_NS;
-            let per = (PGSIZE / bs).max(1) as u64;
-            done = Ok(false);
-            for n in 0.. {
-                // つぎに見るものがキャッシュになければ、とちゅうまで (ready が、眠って読む)。木がこわれていれば、trunc_blocks が答える
-                let k = match if n == 0 { fs.tail(&r, keep) } else { crate::proc::noio(|| fs.tail(&r, keep)) } {
-                    Ok(k) => k.map_or(keep, |k| (k / per * per).max(keep)),
-                    Err(e) if n > 0 && e == -NOIO_EAGAIN => break,
-                    Err(_) => keep,
-                };
-                at = if k == keep { len } else { (k as usize * bs).min(size) };
-                // 写しているところから、なくなるページを外す (vm.rs。残るページの終わりの先は、上で 0 に: 写しにも映る)
-                crate::vm::drop_file_pages(self.id(), at.div_ceil(PGSIZE), usize::MAX, true);
-                if let Err(e) = fs.trunc_blocks(ino, &mut r, k) {
-                    // しくじっても、大きさを変えて、放したところまでを書く (Linux の ext4_setattr も、先に大きさを変える)
-                    (at, done) = (len, Err(e));
-                    break;
+            done = self.trim(&mut r, len, crate::timer::uptime_ns() + HOLD_NS);
+            if done != Ok(false) {
+                // しくじっても終わり: 大きさはそのままで、放したところまでを書く (Linux も)
+                fs.cut_done(ino, &mut r)?;
+            } else if !on {
+                if !fs.orphans.borrow().contains(&ino) {
+                    fs.orphan_add(ino, &mut r);
                 }
-                if k == keep {
-                    done = Ok(true);
-                    break;
-                }
-                if crate::timer::uptime_ns() >= until {
-                    break;
-                }
+                fs.cutting.borrow_mut().insert(ino);
             }
-            fs.late_cut(ino, at as u64);
         } else if len > size {
             // 伸ばす: 終わりのブロックの、終わりの先を 0 に (写しで書いたものがあれば消える)
             fs.zero_gap(ino, &mut r, size, len);
             fs.late_grow(ino, size as u64);
         }
-        r.set_size(at as u64);
-        r.touch();
+        if !on {
+            r.set_size(len as u64);
+            r.touch();
+        }
         fs.write_inode(ino, &r)?;
         done
+    }
+
+    /// len バイトから先のブロックを、後ろから、時刻 until まで外す (Linux の ext4_truncate も、葉ごとにトランザクションを分ける)。
+    /// みな外したら true
+    fn trim(&self, r: &mut Raw, len: usize, until: u64) -> Result<bool, i64> {
+        let fs = &self.fs;
+        let (keep, per) = (len.div_ceil(fs.bsize) as u64, (PGSIZE / fs.bsize).max(1) as u64);
+        for n in 0.. {
+            // つぎに見るものがキャッシュになければ、とちゅうまで (touch が、眠って読む)。木がこわれていれば、trunc_blocks が答える
+            let tail = || fs.tail(r, keep);
+            let k = match if n == 0 || until == u64::MAX { tail() } else { crate::proc::noio(tail) } {
+                Ok(k) => k.map_or(keep, |k| (k / per * per).max(keep)),
+                Err(e) if n > 0 && e == -NOIO_EAGAIN => break,
+                Err(_) => keep,
+            };
+            // 写しているところから、なくなるページを外す (vm.rs。残るページの終わりの先は、zero_tail が 0 に: 写しにも映る)
+            let at = if k == keep { len } else { k as usize * fs.bsize };
+            crate::vm::drop_file_pages(self.id(), at.div_ceil(PGSIZE), usize::MAX, true);
+            fs.trunc_blocks(self.ino, r, k)?;
+            if k == keep {
+                return Ok(true);
+            }
+            if crate::timer::uptime_ns() >= until {
+                break;
+            }
+        }
+        Ok(false)
+    }
+
+    /// 切りつめのとちゅうなら、のこりを、ゆずりながら外しおわる: 切りつめた人も、そのあいだに中身を変えにきた人も (Linux は、
+    /// 切りつめおわるまで i_rwsem で待たせる)
+    fn finish(&self) -> Result<(), i64> {
+        while self.touch(Soon::Truncate(0)) && !self.cut(None)? {
+            crate::proc::give_way();
+        }
+        Ok(())
+    }
+
+    /// finish を、ext4 のロックを持ったまま (中身を変えるところ。ふつうは ready がもう終わらせている)
+    fn cut_now(&self, r: &mut Raw) -> Result<(), i64> {
+        if !self.fs.cutting.borrow().contains(&self.ino) {
+            return Ok(());
+        }
+        let done = self.trim(r, r.size() as usize, u64::MAX);
+        self.fs.cut_done(self.ino, r)?;
+        self.fs.write_inode(self.ino, r)?;
+        done.map(|_| ())
+    }
+
+    /// ready の、読んでおくところ。答えは、切りつめのとちゅうか
+    fn touch(&self, what: Soon) -> bool {
+        crate::vm::free_room(0);
+        if what.changes() {
+            if matches!(what, Soon::Write(..)) {
+                crate::blkcg::pace();
+            }
+            self.fs.make_room(3);
+        }
+        let on = Cell::new(false);
+        crate::proc::io_restart(|| {
+            let _e = fs_lock();
+            on.set(self.fs.cutting.borrow().contains(&self.ino));
+            let _ = self.fs.ready(self.ino, what);
+        });
+        on.get()
     }
 
     /// write_at と write_append (off が None: 書きはじめは ext4 のロックの中で読んだ終わり。Linux の generic_write_checks が
@@ -8200,6 +8287,7 @@ impl ExtInode {
             if r.flags() & IMMUTABLE_FL != 0 {
                 return Err(-EPERM);
             }
+            self.cut_now(&mut r)?;
             size0 = r.size() as usize;
             // 足すだけのファイル (chattr +a) は、どの口のどの位置への書きこみも終わりに足す (Linux の iocb_flags の
             // IS_APPEND: O_APPEND のない前の口も pwrite も)
@@ -8280,17 +8368,9 @@ impl Inode for ExtInode {
         true
     }
     fn ready(&self, what: Soon) {
-        crate::vm::free_room(0);
-        if what.changes() {
-            if matches!(what, Soon::Write(..)) {
-                crate::blkcg::pace();
-            }
-            self.fs.make_room(3);
+        if self.touch(what) && matches!(what, Soon::Write(..) | Soon::Truncate(_) | Soon::Punch(..)) && self.finish().is_ok() {
+            self.touch(what);
         }
-        crate::proc::io_restart(|| {
-            let _e = fs_lock();
-            let _ = self.fs.ready(self.ino, what);
-        })
     }
 
     fn getxattr(&self, name: &str) -> Result<Vec<u8>, i64> {
@@ -8813,11 +8893,11 @@ impl Inode for ExtInode {
     }
 
     fn truncate(&self, len: usize) -> Result<(), i64> {
-        while !self.cut(len)? {
-            crate::proc::give_way();
-            self.ready(crate::vfs::Soon::Truncate(len));
+        if self.cut(Some(len))? {
+            return Ok(());
         }
-        Ok(())
+        crate::proc::give_way();
+        self.finish()
     }
 
     fn readlink(&self) -> Result<String, i64> {
@@ -8921,7 +9001,7 @@ impl Inode for ExtInode {
             // 名前がついた: もう orphan ではない (リストから外し、i_dtime のつなぎも消す)
             if tmp {
                 self.fs.linkable.borrow_mut().remove(&t);
-                if self.fs.orphans.borrow_mut().remove(&t) {
+                if self.fs.orphans.borrow_mut().remove(&t) && !self.fs.cutting.borrow().contains(&t) {
                     self.fs.orphan_del(t)?;
                     let mut r = self.fs.read_inode(t)?;
                     put32(&mut r.0, 20, 0);

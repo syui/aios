@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # 正しい ext4 を、こわれていると言わないか: mke2fs の作りかたを変えた像を 1 つずつ起こして、test/badext.c の仕事 (読む、書く、
 # 消す、うめる) をさせ、カーネルが何も見つけず、おわったあとも e2fsck -fn がきれいか
-# (revoke は、ジャーナルを手で書いて、再生を e2fsck と比べる)
+# (revoke は、ジャーナルを手で書いて、再生を e2fsck と比べる。cut は、切りつめのとちゅうで切れた形を手で作る)
 #   python3 test/goodext.py KERNEL [形...]
 # しくじった数で終わる
 import os
@@ -141,15 +141,57 @@ def revoke(kernel, init):
     return "revoke", "" if ok else "aios: %s, e2fsck: %s" % tuple(got)
 
 
+def cut(kernel, init):
+    """切りつめのとちゅうで切れたもの (大きさは変わって orphan の並びにあり、その先のブロックがのこっている): マウントが外しおわるか。
+    大きいほうは、根に枝が 2 つある 3 段の木 (e2fsck 1.47 は、これの片づけをまちがえる)"""
+    d = os.path.join(out, "cut")
+    os.makedirs(os.path.join(d, "root"))
+    for x in ("dev", "proc", "sys", "tmp", "run"):
+        os.mkdir(os.path.join(d, "root", x))
+    shutil.copy(init, os.path.join(d, "root", "init"))
+    text = {"big": b"".join(b"%07d " % i * 128 + b"\0" * 1024 for i in range(8000)), "small": b"".join(b"%07d " % i * 128 + b"\0" * 1024 for i in range(100))}
+    for n, b in text.items():
+        # (badext.c は /tmp の中にはさわらない)
+        with open(os.path.join(d, "root", "tmp", n), "wb") as f:
+            f.write(b)
+    env = dict(os.environ, PATH=os.environ["PATH"] + ":/opt/homebrew/opt/e2fsprogs/sbin:/usr/sbin:/sbin")
+    run = lambda *a: subprocess.run(a, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
+    disk, log, cmds = (os.path.join(d, x) for x in ("disk", "log", "cmds"))
+    run("mke2fs", "-q", "-F", "-t", "ext4", "-b", "1024", "-d", os.path.join(d, "root"), disk, "64m")
+    big, small = (int(re.search(r"Inode: (\d+)", run("debugfs", "-R", "stat /tmp/" + n, disk)).group(1)) for n in ("big", "small"))
+    roots = len(re.findall(r"^ 0/ 2 ", run("debugfs", "-R", "ex /tmp/big", disk), re.M))
+    with open(cmds, "w") as f:
+        f.write("sif /tmp/big size 5000\nsif /tmp/big dtime %d\nsif /tmp/small size 0\nsif /tmp/small dtime 0\nssv last_orphan %d\n" % (small, big))
+    run("debugfs", "-w", "-f", cmds, disk)
+    said, _ = badext.machine(kernel, disk, log, 60, b"\0", "", "/dev/vda")
+    why = [] if roots == 2 else ["the tree has %d branches, not 2 of 3 levels" % roots]
+    if "freed 0 orphan inode(s), finished 2 truncate(s)" not in said:
+        why.append("said: " + " / ".join(x for x in said.split("\n") if "extfs: " in x)[:300])
+    r = subprocess.run(["e2fsck", "-fn", disk], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if r.returncode:
+        why.append("e2fsck after: " + r.stdout.strip()[-400:])
+    got = os.path.join(d, "got")
+    run("debugfs", "-R", "dump /tmp/big " + got, disk)
+    if open(got, "rb").read() != text["big"][:5000]:
+        why.append("what stays is not right")
+    if not why:
+        shutil.rmtree(d)
+    return "cut", "; ".join(why)
+
+
+# 手で作る像
+HAND = {"revoke": revoke, "cut": cut}
+
+
 def main():
-    kernel, names = sys.argv[1], sys.argv[2:] or [*KINDS, "revoke"]
+    kernel, names = sys.argv[1], sys.argv[2:] or [*KINDS, *HAND]
     if os.path.isdir(out):
         shutil.rmtree(out)
     os.makedirs(out)
     init = badext.compile_init(kernel, os.path.join(out, "init"))
     bad = 0
     with ThreadPoolExecutor(max(2, (os.cpu_count() or 2) // 2)) as pool:
-        for name, why in pool.map(lambda n: revoke(kernel, init) if n == "revoke" else one((n, kernel, init)), names):
+        for name, why in pool.map(lambda n: HAND[n](kernel, init) if n in HAND else one((n, kernel, init)), names):
             print("%s %s%s" % ("FAIL" if why else "skip" if why is None else "ok  ", name, ": " + why if why else ""), flush=True)
             bad += bool(why)
     print("goodext: %d images, %d failed" % (len(names), bad))
