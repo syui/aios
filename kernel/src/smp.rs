@@ -396,6 +396,8 @@ pub fn fs_lock_shared() -> FsGuard {
         FS_DEPTH.store(FS_DEPTH.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
         return FsGuard(false);
     }
+    #[cfg(aios_yield)]
+    crate::debug::race_wait();
     let c = &FS_SHARED[id()];
     let n = c.load(Ordering::Relaxed);
     if n == 0 {

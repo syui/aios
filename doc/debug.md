@@ -165,6 +165,10 @@ RefCell を借りたまま写したり眠ったりしていれば (そのあい�
     AIOS_YIELD=1 AIOS_INITRD=none sh bin/kernel-x86.sh
     AIOS_KERNEL=…/release/aios python3 test/x86-vm.py run ctests
 
+このカーネルは、大きなロックなしの道が ext4 のロックを取る前にも、8 回に 1 度、6 us まで待つ (debug::race_wait)。道に入るときに見た
+印 (見張り、リース、ロック) がそのあいだに変わっても困らないかは、test/togglerace.c が見る。ふつうのカーネルでは窓が短く、20 秒を 3 つの
+VM で走らせても見つからなかった穴 (closewatch) が、すぐ出る。
+
 ## メモリこわれを調べる道具 (heap / page poison、とりおき)
 
 カーネルのヒープや物理ページが、返したあとに書かれていないかを見る。ふだんは切ってあり、/proc/ai/ctl に書くと入る
