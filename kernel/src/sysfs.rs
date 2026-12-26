@@ -795,9 +795,9 @@ fn disk_virtio() -> Option<u8> {
     crate::block::virtio_index().map(|k| k as u8)
 }
 
-/// ディスクの NVMe の controller (NVMe のディスクのとき: nvme.rs は virtio-blk がなければ起こす)
+/// はじめのディスクの NVMe の controller (NVMe のとき。ほかの NVMe は sysscsi.rs に)
 fn disk_nvme() -> Option<&'static crate::nvme::Ident> {
-    crate::nvme::ident()
+    crate::nvme::ident(0).filter(|_| crate::block::on_nvme())
 }
 
 /// ディスクが装置の下にあるか (virtio-blk と NVMe: /sys/block/NAME はそこへのリンク、ディスクの中に device)
@@ -1753,7 +1753,7 @@ impl SysInode {
                 "size" => format!("{}\n", part(0).map_or(0, |p| p.len)),
                 "stat" => stat(0),
                 "dev" => dev(0),
-                "cache_type" => if crate::virtio_blk::writeback() == Some(true) { "write back\n" } else { "write through\n" }.into(),
+                "cache_type" => if crate::virtio_blk::writeback(0) == Some(true) { "write back\n" } else { "write through\n" }.into(),
                 "diskseq" => "1\n".into(),
                 "alignment_offset" => format!("{}\n", crate::block::alignment_offset(&crate::block::root_disk())),
                 "discard_alignment" => format!("{}\n", crate::block::discard_alignment(&crate::block::root_disk())),

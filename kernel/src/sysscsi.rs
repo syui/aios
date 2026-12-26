@@ -13,6 +13,7 @@
 //   /sys/bus/scsi/{devices,drivers/sd,drivers_autoprobe,drivers_probe,uevent}
 //   /sys/class/{scsi_host,scsi_device,scsi_disk,bsg}、/sys/block/sdX、/sys/class/block/sdX(N)、/sys/dev/block/8:N と
 //   /sys/dev/char/252:N はそこへのリンク
+// SCSI でない足したディスク (2 台めからの virtio-blk と NVMe) は、/sys/block/vdb にじかに (中は sdX と同じ。device はない)
 // どれもモジュール usb_storage か ahci を読みこんでから (Linux は SCSI がカーネルに入っていればいつも)。リンクは Linux の
 // sysfs_create_link と同じに、リンクのあるディレクトリと先の親の、いちばん近い共通の祖先から。まだ: ディスクの bdi
 // (/sys/devices/virtual/bdi)、/dev/bsg、書いて変えるもの (EOPNOTSUPP)
@@ -30,6 +31,8 @@ pub const BSG_MAJOR: u32 = 252;
 
 /// k の ATA のもの: 128 + ahci.rs のポートの番号
 const ATA: u8 = 128;
+/// k の SCSI でないディスク: 192 + block.rs のディスクの番号
+const BARE: u8 = 192;
 
 /// SCSI のホストと、LUN 0 の装置 (usbstor.rs の Stor か、ahci.rs の Port から)
 struct Dev {
@@ -51,6 +54,8 @@ enum At {
     /// バス、装置、口
     Usb(u8, u8, u8),
     Ata(&'static crate::ahci::Port),
+    /// SCSI でない
+    Bare,
 }
 
 impl Dev {
@@ -82,10 +87,15 @@ impl Dev {
         }
     }
 
+    fn bare(disk: u8) -> Option<Dev> {
+        crate::block::gendisk(disk).filter(|g| g.major != crate::block::SD_MAJOR && !g.hidden)?;
+        Some(Dev { host: 0, inquiry: &[0; 36], sdev: false, disk, wce: false, fua: false, max_sectors: 0, cnt: [0; 4], at: At::Bare })
+    }
+
     fn port(&self) -> Option<&'static crate::ahci::Port> {
         match self.at {
             At::Ata(p) => Some(p),
-            At::Usb(..) => None,
+            _ => None,
         }
     }
 
@@ -371,7 +381,11 @@ const PART_FILES: [(&str, u32); 10] = [
 ];
 
 fn st(k: u8) -> Option<Dev> {
-    if k >= ATA { crate::ahci::get((k - ATA) as usize).map(Dev::ata) } else { crate::usbstor::stor(k).map(Dev::usb) }
+    match k {
+        BARE.. => Dev::bare(k - BARE),
+        ATA.. => crate::ahci::get((k - ATA) as usize).map(Dev::ata),
+        _ => crate::usbstor::stor(k).map(Dev::usb),
+    }
 }
 
 /// queue/ のつまみの鍵 (diskseq) と、ドライバの決めるもの
@@ -391,8 +405,13 @@ fn part(k: u8, n: u8) -> Option<crate::block::Part> {
 }
 
 fn slots() -> impl Iterator<Item = (u8, Dev)> {
-    let ata = crate::ahci::ports().take(128).map(|(k, p)| (ATA + k as u8, Dev::ata(p)));
+    let ata = crate::ahci::ports().take((BARE - ATA) as usize).map(|(k, p)| (ATA + k as u8, Dev::ata(p)));
     ata.chain(crate::usbstor::slots().map(|(k, s)| (k, Dev::usb(s))))
+}
+
+/// ディスクのあるもの (SCSI でないものも)
+fn disks() -> impl Iterator<Item = u8> {
+    slots().filter(|s| s.1.disk != 0).map(|s| s.0).chain((1..=u8::MAX - BARE).filter(|&d| Dev::bare(d).is_some()).map(|d| BARE + d))
 }
 
 /// bsg の minor (Linux は装置を見つけた順)
@@ -423,6 +442,7 @@ fn path(n: S) -> Option<String> {
             match s.at {
                 At::Usb(b, d, i) => format!("devices/{}/host{}", crate::sysusb::intf_dir(b, d, i)?.1, s.host),
                 At::Ata(_) => format!("{}/host{}", path(S::Ata(k))?, s.host),
+                At::Bare => return None,
             }
         }
         S::Ata(k) => {
@@ -435,6 +455,7 @@ fn path(n: S) -> Option<String> {
         S::Sdev(k) => format!("{}/{}", path(S::Target(k))?, sname(&st(k)?)),
         S::SdevSub(k, c) => format!("{}/{}", path(S::Sdev(k))?, SUBS[c as usize]),
         S::Cls(k, c) => format!("{}/{}", path(S::SdevSub(k, c))?, sname(&st(k)?)),
+        S::Disk(k) if k >= BARE => format!("block/{}", gd(k)?.name),
         S::Disk(k) => format!("{}/{}", path(S::SdevSub(k, 0))?, gd(k)?.name),
         S::DiskSub(k, d) => format!("{}/{}", path(S::Disk(k))?, DISK_DIRS[d as usize]),
         S::Mq0(k) => format!("{}/0", path(S::DiskSub(k, 1))?),
@@ -543,7 +564,7 @@ pub fn parent(n: S) -> Up {
             return match st(k).map(|s| s.at) {
                 Some(At::Ata(_)) => Up::S(S::Ata(k)),
                 Some(At::Usb(b, d, i)) => crate::sysusb::intf_dir(b, d, i).map_or(Up::Bus, |(u, _)| Up::Usb(u)),
-                None => Up::Bus,
+                _ => Up::Bus,
             };
         }
         S::Ata(k) => return st(k).and_then(|s| s.port()).map_or(Up::Bus, |p| Up::Pci(crate::ahci::hba(p).pci as u8)),
@@ -555,6 +576,7 @@ pub fn parent(n: S) -> Up {
         S::SdevFile(k, _) | S::SdevLink(k, _) | S::SdevSub(k, _) => S::Sdev(k),
         S::Cls(k, c) => S::SdevSub(k, c),
         S::ClsFile(k, c, _) | S::ClsLink(k, c, _) => S::Cls(k, c),
+        S::Disk(k) if k >= BARE => return Up::Block,
         S::Disk(k) => S::SdevSub(k, 0),
         S::DiskFile(k, _) | S::DiskLink(k, _) | S::DiskSub(k, _) | S::Part(k, _) => S::Disk(k),
         S::Mq0(k) => S::DiskSub(k, 1),
@@ -707,7 +729,9 @@ pub fn children(n: S) -> Vec<(String, S)> {
             let Some(g) = gd(k) else { return v };
             v.extend(DISK_FILES.iter().enumerate().map(|(f, x)| (x.0.into(), S::DiskFile(k, f as u8))));
             v.push(("bdi".into(), S::DiskLink(k, 2)));
-            v.push(("device".into(), S::DiskLink(k, 0)));
+            if k < BARE {
+                v.push(("device".into(), S::DiskLink(k, 0)));
+            }
             v.push(("subsystem".into(), S::DiskLink(k, 1)));
             v.extend(DISK_DIRS.iter().enumerate().map(|(d, x)| ((*x).into(), S::DiskSub(k, d as u8))));
             for p in g.parts.iter().filter(|p| p.num != 0) {
@@ -771,15 +795,15 @@ pub fn lookup(n: S, name: &str) -> Result<S, i64> {
 
 // ---- sysfs.rs の入口から ----
 
-/// /sys/block の sdX
+/// /sys/block の sdX (SCSI でないものは、ここにじかに)
 pub fn blocks() -> Vec<(String, S)> {
-    slots().filter_map(|(k, _)| Some((gd(k)?.name.clone(), S::BlockLink(k)))).collect()
+    disks().filter_map(|k| Some((gd(k)?.name.clone(), if k >= BARE { S::Disk(k) } else { S::BlockLink(k) }))).collect()
 }
 
 /// /sys/class/block の sdX と sdXN、/sys/dev/block の 8:N (dev が true)
 pub fn class_blocks(dev: bool) -> Vec<(String, S)> {
     let mut v = Vec::new();
-    for (k, _) in slots() {
+    for k in disks() {
         let Some(g) = gd(k) else { continue };
         for p in &g.parts {
             let n = p.num as u8;
@@ -806,7 +830,7 @@ pub fn usb_children(b: u8, d: u8, ifnum: u8) -> Vec<(String, S)> {
 
 /// PCI の装置 i の下の ataN
 pub fn pci_children(i: usize) -> Vec<(String, S)> {
-    crate::ahci::ports().take(128).filter(|(_, p)| crate::ahci::hba(p).pci == i).map(|(k, p)| (format!("ata{}", p.ata), S::Ata(ATA + k as u8))).collect()
+    crate::ahci::ports().take((BARE - ATA) as usize).filter(|(_, p)| crate::ahci::hba(p).pci == i).map(|(k, p)| (format!("ata{}", p.ata), S::Ata(ATA + k as u8))).collect()
 }
 
 /// ファイルの中身 (inquiry と VPD はバイトのまま)
@@ -835,7 +859,7 @@ pub fn read(n: S) -> Result<Vec<u8>, i64> {
             let (key, hw) = qhw(k).ok_or(-ENOENT)?;
             let (name, _, v) = QUEUE_FILES[f as usize];
             // Linux の AHCI_MAX_SG と、TRIM の範囲は 1 つ (WRITE SAME から)
-            let v = if k >= ATA && name == "max_segments" { "168" } else { v };
+            let v = if (ATA..BARE).contains(&k) && name == "max_segments" { "168" } else { v };
             crate::blkqueue::show(key, &hw, name).unwrap_or_else(|| format!("{}\n", v))
         }
         S::IoschedFile(k, f) => {

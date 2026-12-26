@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# ルートのほかのディスク (USB、ext4) を、ふつうに使えるか、黙っても引きぬいても電源を切っても、ルートと中身が無事か (test/datadisk.c)
-#   python3 test/datadisk.py KERNEL [use] [silent] [pull] [off] [cut[:回数]]     KERNEL は Image (aarch64) か ELF (x86_64)。なければみな
+# ルートのほかのディスク (USB か、--bus なら 2 台めの NVMe か virtio-blk。ext4) を、ふつうに使えるか、黙っても引きぬいても電源を切っても、ルートと中身が無事か (test/datadisk.c)
+#   python3 test/datadisk.py KERNEL [--bus=nvme|virtio] [use] [silent] [pull] [off] [cut[:回数]]     KERNEL は Image (aarch64) か ELF (x86_64)。なければみな (pull は USB だけ)
 #     AIOS_SHOW=1 で、カーネルの言ったことも。AIOS_SEED で、黙るところと切るときが変わる
 # しくじった数を終了コードで
 import os
@@ -15,6 +15,9 @@ sys.dont_write_bytecode = True
 import deadusb as d
 
 BAD = r".*datadisk: WRONG.*|.*(?:panicked|BUG:|soft lockup|segfault).*"
+
+
+BUS = "usb"
 
 
 def fsck(img):
@@ -38,7 +41,11 @@ def start(kernel, name, img, more, rule=lambda *a: None):
     if os.path.exists(sock):
         os.unlink(sock)
     disk = d.Disk(sock, img, rule, 6)
-    return disk, sock, d.Machine(kernel, name, "xhci", [*d.usb(sock, "xhci"), "-smp", "4"], more)
+    args, dev = d.usb(sock, "xhci"), ""
+    if BUS != "usb":
+        # USB のほかは、2 台めだけ: ルートは virtio-blk の vda
+        args[2:], dev = ["-device", {"nvme": "nvme,serial=data", "virtio": "virtio-blk-pci"}[BUS] + ",drive=d,id=u"], " dd.dev=" + {"nvme": "nvme0n1", "virtio": "vdb"}[BUS]
+    return disk, sock, d.Machine(kernel, name, "xhci", [*args, "-smp", "4"], more + dev)
 
 
 def one(kernel, what):
@@ -119,7 +126,10 @@ def one(kernel, what):
 
 
 def main():
-    kernel, names = sys.argv[1], sys.argv[2:] or ["use", "silent", "pull", "off", "cut"]
+    global BUS
+    kernel, names = sys.argv[1], [a for a in sys.argv[2:] if not a.startswith("--bus=")]
+    BUS = next((a[6:] for a in sys.argv[2:] if a.startswith("--bus=")), "usb")
+    names = names or ["use", "silent", *["pull"] * (BUS == "usb"), "off", "cut"]
     d.ROOT = "192M"
     d.prog, d.out = "datadisk", os.path.join(d.top, "build", "datadisk-%d" % os.getpid())
     os.makedirs(d.out)

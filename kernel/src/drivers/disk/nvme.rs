@@ -1,5 +1,6 @@
 // NVMe (Linux の drivers/nvme/host/pci.c と core.c): PCI の class 01:08:02 の装置。いまの UEFI の機械のディスクはたいてい
-// これ (QEMU は -device nvme)。はじめの装置の、はじめの使える namespace だけを見る (/dev/nvme0n1):
+// これ (QEMU は -device nvme)。装置ごとに、はじめの使える namespace だけを見る (nvme0n1、nvme1n1 …。k は装置の番号で、NVME の
+// 中の位置):
 //
 //   起こす     CC.EN を 0 にして止まるのを待ち、admin のキュー (32) を置いて EN を 1 に (CAP.TO まで待つ)。Identify の
 //              controller (MDTS、VWC) と、使える namespace の並び (CNS 2) のはじめのもの (NSZE と LBA の大きさ)、
@@ -25,7 +26,7 @@
 //   atomic     ちぎれずに書ける大きさは NSFEAT の ATOMICS と NAWUPF (と NABSPF)、なければ 1 LBA。RWF_ATOMIC は 1 つの
 //              Write のコマンドで (write_atomic: 分けなければならないものは書かない)
 //
-// まだ: MSI (MSI-X でないもの)、CPU ごとのキュー、FUA、2 つめの namespace と装置、/dev/nvme0 (管理の口)
+// まだ: MSI (MSI-X でないもの)、CPU ごとのキュー、FUA、2 つめの namespace、/dev/nvme0 (管理の口)
 use alloc::vec::Vec;
 use crate::blkq::{self, BlkQ, Span};
 use crate::cell::Bkl;
@@ -288,7 +289,7 @@ pub struct Ident {
     pub oncs: u16,
 }
 
-/// コマンドのしくじりの数 (Linux の ns->errors と ctrl->errors: /sys の diag/command_error_count。書きかえられる)
+/// コマンドのしくじりの数 (Linux の ns->errors と ctrl->errors: /sys の diag/command_error_count。書きかえられる)。はじめの装置のものだけ
 pub static IO_ERRORS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static ADMIN_ERRORS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -316,6 +317,8 @@ enum State {
 }
 
 struct Nvme {
+    /// 番号 (nvmeN)
+    k: usize,
     ident: Ident,
     regs: usize,
     aq: Queue,
@@ -355,14 +358,14 @@ struct Nvme {
     /// まだキャッシュから出していない書きがあるか
     unflushed: crate::block::Unflushed,
     irq: Option<u32>,
+    /// 書いてよいか (block.rs の aios.disks: root のあるディスクか、みなに書いてよいとき)。書くコマンドを出すところで見る
+    writable: bool,
 }
 
-static NVME: Bkl<Option<Nvme>> = Bkl::new(None);
-/// 書いてよいか (block.rs の aios.disks: root のあるディスクか、みなに書いてよいとき)。書くコマンドを出すところで見る
-static WRITABLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static NVME: Bkl<Vec<Nvme>> = Bkl::new(Vec::new());
 
-pub fn set_writable(on: bool) {
-    WRITABLE.store(on, core::sync::atomic::Ordering::Relaxed);
+pub fn set_writable(k: usize, on: bool) {
+    disk(k).writable = on;
 }
 
 /// 待つ (CAP.TO は 500 ms ごと)。cond が true になれば true
@@ -384,7 +387,7 @@ fn admin(q: &mut Queue, c: Cmd) -> Result<(), u16> {
     loop {
         if let Some((id, st)) = q.reap() {
             if id == cid {
-                if st != 0 {
+                if st != 0 && count() == 0 {
                     ADMIN_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 }
                 return if st == 0 { Ok(()) } else { Err(st) };
@@ -397,9 +400,25 @@ fn admin(q: &mut Queue, c: Cmd) -> Result<(), u16> {
     }
 }
 
-/// 見つけて使えるようにしたら true (block.rs の init から)
+/// 見つけたものをみな使えるようにする (block.rs の init から)。使えるものがあれば true
 pub fn init() -> bool {
-    let Some(i) = crate::pci::devs().iter().position(|d| d.class == 0x010802) else { return false };
+    let found: Vec<usize> = crate::pci::devs().iter().enumerate().filter(|(_, d)| d.class == 0x010802).map(|(i, _)| i).collect();
+    for i in found {
+        if bring_up(i) && count() == 1 {
+            crate::timer::every(1, poll);
+            crate::syscall::at_reboot(shutdown);
+        }
+    }
+    count() > 0
+}
+
+/// 使えるものの数
+pub fn count() -> usize {
+    NVME.get().len()
+}
+
+/// PCI の装置 i を使えるようにしたら true
+fn bring_up(i: usize) -> bool {
     let Some(regs) = crate::pci::bar_va(i, 0, 0, 0x2000) else {
         println!("nvme: BAR 0 not assigned");
         return false;
@@ -420,14 +439,15 @@ pub fn init() -> bool {
     match start(regs, irq, iv, i, quirks) {
         Some(n) => {
             println!(
-                "nvme: {} MiB, {}-byte blocks, {} KiB a command, version {:x}",
+                "nvme{}: {} MiB, {}-byte blocks, {} KiB a command, version {:x}",
+                count(),
                 n.sectors * SECTOR as u64 >> 20,
                 1u32 << n.lba_shift,
                 n.max_pages * PAGE / 1024,
                 r32(regs + VS)
             );
             let irq = n.irq;
-            *NVME.get() = Some(n);
+            NVME.get().push(n);
             crate::pci::bind(i, "nvme");
             if let Some(v) = &msix {
                 crate::irqact::alias(v[0], v[1]);
@@ -438,8 +458,6 @@ pub fn init() -> bool {
                     w32(regs + INTMC, 1);
                 }
             }
-            crate::timer::every(1, poll);
-            crate::syscall::at_reboot(shutdown);
             true
         }
         None => false,
@@ -680,6 +698,7 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, quirks: u8) -> Opti
         0
     };
     Some(Nvme {
+        k: count(),
         ident,
         regs,
         aq,
@@ -705,19 +724,20 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, quirks: u8) -> Opti
         atomic,
         unflushed: crate::block::Unflushed::new(),
         irq,
+        writable: false,
     })
 }
 
 /// Identify で読んだもの (/sys に見せる)
-pub fn ident() -> Option<&'static Ident> {
-    NVME.get().as_ref().map(|d| &d.ident)
+pub fn ident(k: usize) -> Option<&'static Ident> {
+    NVME.get().get(k).map(|d| &d.ident)
 }
 
 /// ディスクの形 (Linux の nvme_set_ctrl_limits と nvme_update_disk_info): LBA の大きさ、1 つのコマンドのかたまりの数
 /// (Linux の nvme_max_drv_segments: 1 つのコマンドのページ + 1、NVME_MAX_SEGS (256) まで)、タグの数と、捨てる (DSM) と
 /// 0 にする (Write Zeroes) の上限 (start で Identify から)
-pub fn limits() -> Option<crate::block::Limits> {
-    let d = NVME.get().as_ref()?;
+pub fn limits(k: usize) -> Option<crate::block::Limits> {
+    let d = NVME.get().get(k)?;
     let mut l = crate::block::Limits::of(1 << d.lba_shift);
     l.segments = (d.max_pages as u32 + 1).min(256);
     l.depth = d.ident.tags;
@@ -732,13 +752,13 @@ pub fn limits() -> Option<crate::block::Limits> {
 }
 
 /// namespace の 512 バイトのセクタの数
-pub fn capacity() -> Option<u64> {
-    NVME.get().as_ref().map(|d| d.sectors)
+pub fn capacity(k: usize) -> Option<u64> {
+    NVME.get().get(k).map(|d| d.sectors)
 }
 
 #[track_caller]
-fn disk() -> &'static mut Nvme {
-    NVME.get().as_mut().expect("no nvme")
+fn disk(k: usize) -> &'static mut Nvme {
+    NVME.get().get_mut(k).expect("no nvme")
 }
 
 /// 完了キューを空け (空けないと INTx が立ったまま)、終わったコマンドを出した人を起こす (大きなロックを持って)。終わったものが
@@ -795,7 +815,7 @@ fn watch(d: &mut Nvme) -> bool {
             if csts == !0 {
                 return dead(d, "gone");
             }
-            println!("nvme: {}, CSTS {:#x}: resetting the controller", if late.is_some() { "I/O timeout" } else { "the controller failed" }, csts);
+            println!("nvme{}: {}, CSTS {:#x}: resetting the controller", d.k, if late.is_some() { "I/O timeout" } else { "the controller failed" }, csts);
             // 起こしなおして出しなおしたものが、また時間切れになるなら、数えてあきらめる
             if let Some(t) = late {
                 d.slots[t].tries += 1;
@@ -831,7 +851,9 @@ fn watch(d: &mut Nvme) -> bool {
                     continue;
                 }
                 if st != 0 {
-                    ADMIN_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    if d.k == 0 {
+                        ADMIN_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    }
                     if k > 0 {
                         return dead(d, "could not make its queues");
                     }
@@ -855,7 +877,7 @@ fn queues(d: &mut Nvme, k: u8, now: u64) -> bool {
     }
     d.state = State::Live;
     let tags: Vec<usize> = d.bq.tags().collect();
-    println!("nvme: the controller is back: {} commands again", tags.len());
+    println!("nvme{}: the controller is back: {} commands again", d.k, tags.len());
     for t in tags {
         issue(d, t);
     }
@@ -864,7 +886,7 @@ fn queues(d: &mut Nvme, k: u8, now: u64) -> bool {
 
 /// もう使わない: DMA を止めてから (止まらなかった controller が、返したページに書かないように)、出ているコマンドをみなしくじりに
 fn dead(d: &mut Nvme, why: &str) -> bool {
-    println!("nvme: {}: the disk is not used any more", why);
+    println!("nvme{}: {}: the disk is not used any more", d.k, why);
     crate::pci::clear_master(d.ident.pci);
     d.state = State::Dead;
     let tags: Vec<usize> = d.bq.tags().collect();
@@ -877,18 +899,23 @@ fn dead(d: &mut Nvme, why: &str) -> bool {
 /// 電源を切る前と起こしなおす前に (syscall.rs の at_reboot): 知らせて、キャッシュを書き出して止まるのを待つ (Linux の
 /// nvme_shutdown。知らせずに切ると、起きるときに時間がかかり、SMART の unsafe shutdowns が増える)。ここから先は読み書きしない
 fn shutdown(_off: bool) {
-    let Some(d) = NVME.get().as_mut().filter(|d| d.state == State::Live) else { return };
-    let regs = d.regs;
-    w32(regs + CC, r32(regs + CC) & !CC_SHN | CC_SHN_NORMAL);
-    if !wait_until(ADMIN_MS, || r32(regs + CSTS) & CSTS_SHST == CSTS_SHST_DONE) {
-        println!("nvme: did not shut down (CSTS {:#x})", r32(regs + CSTS));
+    let live = |d: &&mut Nvme| d.state == State::Live;
+    // みなに知らせてから待つ
+    for d in NVME.get().iter_mut().filter(live) {
+        w32(d.regs + CC, r32(d.regs + CC) & !CC_SHN | CC_SHN_NORMAL);
     }
-    d.state = State::Dead;
+    for d in NVME.get().iter_mut().filter(live) {
+        let regs = d.regs;
+        if !wait_until(ADMIN_MS, || r32(regs + CSTS) & CSTS_SHST == CSTS_SHST_DONE) {
+            println!("nvme{}: did not shut down (CSTS {:#x})", d.k, r32(regs + CSTS));
+        }
+        d.state = State::Dead;
+    }
 }
 
 /// 割り込み (MSI-X か INTx: INTx の線はほかの装置と分けあう)
 fn intr(irq: u32) {
-    if let Some(d) = NVME.get().as_mut().filter(|d| d.irq == Some(irq)) {
+    for d in NVME.get().iter_mut().filter(|d| d.irq == Some(irq)) {
         complete(d);
         // 起こしなおしている途中は、admin の答え (INTx なら、受けとるまで線が立ったまま)
         if d.state != State::Live {
@@ -899,22 +926,22 @@ fn intr(irq: u32) {
 
 /// タイマから: 割り込みが来なかったときのためと、時間切れ
 fn poll() {
-    if let Some(d) = NVME.get().as_mut() {
+    for d in NVME.get() {
         complete(d);
         watch(d);
     }
 }
 
 /// 1 つのコマンドのページの数の上限 (block.rs の写さない書き出しの区切り)
-pub fn max_pages() -> usize {
-    NVME.get().as_ref().map_or(1, |d| d.max_pages)
+pub fn max_pages(k: usize) -> usize {
+    NVME.get().get(k).map_or(1, |d| d.max_pages)
 }
 
 /// segs (カーネルのメモリのかたまり (はじめ, 長さ)。あわせて LBA の倍数) を sector からつづけて読み書きする。コマンドは
 /// max_pages ページまでで、ページの途中で終わるところで切る (PRP は 2 つめからページのはじめ)。LBA の倍数で切る
-fn rw_segs(sector: u64, segs: &[(*mut u8, usize)], write: bool, sleep: bool) -> Result<(), i64> {
+fn rw_segs(k: usize, sector: u64, segs: &[(*mut u8, usize)], write: bool, sleep: bool) -> Result<(), i64> {
     let (lba, sectors, max_pages) = {
-        let d = disk();
+        let d = disk(k);
         (1usize << d.lba_shift, d.sectors, d.max_pages)
     };
     let len: usize = segs.iter().map(|s| s.1).sum();
@@ -923,11 +950,11 @@ fn rw_segs(sector: u64, segs: &[(*mut u8, usize)], write: bool, sleep: bool) -> 
     }
     // LBA (4 KiB) にそろわない: まわりの LBA まで広げた写しで
     if len % lba != 0 || (sector as usize * SECTOR) % lba != 0 {
-        return unaligned(sector, segs, lba, write, sleep);
+        return unaligned(k, sector, segs, lba, write, sleep);
     }
     // 4 バイトにそろわないメモリ (PRP の下の 2 ビットは 0): 1 ページずつ写して
     if segs.iter().any(|s| s.0 as usize % 4 != 0) {
-        return bounced(sector, segs, write, sleep);
+        return bounced(k, sector, segs, write, sleep);
     }
     let mut at = sector;
     let mut pages: alloc::vec::Vec<u64> = alloc::vec::Vec::with_capacity(max_pages);
@@ -936,7 +963,7 @@ fn rw_segs(sector: u64, segs: &[(*mut u8, usize)], write: bool, sleep: bool) -> 
         if *bytes == 0 {
             return Ok(());
         }
-        let r = command(disk(), at, pages, *bytes, write, sleep);
+        let r = command(k, at, pages, *bytes, write, sleep);
         at += (*bytes / SECTOR) as u64;
         pages.clear();
         *bytes = 0;
@@ -969,7 +996,7 @@ fn rw_segs(sector: u64, segs: &[(*mut u8, usize)], write: bool, sleep: bool) -> 
 /// LBA にそろわない読み書き (LBA が 4 KiB のディスクの、512 バイトのセクタで数える区画表とスーパーブロック、ディスクの口の
 /// はんぱな位置): まわりの LBA まで広げた写しに読み、書くならそこへ写して広げたまま書く (Linux もページキャッシュで、論理
 /// ブロックより小さい書きこみは読んでから書く)
-fn unaligned(sector: u64, segs: &[(*mut u8, usize)], lba: usize, write: bool, sleep: bool) -> Result<(), i64> {
+fn unaligned(k: usize, sector: u64, segs: &[(*mut u8, usize)], lba: usize, write: bool, sleep: bool) -> Result<(), i64> {
     // 読んで書きもどすあいだに、同じ LBA のほかのセクタが書かれると、そちらが消える: 書くなら、大きなロックを持ったまま回って
     let sleep = sleep && !write;
     let spl = (lba / SECTOR) as u64;
@@ -979,7 +1006,7 @@ fn unaligned(sector: u64, segs: &[(*mut u8, usize)], lba: usize, write: bool, sl
     let mut v = crate::heap::try_vec_u64(total / 8)?;
     let buf = v.as_mut_ptr() as *mut u8;
     let whole = [(buf, total)];
-    rw_segs(first, &whole, false, sleep)?;
+    rw_segs(k, first, &whole, false, sleep)?;
     let mut at = (sector - first) as usize * SECTOR;
     for &(p, n) in segs {
         unsafe {
@@ -992,26 +1019,26 @@ fn unaligned(sector: u64, segs: &[(*mut u8, usize)], lba: usize, write: bool, sl
         at += n;
     }
     if write {
-        rw_segs(first, &whole, true, sleep)?;
+        rw_segs(k, first, &whole, true, sleep)?;
     }
     Ok(())
 }
 
 /// LBA の大きさ (バイト: 512 か 4096。区画表の LBA)
-pub fn lba_size() -> usize {
-    NVME.get().as_ref().map_or(SECTOR, |d| 1 << d.lba_shift)
+pub fn lba_size(k: usize) -> usize {
+    NVME.get().get(k).map_or(SECTOR, |d| 1 << d.lba_shift)
 }
 
 /// 写しのページを通して読み書きする (そろわないメモリ。ページはそのたびにとる: 眠っているあいだにほかの人も使うから)
-fn bounced(sector: u64, segs: &[(*mut u8, usize)], write: bool, sleep: bool) -> Result<(), i64> {
-    let lba = 1usize << disk().lba_shift;
+fn bounced(k: usize, sector: u64, segs: &[(*mut u8, usize)], write: bool, sleep: bool) -> Result<(), i64> {
+    let lba = 1usize << disk(k).lba_shift;
     let Some(bounce) = crate::kalloc::alloc() else { return Err(-EIO) };
-    let r = bounced_in(bounce, lba, sector, segs, write, sleep);
+    let r = bounced_in(k, bounce, lba, sector, segs, write, sleep);
     crate::kalloc::free(bounce);
     r
 }
 
-fn bounced_in(bounce: *mut u8, lba: usize, sector: u64, segs: &[(*mut u8, usize)], write: bool, sleep: bool) -> Result<(), i64> {
+fn bounced_in(k: usize, bounce: *mut u8, lba: usize, sector: u64, segs: &[(*mut u8, usize)], write: bool, sleep: bool) -> Result<(), i64> {
     let mut at = sector;
     // かたまりをこえてつづく 1 本のバイトの並びとして、1 ページずつ
     let total: usize = segs.iter().map(|s| s.1).sum();
@@ -1043,7 +1070,7 @@ fn bounced_in(bounce: *mut u8, lba: usize, sector: u64, segs: &[(*mut u8, usize)
         if write {
             copy(true);
         }
-        command(disk(), at, &[v2p(bounce as usize) as u64], n, write, sleep)?;
+        command(k, at, &[v2p(bounce as usize) as u64], n, write, sleep)?;
         if !write {
             copy(false);
         }
@@ -1054,8 +1081,9 @@ fn bounced_in(bounce: *mut u8, lba: usize, sector: u64, segs: &[(*mut u8, usize)
 }
 
 /// 1 つの読み書きのコマンド (pages: ページごとの物理アドレス。はじめのものだけページの途中からでよい)
-fn command(d: &Nvme, sector: u64, pages: &[u64], bytes: usize, write: bool, sleep: bool) -> Result<(), i64> {
-    if write && !WRITABLE.load(core::sync::atomic::Ordering::Relaxed) {
+fn command(k: usize, sector: u64, pages: &[u64], bytes: usize, write: bool, sleep: bool) -> Result<(), i64> {
+    let d = disk(k);
+    if write && !d.writable {
         return Err(-EROFS);
     }
     if bytes % (1 << d.lba_shift) != 0 {
@@ -1063,7 +1091,7 @@ fn command(d: &Nvme, sector: u64, pages: &[u64], bytes: usize, write: bool, slee
     }
     let slba = (sector * SECTOR as u64) >> d.lba_shift;
     let nlb = (bytes >> d.lba_shift) as u32 - 1;
-    let r = exec(Span::new(sector, (bytes / SECTOR) as u64, write), sleep, |table| {
+    let r = exec(k, Span::new(sector, (bytes / SECTOR) as u64, write), sleep, |table| {
         let prp2 = match pages.len() {
             1 => 0,
             2 => pages[1],
@@ -1085,22 +1113,22 @@ fn command(d: &Nvme, sector: u64, pages: &[u64], bytes: usize, write: bool, slee
         }
     });
     if write {
-        disk().unflushed.wrote();
+        disk(k).unflushed.wrote();
     }
     r.map_err(|st| {
-        println!("nvme: {} of sector {} failed (status {:#x})", if write { "write" } else { "read" }, sector, st);
+        println!("nvme{}: {} of sector {} failed (status {:#x})", k, if write { "write" } else { "read" }, sector, st);
         -EIO
     })
 }
 
 /// I/O のコマンドを 1 つ出して終わるまで待つ。span は触るセクタ、make は、札のページを使ってコマンドを作る。しくじれば状態
-fn exec(span: Span, sleep: bool, make: impl FnOnce(*mut u64) -> Cmd) -> Result<(), u16> {
+fn exec(k: usize, span: Span, sleep: bool, make: impl FnOnce(*mut u64) -> Cmd) -> Result<(), u16> {
     let t0 = crate::timer::uptime_ns();
-    let reap = || complete(disk()) || watch(disk());
+    let reap = || complete(disk(k)) || watch(disk(k));
     let mut done: Option<u16> = None;
     let done = &raw mut done;
-    let tag = blkq::enter(|| &mut disk().bq, span, done, sleep, reap);
-    let d = disk();
+    let tag = blkq::enter(|| &mut disk(k).bq, span, done, sleep, reap);
+    let d = disk(k);
     let s = &mut d.slots[tag];
     (s.cmd, s.tries) = (Cmd { nsid: d.nsid, ..make(s.page) }, 0);
     if d.state == State::Dead {
@@ -1111,7 +1139,9 @@ fn exec(span: Span, sleep: bool, make: impl FnOnce(*mut u64) -> Cmd) -> Result<(
     let st = blkq::wait(done, sleep, reap);
     crate::smp::disk_wait(t0, sleep);
     if st != 0 {
-        IO_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if k == 0 {
+            IO_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
         return Err(st);
     }
     Ok(())
@@ -1119,13 +1149,13 @@ fn exec(span: Span, sleep: bool, make: impl FnOnce(*mut u64) -> Cmd) -> Result<(
 
 /// 書き込みのキャッシュをディスクへ (Linux の REQ_PREFLUSH: nvme_setup_flush)。VWC がないか、前の flush から書いていな
 /// ければ何もしない。sleep なら眠って待つ。flush のコマンドを出したら true
-pub fn flush(sleep: bool) -> Result<bool, i64> {
-    if !NVME.get().as_ref().is_some_and(|d| d.ident.vwc) {
+pub fn flush(k: usize, sleep: bool) -> Result<bool, i64> {
+    if !ident(k).is_some_and(|i| i.vwc) {
         return Ok(false);
     }
-    crate::block::flush_cache(|| NVME.get().as_mut().map(|d| &mut d.unflushed).ok_or(-EIO), sleep, || {
-        exec(Span::NONE, sleep, |_| Cmd { cdw0: IO_FLUSH as u32, ..Default::default() }).map_err(|st| {
-            println!("nvme: flush failed (status {:#x})", st);
+    crate::block::flush_cache(|| NVME.get().get_mut(k).map(|d| &mut d.unflushed).ok_or(-EIO), sleep, || {
+        exec(k, Span::NONE, sleep, |_| Cmd { cdw0: IO_FLUSH as u32, ..Default::default() }).map_err(|st| {
+            println!("nvme{}: flush failed (status {:#x})", k, st);
             -EIO
         })
     })
@@ -1137,13 +1167,13 @@ pub fn flush(sleep: bool) -> Result<bool, i64> {
 /// 上限) に分け、分けるところは gran セクタ (discard_granularity) にそろえる。範囲は LBA にそろって namespace の中で
 /// なければ EINVAL。できなければ EOPNOTSUPP、書いてよいディスクでなければ EROFS。sleep なら眠って待つ (ext4 の FITRIM は
 /// 眠らない: 眠るとそのあいだにほかが空きを使いはじめる)
-pub fn discard(sector: u64, count: u64, zero: bool, max: u64, gran: u64, sleep: bool) -> Result<u64, i64> {
-    let Some(d) = NVME.get().as_mut() else { return Err(-EIO) };
+pub fn discard(k: usize, sector: u64, count: u64, zero: bool, max: u64, gran: u64, sleep: bool) -> Result<u64, i64> {
+    let Some(d) = NVME.get().get(k) else { return Err(-EIO) };
     let hw = if zero { d.zeroes_max } else { d.discard_max } as u64;
     if hw == 0 {
         return Err(-EOPNOTSUPP);
     }
-    if !WRITABLE.load(core::sync::atomic::Ordering::Relaxed) {
+    if !d.writable {
         return Err(-EROFS);
     }
     let spl = 1u64 << (d.lba_shift - 9);
@@ -1165,7 +1195,7 @@ pub fn discard(sector: u64, count: u64, zero: bool, max: u64, gran: u64, sleep: 
             n -= (s + n) % gran;
         }
         let (slba, nlb) = (s / spl, n / spl);
-        let r = exec(Span::new(s, n, true), sleep, |page| {
+        let r = exec(k, Span::new(s, n, true), sleep, |page| {
             if dsm {
                 // 範囲: cattr (0)、LBA の数 (1 から数える)、はじめの LBA (struct nvme_dsm_range)。ページののこりは 0 に: Linux
                 // も、範囲の数を見ずに 256 こぶん読む装置のために 4 KiB をとる
@@ -1179,9 +1209,9 @@ pub fn discard(sector: u64, count: u64, zero: bool, max: u64, gran: u64, sleep: 
                 Cmd { cdw0: IO_WRITE_ZEROES as u32, cdw10: slba as u32, cdw11: (slba >> 32) as u32, cdw12: (nlb - 1) as u32 & 0xffff, ..Default::default() }
             }
         });
-        disk().unflushed.wrote();
+        disk(k).unflushed.wrote();
         r.map_err(|st| {
-            println!("nvme: {} of sector {} + {} failed (status {:#x})", if dsm { "deallocate" } else { "write zeroes" }, s, n, st);
+            println!("nvme{}: {} of sector {} + {} failed (status {:#x})", k, if dsm { "deallocate" } else { "write zeroes" }, s, n, st);
             -EIO
         })?;
         s += n;
@@ -1190,40 +1220,40 @@ pub fn discard(sector: u64, count: u64, zero: bool, max: u64, gran: u64, sleep: 
     Ok(cmds)
 }
 
-pub fn read(sector: u64, buf: &mut [u8]) -> Result<(), i64> {
-    rw_segs(sector, &[(buf.as_mut_ptr(), buf.len())], false, false)
+pub fn read(k: usize, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
+    rw_segs(k, sector, &[(buf.as_mut_ptr(), buf.len())], false, false)
 }
 
 /// 眠って待つ read (眠ってよいところだけ)
-pub fn read_wait(sector: u64, buf: &mut [u8]) -> Result<(), i64> {
-    rw_segs(sector, &[(buf.as_mut_ptr(), buf.len())], false, true)
+pub fn read_wait(k: usize, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
+    rw_segs(k, sector, &[(buf.as_mut_ptr(), buf.len())], false, true)
 }
 
-pub fn write(sector: u64, buf: &[u8]) -> Result<(), i64> {
-    rw_segs(sector, &[(buf.as_ptr() as *mut u8, buf.len())], true, false)
+pub fn write(k: usize, sector: u64, buf: &[u8]) -> Result<(), i64> {
+    rw_segs(k, sector, &[(buf.as_ptr() as *mut u8, buf.len())], true, false)
 }
 
 /// ちぎれずに書く (RWF_ATOMIC: block::atomic_write がたしかめたもの)。1 つの Write のコマンドで出す: 2 つに分けなければ
 /// ならないもの (4 バイトにそろわないメモリか、1 つのコマンドのページより多い) は書かずに EINVAL。NVMe に atomic の
 /// コマンドはなく、NAWUPF の大きさまでの 1 つの Write が電源が落ちてもちぎれない (Linux の nvme_valid_atomic_write)
-pub fn write_atomic(sector: u64, buf: &[u8]) -> Result<(), i64> {
-    let max_pages = disk().max_pages;
+pub fn write_atomic(k: usize, sector: u64, buf: &[u8]) -> Result<(), i64> {
+    let max_pages = disk(k).max_pages;
     let (va, n) = (buf.as_ptr() as usize, buf.len());
     // LBA にそろわないもの (rw_segs が読んで書きもどす) は、1 つのコマンドにならない
-    let lba = lba_size() as u64;
+    let lba = lba_size(k) as u64;
     if n == 0 || va % 4 != 0 || (va % PAGE + n).div_ceil(PAGE) > max_pages || (sector * SECTOR as u64 | n as u64) % lba != 0 {
         return Err(-EINVAL);
     }
-    rw_segs(sector, &[(buf.as_ptr() as *mut u8, n)], true, false)
+    rw_segs(k, sector, &[(buf.as_ptr() as *mut u8, n)], true, false)
 }
 
 /// 眠って待つ write
-pub fn write_wait(sector: u64, buf: &[u8]) -> Result<(), i64> {
-    rw_segs(sector, &[(buf.as_ptr() as *mut u8, buf.len())], true, true)
+pub fn write_wait(k: usize, sector: u64, buf: &[u8]) -> Result<(), i64> {
+    rw_segs(k, sector, &[(buf.as_ptr() as *mut u8, buf.len())], true, true)
 }
 
 /// pages (each バイトずつ) へ、つづけて sector から読み書きする (写さずに: PRP でページごとに渡す)
-pub fn rw_pages(sector: u64, pages: &[*mut u8], each: usize, write: bool, sleep: bool) -> Result<(), i64> {
+pub fn rw_pages(k: usize, sector: u64, pages: &[*mut u8], each: usize, write: bool, sleep: bool) -> Result<(), i64> {
     let segs: alloc::vec::Vec<(*mut u8, usize)> = pages.iter().map(|&p| (p, each)).collect();
-    rw_segs(sector, &segs, write, sleep)
+    rw_segs(k, sector, &segs, write, sleep)
 }

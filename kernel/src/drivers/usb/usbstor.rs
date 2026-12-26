@@ -35,7 +35,6 @@
 use crate::block::{self, Gendisk, SD_MAJOR, SECTOR, Unflushed};
 use crate::cell::Bkl;
 use crate::usb::{self, Seg, Urb};
-use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -951,20 +950,6 @@ fn find_iface(cd: &[u8]) -> Option<(u8, (u8, (u8, u16, u8)), (u8, (u8, u16, u8))
     Some((found?, ein?, eout?))
 }
 
-/// sd の名前 (Linux の sd_format_disk_name: a..z、aa..zz、aaa..)
-pub fn sd_name(mut i: u32) -> String {
-    let mut s = Vec::new();
-    loop {
-        s.push(b'a' + (i % 26) as u8);
-        if i < 26 {
-            break;
-        }
-        i = i / 26 - 1;
-    }
-    s.reverse();
-    alloc::format!("sd{}", core::str::from_utf8(&s).unwrap_or(""))
-}
-
 /// 口をつかんでディスクを数える (Linux の storage_probe、usb_stor_scan_dwork、scsi_scan_host と sd_probe)
 fn attach(b: u8, d: u8) {
     let Some(bu) = usb::buses().get(b as usize) else { return };
@@ -1125,7 +1110,7 @@ fn probe(k: usize) -> Result<(), i64> {
     let index = block::next_sd();
     let s = STORS.get()[k].as_mut().ok_or(-ENODEV)?;
     (s.blocks, s.bsize, s.ro, s.index, s.wce, s.fua) = (blocks, bsize, ro, index, wce, fua);
-    let name = sd_name(index);
+    let name = block::disk_letters("sd", index);
     // queue/ に見せるもの (Linux の sd: 回るディスク、add_random、1 つの要求は max_sectors まで、タグは can_queue の 1、
     // タイムアウトは SD_TIMEOUT の 30 秒)。先読みは blkqueue.rs が blk_apply_bdi_limits で (max_sectors の 2 倍、
     // 128 KiB より小さくはしない)

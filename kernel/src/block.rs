@@ -253,6 +253,16 @@ pub type Discard = fn(usize, u64, u64, u64, u64, bool) -> Result<u64, i64>;
 /// sd の major (Linux の SCSI_DISK0_MAJOR)。ディスクごとに 16 の minor (区画は 15 まで)
 pub const SD_MAJOR: u32 = 8;
 
+/// ディスクの字の名前: sda …… sdz、sdaa (Linux の sd_format_disk_name、virtblk_name_format)
+pub fn disk_letters(kind: &str, mut i: u32) -> String {
+    let mut s = alloc::vec![(b'a' + (i % 26) as u8) as char];
+    while i >= 26 {
+        i = i / 26 - 1;
+        s.push((b'a' + (i % 26) as u8) as char);
+    }
+    kind.chars().chain(s.into_iter().rev()).collect()
+}
+
 /// 次の sdX の番号 (いちばん小さい空き。USB のストレージと SATA で分けあう)
 pub fn next_sd() -> u32 {
     let used = |i: u32| DISKS.get().iter().flatten().any(|g| g.major == SD_MAJOR && g.first_minor == i * 16);
@@ -531,10 +541,16 @@ pub fn add_disk(mut g: Gendisk, sectors: u64) -> u8 {
     // 根のディスクと決まるまでは書かせない (init が root の区画を見つけたら外す)
     g.ro_set = !write_all() as u32;
     g.seq = DISKSEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let (read, key, seq) = (g.read, g.key, g.seq);
+    if g.major == BLKEXT_MAJOR {
+        // blkext の番号は、ディスクの番号 (上の 12 ビット) と区画の番号から (dev_of_part)
+        g.first_minor = (disk as u32) << 8;
+    }
+    let (read, key, seq, spl) = (g.read, g.key, g.seq, (g.hw.logical as usize / SECTOR) as u64);
     // 区画表を読むあいだに眠ることがあるので、場所と番号を先にとる (読みおわるまで、区画はなし)
     DISKS.get()[k] = Some(g);
-    let found = ptable::scan(&|s, b| read(key, s, b, true), sectors, 1).unwrap_or_default();
+    // 起動のときは、まだ眠れる人がいない
+    let sleep = crate::proc::try_current().is_some();
+    let found = ptable::scan(&|s, b| read(key, s, b, sleep), sectors, spl).unwrap_or_default();
     let Some(g) = gendisk(disk).filter(|g| g.seq == seq) else { return disk };
     g.parts = alloc::vec![Part { start: 0, len: sectors, num: 0, disk }];
     g.info = alloc::vec![Info::NONE];
@@ -720,8 +736,8 @@ fn dev() -> Result<Dev, i64> {
 
 fn raw_read(d: Dev, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
     match d {
-        Dev::Virtio => virtio_blk::read(sector, buf),
-        Dev::Nvme => nvme::read(sector, buf),
+        Dev::Virtio => virtio_blk::read(0, sector, buf),
+        Dev::Nvme => nvme::read(0, sector, buf),
         Dev::Sd => sd::read(sector, buf),
     }
 }
@@ -729,8 +745,8 @@ fn raw_read(d: Dev, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
 /// 眠って待つ読み (virtio と NVMe。SD はいままでどおり回って待つ)
 fn raw_read_wait(d: Dev, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
     match d {
-        Dev::Virtio => virtio_blk::read_wait(sector, buf),
-        Dev::Nvme => nvme::read_wait(sector, buf),
+        Dev::Virtio => virtio_blk::read_wait(0, sector, buf),
+        Dev::Nvme => nvme::read_wait(0, sector, buf),
         Dev::Sd => sd::read(sector, buf),
     }
 }
@@ -738,16 +754,16 @@ fn raw_read_wait(d: Dev, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
 /// 眠って待つ書き (virtio と NVMe。SD はいままでどおり回って待つ)
 fn raw_write_wait(d: Dev, sector: u64, buf: &[u8]) -> Result<(), i64> {
     match d {
-        Dev::Virtio => virtio_blk::write_wait(sector, buf),
-        Dev::Nvme => nvme::write_wait(sector, buf),
+        Dev::Virtio => virtio_blk::write_wait(0, sector, buf),
+        Dev::Nvme => nvme::write_wait(0, sector, buf),
         Dev::Sd => sd::write(sector, buf),
     }
 }
 
 fn raw_write(d: Dev, sector: u64, buf: &[u8]) -> Result<(), i64> {
     match d {
-        Dev::Virtio => virtio_blk::write(sector, buf),
-        Dev::Nvme => nvme::write(sector, buf),
+        Dev::Virtio => virtio_blk::write(0, sector, buf),
+        Dev::Nvme => nvme::write(0, sector, buf),
         Dev::Sd => sd::write(sector, buf),
     }
 }
@@ -928,19 +944,20 @@ pub fn read_only(p: &Part) -> bool {
 fn set_read_only(p: &Part, on: bool) {
     let bit = 1 << p.num.min(31);
     let set = |v: u32| if on { v | bit } else { v & !bit };
-    let v = match gendisk(p.disk) {
+    // NVMe はドライバも自分で見る
+    match gendisk(p.disk) {
         Some(g) => {
             g.ro_set = set(g.ro_set);
-            g.ro_set
+            if g.major == NVME_MAJOR {
+                nvme::set_writable(g.key, g.ro_set & 1 == 0);
+            }
         }
         None => {
             RO0.store(set(RO0.load(Ordering::Relaxed)), Ordering::Relaxed);
-            RO0.load(Ordering::Relaxed)
+            if DEV.val() == Some(Dev::Nvme) {
+                nvme::set_writable(0, RO0.load(Ordering::Relaxed) & 1 == 0);
+            }
         }
-    };
-    if p.disk == 0 && DEV.val() == Some(Dev::Nvme) {
-        // NVMe はドライバも自分で見る
-        nvme::set_writable(v & 1 == 0);
     }
 }
 
@@ -1073,11 +1090,14 @@ pub fn queue_hw(disk: u8) -> crate::blkqueue::Hw {
     if let Some(g) = gendisk(disk) {
         return crate::blkqueue::Hw { wc: g.wce, ..g.hw };
     }
-    let l = hw_limits(&root_disk());
-    let d = dev().ok();
+    drv_hw(dev().ok(), 0, &hw_limits(&root_disk()))
+}
+
+/// ドライバ d の k 番目のディスク (形は l) の、queue/ に見せるもの
+fn drv_hw(d: Option<Dev>, k: usize, l: &Limits) -> crate::blkqueue::Hw {
     let wc = match d {
-        Some(Dev::Virtio) => virtio_blk::writeback() == Some(true),
-        Some(Dev::Nvme) => nvme::ident().is_some_and(|i| i.vwc),
+        Some(Dev::Virtio) => virtio_blk::writeback(k) == Some(true),
+        Some(Dev::Nvme) => nvme::ident(k).is_some_and(|i| i.vwc),
         _ => false,
     };
     crate::blkqueue::Hw {
@@ -1086,7 +1106,7 @@ pub fn queue_hw(disk: u8) -> crate::blkqueue::Hw {
         wc,
         fua: d == Some(Dev::Nvme) && wc,
         max_hw_sectors: match d {
-            Some(Dev::Nvme) => (nvme::max_pages() * crate::memlayout::PGSIZE / SECTOR) as u32,
+            Some(Dev::Nvme) => (nvme::max_pages(k) * crate::memlayout::PGSIZE / SECTOR) as u32,
             // SDHCI の BLKSIZECNT のブロックの数 (16 ビット)
             Some(Dev::Sd) => 0xffff,
             _ => u32::MAX,
@@ -1208,11 +1228,11 @@ fn rw_pages(p: &Part, sector: u64, pages: &[*mut u8], each: usize, write: bool, 
     }
     let d = dev()?;
     // 写さずに渡せるのは virtio でかたまりを 2 つ以上入れられるときと NVMe (ページごとの PRP)。ほかは 1 つのバッファに写して
-    let direct = (d == Dev::Virtio && virtio_blk::max_segs() > 1) || d == Dev::Nvme;
+    let direct = (d == Dev::Virtio && virtio_blk::max_segs(0) > 1) || d == Dev::Nvme;
     let per = match d {
-        Dev::Virtio if direct => virtio_blk::max_segs(),
+        Dev::Virtio if direct => virtio_blk::max_segs(0),
         // 1 つのコマンドのページの数 (each がページより小さければ、そのぶん多く)
-        Dev::Nvme => (nvme::max_pages() * crate::memlayout::PGSIZE / each.max(1)).max(1),
+        Dev::Nvme => (nvme::max_pages(0) * crate::memlayout::PGSIZE / each.max(1)).max(1),
         _ => pages.len().max(1),
     };
     let spp = (each / SECTOR) as u64;
@@ -1222,8 +1242,8 @@ fn rw_pages(p: &Part, sector: u64, pages: &[*mut u8], each: usize, write: bool, 
         let t0 = crate::timer::uptime_ns();
         crate::trace::blk(write, p.start + at, n);
         let r = match d {
-            Dev::Nvme => nvme::rw_pages(p.start + at, chunk, each, write, sleep),
-            Dev::Virtio if direct => virtio_blk::rw_pages(p.start + at, chunk, each, write, sleep),
+            Dev::Nvme => nvme::rw_pages(0, p.start + at, chunk, each, write, sleep),
+            Dev::Virtio if direct => virtio_blk::rw_pages(0, p.start + at, chunk, each, write, sleep),
             _ => bounced(d, p.start + at, chunk, each, write, sleep),
         };
         crate::trace::blk_done(t0);
@@ -1298,8 +1318,8 @@ pub fn flush(p: &Part, sleep: bool) -> Result<(), i64> {
         let Ok(d) = dev() else { return Ok(()) };
         let _p = crate::prof::span("block:flush");
         match d {
-            Dev::Virtio => virtio_blk::flush(sleep),
-            Dev::Nvme => nvme::flush(sleep),
+            Dev::Virtio => virtio_blk::flush(0, sleep),
+            Dev::Nvme => nvme::flush(0, sleep),
             Dev::Sd => Ok(false),
         }
         .inspect_err(|&e| failed(p, 2, 0, e))?
@@ -1428,7 +1448,7 @@ fn atomic_write(
     let t0 = crate::timer::uptime_ns();
     crate::trace::blk(true, p.start + sector, len / SECTOR as u64);
     let r = match dev() {
-        Ok(Dev::Nvme) if p.disk == 0 => nvme::write_atomic(p.start + sector, buf),
+        Ok(Dev::Nvme) if p.disk == 0 => nvme::write_atomic(0, p.start + sector, buf),
         _ => Err(-EOPNOTSUPP),
     };
     crate::trace::blk_done(t0);
@@ -1454,7 +1474,7 @@ pub fn write_atomic(p: &Part, sector: u64, buf: &[u8]) -> Result<(), i64> {
     let t0 = crate::timer::uptime_ns();
     crate::trace::blk(true, p.start + sector, n);
     let r = match dev() {
-        Ok(Dev::Nvme) if p.disk == 0 => nvme::write_atomic(p.start + sector, buf),
+        Ok(Dev::Nvme) if p.disk == 0 => nvme::write_atomic(0, p.start + sector, buf),
         _ => Err(-95),
     };
     crate::trace::blk_done(t0);
@@ -1475,8 +1495,8 @@ fn hw_limits(p: &Part) -> Limits {
             discard_segs: (g.hw.discard_max != 0) as u32,
             ..Limits::of(g.hw.logical)
         }),
-        Ok(Dev::Virtio) => virtio_blk::limits(),
-        Ok(Dev::Nvme) => nvme::limits(),
+        Ok(Dev::Virtio) => virtio_blk::limits(0),
+        Ok(Dev::Nvme) => nvme::limits(0),
         // Linux の mmc の MMC_QUEUE_DEPTH
         Ok(Dev::Sd) => Some(Limits { depth: 64, ..Limits::of(SECTOR as u32) }),
         _ => None,
@@ -1549,7 +1569,7 @@ fn discard_part(p: &Part, mine: bool, sector: u64, count: u64, zero: bool) -> Re
     let _p = crate::prof::span("block:discard");
     let t0 = crate::timer::uptime_ns();
     let hw = match dev() {
-        Ok(Dev::Virtio) if p.disk == 0 => virtio_blk::discard(s, count, zero, false),
+        Ok(Dev::Virtio) if p.disk == 0 => virtio_blk::discard(0, s, count, zero, false),
         // NVMe の deallocate は大きなディスクでは長くかかることがあるので、眠って待つ (使っている区画にはかからない)
         Ok(Dev::Nvme) if p.disk == 0 => nvme_discard(p, s, count, zero, true),
         _ if p.disk != 0 && !zero => gd_discard(p, s, count, true),
@@ -1580,7 +1600,7 @@ fn nvme_discard(p: &Part, sector: u64, count: u64, zero: bool, sleep: bool) -> R
     if max == 0 {
         return Err(-95);
     }
-    nvme::discard(sector, count, zero, max as u64, l.discard_gran as u64 / SECTOR as u64, sleep)
+    nvme::discard(0, sector, count, zero, max as u64, l.discard_gran as u64 / SECTOR as u64, sleep)
 }
 
 /// 足したディスクの捨てる (SATA の TRIM)。上限は nvme_discard と同じに
@@ -1603,7 +1623,7 @@ pub fn discard_free(p: &Part, sector: u64, count: u64) -> Result<(), i64> {
     let _p = crate::prof::span("block:discard");
     let t0 = crate::timer::uptime_ns();
     let n = match dev() {
-        Ok(Dev::Virtio) if p.disk == 0 && !read_only(p) => virtio_blk::discard(p.start + sector, count, false, false),
+        Ok(Dev::Virtio) if p.disk == 0 && !read_only(p) => virtio_blk::discard(0, p.start + sector, count, false, false),
         Ok(Dev::Nvme) if p.disk == 0 && !read_only(p) => nvme_discard(p, p.start + sector, count, false, false),
         _ if p.disk != 0 && !read_only(p) => gd_discard(p, p.start + sector, count, false),
         _ => Err(-95),
@@ -1622,8 +1642,8 @@ pub fn write_cache(disk: u8) -> bool {
         return g.wce;
     }
     match dev() {
-        Ok(Dev::Virtio) => virtio_blk::writeback() == Some(true),
-        Ok(Dev::Nvme) => nvme::ident().is_some_and(|i| i.vwc),
+        Ok(Dev::Virtio) => virtio_blk::writeback(0) == Some(true),
+        Ok(Dev::Nvme) => nvme::ident(0).is_some_and(|i| i.vwc),
         _ => false,
     }
 }
@@ -1668,6 +1688,11 @@ pub fn virtio_index() -> Option<usize> {
     if DEV.val() == Some(Dev::Virtio) { virtio_blk::virtio_index() } else { None }
 }
 
+/// はじめのディスクが NVMe か
+pub fn on_nvme() -> bool {
+    DEV.val() == Some(Dev::Nvme)
+}
+
 /// ディスクの minor の数 (Linux の disk->minors: /sys/block/*/range。virtblk は 16、mmcblk は 8、NVMe は 0 (区画は blkext))
 pub fn minors() -> u32 {
     match DEV.val() {
@@ -1699,8 +1724,8 @@ fn hex16(s: &str) -> Option<[u8; 16]> {
 enum Want {
     /// はじめのディスクの区画の番号
     Num(usize),
-    /// 足したディスクの名前と区画の番号 (sda と 2)
-    Sd(String, usize),
+    /// 足したディスクの名前と区画の番号 (sda と 2、nvme1n1 と 2)
+    Named(String, usize),
     /// PARTUUID (GPT の区画の GUID か、MBR のディスクの署名と番号。小文字)
     PartUuid(String),
     /// ext の UUID
@@ -1717,7 +1742,7 @@ impl Want {
     fn is(&self, p: &Part, uuid: &str) -> bool {
         match self {
             Want::Num(n) => p.disk == 0 && *n == p.num,
-            Want::Sd(name, n) => *n == p.num && gendisk(p.disk).is_some_and(|g| g.name == *name),
+            Want::Named(name, n) => *n == p.num && gendisk(p.disk).is_some_and(|g| g.name == *name),
             Want::PartUuid(u) => p.num != 0 && u == uuid,
             Want::FsUuid(u) => fs_uuid(p) == Some(*u),
         }
@@ -1734,8 +1759,12 @@ fn parse_root(r: &str) -> Option<Want> {
     // 最後の数字 (vda2 の 2、mmcblk0p2 の 2)
     let digits = r.len() - r.trim_end_matches(|c: char| c.is_ascii_digit()).len();
     let (name, n) = r.split_at(r.len() - digits);
-    if let Some(sd) = name.strip_prefix("/dev/").filter(|s| s.starts_with("sd")) {
-        return Some(Want::Sd(sd.into(), n.parse().unwrap_or(0)));
+    let disk = name.strip_prefix("/dev/").unwrap_or("");
+    if disk.starts_with("sd") || disk.starts_with("vd") && disk != "vda" {
+        return Some(Want::Named(disk.into(), n.parse().unwrap_or(0)));
+    }
+    if let Some(nvme) = disk.strip_suffix('p').filter(|d| d.starts_with("nvme") && *d != "nvme0n1") {
+        return Some(Want::Named(nvme.into(), n.parse().unwrap_or(0)));
     }
     (r.contains('p') || r.starts_with("/dev/vd")).then(|| n.parse::<usize>().ok().map(Want::Num)).flatten()
 }
@@ -1759,12 +1788,11 @@ fn init() -> bool {
     // rd.modules_load=nvme なら、起こすだけで、root には選ばない: 読むだけのまま (ほかの OS のディスクを読むため)
     let named = arg.is_some_and(|r| r.starts_with("/dev/nvme"));
     let look = !named && !all && early("nvme");
-    let dev = if named && nvme::init() {
+    let (nv, vd) = ((named || all || look) && nvme::init(), virtio_blk::init());
+    let dev = if nv && (named || !vd) {
         Some(Dev::Nvme)
-    } else if virtio_blk::init() {
+    } else if vd {
         Some(Dev::Virtio)
-    } else if !named && (all || look) && nvme::init() {
-        Some(Dev::Nvme)
     } else if sd::init() {
         Some(Dev::Sd)
     } else {
@@ -1781,18 +1809,21 @@ fn init() -> bool {
             println!("block: leaving the SATA disks alone (rd.modules_load=ahci or aios.disks=all to use them)");
         }
     }
+    (0..nvme::count()).for_each(|k| nvme::set_writable(k, all));
     let mut root = None;
     if let Some(d) = dev {
         DEV.set(Some(d));
         RO0.store(!all as u32, Ordering::Relaxed);
-        nvme::set_writable(all);
         root = scan_first(d, want.as_ref()).filter(|_| !(look && d == Dev::Nvme));
-        if look && d == Dev::Nvme {
-            println!("block: the NVMe disk is read-only");
-        }
     }
+    if look && nv {
+        println!("block: the NVMe disk is read-only");
+    }
+    // ルートのディスクのほかの virtio-blk と NVMe は、足したディスクに
+    ((dev == Some(Dev::Virtio)) as usize..virtio_blk::count()).for_each(|k| add_more(Dev::Virtio, k));
+    ((dev == Some(Dev::Nvme)) as usize..nvme::count()).for_each(|k| add_more(Dev::Nvme, k));
     if root.is_none() && want.as_ref().is_some_and(Want::added) {
-        root = added_root(want.as_ref().unwrap());
+        root = added_root(want.as_ref().unwrap(), look);
     }
     match &root {
         Some((r, b)) => {
@@ -1811,12 +1842,66 @@ fn init() -> bool {
     root.is_some()
 }
 
+/// ドライバ d の k 番目のディスクを、足したディスクに
+fn add_more(d: Dev, k: usize) {
+    let (name, major, sectors, lim) = match d {
+        Dev::Nvme => (format!("nvme{}n1", k), NVME_MAJOR, nvme::capacity(k), nvme::limits(k)),
+        _ => (disk_letters("vd", k as u32), VD_MAJOR, virtio_blk::capacity(k), virtio_blk::limits(k)),
+    };
+    let (Some(sectors), Some(lim)) = (sectors, lim) else { return };
+    let hw = drv_hw(Some(d), k, &lim);
+    let g = Gendisk {
+        name,
+        major,
+        first_minor: k as u32 * 16,
+        ro: d == Dev::Virtio && virtio_blk::ro(k),
+        parts: alloc::vec![],
+        key: k,
+        read: match d {
+            Dev::Nvme => |k, s, b, sleep| if sleep { nvme::read_wait(k, s, b) } else { nvme::read(k, s, b) },
+            _ => |k, s, b, sleep| if sleep { virtio_blk::read_wait(k, s, b) } else { virtio_blk::read(k, s, b) },
+        },
+        write: match d {
+            Dev::Nvme => |k, s, b, sleep| if sleep { nvme::write_wait(k, s, b) } else { nvme::write(k, s, b) },
+            _ => |k, s, b, sleep| if sleep { virtio_blk::write_wait(k, s, b) } else { virtio_blk::write(k, s, b) },
+        },
+        pages: match d {
+            Dev::Nvme => nvme::rw_pages,
+            _ => |k, s, pages, each, write, sleep| {
+                let n = virtio_blk::max_segs(k);
+                pages.chunks(n).zip(0..).try_for_each(|(c, i)| virtio_blk::rw_pages(k, s + (i * n * each / SECTOR) as u64, c, each, write, sleep))
+            },
+        },
+        flush: match d {
+            Dev::Nvme => |k, sleep| nvme::flush(k, sleep).map(|_| ()),
+            _ => |k, sleep| virtio_blk::flush(k, sleep).map(|_| ()),
+        },
+        discard: match d {
+            _ if lim.discard_max == 0 => None,
+            Dev::Nvme => Some(|k, s, n, max, gran, sleep| nvme::discard(k, s, n, false, max, gran, sleep)),
+            _ => Some(|k, s, n, _, _, sleep| virtio_blk::discard(k, s, n, false, sleep)),
+        },
+        ro_set: 0,
+        wce: hw.wc,
+        info: alloc::vec![],
+        io: alloc::vec![],
+        hw,
+        seq: 0,
+        dead: false,
+        hidden: false,
+        lost: 0,
+        opens: 0,
+        release: |_| {},
+    };
+    add_disk(g, sectors);
+}
+
 /// はじめのディスク d の区画を見て、root と boot を選ぶ。root= がなければ、区画のない ext はディスク全体、あれば
 /// Linux のファイルシステムのはじめのもの
 fn scan_first(d: Dev, want: Option<&Want>) -> Option<(Part, Option<Part>)> {
     let whole = match d {
-        Dev::Virtio => virtio_blk::capacity(),
-        Dev::Nvme => nvme::capacity(),
+        Dev::Virtio => virtio_blk::capacity(0),
+        Dev::Nvme => nvme::capacity(0),
         Dev::Sd => None,
     };
     if let Some(n) = whole {
@@ -1829,7 +1914,7 @@ fn scan_first(d: Dev, want: Option<&Want>) -> Option<(Part, Option<Part>)> {
     }
     let (mut root, mut boot) = (None, None);
     let spl = match d {
-        Dev::Nvme => (nvme::lba_size() / SECTOR) as u64,
+        Dev::Nvme => (nvme::lba_size(0) / SECTOR) as u64,
         _ => 1,
     };
     for f in ptable::scan(&|s, b| raw_read(d, s, b), whole.unwrap_or(u64::MAX), spl).unwrap_or_default() {
@@ -1846,13 +1931,16 @@ fn scan_first(d: Dev, want: Option<&Want>) -> Option<(Part, Option<Part>)> {
     root.map(|r| (r, boot))
 }
 
-/// 足したディスク (SATA と USB のストレージ) から root を探す: なければ USB を起こし、つながるのを待つ
-fn added_root(want: &Want) -> Option<(Part, Option<Part>)> {
+/// 足したディスク (SATA と USB のストレージなど。look なら NVMe はのぞく) から root を探す: なければ USB を起こし、つながるのを待つ
+fn added_root(want: &Want, look: bool) -> Option<(Part, Option<Part>)> {
     const WAIT_MS: u64 = 10_000;
     let mut seen = 0;
     let mut look = || {
         for (_, g) in gendisks().skip(seen) {
             seen += 1;
+            if look && g.major == NVME_MAJOR {
+                continue;
+            }
             if let Some(i) = g.parts.iter().zip(&g.info).position(|(p, i)| want.is(p, &i.uuid)) {
                 let boot = g.parts.iter().zip(&g.info).find(|(_, i)| i.kind == Kind::Boot).map(|(p, _)| *p);
                 return Some((g.parts[i], boot));

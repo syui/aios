@@ -123,7 +123,7 @@ def main():
 
     check("the disk made %d faults and a stall" % log.count("fault"), log.count("fault") == FAULTS and "hang" in log)
     check("the write that failed %d times" % FAULTS, "fault: 0" in text)
-    check("the reset after 30 seconds", len(re.findall("I/O timeout, CSTS .*resetting the controller", text)) == 1 and "nvme: the controller is back" in text)
+    check("the reset after 30 seconds", len(re.findall("I/O timeout, CSTS .*resetting the controller", text)) == 1 and "nvme0: the controller is back" in text)
     check("the write that had no answer", "hang: 0" in text)
     check("the writes that waited", text.count("other: 0") == 4)
     check("no command failed in the end", "\n0\nnvmereset: done" in text and "failed (status" not in text)

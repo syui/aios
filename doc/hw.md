@@ -205,7 +205,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   キューの深さ - 1 で 63 (Linux は 1023)、nuse は起こしたときのもの。USB の urbnum は usb.rs が送った転送の数
   (コントロールと割り込み。Linux はルートハブの割り込みも数える)
 - NVMe (kernel/src/drivers/disk/nvme.rs、Linux の drivers/nvme/host/pci.c): class 01:08:02 の装置 (いまの UEFI の機械のディスク)。
-  はじめの装置の、はじめの使える namespace を /dev/nvme0n1 (259:0。区画は nvme0n1pN で 259:N、Linux の blkext と同じ) に。
+  装置ごとに、はじめの使える namespace を /dev/nvme0n1 (259:0。区画は nvme0n1pN で 259:N、Linux の blkext と同じ)、nvme1n1 … に。
   I/O のキューは 1 つで、要求は 63 まで並べて出す (kernel/src/blkq.rs)。中身はカーネルのページのまま PRP で渡す (写さない。MDTS ごとに分ける)。割り込みは
   MSI-X か INTx (線は分けあう)。探すのは virtio-blk のあと、SD の前。/sys は上の virtio のバスのところ。書き込みの
   キャッシュ (VWC) があれば Flush のコマンドで書き出す (下の「書きこみのキャッシュ」)。30 秒答えのないコマンドがあるか、
@@ -356,8 +356,12 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   rd.modules_load=nvme なら、読むだけで起こす (root には選ばない): Windows の C: を mount -t ntfs3 で読むときに。SATA は
   rd.modules_load=ahci と言われたときだけ (/dev/sdX では、USB のものと分けられない)。`all` なら
   Linux と同じくみな使う。x86_64 は `root` が既定 (ほかの OS のはいった PC で起こすので)、aarch64 は `all`。たしかめは
-  test/x86-disk.py (ほかの OS のはいった NVMe と USB のストレージ 2 つで、触ってはいけないディスクが 1 バイトも変わらない)
-- いまの形: virtio-blk と NVMe は 1 台だけ見る (はじめのもの)
+  test/x86-disk.py (ほかの OS のはいった NVMe と USB のストレージ 2 つで、触ってはいけないディスクが 1 バイトも変わらない。2 台めの
+  virtio-blk と NVMe も)
+- virtio-blk と NVMe は何台でも (vda、vdb …、nvme0n1、nvme1n1 …。NVMe は 1 台に namespace 1 つ)。はじめの 1 台のほかは、USB や SATA と同じ
+  足したディスク (block.rs の add_more): 書いてよいかは上のとおりで、root=/dev/nvme1n1p2 や /dev/vdb1 と名前で root にもできる。/sys では
+  /sys/block/vdb にじかに (SCSI でないので device がない)。まだ: 足した NVMe の /sys/class/nvme、BLKZEROOUT の Write Zeroes (0 を書く)、
+  ちぎれずに書く (RWF_ATOMIC)
 - 画面の字 (kernel/src/fbcon.rs、Linux の simpledrm と fbcon): EFI スタブが ExitBootServices の前に GOP の画面 (じかに書ける、
   4 バイトの点のもの。文字の画面のあるものを先に) を覚え、カーネルの println と panic、コンソールへの write を字で出す。
   シリアルの口がなくてもよい (そのときコンソールの端末の大きさは、画面の桁と行)。字は 8x16 (kernel/src/font.txt: `#` で描いた絵で、ビルドのときに点になる。書きまちがいは

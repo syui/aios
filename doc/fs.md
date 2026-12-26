@@ -333,9 +333,10 @@ test/mkntfs.ps1) を、Windows から見た大きさ、sha256、日時の表 (te
   増えても増えない
 - 大きなロックなしの作る・消す・開く (fastdir.rs) は、ルートだけ。stat と、キャッシュにあるものを読むのは、どれも速い道
 
-まだのもの: 2 台めの virtio-blk と NVMe (読むだけの NVMe は別にある)、loop の上のファイルを swapon (EINVAL)。
+まだのもの: loop の上のファイルを swapon (EINVAL)。
 
-たしかめは test/extmount.c (root。loop。Linux でも同じ答え)、test/datadisk.py (USB: 使う、黙る、引きぬいてさし直す、電源切れ)、
+たしかめは test/extmount.c (root。loop。Linux でも同じ答え)、test/datadisk.py (USB: 使う、黙る、引きぬいてさし直す、電源切れ。
+`--bus=nvme` と `--bus=virtio` で 2 台めの NVMe と virtio-blk も)、
 test/badext.py の `--data`。
 
 ### さいごの空き

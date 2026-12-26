@@ -1,5 +1,5 @@
-// ルートのほかの USB のディスク (/dev/sda、ext4) を、本物のように使う: test/datadisk.py の中で /init として動く。カーネルのコマンドラインの
-// 名前の段を 1 つだけ:
+// ルートのほかのディスク (USB の sda か、dd.dev= の名前のもの。ext4) を、本物のように使う: test/datadisk.py の中で /init として動く。カーネルの
+// コマンドラインの名前の段を 1 つだけ:
 //   use     マウントして、書いて、同期して、キャッシュを捨てて読む。スワップファイル。外して付けなおす
 //   silent  ディスクがときどき 6 秒黙る: そのあいだ、ルートの ext4 とほかのことをする人が、いちばん長く待った時間
 //   pull    同期したあとで引きぬかれる: 書きは EIO になり、外せて、ルートは動きつづける。さし直せば、同期したものがある
@@ -73,6 +73,9 @@ static void drop(void) {
 }
 static const char *dev(void) {
     static char d[16];
+    char *w = strstr(line, "dd.dev=");
+    if (w && sscanf(w, "dd.dev=%9s", d + 5) == 1)
+        return memcpy(d, "/dev/", 5), d;
     for (int t = 0; t < 1500; t++, usleep(20000))
         for (char c = 'a'; c < 'e'; c++) {
             sprintf(d, "/dev/sd%c", c);
