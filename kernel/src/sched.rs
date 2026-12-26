@@ -1,7 +1,7 @@
 // sched.rs: つぎにどのスレッドを走らせるか (Linux の kernel/sched の fair.c と autogroup.c)。
 //
 // 順番を待つものは、スレッドか組 (Ent)。組は、cgroup の cpu の入れもの (cgroup.rs) か、それのないところではセッション (autogroup:
-// setsid のたび)。組の中にもスレッドと組が並び、根から順に「使った時間 ÷ 重み」(v) のいちばん小さいものを選んでおりる。だから、
+// setsid のたび) と、root でない人のセッションをまとめた組 (User)。組の中にもスレッドと組が並び、根から順に「使った時間 ÷ 重み」(v) のいちばん小さいものを選んでおりる。だから、
 // スレッドを何百も作っても、その組の取り分は変わらない。時間は tick でなく本当に走った ns で数える: tick の直前にいつも眠る
 // プログラムも、使っただけ数えられる。
 //
@@ -14,8 +14,8 @@
 use crate::cell::Bkl;
 use crate::proc;
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
-use alloc::rc::Rc;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -516,7 +516,7 @@ pub fn enter(i: usize, g: Gid) {
     climb(me, |e, _| e.on += on);
 }
 
-// ---- セッションごとの組 (Linux の autogroup) ----
+// ---- セッションごとの組 (Linux の autogroup) と、人ごとの組 ----
 
 /// /proc/sys/kernel/sched_autogroup_enabled
 pub static AUTO: AtomicBool = AtomicBool::new(true);
@@ -526,35 +526,101 @@ pub fn set_auto(on: bool) {
     proc::regroup_all();
 }
 
+/// 人ごとの組: aios がえらんだちがい (user-share)。root でない人のセッションは、みなその人の組の中に入る。1 人が (乗っとられた
+/// サービスが) セッションをいくつ作っても、ほかの人と root と cgroup の分は減らない
+struct User {
+    g: Gid,
+    who: u64,
+}
+
+/// 人 (ns::payer) → 組
+static USERS: Bkl<BTreeMap<u64, Weak<User>>> = Bkl::new(BTreeMap::new());
+
+impl User {
+    fn of(who: u64) -> Rc<User> {
+        let all = USERS.get();
+        all.get(&who).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let u = Rc::new(User { g: group_new(ROOT, 1024), who });
+            all.insert(who, Rc::downgrade(&u));
+            u
+        })
+    }
+}
+
+impl Drop for User {
+    fn drop(&mut self) {
+        USERS.get().remove(&self.who);
+        group_free(self.g);
+    }
+}
+
 /// setsid のたびに作り、fork で受けつぐ。cpu の入れものにいないスレッドは、この組に入る
 pub struct Auto {
     pub g: Gid,
-    /// /proc/PID/autogroup の番号と nice
+    /// /proc/PID/autogroup の番号 (はじめのセッションは 0) と nice
     pub id: u64,
     pub nice: Cell<i8>,
+    /// セッションの中の、だれの分か (su や sudo のあとは、同じセッションに 2 人いる)
+    who: u64,
+    _user: Option<Rc<User>>,
 }
 
+/// (番号, 人) → セッションの組
+static AUTOS: Bkl<BTreeMap<(u64, u64), Weak<Auto>>> = Bkl::new(BTreeMap::new());
+
 impl Auto {
-    /// スレッド i の、新しいセッションの組。いまの組の使いすぎは引きつぐ
-    pub fn new(i: usize) -> Rc<Auto> {
+    /// スレッド i の、新しいセッションの組
+    pub fn new(i: usize, who: u64) -> Rc<Auto> {
         static ID: AtomicU64 = AtomicU64::new(0);
-        let g = group_new(ROOT, 1024);
+        Auto::of(i, ID.fetch_add(1, Relaxed) + 1, 0, who)
+    }
+
+    /// セッション id の中の、who の組 (なければ作る。スレッド i のいまの組の使いすぎは引きつぐ)
+    fn of(i: usize, id: u64, nice: i8, who: u64) -> Rc<Auto> {
+        let all = AUTOS.get();
+        if let Some(a) = all.get(&(id, who)).and_then(Weak::upgrade) {
+            return a;
+        }
+        let _nobody = crate::heap::as_tag(0);
+        let user = (who != 0).then(|| User::of(who));
+        let up = user.as_ref().map_or(ROOT, |u| u.g);
+        let g = group_new(up, nice_weight(nice));
         let mut now = proc::sched_ent(i);
-        while now.up != ROOT {
+        while now.up != up && now.up != ROOT {
             now = &mut now.up.get().ent;
         }
-        g.get().ent.v = g.get().ent.v.max(now.v);
-        Rc::new(Auto { g, id: ID.fetch_add(1, Relaxed) + 1, nice: Cell::new(0) })
+        if now.up == up {
+            g.get().ent.v = g.get().ent.v.max(now.v);
+        }
+        let a = Rc::new(Auto { g, id, nice: Cell::new(nice), who, _user: user });
+        all.insert((id, who), Rc::downgrade(&a));
+        a
+    }
+
+    /// スレッド i の組 auto を、いまの人 who のものに (setuid、ユーザーの namespace)。変わったら前のものを返す (i を移してから落とす)
+    pub fn fit(i: usize, auto: &mut Option<Rc<Auto>>, who: u64) -> Option<Rc<Auto>> {
+        let (id, nice, was) = auto.as_ref().map_or((0, 0, 0), |a| (a.id, a.nice.get(), a.who));
+        if was == who {
+            return None;
+        }
+        core::mem::replace(auto, (id != 0 || who != 0).then(|| Auto::of(i, id, nice, who)))
     }
 
     pub fn set_nice(&self, nice: i8) {
-        self.nice.set(nice);
-        group_weight(self.g, proc::NICE_WEIGHT[(nice + 20) as usize]);
+        for a in AUTOS.get().range((self.id, 0)..=(self.id, u64::MAX)).filter_map(|(_, a)| a.upgrade()) {
+            a.nice.set(nice);
+            group_weight(a.g, nice_weight(nice));
+        }
     }
+}
+
+fn nice_weight(nice: i8) -> u32 {
+    proc::NICE_WEIGHT[(nice + 20) as usize]
 }
 
 impl Drop for Auto {
     fn drop(&mut self) {
+        AUTOS.get().remove(&(self.id, self.who));
         group_free(self.g);
     }
 }

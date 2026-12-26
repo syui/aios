@@ -141,7 +141,7 @@ SCHED_FLAG_KEEP_PARAMS でほかの決まりにするのは EINVAL (7.5)。
 ### だれをつぎに走らせるか (kernel/src/sched.rs)
 
 - 順番を待つのは、スレッドか組。組は、cgroup の cpu の入れものごとと、それのないところではセッション (setsid) ごと (Linux の
-  CONFIG_SCHED_AUTOGROUP)。根から順に、使った時間 ÷ 重み (Linux の vruntime) のいちばん小さいものを選んでおりる。セッションが何百
+  CONFIG_SCHED_AUTOGROUP)。root でない人のセッションは、その人の組の中に並ぶ (aios がえらんだちがい user-share)。根から順に、使った時間 ÷ 重み (Linux の vruntime) のいちばん小さいものを選んでおりる。セッションが何百
   スレッドを作っても、ほかのセッションの取り分は変わらない
 - 使った時間は、本当に走った ns で (切りかえと tick でつける)。tick の直前にいつも眠るものも、使っただけ数えられる
 - 待つものがいれば、1 度に走るのは 3 ms まで (`kernel.sched_timeslice_ms`。Linux の base_slice_ns も、4 から 8 CPU で 2.1 から
@@ -153,6 +153,8 @@ SCHED_FLAG_KEEP_PARAMS でほかの決まりにするのは EINVAL (7.5)。
   作ったものに付ける (セッションだけに付けると、同じセッションのほかの人が 1% しか取れなかった)。新しいスレッドとセッションは、作ったものより前には入らない。
   だから、短い子やセッションを次々に作っても、取り分はふえない
 - 並びは CPU みんなで 1 つ。走ってよい CPU の組みあわせごとに分けてあり、出し入れは log n
+- 人は、実の uid (ns::payer。ユーザーの namespace の中は、作った人)。変わったら (setuid、unshare、setns)、同じセッションの中の、
+  その人の組へ移る。番号と nice はセッションのもの
 - `/proc/PID/autogroup` (nice を書ける。負は RLIMIT_NICE か CAP_SYS_NICE、CAP_SYS_ADMIN がなければ 100 ms に 1 度) と
   `kernel.sched_autogroup_enabled` は Linux と同じ
 - ちがい: Linux (7.x) は、組の重みを、中で同時に走れる数だけ (CPU の数まで) ふやす。aios は、どの組も同じ

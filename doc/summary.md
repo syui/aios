@@ -276,7 +276,7 @@ aios のいちばんの特徴はここだと思うよ（`doc/linux.md`）。
 | gpu | hw | Vulkan（venus）、fence の割り込み、実機 |
 | image | pkg | のこりの atproto のサービス、x86_64 |
 
-`doc/better.json` には「Linux よりよくする候補」が 15 個（考え中 6、Linux に合わせて残す 9）。
+`doc/better.json` には「Linux よりよくする候補」が 16 個（考え中 6、Linux に合わせて残す 10）。
 
 ---
 

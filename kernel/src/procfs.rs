@@ -1094,7 +1094,7 @@ impl ProcInode {
             Node::Timers(pid) => timers_text(leader(pid)?),
             Node::Sched(pid) => sched_text(leader_any(pid)?),
             // (はじめの組は根: 何も書かない)
-            Node::Autogroup(pid) => leader_any(pid)?.auto.as_ref().map_or(String::new(), |a| format!("/autogroup-{} nice {}\n", a.id, a.nice.get())),
+            Node::Autogroup(pid) => leader_any(pid)?.auto.as_ref().filter(|a| a.id != 0).map_or(String::new(), |a| format!("/autogroup-{} nice {}\n", a.id, a.nice.get())),
             Node::SmapsRollup(pid) => {
                 crate::vm::smaps_rollup_text(&self.mm_of(self.opened_task(pid)?).ok_or(-ESRCH)?)?
             }
@@ -2130,7 +2130,7 @@ impl Inode for ProcInode {
             }
             NEXT.store(now + 100_000_000, core::sync::atomic::Ordering::Relaxed);
             // (はじめの組は根なので、重みは変えられない)
-            t.auto.as_ref().ok_or_else(crate::why::inval)?.set_nice(v as i8);
+            t.auto.as_ref().filter(|a| a.id != 0).ok_or_else(crate::why::inval)?.set_nice(v as i8);
             return Ok(b.len());
         }
         // /proc/PID/timens_offsets (timens_offsets_write、proc_timens_set_offset): "名前か番号 秒 ナノ秒" の行。読めなければ

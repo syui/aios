@@ -1783,7 +1783,7 @@ pub fn setsid() -> R {
         return Err(-EPERM);
     }
     // 走る順番の組も新しく (Linux の sched_autogroup_create_attach)
-    let auto = crate::sched::Auto::new(me.slot());
+    let auto = crate::sched::Auto::new(me.slot(), crate::ns::payer(&me.cred));
     for th in proc::threads_of(tgid) {
         th.join_pgrp(tgid);
         th.sid = tgid;
