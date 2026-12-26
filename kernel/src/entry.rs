@@ -130,6 +130,10 @@ pub fn enter(tf: &mut TrapFrame, ev: Event, info: u64) {
                 }
             }
             if !matches!(ev, Event::Syscall) {
+                // 起こしたものにゆずる (システムコールは system_call の、割り込みは interrupt のおしまいで)
+                if proc::take_resched() {
+                    proc::yield_now();
+                }
                 proc::check_killed();
                 signal::deliver(tf, None);
             }

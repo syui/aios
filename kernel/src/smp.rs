@@ -636,6 +636,11 @@ pub fn drain_wakes() -> bool {
         }
         woke |= n > 0;
     }
+    // 起こしたものにこの CPU をゆずることになった: ここはユーザーへ戻るときの見なおし (take_resched) のあとか、それのない速い道なので、
+    // 自分に割り込みを送って、戻ったところで見る (前は、つぎの tick まで待たせた)
+    if woke && crate::proc::resched_due() {
+        crate::irq::send_ipi(target(id()));
+    }
     woke
 }
 

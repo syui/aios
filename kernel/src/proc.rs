@@ -3316,10 +3316,17 @@ pub static SCHED_WAKEUP_PREEMPT: core::sync::atomic::AtomicUsize = core::sync::a
 /// CPU ごとの「EL0 へ戻るときにゆずる」印 (起こされたものを、タイムスライスの終わりまで待たせない)
 static RESCHED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// cpu で走っているものに、EL0 へ戻るときにゆずらせる
+/// cpu で走っているものに、EL0 へ戻るときにゆずらせる。もう印がついていれば、頼んだ割り込みがまだ着いていないだけなので、送らない
+/// (Linux の resched_curr)
 pub fn resched(cpu: usize) {
-    RESCHED.fetch_or(1 << cpu, core::sync::atomic::Ordering::AcqRel);
-    crate::smp::kick(cpu);
+    if RESCHED.fetch_or(1 << cpu, core::sync::atomic::Ordering::AcqRel) >> cpu & 1 == 0 {
+        crate::smp::kick(cpu);
+    }
+}
+
+/// この CPU にゆずる印がついているか (消さない)
+pub fn resched_due() -> bool {
+    RESCHED.load(core::sync::atomic::Ordering::Relaxed) >> crate::smp::id() & 1 != 0
 }
 
 /// cpu で走っているもの
