@@ -8,7 +8,8 @@ pkgdesc='aish plugin: the rest of the line from history, proved (ailang, for aio
 arch=('x86_64')
 url='https://git.syui.ai/ai/lang'
 license=('custom' 'Apache-2.0')
-depends=('base')
+# これより前の base の /etc/aishrc は、こちらを読まない
+depends=('base>=0.0.1.r1968')
 _commit=93db54cb72c9ae559c6df24a2e4fcace069c43c4
 _suggest=b0f65673b2f467c303bc741c75700b164269afcdafa18ccb1beecd6ad6beddc1
 source=("git+https://git.syui.ai/ai/lang#commit=$_commit")
