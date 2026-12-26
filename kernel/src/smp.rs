@@ -65,7 +65,7 @@ pub fn target(cpu: usize) -> usize {
     TARGET[cpu].load(Ordering::Relaxed)
 }
 
-/// 仕事がなくて眠っている CPU (ビット)
+/// 仕事がなくて眠っている CPU (ビット)。割り込みを送って起こしたものは、もう外れている
 static IDLE: AtomicUsize = AtomicUsize::new(0);
 
 /// この CPU は眠る / 起きた (スケジューラが、大きなロックを持ったまま呼ぶ)
@@ -91,7 +91,10 @@ pub fn idle(cpu: usize) -> bool {
 /// 眠っている CPU のうち mask にあるもの (走れるようになったものが走ってよい CPU: sched_setaffinity) を n まで
 /// (動けるようになったものの数だけ) 起こす。起こしたものがあれば true。
 /// みな起こすと、起きた CPU がいっせいに大きなロックを取りあい、1 つずつ表を見て「仕事がない」と眠りなおす
-/// あいだ、起こしたものが待たされる (QEMU の TCG で、起こしてから走るまでが 2.4 ms だった)
+/// あいだ、起こしたものが待たされる (QEMU の TCG で、起こしてから走るまでが 2.4 ms だった)。
+/// 起こした CPU の眠りの印は、ここで外す: 起きてくるまえに、また同じ CPU を選ばない (Linux の TIF_NEED_RESCHED も、ついていれば
+/// 割り込みを送らない)。前は、起きて印を自分で外すまで何度でも送ったので、眠っては起こしあう 2 人が、番号の若い CPU (cpu0) を割り込みの
+/// 中に 10 ms も閉じこめ、そのタイマも待たせた
 pub fn wake_idle_in(n: usize, mask: u64) -> bool {
     let idle = IDLE.load(Ordering::Acquire) & !(1 << id()) & mask as usize;
     let mut sent = 0;
@@ -99,12 +102,20 @@ pub fn wake_idle_in(n: usize, mask: u64) -> bool {
         if sent >= n {
             break;
         }
-        if idle & (1 << cpu) != 0 {
-            crate::irq::send_ipi(target(cpu));
+        if idle >> cpu & 1 != 0 && wake(cpu) {
             sent += 1;
         }
     }
     sent > 0
+}
+
+/// cpu が眠っていれば起こす。起こしたら true (眠っていないか、もうだれかが起こしたなら、自分で選びなおす)
+pub fn wake(cpu: usize) -> bool {
+    let sent = cpu != id() && idle(cpu) && IDLE.fetch_and(!(1 << cpu), Ordering::AcqRel) >> cpu & 1 != 0;
+    if sent {
+        crate::irq::send_ipi(target(cpu));
+    }
+    sent
 }
 
 /// ほかの CPU に、EL0 から戻ってくるように知らせる (殺された、シグナルが来た)

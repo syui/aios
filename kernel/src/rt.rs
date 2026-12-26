@@ -147,7 +147,7 @@ pub fn place(p: &Proc, used: &mut u64) {
         let Some(q) = proc::on_cpu(cpu) else {
             // 眠っているか、いま選ぶところ
             *used |= 1 << cpu;
-            crate::smp::kick(cpu);
+            crate::smp::wake(cpu);
             return;
         };
         let key = (prio(q), cpu != p.cpu, cpu);

@@ -2980,10 +2980,12 @@ fn sched() {
 pub fn yield_now() {
     let p = current();
     make_runnable(p);
-    // この CPU で走ってはいけなくなった (sched_setaffinity): 走ってよい CPU を起こす。割りこまれた FIFO / RR は、もっと低いものを
-    // 走らせている CPU へ (Linux の push_rt_task)
-    if rt::prio(p) != 0 || p.affinity >> crate::smp::id() & 1 == 0 {
-        rt::place(p, &mut (1 << crate::smp::id()));
+    // この CPU でほかの人を待つか、もうここでは走れない (sched_setaffinity) なら、走ってよい CPU が眠っていれば起こす (Linux は
+    // tick の nohz_balancer_kick)。前は、こみあった CPU の列にならんだまま、となりの CPU が眠りつづけた。割りこまれた FIFO / RR は、
+    // もっと低いものを走らせている CPU へ (Linux の push_rt_task)
+    let me = crate::smp::id();
+    if rt::prio(p) != 0 || p.affinity >> me & 1 == 0 || rt::waiting(me) {
+        rt::place(p, &mut (1 << me));
     }
     sched();
 }

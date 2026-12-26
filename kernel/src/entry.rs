@@ -23,6 +23,10 @@ pub fn enter(tf: &mut TrapFrame, ev: Event, info: u64) {
     // いま入っているシステムコールの番号 (ほかの入り方は -1: Linux の regs->syscallno。/proc/PID/syscall)
     if from_user {
         proc::current().sysno = if let Event::Syscall = ev { tf.sysno() as i32 as i64 } else { -1 };
+    } else {
+        // カーネルが割り込みを受けるところ (proc::open_air) では、1 つ受けたら先へ進む: つぎつぎに来ても、そこから出られる
+        // (のこりは、つぎに開けたときか、ユーザーへ戻ったときに)
+        tf.mask_irqs();
     }
     // 自分のことを読むだけのシステムコールと、自分だけの無名の領域のページフォルトはロックなしで (smp.rs)。
     // コンソールの送信の割り込み (輪から次の文字を出すだけ) も
