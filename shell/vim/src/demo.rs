@@ -236,9 +236,9 @@ fn at_lines(all: &[(usize, usize, usize)]) -> String {
     all.iter().take(8).map(|x| (x.0 + 1).to_string()).collect::<Vec<_>>().join(", ")
 }
 
-/// ただの保存か (中身は変わらない)
+/// ただの保存か、ほかの窓を閉じるだけか (中身は変わらない)
 fn saves(ex: &str) -> bool {
-    matches!(ex.trim(), "" | "w" | "wa" | "up" | "update" | "wall" | "write")
+    matches!(ex.trim(), "" | "w" | "wa" | "up" | "update" | "wall" | "write" | "only")
 }
 
 /// おけいこ: 中身の写しの上で、ぜんぶやってみる。old がぴったりでなければ、合うところに直しておく (fit)。
@@ -461,9 +461,9 @@ impl Demo {
             let ran = read("")?;
             let open = |f: &str| read(f).map(|r| (s(&r, "file").to_string(), s(&r, "text").to_string()));
             let notes = rehearse(&mut all, s(&ran, "ran"), open)?;
-            // 動いていた vim なら、run がそこで動くように
+            // 動いていた vim なら、前に動かしたものの窓を片づけて (つづけて見せるとき)、run がそこで動くように
             if let Some(d) = &dir {
-                tell(v, json!({ "server": server, "ex": format!("execute 'cd' fnameescape('{}')", d.replace('\'', "''")) }), me)?;
+                tell(v, json!({ "server": server, "ex": format!("call AishVimLiveClose() | call AishVimRunClose() | execute 'cd' fnameescape('{}')", d.replace('\'', "''")) }), me)?;
             }
             (server, notes)
         };

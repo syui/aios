@@ -571,9 +571,14 @@ check('    the frame is where it is then', did[0] == 'font 20' and did[1].starts
 r = demo({'run': 'exit 1'}, font=32)
 check('  as large as asked, and back when it fails', [x for x in did if x.startswith('font')] == ['font 32', 'font 16'] and 'failed' in r.get('error', ''), (r, did))
 check('  not a size', 'font: 8 to 96' in demo({'say': 'x'}, font=200).get('error', '') and did == said() == [], did)
-# 入れてある台本を、はじめから終わりまで (打つのは一度に)
+# 入れてある台本を、はじめから終わりまで (打つのは一度に。動く絵の、1 枚ごとに待つ時間も短く)
 os.remove(work + '/off')
 os.remove(work + '/bin/cc')
+if shutil.which('rustc', path=env['PATH']):
+    open(work + '/bin/rustc', 'w').write("""#!/bin/sh
+mkdir -p "$HOME/fast" && sed 's/from_millis([0-9]*)/from_millis(1)/' "$2" > "$HOME/fast/$2" && exec %s "$1" "$HOME/fast/$2"
+""" % shutil.which('rustc', path=env['PATH']))
+    os.chmod(work + '/bin/rustc', 0o755)
 for f in sorted(glob.glob(os.path.join(os.path.dirname(os.path.abspath(__file__)), '../shell/vim/demo/*.json'))):
     name, j = os.path.basename(f)[:-5], json.load(open(f))
     steps, lost = j['steps'], [c for c in j.get('needs', {}) if not shutil.which(c, path=env['PATH'])]
