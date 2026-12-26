@@ -1589,11 +1589,12 @@ pub fn shared_stats() -> (usize, usize) {
 /// だれかの fsync のたびにディスクへ書きなおしていた (ゲームの中の Chromium が写す 4 MB で、USB のスティックが
 /// いつも埋まり、ほかの fsync が何十秒も待った)。書き戻すところのないもの (tmpfs: mapped_writeback) と、書くのに
 /// 眠るもの (FUSE) はしない (ここは眠れないところからも呼ばれる。msync、fsync、close、munmap、sync(2)、syncfs、
-/// ときどきの書き出しで write_back_sleepy が書く)。sleep なら、書くのに要るブロックを先に眠って読む (ready_dirty)
-pub fn sync_shared(sleep: bool) {
+/// ときどきの書き出しで write_back_sleepy が書く)。sleep なら、書くのに要るブロックを先に眠って読む (ready_dirty)。
+/// which(ファイルシステム) が true のものだけ
+pub fn sync_shared(sleep: bool, which: impl Fn(usize) -> bool) {
     let mut ids = alloc::collections::BTreeSet::new();
     for (k, c) in shared_file().iter() {
-        if c.dirty && !c.hole && !(c.own && c.ino.sleeps()) && c.ino.mapped_writeback() {
+        if c.dirty && !c.hole && which(k.0) && !(c.own && c.ino.sleeps()) && c.ino.mapped_writeback() {
             ids.insert((k.0, k.1));
         }
     }

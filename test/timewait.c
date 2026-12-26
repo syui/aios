@@ -87,8 +87,7 @@ int main(void) {
   ck(knob(0) == was, "the limit is back", knob(0));
   for (int i = ok = 0; i < 300; i++) ok += once(0);
   w = waits(0);
-  // (1 秒たったものは、ループバックなら同じポートをまた使える: tcp_tw_reuse の 2。遅い機械では、いくつか重なる)
-  ck(ok == 300 && w >= 290, "with the old limit: they stay", w);
+  ck(ok == 300 && w >= 300, "with the old limit: they stay", w);
   printf("timewait: %d failed\n", fails);
   return fails != 0;
 }

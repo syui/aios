@@ -585,6 +585,10 @@ pub trait Inode {
     fn sync(&self) -> Result<(), i64> {
         Ok(())
     }
+    /// sync は、ルートのディスクのほかに書くもの (USB のメモリなど) か: ときどきの書き出しは、そのためのスレッドで (Helper)
+    fn own_flusher(&self) -> bool {
+        false
+    }
     /// このファイルの fsync (data なら fdatasync と O_DSYNC)。sync_alone のファイルシステムだけ。既定は、みな書く
     fn sync_this(&self, _data: bool) -> Result<(), i64> {
         self.sync()
@@ -3546,8 +3550,8 @@ pub fn mounts_text_of(ns: Option<Rc<MountNs>>) -> Result<String, i64> {
 /// マウントしているすべてのファイルシステムを書き出す (sync)
 pub fn sync_all() {
     // MAP_SHARED で書いたページを先にファイルへ
-    crate::vm::sync_shared(false);
-    let _ = sync_roots();
+    crate::vm::sync_shared(false, |_| true);
+    let _ = sync_roots(&[]);
 }
 
 /// 電源を切る前に (sync_all のあと): どのファイルシステムも、きれいに止めた印をつける
@@ -3593,25 +3597,24 @@ pub fn dirty_bytes() -> (u64, u64) {
 /// 書き出しにしくじったファイルシステム (根の id().0) と errno
 pub type SyncErrors = Vec<(usize, i64)>;
 
-/// マウントしているファイルシステムの根に sync (書き出し) をたのむ (同じファイルシステムは 1 度)。しくじったものを返す
-fn sync_roots() -> SyncErrors {
+/// マウントしているファイルシステムの根に sync (書き出し) をたのむ (同じファイルシステムは 1 度。but のほか)。しくじったものを返す
+fn sync_roots(but: &[usize]) -> SyncErrors {
     let ids: alloc::collections::BTreeSet<usize> = all_roots().iter().map(|r| r.id().0).collect();
-    let mut errs = Vec::new();
-    for id in ids {
-        // 根を持つのは、それを書くあいだだけ (ほかのディスクを書いているあいだに外せるように)
-        let _busy = Syncing::new(id);
-        let Some(r) = all_roots().into_iter().find(|r| r.id().0 == id) else { continue };
-        if let Err(e) = r.sync() {
-            if !r.gone() {
-                println!("sync: error {}", e);
-            }
-            errs.push((id, e));
-        }
-    }
-    errs
+    ids.into_iter().filter(|id| !but.contains(id)).filter_map(|id| Some((id, sync_fs(id).err()?))).collect()
 }
 
-/// いま書き出している (その根を持っている) ファイルシステム: sync_roots がひとりずつ 1 つ
+/// ファイルシステム id に sync をたのむ。根を持つのは、それを書くあいだだけ (ほかのディスクを書いているあいだに外せるように)
+fn sync_fs(id: usize) -> Result<(), i64> {
+    let _busy = Syncing::new(id);
+    let Some(r) = all_roots().into_iter().find(|r| r.id().0 == id) else { return Ok(()) };
+    r.sync().inspect_err(|e| {
+        if !r.gone() {
+            println!("sync: error {}", e);
+        }
+    })
+}
+
+/// いま書き出している (その根を持っている) ファイルシステム: sync_fs がひとりずつ 1 つ
 static SYNCING: Bkl<Vec<usize>> = Bkl::new(Vec::new());
 
 struct Syncing(usize);
@@ -3640,13 +3643,21 @@ pub fn wait_synced(fs: usize) {
     }
 }
 
+/// 電源を切る前に: 書いている途中の人が終わるのを待つ (長くても secs 秒: 答えないディスク)
+pub fn wait_writers(secs: u64) {
+    let end = crate::timer::ticks() + secs * crate::timer::HZ;
+    while !SYNCING.get().is_empty() && crate::timer::ticks() < end {
+        let _ = crate::proc::sleep_until(&raw const SYNCING as usize, end);
+    }
+}
+
 /// sync_all を、書き出しがディスクを眠って待つようにして (fsync、sync、syncfs、RWF_SYNC、reboot: システムコールの
 /// いちばん外から。ほかのプロセスはそのあいだも動く。前は書き終わるまで大きなロックを持って回っていた)。
 /// しくじったファイルシステムを返す (fsync などは、そのファイルのものならエラーに: sync_error)
 pub fn sync_all_wait() -> SyncErrors {
     let sleep = crate::proc::try_current().is_some() && crate::smp::holding();
-    crate::vm::sync_shared(sleep);
-    if sleep { crate::proc::flush_sleepable(sync_roots) } else { sync_roots() }
+    crate::vm::sync_shared(sleep, |_| true);
+    if sleep { crate::proc::flush_sleepable(|| sync_roots(&[])) } else { sync_roots(&[]) }
 }
 
 /// ino のファイルシステムだけを書いて待つ (ino.sync_alone() のとき。待ちかたは sync_all_wait と同じ): tmpfs や速いディスクの
@@ -3654,7 +3665,8 @@ pub fn sync_all_wait() -> SyncErrors {
 /// (ほかのファイルの中身は待たない)
 pub fn sync_one_wait(ino: &InodeRef, file: Option<bool>) -> Result<(), i64> {
     let sleep = crate::proc::try_current().is_some() && crate::smp::holding();
-    crate::vm::sync_shared(sleep);
+    let fs = ino.id().0;
+    crate::vm::sync_shared(sleep, |f| f == fs);
     let sync = || match file {
         Some(data) => ino.sync_this(data),
         None => ino.sync(),
@@ -3798,7 +3810,7 @@ pub fn balance_dirty() {
         if b.failing && FLUSH_PASSES.get().1 >= target {
             break;
         }
-        // 書き出しのスレッドは 1 つなので、ほかのファイルシステム (遅いディスク) で止まっていることがある
+        // 書き出しのスレッドが、ほかのところで止まっていることがある
         if b.full && b.idle && waited {
             let root = all_roots().into_iter().find(|r| r.id().0 == fs);
             root.inspect(|r| r.make_room());
@@ -3830,7 +3842,88 @@ pub fn start_flusher() {
 /// いまのスレッドは書き出しのスレッドか (すぐでなくてよい書き出し)
 pub fn in_flusher() -> bool {
     let f = FLUSHER.load(core::sync::atomic::Ordering::Relaxed);
-    f != 0 && crate::proc::try_current().is_some_and(|p| p.pid == f)
+    f != 0 && crate::proc::try_current().is_some_and(|p| p.kthread && (p.pid == f || helper_of(p.pid).is_some()))
+}
+
+/// 書き出しのスレッドの手つだい: ルートのディスクのほかに書くファイルシステム (Inode::own_flusher) 1 つを、その回ごとに受けとって書く
+/// スレッド (Linux の、ディスクごとの writeback)。遅い USB のメモリを書いているあいだも、ほかのディスクの書き出しが進む。要るときに
+/// 作り、ファイルシステムが外れたら、次のもののために使う
+struct Helper {
+    pid: u32,
+    fs: usize,
+    /// 頼まれている / 急がないものも (clean_wanted) / いま書いている / いまの回は急がないものも
+    todo: bool,
+    clean: bool,
+    busy: bool,
+    clean_now: bool,
+}
+static HELPERS: Bkl<Vec<Helper>> = Bkl::new(Vec::new());
+
+fn helper_of(pid: u32) -> Option<&'static mut Helper> {
+    HELPERS.get().iter_mut().find(|h| h.pid == pid)
+}
+
+/// ファイルシステム fs の書き出しを、手つだいのスレッドに頼む。スレッドが作れなければ false
+fn hand_over(fs: usize) -> bool {
+    let l = HELPERS.get();
+    let free = |h: &Helper| !h.busy && !h.todo && !fs_mounted(h.fs);
+    let i = match l.iter().position(|h| h.fs == fs).or_else(|| l.iter().position(free)) {
+        Some(i) => i,
+        None => {
+            // (大きなロックを持っているので、一覧に入れるまで走りださない)
+            let Some(pid) = crate::proc::kthread(b"flush-disk", helper) else { return false };
+            l.push(Helper { pid, fs, todo: false, clean: false, busy: false, clean_now: false });
+            l.len() - 1
+        }
+    };
+    let h = &mut l[i];
+    (h.fs, h.todo) = (fs, true);
+    h.clean |= *CLEAN_NOW.get();
+    crate::proc::wakeup(&raw const HELPERS as usize);
+    true
+}
+
+extern "C" fn helper() -> ! {
+    let me = crate::proc::current().pid;
+    loop {
+        let h = helper_of(me).unwrap();
+        if !core::mem::take(&mut h.todo) {
+            let _ = crate::proc::sleep_nointr(&raw const HELPERS as usize);
+            continue;
+        }
+        h.busy = true;
+        h.clean_now = core::mem::take(&mut h.clean);
+        let fs = h.fs;
+        counted(|| {
+            crate::vm::sync_shared(true, |f| f == fs);
+            let _ = crate::proc::flush_sleepable(|| sync_fs(fs));
+        });
+        helper_of(me).unwrap().busy = false;
+        crate::proc::wakeup(flush_done_chan());
+    }
+}
+
+/// 書き出しのスレッドの 1 回: 手つだいのスレッドに渡せるものは渡して、のこりをここで
+fn flush_pass() {
+    let mut given: Vec<usize> = all_roots().iter().filter(|r| r.own_flusher()).map(|r| r.id().0).collect();
+    given.sort_unstable();
+    given.dedup();
+    given.retain(|&fs| hand_over(fs));
+    crate::vm::sync_shared(true, |fs| !given.contains(&fs));
+    let _ = crate::proc::flush_sleepable(|| sync_roots(&given));
+}
+
+/// カーネルのスレッドの 1 回ぶん f の、大きなロックを持っていた時間を /proc/bkl の (kernel thread) に (trap.rs の例外 1 つと同じ数え方)
+fn counted(f: impl FnOnce()) {
+    use crate::smp::{Cause, SWITCHES};
+    use core::sync::atomic::Ordering::Relaxed;
+    let t0 = crate::smp::timed_now();
+    crate::smp::seg_begin(&Cause::Kthread, t0);
+    let sw = SWITCHES.load(Relaxed);
+    f();
+    let slept = SWITCHES.load(Relaxed) != sw;
+    let t1 = crate::smp::timed_now();
+    crate::smp::account(Cause::Kthread, t1.saturating_sub(t0), slept, t1);
 }
 
 /// 書き出しのスレッドに頼む (大きなロックを持って)。いなければ false (呼ぶ側が自分で書く)。書き出しのスレッドの中
@@ -3840,7 +3933,7 @@ pub fn kick_flusher() -> bool {
     if f == 0 || !crate::smp::holding() {
         return false;
     }
-    if crate::proc::try_current().is_some_and(|p| p.pid == f) {
+    if in_flusher() {
         return true;
     }
     if !core::mem::replace(FLUSH_WANTED.get(), true) {
@@ -3860,38 +3953,32 @@ pub fn kick_flusher_clean() -> bool {
 
 /// いまの回は、急がないものもみな書くか (書き出しのスレッドが見る)
 pub fn clean_wanted() -> bool {
-    *CLEAN_NOW.get()
+    crate::proc::try_current().filter(|p| p.kthread).and_then(|p| helper_of(p.pid)).map_or(*CLEAN_NOW.get(), |h| h.clean_now)
 }
 static CLEAN_NOW: Bkl<bool> = Bkl::new(false);
 
 /// 書き出しのスレッド (Linux の jbd2 の kjournald2 と、writeback の flush にあたる)。ext4 の maybe_flush (たまった、
 /// 5 秒たった) と idle_sync (暇なとき 1 秒ごと) に頼まれるか、5 秒たつと (Linux のコミットの間隔: 大きなロックなしの
-/// pwrite や MAP_SHARED で書いたものも、暇がなくても 5 秒のうちに) sync_all_wait で書き出す: ディスクを待つあいだは
+/// pwrite や MAP_SHARED で書いたものも、暇がなくても 5 秒のうちに) flush_pass で書き出す: ディスクを待つあいだは
 /// 眠り、大きなロックと ext4 のロックはほかが使う。前は書く人のシステムコールの中と、スケジューラの暇なときのループで、
 /// ロックを持ったままディスクを回って待っていた (書く人はそのあいだ止まり、ほかの CPU も大きなロックを待った)
 extern "C" fn flusher() -> ! {
-    use crate::smp::{Cause, SWITCHES};
     use core::sync::atomic::Ordering::Relaxed;
     loop {
         *FLUSH_WANTED.get() = false;
         FLUSH_WANTED_FAST.store(false, core::sync::atomic::Ordering::SeqCst);
         *CLEAN_NOW.get() = CLEAN_WANTED.swap(false, Relaxed);
         FLUSH_PASSES.get().0 += 1;
-        // 1 回ぶんの、大きなロックを持っていた時間を /proc/bkl の (kernel thread) に (trap.rs の例外 1 つと同じ数え方)
-        let t0 = crate::smp::timed_now();
-        crate::smp::seg_begin(&Cause::Kthread, t0);
-        let sw = SWITCHES.load(Relaxed);
-        // 手放した人がもういないものを、すこしずつ (書き出しを待たせない)
-        if LATER_ANY.load(Relaxed) && !shed_later(left, crate::timer::uptime_ns() + 20_000_000) {
-            *FLUSH_WANTED.get() = true;
-        }
-        let _ = sync_all_wait();
-        if BURY_LATER.load(Relaxed) {
-            reap();
-        }
-        let slept = SWITCHES.load(Relaxed) != sw;
-        let t1 = crate::smp::timed_now();
-        crate::smp::account(Cause::Kthread, t1.saturating_sub(t0), slept, t1);
+        counted(|| {
+            // 手放した人がもういないものを、すこしずつ (書き出しを待たせない)
+            if LATER_ANY.load(Relaxed) && !shed_later(left, crate::timer::uptime_ns() + 20_000_000) {
+                *FLUSH_WANTED.get() = true;
+            }
+            flush_pass();
+            if BURY_LATER.load(Relaxed) {
+                reap();
+            }
+        });
         FLUSH_PASSES.get().1 += 1;
         crate::proc::wakeup(flush_done_chan());
         // 書いているあいだに頼まれていれば、すぐもう 1 回

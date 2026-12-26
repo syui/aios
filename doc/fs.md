@@ -312,6 +312,8 @@ loop (mount -o loop)。fsync と sync は、ディスクの書きこみのキャ
 - USB のディスクを抜かれたら、書くのも fsync も EIO (Linux の bdev_mark_dead)。外せて、つなぎなおせばまたマウントできる
 - x86_64 では、ルートでないディスクは、言わなければ書けない (aios.disks): `blockdev --setrw /dev/sda` のあとで。でなければ EACCES
   (mount のコマンドは、読むだけでやりなおす)
+- ときどきの書き出しは、そのためのスレッドが (`[flush-disk]`。doc/perf.md の「書き出しのスレッド」): 遅い USB のメモリに書く人がいても、
+  ルートの書き出しは遅れない
 - まだ: loop の装置 (mount -o loop)、大きなロックなしの作る・消す・開く・stat (fastdir と statc: ルートだけ)
 
 test/ext4disk.c が中身 (Linux でも同じ答え)、test/ext4disk.py が USB と SATA で、e2fsck、電源を切る、抜くまで。test/goodext.py と

@@ -5146,7 +5146,7 @@ impl ExtFs {
         self.last_flush.set(crate::timer::coarse_ticks());
         self.cache.borrow_mut().flushes += 1;
         // 写し (MAP_SHARED) で書いているページに、書き出す印をつけなおす (写しは書けるままなので、前に書き出したあとも書かれる)
-        crate::vm::sync_shared(false);
+        crate::vm::sync_shared(false, |fs| fs == self.fs);
         let (bb, ib) = {
             let mut a = self.adirty.borrow_mut();
             (core::mem::take(&mut a.bb), core::mem::take(&mut a.ib))
@@ -9870,6 +9870,10 @@ impl Inode for ExtInode {
 
     fn sync_alone(&self) -> bool {
         true
+    }
+
+    fn own_flusher(&self) -> bool {
+        !self.fs.is_root()
     }
 
     fn settle(&self) {

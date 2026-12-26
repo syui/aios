@@ -588,6 +588,10 @@ ps は `[flush]` (PF_KTHREAD)、/proc/PID/exe は ENOENT、シグナルは効か
 - 書いたものがたまる (メタはジャーナルの 1/4 か 512 ブロック、中身は使えるメモリ (Linux の global_dirtyable_memory) の
   1/10、少なくとも 16 MiB) か 5 秒たつと、書き手は書かずに頼む (vfs::kick_flusher)。
   スレッドは頼まれなくても 5 秒ごとに書く
+- ルートのディスクのほかに書くもの (USB のメモリの ext4 と vfat: Inode::own_flusher) は、回ごとに、手つだいのスレッド
+  (`[flush-disk]`。ファイルシステムに 1 つ、要るときに作る: vfs::hand_over) に渡す。前は 1 つのスレッドが順に書いたので、3 MB/s の
+  ディスクに 4 人が書きつづけると、速いルートに書いたものがディスクに届くまで 60 秒かかった (いまは 1 秒より前。test/twodisks.py)。
+  fsync も、自分のファイルシステムの写し (MAP_SHARED) だけを書く
 - 1.5 倍から 2 倍までたまったら、書いた人だけを眠らせる (vfs::balance_dirty と ExtFs::brake。Linux の balance_dirty_pages)。
   書いたブロックの数に、測っておいた 1 ブロックの時間 (block_ns) をかけた長さを、2 倍に近いほど長く (200 ms ごとに見なおす)。2 倍を
   こえたら、下がるまで。やめるのは SIGKILL だけ。待つのは、システムコールの終わり (entry.rs) と、長い write の 16 MiB ごと。
