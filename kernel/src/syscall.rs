@@ -3358,6 +3358,7 @@ fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
     // 片づける)。その変わったものも書くように、さいごにもう一度、大きなロックを持ったまま (そのあいだはほかは動かない)。
     // 変わったものがなければすぐ終わる
     let _ = crate::vfs::sync_all_wait();
+    crate::vfs::wait_writers(10);
     crate::vfs::sync_all();
     crate::vfs::settle_all();
     stop_machine(off)

@@ -79,12 +79,11 @@ impl Opts {
 
 /// 種類の名前ごとの、あってよい機能 (Linux の ext2_feature_set_ok と ext3_feature_set_ok)。ext4 はみな
 fn fits(kind: &str, sb: &[u8]) -> bool {
-    const COMPAT_JOURNAL: u32 = 4;
     let (compat, incompat, ro) = (u32_at(sb, 92), u32_at(sb, 96), u32_at(sb, 100));
     let old = ro & !(RO_SPARSE_SUPER | RO_LARGE_FILE | 4) == 0;
     match kind {
         "ext2" => old && incompat & !INCOMPAT_FILETYPE == 0,
-        "ext3" => old && incompat & !(INCOMPAT_FILETYPE | INCOMPAT_RECOVER) == 0 && compat & COMPAT_JOURNAL != 0,
+        "ext3" => old && incompat & !(INCOMPAT_FILETYPE | INCOMPAT_RECOVER) == 0 && compat & COMPAT_HAS_JOURNAL != 0,
         _ => true,
     }
 }
@@ -199,7 +198,7 @@ impl ExtFs {
 impl ExtInode {
     /// 使う人がいなくなった (Linux の ext4_put_super): みな書いて、きれいに止め、区画を放す
     pub(super) fn last_unmount(&self) {
-        if ROOT_FS.get().is_some_and(|r| r.fs == self.fs.fs) {
+        if self.fs.is_root() {
             return;
         }
         let root = self.at(ROOT_INO);
@@ -207,8 +206,16 @@ impl ExtInode {
         if let Err(e) = crate::vfs::sync_one_wait(&root, None) {
             println!("extfs: error: {} blocks of {} were not written before the unmount ({})", self.fs.dirty_bytes().0 / self.fs.bsize as u64, self.fs.name, e);
         }
+        // 名前とページの覚えは、ここの inode とページをつかんでいる
+        crate::vfs::forget_fs(self.fs.fs);
+        crate::vm::forget_fs(self.fs.fs);
+        if let Err(e) = crate::proc::flush_sleepable(|| self.fs.settle(true)) {
+            println!("extfs: cannot mark {} clean: error {}", self.fs.name, e);
+        }
         self.fs.seal(true);
         self.fs.dead.store(true, Ordering::Relaxed);
+        // 書き出しのスレッドが、根を放すまで (放した人が reap する)
+        crate::vfs::wait_synced(self.fs.fs);
     }
 }
 

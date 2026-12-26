@@ -372,10 +372,10 @@ pub extern "C" fn kmain() -> ! {
     // FUSE (/dev/fuse とマウント: fuse.rs)
     vfs::register_filesystem("fuse", fuse::mount);
     vfs::register_filesystem_dev("fuseblk", fuse::mount_blk);
-    // ルートのほかの ext4
-    vfs::register_filesystem_dev("ext4", |s, d, ro| extfs::mount_dev("ext4", s, d, ro));
+    // ルートのほかの ext4 (Linux の ext4_init_fs の順)
     vfs::register_filesystem_dev("ext3", |s, d, ro| extfs::mount_dev("ext3", s, d, ro));
     vfs::register_filesystem_dev("ext2", |s, d, ro| extfs::mount_dev("ext2", s, d, ro));
+    vfs::register_filesystem_dev("ext4", |s, d, ro| extfs::mount_dev("ext4", s, d, ro));
     vfs::register_filesystem_dev("vfat", vfat::mount_dev);
     // mount が装置を見てつける名前は ntfs (Linux では、いまは別の口)
     vfs::register_filesystem_dev("ntfs3", ntfs::mount_dev);

@@ -824,6 +824,28 @@ pub fn forget_file(id: (usize, u64)) {
     }
 }
 
+/// ファイルシステム fs を外した: 表にある、そのファイルのページをみな、すこしずつ捨てる (Linux の evict_inodes)。umount -l のあとで
+/// まだ写している人のページはのこす (書いたものは、その人が外すときと、ときどきの書き出しで)
+pub fn forget_fs(fs: usize) {
+    let all = (fs, 0, 0)..=(fs, u64::MAX, usize::MAX);
+    loop {
+        let some: Vec<*mut u8> = PRIV.lock().pages.extract_if(all.clone(), |_, _| true).take(SOME).map(|(_, p)| p.page).collect();
+        some.iter().for_each(|&p| kalloc::put(p));
+        if some.len() < SOME {
+            break;
+        }
+        crate::proc::give_way();
+    }
+    {
+        let mut c = PRIV.lock();
+        c.holes.retain(|k| k.0 != fs);
+        c.vers.retain(|k, _| k.0 != fs);
+        c.permits.retain(|k, _| k.0 != fs);
+    }
+    let keys: Vec<FileKey> = shared_file().range(all).map(|(k, _)| *k).collect();
+    release_shared(&keys);
+}
+
 /// ファイル (id) の中身が変わる (書く、切りつめる): 表にあるそのファイルのページを捨てる。
 /// 写しているところは自分の参照を持っているのでそのまま (MAP_PRIVATE で、写したあとの変更が見えるかは決まっていない)。
 /// 更新時刻は秒までなので、版 (ver) だけでは同じ秒の同じ大きさの書きかえを見分けられない
@@ -1567,11 +1589,12 @@ pub fn shared_stats() -> (usize, usize) {
 /// だれかの fsync のたびにディスクへ書きなおしていた (ゲームの中の Chromium が写す 4 MB で、USB のスティックが
 /// いつも埋まり、ほかの fsync が何十秒も待った)。書き戻すところのないもの (tmpfs: mapped_writeback) と、書くのに
 /// 眠るもの (FUSE) はしない (ここは眠れないところからも呼ばれる。msync、fsync、close、munmap、sync(2)、syncfs、
-/// ときどきの書き出しで write_back_sleepy が書く)。sleep なら、書くのに要るブロックを先に眠って読む (ready_dirty)
-pub fn sync_shared(sleep: bool) {
+/// ときどきの書き出しで write_back_sleepy が書く)。sleep なら、書くのに要るブロックを先に眠って読む (ready_dirty)。
+/// which(ファイルシステム) が true のものだけ
+pub fn sync_shared(sleep: bool, which: impl Fn(usize) -> bool) {
     let mut ids = alloc::collections::BTreeSet::new();
     for (k, c) in shared_file().iter() {
-        if c.dirty && !c.hole && !(c.own && c.ino.sleeps()) && c.ino.mapped_writeback() {
+        if c.dirty && !c.hole && which(k.0) && !(c.own && c.ino.sleeps()) && c.ino.mapped_writeback() {
             ids.insert((k.0, k.1));
         }
     }

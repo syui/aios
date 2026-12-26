@@ -542,6 +542,9 @@ fn now_secs() -> u32 {
 const EUCLEAN: i64 = 117;
 /// s_state の「こわれている」 (Linux の EXT4_ERROR_FS)
 const ERROR_FS: u16 = 2;
+/// s_state の「きれいに外した」 (Linux の EXT4_VALID_FS)
+const VALID_FS: u16 = 1;
+const COMPAT_HAS_JOURNAL: u32 = 4;
 
 /// こわれているところを見つけた数 (まだスーパーブロックに書いていないもの: note_broken) と、さいごのものの場所と時刻
 struct Broken(AtomicUsize, core::sync::atomic::AtomicPtr<core::panic::Location<'static>>, core::sync::atomic::AtomicU32);
@@ -1291,9 +1294,15 @@ pub struct ExtFs {
     broken: Broken,
     /// 乗っている区画と、その名前 (/dev/sda1)
     disk: FsDisk,
+    /// cgroup の io に数えるディスク (block::io_disk)
+    io: u8,
     name: String,
     /// 使う人がいなくなった (extmount.rs の reap)
     dead: core::sync::atomic::AtomicBool,
+    /// ジャーナルがないもの: マウントしたとき、きれいに外してあった (s_state の EXT4_VALID_FS) と、その印をいま消してある
+    /// (jbd2.rs の journal_mark)
+    was_valid: bool,
+    unclean: Cell<bool>,
     /// ちぎれずに書ける大きさ (Linux の s_awu_min と s_awu_max: ext4_atomic_write_init)。できなければ (0, 0)
     awu: (u32, u32),
     /// sparse_super2 の写しのあるグループ
@@ -1837,6 +1846,32 @@ fn atomic_units(p: &crate::block::Part, bsize: usize, extents: bool) -> (u32, u3
     (min, max)
 }
 
+/// マウントしている ext4 それぞれのキャッシュを、合わせて n こまで捨てる (多く覚えているものから)。捨てた数。この CPU が ext4 の
+/// ロックをいっしょに持っているとき (ひとりで持てない) は何もしない
+fn shrink_each(n: usize, f: impl Fn(&ExtFs, usize) -> usize) -> usize {
+    if crate::smp::fs_shared_here() && !crate::smp::fs_owned_here() {
+        return 0;
+    }
+    let e = fs_lock();
+    let list = || ROOT_FS.get().into_iter().chain(others(&e).iter());
+    if others(&e).is_empty() {
+        return ROOT_FS.get().map_or(0, |fs| f(fs, n));
+    }
+    // (メモリが足りないところなので、並べかえるための入れものも取らない)
+    let size = |fs: &ExtFs| fs.cache.try_borrow_mut().map_or(0, |c| c.map.len() * fs.bsize);
+    let (mut freed, mut last) = (0, (usize::MAX, usize::MAX));
+    for _ in 0..1 + others(&e).len() {
+        let next = list().map(|fs| (size(fs), fs.fs)).filter(|x| *x < last).max();
+        let Some((at, fs)) = next.and_then(|x| Some((x, list().find(|fs| fs.fs == x.1)?))) else { break };
+        last = at;
+        freed += f(fs, n.saturating_sub(freed));
+        if freed >= n {
+            break;
+        }
+    }
+    freed
+}
+
 impl ExtFs {
     /// ルートの区画の ext2/ext4 を開く
     pub fn mount() -> Result<Rc<ExtFs>, &'static str> {
@@ -1855,7 +1890,7 @@ impl ExtFs {
     fn open_once(disk: FsDisk, want: &Want) -> Result<Rc<ExtFs>, &'static str> {
         let _e = fs_lock();
         let mut sb = vec![0u8; 1024];
-        crate::block::read(&disk, 2, &mut sb).map_err(|_| READ_ERROR)?;
+        disk.first_read(2, &mut sb).map_err(|_| READ_ERROR)?;
         let geo = Geo::of(&sb, disk.len)?;
         let (incompat, ro_compat) = (u32_at(&sb, 96), u32_at(&sb, 100));
         let bsize = geo.bsize;
@@ -1874,7 +1909,7 @@ impl ExtFs {
             println!("extfs: unsupported features for writing ({:#x}), read-only", ro_compat & !RO_WRITE);
             ro = true;
         }
-        let errors = more::errors_of(&sb);
+        let (errors, io) = (more::errors_of(&sb), crate::block::io_disk(&disk));
         let id = new_fs_id();
         // stat の st_dev と mountinfo の major:minor は、区画の番号 (Linux の ext4 の s_dev)
         let (ma, mi) = crate::block::dev_of_part(&disk);
@@ -1902,12 +1937,15 @@ impl ExtFs {
             awu: atomic_units(&disk, bsize, incompat & INCOMPAT_EXTENTS != 0),
             sparse_super: ro_compat & RO_SPARSE_SUPER != 0 && u32_at(&sb, 92) & COMPAT_SPARSE_SUPER2 == 0,
             backups,
+            was_valid: u32_at(&sb, 92) & COMPAT_HAS_JOURNAL == 0 && u16_at(&sb, 0x3a) & VALID_FS != 0,
+            unclean: Cell::new(false),
+            sb_disk: Shared::new(sb.clone()),
             sb: Shared::with(sb, &ALLOC),
             gdt: Shared::with(Vec::new(), &ALLOC),
             adirty: Shared::with(AllocDirty { sb: false, gd: BTreeSet::new(), bb: BTreeSet::new(), ib: BTreeSet::new() }, &ALLOC),
             cache: Shared::new(Cache {
                 bsize: bsize as u64,
-                disk: crate::block::io_disk(&disk),
+                disk: io,
                 map: BTreeMap::new(),
                 order: VecDeque::new(),
                 tidying: None,
@@ -1946,7 +1984,6 @@ impl ExtFs {
             }),
             late: late::State::new(),
             journal: Shared::new(None),
-            sb_disk: Shared::new(Vec::new()),
             blocks,
             inodes: groups * ipg,
             filetype: incompat & INCOMPAT_FILETYPE != 0,
@@ -1966,6 +2003,7 @@ impl ExtFs {
             dead: core::sync::atomic::AtomicBool::new(false),
             name: crate::block::part_name(&disk),
             disk,
+            io,
             broken: Broken(AtomicUsize::new(0), core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()), core::sync::atomic::AtomicU32::new(0)),
             swapfiles: Shared::new(BTreeSet::new()),
             names: Shared::with(Names { dirs: BTreeMap::new(), len: 0 }, &NAME_BOOK),
@@ -2118,31 +2156,17 @@ impl ExtFs {
         });
         // メモリが足りないときに、だれも写していない古いブロックを捨てる (Linux の super_block の shrinker)
         crate::vm::register_shrinker(|n, keep, look| {
-            ExtFs::each(|fs| fs.shrink(n, keep, look));
+            shrink_each(n, |fs, n| fs.shrink(n, keep, look));
         });
         // memory の入れものの中の回収 (memory.max、memory.high、memory.reclaim) で、その入れもののブロックを捨てる
-        crate::vm::register_memcg_shrinker(|s, n| {
-            let mut freed = 0;
-            ExtFs::each(|fs| {
-                if freed < n {
-                    freed += fs.shrink_memcg(s, n - freed);
-                }
-                freed
-            });
-            freed
-        });
+        crate::vm::register_memcg_shrinker(|s, n| shrink_each(n, |fs, n| fs.shrink_memcg(s, n)));
         ExtInode::make(self, ROOT_INO)
     }
 
-    /// 開いている ext4 をみな。この CPU が ext4 のロックをいっしょに持っているとき (ひとりで持てない) は、なにもしない。f は眠らない
-    fn each(mut f: impl FnMut(&ExtFs) -> usize) {
-        if crate::smp::fs_shared_here() && !crate::smp::fs_owned_here() {
-            return;
-        }
-        let e = fs_lock();
-        ROOT_FS.get().into_iter().chain(others(&e).iter()).for_each(|fs| {
-            f(fs);
-        });
+    /// 起動のときのルートのものか
+    // [lockless]
+    fn is_root(&self) -> bool {
+        ROOT_FS.get().is_some_and(|r| r.fs == self.fs)
     }
 
     /// vfs の id の 1 つめ (このファイルシステムの番号)
@@ -2238,12 +2262,16 @@ impl ExtFs {
     }
 
     fn check_rw(&self) -> Result<(), i64> {
-        if self.no_write() || self.halted.load(Ordering::Relaxed) { Err(-EROFS) } else { Ok(()) }
+        match () {
+            _ if self.disk.gone() => Err(-EIO),
+            _ if self.no_write() || self.halted.load(Ordering::Relaxed) => Err(-EROFS),
+            _ => Ok(()),
+        }
     }
 
     // [lockless]
     fn no_write(&self) -> bool {
-        self.ro || self.sealed.load(Ordering::Relaxed)
+        self.ro || self.sealed.load(Ordering::Relaxed) || self.disk.gone()
     }
 
     // ---- ブロック ----
@@ -4730,6 +4758,9 @@ impl ExtFs {
         if self.sealed.load(Ordering::Relaxed) {
             return Ok(());
         }
+        if self.disk.gone() {
+            return Err(-EIO);
+        }
         // 眠って書いてよいところ (proc::flush_sleepable: fsync、sync) か。その印はここで取る: 中で呼ぶ書き出し
         // (MAP_SHARED のページを書くときの maybe_flush など) は眠らせない
         let saved = crate::proc::flush_sleep_take();
@@ -4844,7 +4875,7 @@ impl ExtFs {
         self.last_flush.set(crate::timer::coarse_ticks());
         self.cache.borrow_mut().flushes += 1;
         // 写し (MAP_SHARED) で書いているページに、書き出す印をつけなおす (写しは書けるままなので、前に書き出したあとも書かれる)
-        crate::vm::sync_shared(false);
+        crate::vm::sync_shared(false, |fs| fs == self.fs);
         let (bb, ib) = {
             let mut a = self.adirty.borrow_mut();
             (core::mem::take(&mut a.bb), core::mem::take(&mut a.ib))
@@ -4991,13 +5022,17 @@ impl ExtFs {
     }
 
     /// みな書いて、ジャーナルを空にし、回復の印を消す (きれいに止める: jbd2 の journal_settle)。書けないものがのこれば、印はのこす
-    pub fn settle(&self) -> Result<(), i64> {
+    /// sleep なら、ほかの書き出しも、ディスクも、眠って待つ (そのあいだ、だれも書かないところで: 読むだけにしたあとと、外したあと)
+    pub fn settle(&self, sleep: bool) -> Result<(), i64> {
         let _e = fs_lock();
+        while sleep && self.flushing.get() != 0 {
+            crate::proc::sleep_nointr(self.flush_chan());
+        }
         if self.no_write() || self.flushing.get() != 0 {
             return Ok(());
         }
         self.flush_inner(false, false, &Times::all())?;
-        self.journal_settle()
+        self.journal_settle(sleep)
     }
 
     /// Inode::seal
@@ -5007,7 +5042,7 @@ impl ExtFs {
             crate::proc::sleep_nointr(self.flush_chan());
         }
         // (書けなくても、止める)
-        if on && let Err(e) = self.settle() {
+        if on && let Err(e) = self.settle(false) {
             println!("extfs: cannot mark {} clean: error {}", self.name, e);
         }
         self.sealed.store(on, Ordering::Relaxed);
@@ -8503,7 +8538,7 @@ impl ExtInode {
         crate::vm::free_room(0);
         if what.changes() {
             if matches!(what, Soon::Write(..)) {
-                crate::blkcg::pace(self.fs.cache.borrow().disk);
+                crate::blkcg::pace(self.fs.io);
             }
             self.fs.make_room(3);
         }
@@ -8743,6 +8778,9 @@ impl Inode for ExtInode {
     fn fault_read(&self, off: usize, buf: &mut [u8], ra: &crate::vfs::FaultRa) -> Result<usize, i64> {
         let _e = fs_lock();
         let _p = crate::prof::span("extfs:read");
+        if self.fs.disk.gone() {
+            return Err(-EIO);
+        }
         let r = self.raw()?;
         match r.mode() & S_IFMT {
             S_IFREG => self.fs.read_data_raw(self.ino, r, off, buf, ra),
@@ -8967,7 +9005,7 @@ impl Inode for ExtInode {
         if self.fs.bsize != PGSIZE {
             // 写しは読んだ写し (page_frame は ENODEV): ブロックを汚すのは書き出すとき (write_page) だが、書いたのはいまの人
             if touch {
-                crate::blkcg::dirtied(self.fs.cache.borrow().disk, b, PGSIZE as u64);
+                crate::blkcg::dirtied(self.fs.io, b, PGSIZE as u64);
             }
         } else if b != 0 {
             let mut c = self.fs.cache.borrow_mut();
@@ -9570,6 +9608,7 @@ impl Inode for ExtInode {
     /// 装置が読むだけなら EACCES (Linux の reconfigure_super)、aios の書けない形なら EROFS
     fn may_write(&self) -> Result<(), i64> {
         match self.fs.ro {
+            _ if self.fs.disk.gone() => Err(-EIO),
             false => Ok(()),
             true if crate::block::read_only(&self.fs.disk) => Err(-13),
             true => Err(-EROFS),
@@ -9580,8 +9619,19 @@ impl Inode for ExtInode {
         self.fs.ro
     }
 
+    fn own_flusher(&self) -> bool {
+        !self.fs.is_root()
+    }
+
+    fn gone(&self) -> bool {
+        self.fs.disk.gone()
+    }
+
     fn settle(&self) {
-        if let Err(e) = self.fs.settle() {
+        let sleep = crate::proc::flush_sleep_take();
+        let r = self.fs.settle(sleep != 0);
+        crate::proc::flush_sleep_restore(sleep);
+        if let Err(e) = r {
             println!("extfs: cannot mark {} clean: error {}", self.fs.name, e);
         }
     }

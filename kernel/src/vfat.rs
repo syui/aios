@@ -1195,6 +1195,10 @@ impl Inode for FatNode {
         true
     }
 
+    fn own_flusher(&self) -> bool {
+        true
+    }
+
     fn sync(&self) -> Result<(), i64> {
         // 書き出しのスレッド (暇なら 1 秒ごと) からは、書いてから 5 秒たったものだけ。ディスクのキャッシュは、頼まれたときに出す
         let (fs, since) = (&self.fs, self.fs.since.get());

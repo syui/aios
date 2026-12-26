@@ -327,6 +327,15 @@ test/mkntfs.ps1) を、Windows から見た大きさ、sha256、日時の表 (te
   `noload` なら再生しないで読む)
 - オプション: `noload` (`norecovery`)、`errors=continue | remount-ro | panic` (panic は remount-ro と同じ)。同じことしかしない
   `data=ordered` と、5 秒より長い `commit=`、速さのための印 (delalloc、barrier など) は受けて、何も変えない。ほかは EINVAL
+- 種類を言わない mount(2) は ext3、ext2、ext4 の順にためす。ext3 と ext2 の名前では、そのころにあった機能だけのもの (Linux の
+  CONFIG_EXT4_USE_FOR_EXT2 と同じ)
+- ジャーナルのないもの (ext2) は、書きはじめるときに s_state の「きれいに外した」印を消し、外すときに戻す: 書いているあいだに電源が
+  切れたら、次の e2fsck が全部を調べる
+- USB のディスクを抜かれたら、読むのも書くのも fsync も EIO (Linux の bdev_mark_dead)。外せて、つなぎなおせばまたマウントできる
+- x86_64 では、ルートのほかのディスクは、言わなければ書けない (aios.disks): `blockdev --setrw /dev/sda` のあとで。でなければ EACCES
+  (mount のコマンドは、読むだけでやりなおす)
+- ときどきの書き出しは、ファイルシステムごとのスレッドが (`[flush-disk]`。doc/perf.md の「書き出しのスレッド」): 遅い USB のメモリに
+  書く人がいても、ルートの書き出しは遅れない
 - 1 台が黙っても、ほかは待たない: ディスクを待つあいだは、どのロックも持たない。2 台めが 6 秒ずつ黙るあいだ、ルートに書く人の
   いちばん長い待ちは 0.25 秒 (たくさん書くとき)、ふつうは数 ms (test/datadisk.py の silent)
 - キャッシュ (読んだブロック) は ext4 ごとに持ち、空きが少なくなれば、みなから放す。書き残しの上限は、空きメモリの割合なので、台数が
@@ -337,7 +346,8 @@ test/mkntfs.ps1) を、Windows から見た大きさ、sha256、日時の表 (te
 
 たしかめは test/extmount.c (root。loop。Linux でも同じ答え)、test/datadisk.py (USB: 使う、黙る、引きぬいてさし直す、電源切れ。
 `--bus=nvme` と `--bus=virtio` で 2 台めの NVMe と virtio-blk も)、
-test/badext.py の `--data`。
+test/badext.py の `--data`、test/ext4disk.c (Linux でも同じ答え) と test/ext4disk.py (x86_64 の USB と SATA: e2fsck、電源を切る、抜く)、
+`AIOS_SECOND=1` の test/goodext.py と test/badext.py (いろいろな形の像と、こわれた像を 2 つめのディスクにして)、test/twodisks.py。
 
 ### さいごの空き
 
@@ -376,7 +386,7 @@ Linux とちがうところ (project-no-feature、quota-in-memory) は doc/linux
 ### fstrim (FITRIM)
 
 ext4 の FITRIM (Linux の ext4_trim_fs): ファイルシステムのどのファイルの口からでも、struct fstrim_range の
-start から len バイトのうち、空いていて minlen バイト以上つづくところをディスクで捨てる (block::discard_root。
+start から len バイトのうち、空いていて minlen バイト以上つづくところをディスクで捨てる (block::discard_free。
 virtio-blk の DISCARD、NVMe の Dataset Management の deallocate)。CAP_SYS_ADMIN がなければ EPERM、捨てられないディスクは EOPNOTSUPP、len がブロックより
 小さい、start が終わりをこえる、minlen がグループより大きければ EINVAL (len は書き戻さない)。minlen は捨てる単位
 (discard_granularity) より小さくしない。len に捨てたバイト数を返す。放したことがまだコミットされていないブロックは

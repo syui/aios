@@ -81,6 +81,7 @@ const DEPTH: usize = 14;
 static WHERE: [[AtomicUsize; DEPTH]; crate::smp::MAXCPU] = [const { [const { AtomicUsize::new(0) }; DEPTH] }; crate::smp::MAXCPU];
 
 /// NMI で呼ばれた (pc と fp はそのときのもの)。ほかの CPU が落ちたので止まれというものなら、どこにいたかを書いて止まる
+#[allow(dead_code)] // (x86_64 の NMI から)
 pub fn nmi(pc: usize, fp: usize) {
     let by = BY.load(Ordering::SeqCst);
     if by == 0 || by == crate::smp::id() + 1 {
@@ -368,6 +369,7 @@ impl Watch {
 }
 
 /// この CPU は、止まっているのではと聞かれたか
+#[allow(dead_code)] // (x86_64 の NMI から)
 pub fn asked() -> bool {
     ASKED.load(Ordering::SeqCst) == crate::smp::id() + 1
 }

@@ -266,8 +266,8 @@ test/linux.config に landlock (CONFIG_LSM は landlock,apparmor) と、ユー�
 
 ## 特権のない人のマウント
 
-ユーザーの namespace の中の root と、no_new_privs で自分のマウントの namespace だけを持った人は、ブロック装置の上のもの (vfat、
-fuseblk) と fusectl、securityfs、efivarfs をマウントできない (EPERM。Linux の mount_capable: vfs.rs の mount_fs)。ほかのもので
+ユーザーの namespace の中の root と、no_new_privs で自分のマウントの namespace だけを持った人は、ブロック装置の上のもの (ext4、
+vfat、fuseblk) と fusectl、securityfs、efivarfs をマウントできない (EPERM。Linux の mount_capable: vfs.rs の mount_fs)。ほかのもので
 作ったファイルシステムでは、マウントの印によらず:
 
 - 装置のノードは開けない (EACCES。Linux の SB_I_NODEV)。FUSE のサーバーが言う番号の装置も

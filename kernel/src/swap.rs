@@ -68,6 +68,8 @@ struct Area {
     map: Vec<(u64, u64, u64)>,
     file: Option<crate::vfs::InodeRef>,
     kept: Option<crate::file::FileRef>,
+    /// 区画なら、そのひとりじめ: 抜かれても、番号がべつのディスクのものにならない
+    _hold: Option<block::DiskRef>,
     name: String,
     key: (usize, u64),
     /// スロットごとの参照の数 (0 は空き、BAD は見出しと悪いページ)
@@ -140,7 +142,7 @@ fn u32_at(b: &[u8], off: usize) -> u32 {
 /// スワップの区画やファイルを見分ける鍵 (区画は番号、ファイルは inode)
 fn key(src: &Source) -> (usize, u64) {
     match src {
-        Source::Part(p) => (usize::MAX, p.num as u64),
+        Source::Part(p) => (usize::MAX, (p.disk as u64) << 32 | p.num as u64),
         Source::File(i, _) => i.id(),
     }
 }
@@ -161,11 +163,7 @@ pub fn on(src: Source, name: String) -> Result<(), i64> {
     }
     let i = areas().iter().position(|a| a.is_none()).ok_or(-EPERM)?;
     // マウントしているものなどは、だめ (Linux の claim_swapfile)
-    if let Source::Part(p) = &src
-        && block::claimed(p)
-    {
-        return Err(-EBUSY);
-    }
+    let hold = if let Source::Part(p) = &src { Some(block::DiskRef::new(p, true)?) } else { None };
     let (k, mut kept) = (key(&src), None);
     let (part, map, file, max) = match src {
         Source::Part(p) => (p, Vec::new(), None, p.len as usize * SECTOR / PGSIZE),
@@ -192,7 +190,7 @@ pub fn on(src: Source, name: String) -> Result<(), i64> {
             (ext.part(), map, Some(ino), max)
         }
     };
-    let mut a = Area { part, map, file, kept, name, key: k, refs: Vec::new(), owner: Vec::new(), size: 0, used: 0, next: 1, draining: false, give_up: false, broken: false };
+    let mut a = Area { part, map, file, kept, _hold: hold, name, key: k, refs: Vec::new(), owner: Vec::new(), size: 0, used: 0, next: 1, draining: false, give_up: false, broken: false };
     let mut h = vec![0u8; PGSIZE];
     block::read_part(&a.part, sector_of_page(&a, 0), &mut h)?;
     if &h[PGSIZE - 10..] != b"SWAPSPACE2" || u32_at(&h, 1024) != 1 {

@@ -328,6 +328,7 @@ pub fn gendisks() -> impl Iterator<Item = (u8, &'static Gendisk)> {
 pub fn del_disk(disk: u8) {
     let Some(g) = gendisk(disk) else { return };
     g.dead = true;
+    GONE[disk as usize / 64].fetch_or(1 << (disk % 64), core::sync::atomic::Ordering::Relaxed);
     g.parts.clone().iter().for_each(remove_node);
     if g.opens == 0 {
         free_disk(disk);
@@ -339,14 +340,20 @@ pub fn writes_lost(disk: u8) {
     let Some(g) = gendisk(disk) else { return };
     if disk == root().disk && g.lost == 0 {
         println!("block: {}: the root file system stays as its last commit from now on (fsync says EIO): please reboot", g.name);
+    } else if OPENS.get().iter().any(|o| o.0 == disk && o.2) {
+        println!("block: {}: the file system on it stays as its last commit from now on (fsync says EIO): please unmount it and mount it again", g.name);
     }
     g.lost += 1;
 }
+
+/// 外したディスクの印 (del_disk から free_disk まで。gendisk の dead を、ロックなしで見る)
+static GONE: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
 
 fn free_disk(disk: u8) {
     let Some(g) = DISKS.get().get_mut(disk as usize - 1).and_then(Option::take) else { return };
     crate::blkqueue::forget(g.seq);
     crate::blkcg::forget(io_number(disk));
+    GONE[disk as usize / 64].fetch_and(!(1 << (disk % 64)), core::sync::atomic::Ordering::Relaxed);
     (g.release)(g.key);
 }
 
@@ -375,6 +382,9 @@ pub struct FsDisk {
     p: Part,
     /// マウントしたときの、書きの消えた回数 (Gendisk::lost)
     lost: u32,
+    /// マウントのとちゅうの読み書きを、眠って待ってよい: 根のものは、まだだれもいない起動のとちゅう。ほかは、だれかのシステム
+    /// コールの中 (遅いディスクの長い再生のあいだも、ほかの人は動ける)
+    nap: bool,
     _hold: Option<DiskRef>,
 }
 
@@ -387,7 +397,7 @@ impl core::ops::Deref for FsDisk {
 
 impl FsDisk {
     pub fn root() -> FsDisk {
-        FsDisk { p: root(), lost: 0, _hold: None }
+        FsDisk { p: root(), lost: 0, nap: false, _hold: None }
     }
 
     /// 番号 bd のブロック装置。書けるマウントなのに書けない装置は EACCES、だれかがひとりじめしていれば EBUSY、なければ ENXIO
@@ -401,7 +411,7 @@ impl FsDisk {
 
     fn new(p: Part) -> Result<FsDisk, i64> {
         let hold = DiskRef::new(&p, true)?;
-        Ok(FsDisk { p, lost: gendisk(p.disk).map_or(0, |g| g.lost), _hold: Some(hold) })
+        Ok(FsDisk { p, lost: gendisk(p.disk).map_or(0, |g| g.lost), nap: true, _hold: Some(hold) })
     }
 
     /// 区画の表にないブロック装置 (loop) を、開いた口から
@@ -479,6 +489,25 @@ impl FsDisk {
         }
         DISKS.get()[k] = Some(g);
         FsDisk::new(Part { start: 0, len: size as u64 / SECTOR as u64, num: 0, disk })
+    }
+
+    /// もう外されたか (Linux の bdev_mark_dead から s_op->shutdown): その上のものは、何をしても EIO
+    // [lockless]
+    pub fn gone(&self) -> bool {
+        GONE[self.p.disk as usize / 64].load(core::sync::atomic::Ordering::Relaxed) >> (self.p.disk % 64) & 1 != 0
+    }
+
+    /// マウントのとちゅうの読み、書き、flush (nap)
+    pub fn first_read(&self, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
+        if self.nap { read_wait(&self.p, sector, buf) } else { read(&self.p, sector, buf) }
+    }
+
+    pub fn first_write(&self, sector: u64, buf: &[u8]) -> Result<(), i64> {
+        self.write(sector, buf, self.nap)
+    }
+
+    pub fn may_nap(&self) -> bool {
+        self.nap
     }
 
     /// flush。マウントしてから書きの消えたディスクは、マウントしなおすまで EIO: 1 度だけしくじると、次のコミットが、消えた書きのある
@@ -1258,6 +1287,10 @@ fn rw_pages(p: &Part, sector: u64, pages: &[*mut u8], each: usize, write: bool, 
         count(p, write, p.start + sector, all, t0, &r);
         return r;
     }
+    // (外して、もうないディスク: はじめのディスクのほうへ行かない)
+    if p.disk != 0 {
+        return Err(-5);
+    }
     let d = dev()?;
     // 写さずに渡せるのは virtio でかたまりを 2 つ以上入れられるときと NVMe (ページごとの PRP)。ほかは 1 つのバッファに写して
     let direct = (d == Dev::Virtio && virtio_blk::max_segs(0) > 1) || d == Dev::Nvme;
@@ -1346,6 +1379,8 @@ pub fn flush(p: &Part, sleep: bool) -> Result<(), i64> {
         }
         (g.flush)(g.key, sleep).inspect_err(|&e| failed(p, 2, 0, e))?;
         g.wce
+    } else if p.disk != 0 {
+        return Err(-5);
     } else {
         let Ok(d) = dev() else { return Ok(()) };
         let _p = crate::prof::span("block:flush");

@@ -150,7 +150,7 @@ impl ExtFs {
         // こわれたジャーナルの、外を指す番号
         let at = *j.blocks.get(lb as usize).ok_or(-super::EIO)?;
         let mut b = vec![0u8; self.bsize];
-        crate::block::read(&self.disk, at * spb, &mut b)?;
+        self.disk.first_read(at * spb, &mut b)?;
         Ok(b)
     }
 
@@ -168,10 +168,9 @@ impl ExtFs {
     /// マウントのとき: ジャーナルを開き、残っていれば再生する。
     /// 使えないジャーナル (知らない機能など) なら None (書くときはジャーナルなし)
     pub(super) fn journal_open(&self) -> Result<Option<Journal>, &'static str> {
-        const COMPAT_HAS_JOURNAL: u32 = 0x4;
         let (has, inum) = {
             let sb = self.sb.borrow();
-            (super::u32_at(&sb, 92) & COMPAT_HAS_JOURNAL != 0, super::u32_at(&sb, 0xe0))
+            (super::u32_at(&sb, 92) & super::COMPAT_HAS_JOURNAL != 0, super::u32_at(&sb, 0xe0))
         };
         if !has || inum == 0 {
             return Ok(None);
@@ -188,7 +187,7 @@ impl ExtFs {
         };
         let spb = (self.bsize / crate::block::SECTOR) as u64;
         let mut sb = vec![0u8; self.bsize];
-        crate::block::read(&self.disk, place(0)? * spb, &mut sb).map_err(|_| super::READ_ERROR)?;
+        self.disk.first_read(place(0)? * spb, &mut sb).map_err(|_| super::READ_ERROR)?;
         if be32(&sb, 0) != MAGIC || be32(&sb, 4) != SB_V2 && be32(&sb, 4) != 3 {
             return Err("bad journal superblock");
         }
@@ -284,9 +283,27 @@ impl ExtFs {
     /// 通していない空きの数や orphan の頭が入っている。それを書くと、指す先の inode がまだディスクにないまま頭だけが行くので、
     /// ディスクにあるもの (sb_disk) の印だけを変えて書く
     fn set_recover(&self, on: bool, sleep: bool) -> Result<(), i64> {
-        let flag = |img: &mut [u8]| {
+        self.stamp(sleep, |img| {
             let v = super::u32_at(img, 96);
             super::put32(img, 96, if on { v | INCOMPAT_RECOVER } else { v & !INCOMPAT_RECOVER });
+        })
+    }
+
+    /// ジャーナルのないものの、書きはじめと、きれいに止めたとき: s_state の「きれいに外した」印を消す / つける (Linux の
+    /// ext4_setup_super と ext4_put_super。消してあれば、次の e2fsck は -f がなくても全部を調べる)
+    fn set_valid(&self, on: bool, sleep: bool) -> Result<(), i64> {
+        self.stamp(sleep, |img| {
+            let v = super::u16_at(img, 0x3a);
+            super::put16(img, 0x3a, if on { v | super::VALID_FS } else { v & !super::VALID_FS });
+        })?;
+        self.unclean.set(!on);
+        Ok(())
+    }
+
+    /// ディスクにあるスーパーブロックの印だけを、set で変えて書く
+    fn stamp(&self, sleep: bool, set: impl Fn(&mut [u8])) -> Result<(), i64> {
+        let flag = |img: &mut [u8]| {
+            set(img);
             if self.csum {
                 let c = crc32c(!0, &img[..0x3fc]);
                 super::put32(img, 0x3fc, c);
@@ -308,22 +325,32 @@ impl ExtFs {
     /// ディスクへ行くように、あいだで FLUSH する (マウントして、きれいに止めるまでに 1 度だけ)。書くものの写しをとる前に呼ぶ
     /// (写しのスーパーブロックにも印が入るように)
     pub(super) fn journal_mark(&self) -> Result<(), i64> {
+        if self.still_valid() {
+            return self.set_valid(false, false);
+        }
         match self.journal.borrow_mut().as_mut().filter(|j| !j.marked) {
             Some(j) => self.mark_journal(j, false),
             None => Ok(()),
         }
     }
 
+    /// ジャーナルがなく、「きれいに外した」印がまだ立っている
+    fn still_valid(&self) -> bool {
+        self.was_valid && !self.unclean.get()
+    }
+
     /// journal_mark を、眠って待って: 書き出しのはじめ、まだ何も写していないところで (USB のスティックは、起動して 1 度めの FLUSH に
     /// 何百 ms もかかることがある)。ほかの書き出しは、眠って書いているときと同じく待つ。したら true (番からやりなおす)
     pub(super) fn journal_mark_wait(&self) -> bool {
+        if self.still_valid() {
+            return self.alone(|| self.set_valid(false, true)).is_ok();
+        }
         let Some(mut j) = self.journal.borrow_mut().take_if(|j| !j.marked) else { return false };
-        self.flushing.set(1);
-        let r = self.mark_journal(&mut j, true);
-        *self.journal.borrow_mut() = Some(j);
-        self.flushing.set(0);
-        crate::proc::wakeup(self.flush_chan());
-        r.is_ok()
+        self.alone(|| {
+            let r = self.mark_journal(&mut j, true);
+            *self.journal.borrow_mut() = Some(j);
+            r.is_ok()
+        })
     }
 
     fn mark_journal(&self, j: &mut Journal, sleep: bool) -> Result<(), i64> {
@@ -344,20 +371,40 @@ impl ExtFs {
     }
 
     /// きれいに止める (読むだけにする、電源を切る): ジャーナルを空にしてから、回復の印を消す。みな書き終えたあとに呼ぶ。
-    /// このあとまた書けば、また印が立つ
-    pub(super) fn journal_settle(&self) -> Result<(), i64> {
-        let mut j = self.journal.borrow_mut();
-        let Some(j) = j.as_mut().filter(|j| j.marked) else { return Ok(()) };
-        self.disk.flush(false)?;
-        put_be32(&mut j.sb, 0x1c, 0);
-        put_be32(&mut j.sb, 0x18, j.seq);
-        self.write_jsb(j, false)?;
-        self.disk.flush(false)?;
-        j.live = 0;
-        j.moved = false;
-        j.marked = false;
-        self.set_recover(false, false)?;
-        self.disk.flush(false)
+    /// このあとまた書けば、また印が立つ。sleep なら眠って待ち (ジャーナルは取りだしておく)、ほかの書き出しはそのあいだ待つ
+    pub(super) fn journal_settle(&self, sleep: bool) -> Result<(), i64> {
+        let flush = || self.disk.flush(sleep);
+        let Some(mut j) = self.journal.borrow_mut().take_if(|j| j.marked) else {
+            if self.unclean.get() {
+                self.alone(|| flush().and_then(|_| self.set_valid(true, sleep)).and_then(|_| flush()))?;
+            }
+            return Ok(());
+        };
+        self.alone(|| {
+            let r = (|| {
+                flush()?;
+                put_be32(&mut j.sb, 0x1c, 0);
+                put_be32(&mut j.sb, 0x18, j.seq);
+                self.write_jsb(&mut j, sleep)?;
+                flush()?;
+                j.live = 0;
+                j.moved = false;
+                j.marked = false;
+                self.set_recover(false, sleep)?;
+                flush()
+            })();
+            *self.journal.borrow_mut() = Some(j);
+            r
+        })
+    }
+
+    /// 書き出しの番を取って f を (眠っても、ほかの書き出しは終わるまで待つ)
+    fn alone<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.flushing.set(1);
+        let r = f();
+        self.flushing.set(0);
+        crate::proc::wakeup(self.flush_chan());
+        r
     }
 
     /// 残っているトランザクションを本当の場所へ書き、ジャーナルを空にする
@@ -473,21 +520,21 @@ impl ExtFs {
                 put_be32(&mut d, 0, MAGIC);
             }
             // こわれた行き先の、ディスクの外を指す番号
-            self.disk.write(target.checked_mul(spb).ok_or(-super::EIO)?, &d, false)?;
+            self.disk.first_write(target.checked_mul(spb).ok_or(-super::EIO)?, &d)?;
             replayed += 1;
         }
         if replayed > 0 {
             println!("extfs: journal replayed {} blocks (up to transaction {})", replayed, seq.wrapping_sub(1));
         }
-        self.disk.flush(false)?;
+        self.disk.flush(self.disk.may_nap())?;
         // 書きかけのトランザクションがこの番号で残っているかもしれないので、1 つとばす (Linux の ++info.end_transaction)
         j.seq = seq.wrapping_add(1);
         put_be32(&mut j.sb, 0x1c, 0);
         put_be32(&mut j.sb, 0x18, j.seq);
-        self.write_jsb(j, false)?;
+        self.write_jsb(j, self.disk.may_nap())?;
         // スーパーブロックとグループディスクリプタは再生で変わったかもしれないので読みなおす
         let mut sb = vec![0u8; 1024];
-        crate::block::read(&self.disk, 2, &mut sb)?;
+        self.disk.first_read(2, &mut sb)?;
         *self.sb.borrow_mut() = sb;
         Ok(())
     }
