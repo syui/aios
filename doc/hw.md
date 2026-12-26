@@ -274,7 +274,10 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   ほうにつながる: 何段目かを SET_HUB_DEPTH で言い、ポートのつながりが切れたら (SS.Inactive) warm reset で、装置を外さずにもどす。
   抜いたときも、つながりは先に切れるので、空いたポートになるか 0.1 秒まで見てから。10 Gbps のハブ (SuperSpeedPlus) のポートの速さは、
   GET_STATUS の EXT_PORT_STATUS とハブの BOS の表で (get_port_ssp_rate)。起動の root のディスクも、ここでよい。test/deadusb.py の sshub
-  まだ: ジョイスティックとペン、LED をつける出力、
+  キーボードの LED (CapsLock など) は、evdev に EV_LED を書くと、ハブの thread が SET_REPORT で送る (Linux の hidinput_led_worker)。
+  画面のコンソールの CapsLock は、どのキーボードの明かりもつける (kbd.rs)。つないだときとリセットのあとにも 1 度送る: LED を言われるまで
+  動かないキーボードがある (usbhid_start)。いつも制御転送で、割り込みの OUT の端点は使わない (Linux は、あればそちらで)
+  まだ: ジョイスティックとペン、/sys/class/leds、
   キーのくり返し、HID とストレージと LAN のほかの USB の装置、usbfs の isochronous の転送とほかの alternate、
   ほかの設定、RESET、ドライバを外す DISCONNECT (EOPNOTSUPP)、ルートハブのポートを変える要求 (SetPortFeature、
   ClearPortFeature: STALL)
@@ -476,7 +479,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   if=none,id=stick,format=raw,snapshot=on,file=build/usbstick.img` を stick、stick2、stick3 の 3 つ足し、test/usbplug.py
   で `device_add usb-storage,id=st,drive=stick,bus=xhci.0,port=4` と `device_del st` を 3 回 (外した /dev/sdX の fd
   を開いたままの 2 回目は host1 と sdb、閉じたあとの 3 回目は host0 と sda) で同じ。
-  EHCI は test/x86-usb.py (x86_64 の QEMU: companion つきの EHCI 2 つに、HS のキーボード、マウス、ストレージ。打った字、動き、
+  EHCI は test/x86-usb.py (x86_64 の QEMU: companion つきの EHCI 2 つに、HS のキーボード、マウス、ストレージ。打った字、動き、LED、
   読み書き、読んでいる途中の抜き差し)。HS のハブの下 (split) は、ふつうの QEMU にないので、test/qemu-hs-hub.patch をあてた QEMU を
   AIOS_QEMU に (QH の速さ、TT の番地とポート、S-mask と C-mask も見張る)。何をきいても答えない装置 (EHCI と xHCI で: ほかの仕事が
   止まらない、となりの装置が使える、3 回であきらめる) は、test/qemu-dead.patch もあてた QEMU で。xHCI のコマンドが終わらないときは test/qemu-stuck.patch で。test/usb.c、usbxfer.c、usbplug.c、usbstor.c も EHCI の手本の

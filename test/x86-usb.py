@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # EHCI (USB 2.0 のコントローラ: kernel/src/drivers/usb/ehci.rs) が QEMU の x86_64 の PC で動くか: python3 test/x86-usb.py BUSYBOX [ehci] [tree] [dead] [stuck]
 #   BUSYBOX は静的な x86_64 のもの。カーネルはここでビルドする (AIOS_KERNEL に ELF があればそれを)。/dev/kvm が使えれば KVM で
-#   ehci  companion (UHCI) のある EHCI 2 つに、HS のキーボード、マウスとストレージ: 打った字と動きが /dev/input に、ストレージの
-#         読み書き、抜き差し (読んでいる途中でも)、じかにさした FS の装置は companion へ
+#   ehci  companion (UHCI) のある EHCI 2 つに、HS のキーボード、マウスとストレージ: 打った字と動きが /dev/input に、evdev に書いた
+#         LED がキーボードに (QEMU の VNC で見る)、ストレージの読み書き、抜き差し (読んでいる途中でも)、じかにさした FS の装置は
+#         companion へ
 #   tree  HS のハブの下の FS の装置 (split): FS のキーボード、FS のハブとその下のマウス、HS のストレージと、FS の bulk。ふつうの
 #         QEMU のハブは FS だけなので、test/qemu-hs-hub.patch をあてた QEMU を AIOS_QEMU に。その QEMU は、EHCI の QH の速さ、TT の
 #         番地、S-mask と C-mask がつないだ形と合うかを見張って ttcheck: の行に書く
@@ -20,6 +21,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+import vncled
 
 top = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 out = os.path.join(top, "build", "x86-usb")
@@ -43,6 +46,8 @@ exec 3< $(named Keyboard) 4< $(named Mouse) # 打つ前に開いておく (開�
 cat <&3 > /tmp/k & cat <&4 > /tmp/m &
 exec 3<&- 4<&-; sleep 0.5; echo "@MON sendkey a; sendkey shift-b; mouse_move 5 7; mouse_button 1; mouse_button 0"; sleep 3
 echo "keys: $(ev /tmp/k)"; echo "mouse: $(ev /tmp/m)"
+led() { head -c 16 /dev/zero; printf "\\021\\0\\00$1\\0\\00$2\\0\\0\\0"; head -c 24 /dev/zero; }
+for l in "1 1" "0 1" "1 0" "2 1" "0 0" "2 0"; do led $l > /tmp/l; cat /tmp/l > $(named Keyboard); sleep 0.3; done
 blockdev --setrw /dev/sda; dd if=/dev/urandom of=/tmp/r bs=1M count=16 2>/dev/null; a=$(md5sum < /tmp/r)
 dd if=/tmp/r of=/dev/sda bs=1M conv=fsync 2>/dev/null; echo 3 > /proc/sys/vm/drop_caches
 [ "$(dd if=/dev/sda bs=64k count=256 2>/dev/null | md5sum)" = "$a" ] && echo "disk: same"
@@ -76,7 +81,7 @@ echo "x86-usb: done"; poweroff -f
 """
 EHCI = ["-device", "ich9-usb-ehci2,id=a,addr=0x1a.7,multifunction=on", "-device", "ich9-usb-uhci4,masterbus=a.0,firstport=0,addr=0x1a.0,multifunction=on",
         "-device", "ich9-usb-ehci1,id=h,addr=0x1d.7,multifunction=on", "-device", "ich9-usb-uhci1,masterbus=h.0,firstport=0,addr=0x1d.0,multifunction=on"]
-KEYS = ["who at: 660 0:994 660 0:994 ai\n", "who back: 660 0:994 660 0:994 ai\n", "keys: 1/30/1 1/30/0 1/42/1 1/48/1 1/48/0 1/42/0 \n", "mouse: 2/0/5 2/1/7 1/272/1 1/272/0 \n", "disk: same", "pulled out: the read ended", "keys again: 1/46/1 1/46/0 \n", "x86-usb: done"]
+KEYS = ["leds: 0 4 6 2 3 1 0\n", "who at: 660 0:994 660 0:994 ai\n", "who back: 660 0:994 660 0:994 ai\n", "keys: 1/30/1 1/30/0 1/42/1 1/48/1 1/48/0 1/42/0 \n", "mouse: 2/0/5 2/1/7 1/272/1 1/272/0 \n", "disk: same", "pulled out: the read ended", "keys again: 1/46/1 1/46/0 \n", "x86-usb: done"]
 
 
 def tool(name):
@@ -123,9 +128,10 @@ def run(elf, busybox, name, kbus, args, init=INIT, tools=()):
     mon = os.path.join(tempfile.mkdtemp(), "mon")
     # PS/2 のキーボードがあると、QEMU は sendkey をそちらに送ることがある
     qemu = [QEMU, "-M", "q35,i8042=off", "-accel", accel, "-cpu", "host" if accel == "kvm" else "max", "-smp", "4", "-m", "1G", "-nographic", "-no-reboot", "-vga", "std",
-            "-monitor", "unix:%s,server,nowait" % mon, "-kernel", elf, "-append", "console=ttyS0 root=/dev/vda rw init=/init",
+            "-monitor", "unix:%s,server,nowait" % mon, "-vnc", "unix:" + mon + ".vnc", "-kernel", elf, "-append", "console=ttyS0 root=/dev/vda rw init=/init",
             "-drive", "if=none,id=r,format=raw,file=" + img, "-device", "virtio-blk-pci,drive=r", "-drive", "if=none,id=d,format=raw,file=" + disk]
     p = subprocess.Popen(qemu + args + os.environ.get("AIOS_QEMU_ARGS", "").split(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    seen = vncled.watch(mon + ".vnc")
     buf, end, sent = b"", time.time() + 150, 0
     while time.time() < end and p.poll() is None and b"panic:" not in buf:
         if select.select([p.stdout], [], [], 0.1)[0]:
@@ -141,7 +147,7 @@ def run(elf, busybox, name, kbus, args, init=INIT, tools=()):
     if p.poll() is None:
         p.kill()
     buf += p.communicate()[0].replace(b"\r", b"")
-    log = buf.decode(errors="replace")
+    log = buf.decode(errors="replace") + "\nleds: %s\n" % " ".join(map(str, seen))
     open(os.path.join(out, name + ".log"), "w").write(log)
     # ファームウェアの EHCI の使いかたは見ない
     return log[max(log.find("ehci: version"), 0):]
