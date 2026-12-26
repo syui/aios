@@ -1162,11 +1162,10 @@ fn probe(k: usize) -> Result<(), i64> {
         discard: None,
         ro_set: 0,
         wce,
-        kinds: Vec::new(),
+        info: Vec::new(),
         io: Vec::new(),
         hw,
         seq: 0,
-        uuids: Vec::new(),
         dead: false,
         lost: false,
         opens: 0,
@@ -1187,7 +1186,7 @@ pub fn init() -> bool {
         return false;
     }
     crate::file::register_blkdev(SD_MAJOR, |mi, fl| {
-        block::part_of_dev(SD_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(block::BlockFile::new(p, fl)))))
+        block::open_dev(SD_MAJOR, mi, fl)
     });
     ACTIVE.store(true, Ordering::Relaxed);
     let mut list = Vec::new();

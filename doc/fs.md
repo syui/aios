@@ -262,7 +262,13 @@ ext4_alloc_file_blocks)。すきまだらけなら、いま見つかる長さの
 4 GiB - 1)。そこから先への書きこみ、ftruncate、fallocate は EFBIG、またぐ書きこみは上限まで、lseek は EINVAL。ext4 の
 リンクは 65000 まで (EMLINK)。シンボリックリンクは 40 こまで (ELOOP)、パスは終わりの 0 もふくめて 4096 バイトまで (ENAMETOOLONG)。ディレクトリの数は、索引つきで 65000 をこえると 1 (数えない: RO_COMPAT の dir_nlink)。
 
-vfat (vfat.rs) の inode の番号はエントリの場所から決めるが、使っているあいだ (開いた口、cwd) は、名前を変えても、消しても
+区画の表 (ptable.rs) の読みかたは Linux と同じ: GPT は見出しと項目の CRC を見て、はじめの表がこわれていれば (sync の前に電源が
+切れたなど) ディスクの終わりの予備の表を使う (Linux は、起動の引数に gpt があるときだけ)。MBR は拡張区画の中 (5 番から) も。区画の
+ない FAT の USB メモリは、ディスク全体 (/dev/sda) をマウントする。sfdisk や partx は、書いた表を BLKRRPART と BLKPG で、つなぎ
+なおさずに見せられる。区画のどれかを使っていれば BLKRRPART は EBUSY (根のディスクなど) なので、1 つずつ足す (partx -a)。O_EXCL で開くのと
+マウントと swapon は、ひとりじめ: mkfs が、使っている区画をこわさない。test/ptable.py が見る。
+
+vfat (vfat.rs) は FAT12、FAT16、FAT32 (どれかは、Linux と同じに、FAT の大きさの書いてあるところとクラスタの数から)。inode の番号はエントリの場所から決めるが、使っているあいだ (開いた口、cwd) は、名前を変えても、消しても
 そのまま (Slot)。開いたまま消したファイルのクラスタは、閉じるまで返さない。マウントできるのは、ディスク、区画と
 loop (mount -o loop)。fsync と sync は、ディスクの書きこみのキャッシュも (loop なら、もとのファイルも) 出す。test/fatfull.c は loop で、test/badfat.py は
 それを区画で動かし、そのあとこわれた FAT を test/badfat.c でためす。

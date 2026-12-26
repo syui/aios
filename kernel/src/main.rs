@@ -82,6 +82,7 @@ mod kbd;
 mod blkcg;
 mod memcg;
 mod prof;
+mod ptable;
 mod inet;
 mod addrconf;
 mod igmp;

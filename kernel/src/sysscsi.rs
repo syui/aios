@@ -386,10 +386,8 @@ fn gd(k: u8) -> Option<&'static crate::block::Gendisk> {
 }
 
 /// 区画 (番号: 0 はディスク全体)
-fn part(k: u8, n: u8) -> Option<(usize, crate::block::Part)> {
-    let g = gd(k)?;
-    let i = g.parts.iter().position(|p| p.num == n as usize)?;
-    Some((i, g.parts[i]))
+fn part(k: u8, n: u8) -> Option<crate::block::Part> {
+    gd(k)?.parts.iter().find(|p| p.num == n as usize).copied()
 }
 
 fn slots() -> impl Iterator<Item = (u8, Dev)> {
@@ -408,7 +406,7 @@ fn sname(s: &Dev) -> String {
 }
 
 fn part_name(k: u8, n: u8) -> Option<String> {
-    let (_, p) = part(k, n)?;
+    let p = part(k, n)?;
     Some(crate::block::part_name(&p).trim_start_matches("/dev/").into())
 }
 
@@ -992,7 +990,7 @@ fn sdisk_file(s: &Dev, f: &str) -> Result<String, i64> {
 /// ディスク (n = 0) と区画のファイル (Linux の genhd.c の disk_attrs と partitions/core.c の part_attrs)
 fn disk_file(k: u8, n: u8, f: &str) -> Result<String, i64> {
     let (s, g) = (st(k).ok_or(-ENOENT)?, gd(k).ok_or(-ENOENT)?);
-    let (i, p) = part(k, n).ok_or(-ENOENT)?;
+    let p = part(k, n).ok_or(-ENOENT)?;
     let (ma, mi) = crate::block::dev_of_part(&p);
     let name = part_name(k, n).ok_or(-ENOENT)?;
     Ok(match f {
@@ -1012,8 +1010,7 @@ fn disk_file(k: u8, n: u8, f: &str) -> Result<String, i64> {
         "stat" => crate::block::stat_text(&crate::block::part_io(&p)),
         "uevent" if n == 0 => format!("MAJOR={}\nMINOR={}\nDEVNAME={}\nDEVTYPE=disk\nDISKSEQ={}\n", ma, mi, name, g.seq),
         "uevent" => {
-            let uuid = g.uuids.get(i).filter(|u| !u.is_empty()).map_or(String::new(), |u| format!("PARTUUID={}\n", u));
-            format!("MAJOR={}\nMINOR={}\nDEVNAME={}\nDEVTYPE=partition\nDISKSEQ={}\nPARTN={}\n{}", ma, mi, name, g.seq, n, uuid)
+            format!("MAJOR={}\nMINOR={}\nDEVNAME={}\nDEVTYPE=partition\nDISKSEQ={}\nPARTN={}\n{}", ma, mi, name, g.seq, n, crate::block::uevent_info(&p))
         }
         _ => "0\n".into(),
     })

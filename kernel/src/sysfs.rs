@@ -1828,7 +1828,7 @@ impl SysInode {
                     "inflight" => format!("{:8} {:8}\n", 0, 0),
                     "uevent" => {
                         let (ma, mi) = crate::block::dev_of_part(&p);
-                        format!("MAJOR={}\nMINOR={}\nDEVNAME={}\nDEVTYPE=partition\nPARTN={}\n", ma, mi, part_name(n), p.num)
+                        format!("MAJOR={}\nMINOR={}\nDEVNAME={}\nDEVTYPE=partition\nDISKSEQ=1\nPARTN={}\n{}", ma, mi, part_name(n), p.num, crate::block::uevent_info(&p))
                     }
                     _ => "0\n".into(),
                 }

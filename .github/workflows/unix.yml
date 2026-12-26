@@ -54,7 +54,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential busybox-static e2fsprogs mtools dosfstools qemu-system-x86 ovmf
+            build-essential busybox-static e2fsprogs fdisk mtools dosfstools qemu-system-x86 ovmf
           # /dev/kvm をこのユーザーに
           sudo chmod 666 /dev/kvm
           grep -m1 'model name' /proc/cpuinfo
@@ -110,6 +110,10 @@ jobs:
       - name: SATA test
         # AHCI のディスク: 起こすまで触らない、起きて読み書き、捨てる、INTx、読めないセクタ
         run: AIOS_ACCEL=kvm python3 test/x86-ahci.py /bin/busybox
+
+      - name: Partition table test
+        # 区画の表 (GPT の CRC と予備、MBR の拡張区画)、読みなおし、BLKPG、ひとりじめ (O_EXCL)
+        run: AIOS_ACCEL=kvm AIOS_KERNEL=build/x86-boot/target/x86_64-unknown-none/release/aios python3 test/ptable.py
 
       - name: Disk error test
         # 読めないセクタと書けないセクタ、こわれた ext4: 知らせて、fsync はしくじり、スーパーブロックに書きのこすか
