@@ -12,8 +12,10 @@ use crate::file::{self, FileRef, Kind};
 use crate::home::Spot;
 use crate::kstack;
 use crate::smp::MAXCPU;
+use crate::timer::{Clock, Hr};
 use crate::trap::TrapFrame;
 use crate::vm::PageTable;
+use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -901,6 +903,7 @@ pub struct Proc {
     /// setitimer の (期限 (起動からの ns), 間隔 (ns), 鳴った時刻) と POSIX タイマー (代表スレッドに置く)。くり返しは
     /// SIGALRM を受けとったときに、鳴った時刻からの間の目盛りで鳴らしなおす (それまで期限は 0: Linux と同じ)
     pub itimer: (u64, u64, u64),
+    pub itimer_due: Hr,
     /// setitimer の ITIMER_VIRTUAL (ユーザーの時間) と ITIMER_PROF (ユーザーとシステムの時間) の、(鳴るときのプロセスの CPU
     /// 時間 (ns、0 なら止まっている), 間隔)。代表スレッドに置く
     pub cpu_itimers: [(u64, u64); 2],
@@ -1003,7 +1006,7 @@ pub struct Proc {
     pub ioac: IoAc,
     /// 代表スレッドだけ: 終わったスレッドの ioac (Linux の signal->ioac)
     pub ioac_dead: [u64; 7],
-    pub timers: Vec<PosixTimer>,
+    pub timers: BTreeMap<i32, PosixTimer>,
     /// 代表スレッドだけ: 次の POSIX タイマーの ID (Linux の next_posix_timer_id: 使いまわさずに増やす。exec でも消えない)
     pub timer_next_id: i32,
     /// 親が SIGCHLD を無視しているので、終わったらすぐ片付ける
@@ -1189,10 +1192,9 @@ pub struct Proc {
     pub last_regs: [u64; 3],
     /// 最後に落ちたときの sp (調べもの用)
     pub last_sp: u64,
-    /// この tick になったら起こす (0 なら無し)
-    pub wake_at: u64,
-    /// 精しい期限 (起動からの ns。0 は無し: sleep_until_ns。wake_at はそれを切り上げた tick で、念のため)
+    /// 眠っている期限 (起動からの ns。0 は無し: nap) と、それを待つところ
     pub wake_ns: u64,
+    wake_hr: Hr,
     /// その期限を決めた、壁の時計か TAI の時刻 (sleep_due。時計を合わせたら wake_ns を直す: clock_was_set)
     wake_due: Option<crate::timer::Due>,
     /// ソケットの受けとりで眠るときの締め切り (tick、0 なら無し。recvmmsg の timeout: socket::mmsg がおく)
@@ -1204,9 +1206,8 @@ pub struct Proc {
     pub restart_at: u64,
     /// このシステムコールが、はじめの期限のままでやりなおすもの (0 は無し。timeout_at が 1 度だけ使う)
     pub resume_at: u64,
-    /// 眠りの待ち行列のつなぎ (chan のもの、期限つきのもの)
+    /// 眠りの待ち行列のつなぎ
     wq: Link,
-    tm: Link,
     /// 走れるものの並びのつなぎ (RUNQ)
     rq: Link,
     /// pid のハッシュごとの並びのつなぎ (PIDS)
@@ -1217,7 +1218,7 @@ pub struct Proc {
     /// 親 (代表スレッド) の子の並びのつなぎ (Linux の sibling と real_parent)
     sib: Sib,
     /// poll で眠っているとき、起こしてほしいものの印 (None は何でも)
-    pub poll_keys: Option<Vec<usize>>,
+    pub poll_keys: Option<Rc<Polling>>,
     context: Context,
     pub tls: crate::arch::Tls,
     pub fp: FpState,
@@ -1258,6 +1259,7 @@ impl Proc {
         sid: 0,
         orig_x0: 0,
         itimer: (0, 0, 0),
+        itimer_due: Hr::new(),
         rlim: None,
         fsize_max: RLIM_INFINITY,
         mem_limited: false,
@@ -1309,7 +1311,7 @@ impl Proc {
         ru_child: Ru::ZERO,
         maxrss: 0,
         cmaxrss: 0,
-        timers: Vec::new(),
+        timers: BTreeMap::new(),
         timer_next_id: 0,
         autoreap: false,
         exec_id: 0,
@@ -1397,15 +1399,14 @@ impl Proc {
         last_lr: 0,
         last_regs: [0; 3],
         last_sp: 0,
-        wake_at: 0,
         wake_ns: 0,
+        wake_hr: Hr::new(),
         wake_due: None,
         recv_deadline: 0,
         call_at: 0,
         restart_at: 0,
         resume_at: 0,
         wq: Link::NONE,
-        tm: Link::NONE,
         rq: Link::NONE,
         ph: Link::NONE,
         kids: (NONE, NONE),
@@ -2020,14 +2021,12 @@ impl Link {
     const NONE: Link = Link { head: NONE, next: NONE, prev: NONE };
 }
 
-/// chan のハッシュごとの、そこで眠っているものの並び (Proc::wq でつなぐ)。そのあとの TIMED は期限つきで眠っている
-/// ものの並び (Proc::tm でつなぐ。タイマの wake_expired が見る)、RUNQ は走れるもの (Runnable) の並び (Proc::rq で
+/// chan のハッシュごとの、そこで眠っているものの並び (Proc::wq でつなぐ)。そのあとの RUNQ は走れるもの (Runnable) の並び (Proc::rq で
 /// つなぐ。pick が見る: Linux の runqueue。前は pick も、生きている Proc をみな見ていた)、PIDS から NPIDS こは pid の
 /// ハッシュごとの並び (Proc::ph でつなぐ。by_pid が見る: 前は、番号からさがすたびに、生きている Proc をみな見ていた)
 const NWQ: usize = 256;
-const TIMED: usize = NWQ;
-const RUNQ: usize = NWQ + 1;
-const PIDS: usize = NWQ + 2;
+const RUNQ: usize = NWQ;
+const PIDS: usize = NWQ + 1;
 const NPIDS: usize = 1024;
 static HEADS: Bkl<[u16; PIDS + NPIDS]> = Bkl::new([NONE; PIDS + NPIDS]);
 
@@ -2215,12 +2214,13 @@ fn sigchld(c: &Proc, parent: &Proc, sig: i32) {
     crate::signal::send_chld(parent, sig, info);
 }
 
-/// いまのスレッドを、chan (と期限があれば TIMED) の並びに入れる (Sleeping にしてから、sched の前に)
+/// いまのスレッドを chan の並びに入れて、期限 (wake_ns) があればそれも待つ (Sleeping にしてから、sched の前に)
 fn wq_enter() {
     let Some(i) = cur() else { return };
-    link(i, wq_of(procs()[i].chan), |p| &mut p.wq);
-    if procs()[i].wake_at != 0 {
-        link(i, TIMED, |p| &mut p.tm);
+    let p = &mut procs()[i];
+    link(i, wq_of(p.chan), |p| &mut p.wq);
+    if p.wake_ns != 0 {
+        p.wake_hr.set(Clock::Mono, p.wake_ns, nap_over, i);
     }
 }
 
@@ -2234,7 +2234,16 @@ fn wq_exit() {
 /// i を並びから出る (wq_exit と、片づけるスロット)
 fn wq_leave(i: usize) {
     unlink(i, |p| &mut p.wq);
-    unlink(i, |p| &mut p.tm);
+    procs()[i].wake_hr.cancel();
+}
+
+/// 眠っている i の期限が来た (timer::Hr から)
+fn nap_over(i: usize) {
+    let p = &mut procs()[i];
+    if p.state == State::Sleeping {
+        rouse(p);
+        make_way(1, p.recent, p.affinity);
+    }
 }
 
 /// 走れるようにする (Runnable にして RUNQ に入れる)。Runnable にするのは、みなここから
@@ -3012,20 +3021,25 @@ pub fn affinity_changed(t: &Proc) {
     }
 }
 
-/// chan で起こされるまで眠る。killed なら Err(-EINTR)
-pub fn sleep(chan: usize) -> Result<(), i64> {
-    sleep_until(chan, 0).map(|_| ())
+/// 眠りかた (Linux の TASK_*): 何で起きるか
+#[derive(Clone, Copy, PartialEq)]
+enum Nap {
+    /// どのシグナルでも (TASK_INTERRUPTIBLE)
+    Signal,
+    /// SIGKILL (killed) だけで (TASK_KILLABLE)
+    Kill,
+    /// シグナルでは起きない (TASK_UNINTERRUPTIBLE)
+    Never,
 }
 
-/// chan で起こされるまで眠る。シグナルでは起きない (Linux の TASK_UNINTERRUPTIBLE)。出したディスクの要求の終わりを
-/// 待つところ (virtio_blk): シグナルで戻ると、終わりを見とどける人がいなくなる (前は sleep が EINTR ですぐ戻り、
-/// 大きなロックを持ったまま回りつづけ、終わりを受ける割り込みもタイマもロックを待って、機械ごと止まった)。
-/// 届いたシグナルは、システムコールから戻るときに受ける。起きたあとも、待っていたものがまだなら呼ぶ側がまた眠る
-pub fn sleep_nointr(chan: usize) {
+/// chan で起こされるか、起動からの at ns (0 なら無し) まで眠る。tick の境めでなく、その時刻に起きる (Linux の hrtimer)。
+/// 時間切れなら false
+fn nap(chan: usize, at: u64, how: Nap) -> bool {
     let p = current();
     p.chan = chan;
-    p.wake_at = 0;
-    p.nointr = true;
+    p.wake_ns = at;
+    p.nointr = how == Nap::Never;
+    p.killable = how == Nap::Kill;
     p.state = State::Sleeping;
     p.slept_at = crate::timer::ticks();
     crate::debug::trace_sleep(chan);
@@ -3034,59 +3048,43 @@ pub fn sleep_nointr(chan: usize) {
     wq_exit();
     let p = current();
     p.chan = 0;
-    p.nointr = false;
+    (p.nointr, p.killable) = (false, false);
+    // (時計を合わせられて、期限が動いていることがある: clock_was_set)
+    let at = core::mem::take(&mut p.wake_ns);
+    at == 0 || crate::timer::uptime_ns() < at
+}
+
+/// 期限 (tick、0 なら無し) の、起動からの ns
+fn tick_ns(deadline: u64) -> u64 {
+    deadline.saturating_mul(crate::timer::TICK_NS)
+}
+
+/// chan で起こされるまで眠る。killed なら Err(-EINTR)
+pub fn sleep(chan: usize) -> Result<(), i64> {
+    sleep_until_ns(chan, 0).map(|_| ())
+}
+
+/// chan で起こされるまで眠る。シグナルでは起きない。出したディスクの要求の終わりを
+/// 待つところ (virtio_blk): シグナルで戻ると、終わりを見とどける人がいなくなる (前は sleep が EINTR ですぐ戻り、
+/// 大きなロックを持ったまま回りつづけ、終わりを受ける割り込みもタイマもロックを待って、機械ごと止まった)。
+/// 届いたシグナルは、システムコールから戻るときに受ける。起きたあとも、待っていたものがまだなら呼ぶ側がまた眠る
+pub fn sleep_nointr(chan: usize) {
+    nap(chan, 0, Nap::Never);
 }
 
 /// sleep_nointr の、deadline (tick、0 なら無し) にも起きるもの。時間切れなら false (USB のストレージの転送を待つ
 /// ところ: Linux の SCSI の時間切れ)
 pub fn sleep_nointr_until(chan: usize, deadline: u64) -> bool {
-    let p = current();
-    p.chan = chan;
-    p.wake_at = deadline;
-    p.nointr = true;
-    p.state = State::Sleeping;
-    p.slept_at = crate::timer::ticks();
-    crate::debug::trace_sleep(chan);
-    wq_enter();
-    sched();
-    wq_exit();
-    let p = current();
-    p.chan = 0;
-    p.nointr = false;
-    let timed_out = p.wake_at != 0 && crate::timer::ticks() >= p.wake_at;
-    p.wake_at = 0;
-    !timed_out
+    nap(chan, tick_ns(deadline), Nap::Never)
 }
 
-/// sleep_nointr_until の、期限が起動からの ns で、tick の境めでなくても起きるもの (USB のストレージの書きが、次の読みを
-/// 何 ms か待つところ)
+/// sleep_nointr_until の、期限が起動からの ns のもの (USB のストレージの書きが、次の読みを何 ms か待つところ)
 pub fn sleep_nointr_until_ns(chan: usize, deadline: u64) {
-    let p = current();
-    p.chan = chan;
-    p.wake_at = deadline.div_ceil(crate::timer::TICK_NS).max(1);
-    p.wake_ns = deadline;
-    p.nointr = true;
-    p.state = State::Sleeping;
-    p.slept_at = crate::timer::ticks();
-    crate::debug::trace_sleep(chan);
-    wq_enter();
-    HR_SLEEPERS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let now = crate::timer::uptime_ns();
-    if deadline > now {
-        crate::timer::hr_arm(deadline - now);
-    }
-    sched();
-    wq_exit();
-    HR_SLEEPERS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
-    let p = current();
-    p.chan = 0;
-    p.nointr = false;
-    (p.wake_at, p.wake_ns) = (0, 0);
+    nap(chan, deadline, Nap::Never);
 }
 
-/// chan で起こされるか deadline (tick, 0 なら無し) まで眠る。時間切れなら Ok(false)
-/// chan で起こされるまで眠る。ふつうのシグナルでは起きず、SIGKILL (killed) でだけ EINTR で起きる (Linux の
-/// TASK_KILLABLE: seccomp の WAIT_KILLABLE_RECV)
+/// chan で起こされるまで眠る。ふつうのシグナルでは起きず、SIGKILL (killed) でだけ EINTR で起きる (seccomp の
+/// WAIT_KILLABLE_RECV)
 pub fn sleep_killable(chan: usize) -> Result<(), i64> {
     sleep_killable_until(chan, 0).map(|_| ())
 }
@@ -3094,115 +3092,42 @@ pub fn sleep_killable(chan: usize) -> Result<(), i64> {
 /// sleep_killable の、deadline (tick、0 なら無し) にも起きるもの。時間切れなら Ok(false) (cgroup v1 の
 /// oom_kill_disable で待たせるところ)
 pub fn sleep_killable_until(chan: usize, deadline: u64) -> Result<bool, i64> {
-    let p = current();
-    if p.killed {
+    if current().killed {
         return Err(-EINTR);
     }
-    p.chan = chan;
-    p.wake_at = deadline;
-    p.killable = true;
-    p.state = State::Sleeping;
-    p.slept_at = crate::timer::ticks();
-    crate::debug::trace_sleep(chan);
-    wq_enter();
-    sched();
-    wq_exit();
-    let p = current();
-    p.chan = 0;
-    p.killable = false;
-    let timed_out = p.wake_at != 0 && crate::timer::ticks() >= p.wake_at;
-    p.wake_at = 0;
-    if p.killed { Err(-EINTR) } else { Ok(!timed_out) }
-}
-
-pub fn sleep_until(chan: usize, deadline: u64) -> Result<bool, i64> {
-    let p = current();
-    if p.killed || crate::signal::deliverable(p) {
-        return Err(-EINTR);
-    }
-    p.chan = chan;
-    p.wake_at = deadline;
-    p.state = State::Sleeping;
-    p.slept_at = crate::timer::ticks();
-    crate::debug::trace_sleep(chan);
-    wq_enter();
-    sched();
-    wq_exit();
-    let p = current();
-    p.chan = 0;
-    let timed_out = p.wake_at != 0 && crate::timer::ticks() >= p.wake_at;
-    p.wake_at = 0;
-    if p.killed || crate::signal::deliverable(p) {
-        return Err(-EINTR);
-    }
-    Ok(!timed_out)
+    let woken = nap(chan, tick_ns(deadline), Nap::Kill);
+    if current().killed { Err(-EINTR) } else { Ok(woken) }
 }
 
 /// 起動からの deadline ns まで眠る。ふつうのシグナルでは起きず、SIGKILL (killed) でだけ起きる (Linux の
 /// schedule_timeout_killable: cgroup の io.max で待たせるところ)
 pub fn sleep_killable_until_ns(deadline: u64) {
-    loop {
-        let p = current();
-        if p.killed || crate::timer::uptime_ns() >= deadline {
-            return;
-        }
-        p.chan = 0;
-        p.wake_at = deadline.div_ceil(crate::timer::TICK_NS).max(1);
-        p.killable = true;
-        p.state = State::Sleeping;
-        p.slept_at = crate::timer::ticks();
-        crate::debug::trace_sleep(0);
-        wq_enter();
-        sched();
-        wq_exit();
-        let p = current();
-        p.killable = false;
-        p.wake_at = 0;
+    while !current().killed && crate::timer::uptime_ns() < deadline {
+        nap(0, deadline, Nap::Kill);
     }
 }
 
-/// 精しい期限で眠っているものの数 (0 ならタイマの割り込みで見ない)
-pub static HR_SLEEPERS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// chan で起こされるか deadline (tick, 0 なら無し) まで眠る。時間切れなら Ok(false)
+pub fn sleep_until(chan: usize, deadline: u64) -> Result<bool, i64> {
+    sleep_until_ns(chan, tick_ns(deadline))
+}
 
-/// chan で起こされるか、起動からの deadline ns (0 なら無し) まで眠る。時間切れなら Ok(false)。tick の境めでなく、
-/// この CPU のタイマを期限にも鳴らして起きる (Linux の hrtimer: nanosleep、poll、select、epoll、futex、sigtimedwait)
+/// chan で起こされるか、起動からの deadline ns (0 なら無し) まで眠る。時間切れなら Ok(false)
 pub fn sleep_until_ns(chan: usize, deadline: u64) -> Result<bool, i64> {
-    if deadline == 0 {
-        return sleep_until(chan, 0);
-    }
-    let p = current();
-    if p.killed || crate::signal::deliverable(p) {
+    let stop = || {
+        let p = current();
+        p.killed || crate::signal::deliverable(p)
+    };
+    if stop() {
         return Err(-EINTR);
     }
-    p.chan = chan;
-    p.wake_at = deadline.div_ceil(crate::timer::TICK_NS).max(1);
-    p.wake_ns = deadline;
-    p.state = State::Sleeping;
-    p.slept_at = crate::timer::ticks();
-    crate::debug::trace_sleep(chan);
-    wq_enter();
-    HR_SLEEPERS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let now = crate::timer::uptime_ns();
-    if deadline > now {
-        crate::timer::hr_arm(deadline - now);
-    }
-    sched();
-    wq_exit();
-    HR_SLEEPERS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
-    let p = current();
-    p.chan = 0;
-    let timed_out = crate::timer::uptime_ns() >= p.wake_ns;
-    (p.wake_at, p.wake_ns) = (0, 0);
-    if p.killed || crate::signal::deliverable(p) {
-        return Err(-EINTR);
-    }
-    Ok(!timed_out)
+    let woken = nap(chan, deadline, Nap::Signal);
+    if stop() { Err(-EINTR) } else { Ok(woken) }
 }
 
 /// sleep_until_ns と同じで、期限は時計 due の時刻 (None は無し): 眠っているあいだに壁の時計を合わせられたら、合わせた時計で
 /// 待つ (Linux の hrtimer の CLOCK_REALTIME と CLOCK_TAI: clock_nanosleep と futex)
 pub fn sleep_due(chan: usize, due: Option<crate::timer::Due>) -> Result<bool, i64> {
-    use crate::timer::Clock;
     let at = due.and_then(|d| crate::timer::mono_of(d.clock, d.at)).unwrap_or(0);
     current().wake_due = due.filter(|d| matches!(d.clock, Clock::Real | Clock::Tai));
     let r = sleep_until_ns(chan, at);
@@ -3210,46 +3135,69 @@ pub fn sleep_due(chan: usize, due: Option<crate::timer::Due>) -> Result<bool, i6
     r
 }
 
-/// 壁の時計か TAI を合わせたとき (timer::was_set): その時刻まで眠っているもの (sleep_due) の期限を直し、過ぎたものを起こす
+/// 壁の時計か TAI を合わせたとき (timer::was_set): その時刻まで眠っているもの (sleep_due) の期限を直す
 pub fn clock_was_set() {
-    for p in live() {
-        if p.state == State::Sleeping
-            && p.wake_ns != 0
-            && let Some(at) = p.wake_due.and_then(|d| crate::timer::mono_of(d.clock, d.at))
-        {
-            (p.wake_ns, p.wake_at) = (at, at.div_ceil(crate::timer::TICK_NS).max(1));
+    for p in live().filter(|p| p.state == State::Sleeping && p.wake_ns != 0) {
+        if let Some(at) = p.wake_due.and_then(|d| crate::timer::mono_of(d.clock, d.at)) {
+            p.wake_ns = at;
+            p.wake_hr.set(Clock::Mono, at, nap_over, slot_of(p));
         }
     }
-    wake_expired_ns(crate::timer::uptime_ns());
 }
 
-/// poll / select / epoll で眠る: keys (見張っているものの印) のどれかが poll_wake されるか、何でも起こす
-/// wakeup(poll_chan) か、起動からの deadline ns (0 は無し) まで
-pub fn poll_sleep_ns(keys: Option<Vec<usize>>, deadline: u64) -> Result<bool, i64> {
-    current().poll_keys = keys;
-    let r = sleep_until_ns(poll_chan(), deadline);
-    current().poll_keys = None;
-    r
+/// poll / select / epoll で待つ人 (Linux の poll_wqueues)
+pub struct Polling {
+    /// 見張っているものの印 (小さい順)。None なら、だれの poll_wake でも起きる
+    pub keys: Option<Vec<usize>>,
+    /// POLLING にいる (見て回るとちゅうで、大きなロックをゆずった) と、いるあいだに起こされたか (Linux の triggered)
+    listed: core::cell::Cell<bool>,
+    hit: core::cell::Cell<bool>,
 }
 
-/// タイマの割り込みから (どの CPU でも): 精しい期限の来たものを起こし、まだのもののいちばん近いものでこの CPU の
-/// タイマを鳴らす (tick より前なら)
-pub fn wake_expired_ns(now: u64) {
-    if HR_SLEEPERS.load(core::sync::atomic::Ordering::Relaxed) == 0 {
-        return;
+impl Polling {
+    pub fn has(&self, key: usize) -> bool {
+        self.keys.as_ref().is_none_or(|k| k.binary_search(&key).is_ok())
     }
-    wake_list(TIMED, |p| &mut p.tm, |p| p.wake_ns != 0 && p.wake_ns <= now);
-    let mut next = u64::MAX;
-    let mut i = HEADS.get()[TIMED];
-    while i != NONE {
-        let p = &procs()[i as usize];
-        if p.state == State::Sleeping && p.wake_ns > now {
-            next = next.min(p.wake_ns);
+}
+
+static POLLING: Bkl<Vec<Rc<Polling>>> = Bkl::new(Vec::new());
+
+pub struct Poller(Rc<Polling>);
+
+impl Poller {
+    pub fn new(mut keys: Option<Vec<usize>>) -> Poller {
+        if let Some(k) = &mut keys {
+            k.sort_unstable();
         }
-        i = p.tm.next;
+        Poller(Rc::new(Polling { keys, listed: core::cell::Cell::new(false), hit: core::cell::Cell::new(false) }))
     }
-    if next != u64::MAX && next - now < crate::timer::TICK_NS {
-        crate::timer::hr_arm(next - now);
+
+    /// たくさんのものを見て回るとちゅうで: 長ければ大きなロックをゆずる (give_way)。もう見たものが、そのあいだに起こせば、
+    /// つぎの sleep は眠らない
+    pub fn give_way(&self) {
+        if !self.0.listed.replace(true) {
+            POLLING.get().push(self.0.clone());
+        }
+        give_way();
+    }
+
+    /// 印のどれかが poll_wake されるか、起動からの deadline ns (0 は無し) まで眠る。時間切れなら Ok(false)
+    pub fn sleep(&self, deadline: u64) -> Result<bool, i64> {
+        let p = current();
+        let hit = self.0.hit.get() && !p.killed && !crate::signal::deliverable(p);
+        p.poll_keys = Some(self.0.clone());
+        let r = if hit { Ok(true) } else { sleep_until_ns(poll_chan(), deadline) };
+        current().poll_keys = None;
+        self.0.hit.set(false);
+        r
+    }
+}
+
+impl Drop for Poller {
+    fn drop(&mut self) {
+        if self.0.listed.get() {
+            POLLING.get().retain(|p| !Rc::ptr_eq(p, &self.0));
+        }
     }
 }
 
@@ -3311,47 +3259,53 @@ pub fn one_of(chan: usize, r: Result<(), i64>) -> Result<Option<i64>, i64> {
 
 /// chan で眠っているもののうち f に合うものを起こす (chan の並びだけを見る)
 fn wake_chan(chan: usize, f: impl Fn(&Proc) -> bool) -> usize {
-    wake_list(wq_of(chan), |p| &mut p.wq, |p| p.chan == chan && f(p))
-}
-
-/// 並び head で眠っているもののうち f に合うものを起こす。眠っている CPU があれば起こし、なければ
-/// 走っているもののうち一番 CPU を使っている (recent) ものにゆずらせる (preempt)
-fn wake_list(head: usize, l: fn(&mut Proc) -> &mut Link, f: impl Fn(&Proc) -> bool) -> usize {
     let mut n = 0;
     let mut woken = u32::MAX;
     // 起こしたものが走ってよい CPU (sched_setaffinity)
     let mut cpus = 0u64;
-    let mut i = HEADS.get()[head];
+    let mut i = HEADS.get()[wq_of(chan)];
     while i != NONE {
         let p = &mut procs()[i as usize];
         // 起こしても並びは変えない (出るのは起きたほう) ので、次はいつでも読める
-        i = l(p).next;
-        if p.state == State::Sleeping && f(p) {
-            make_runnable(p);
-            p.woken_ns = crate::timer::uptime_ns();
-            crate::debug::trace_wake(p.pid, p.chan);
+        i = p.wq.next;
+        if p.state == State::Sleeping && p.chan == chan && f(p) {
+            rouse(p);
             woken = woken.min(p.recent);
             cpus |= p.affinity;
             n += 1;
         }
     }
-    if n > 0 && !crate::smp::wake_idle_in(n, cpus) {
-        // 走っているもの (CPU ごとに 1 つ) のうち一番 CPU を使っているもの
-        let mut busiest: Option<(u32, usize)> = None;
-        for (cpu, on) in ON_CPU.iter().enumerate().take(crate::smp::online()) {
-            let k = on.load(core::sync::atomic::Ordering::Relaxed);
-            if k != 0 && cpus >> cpu & 1 != 0 {
-                let p = &procs()[k - 1];
-                if p.state == State::Running && busiest.is_none_or(|(r, _)| p.recent > r) {
-                    busiest = Some((p.recent, cpu));
-                }
+    make_way(n, woken, cpus);
+    n
+}
+
+/// 眠っている p を走れるように
+fn rouse(p: &mut Proc) {
+    make_runnable(p);
+    p.woken_ns = crate::timer::uptime_ns();
+    crate::debug::trace_wake(p.pid, p.chan);
+}
+
+/// n こ起こした (いちばん CPU を使っていないものの recent が woken、走ってよい CPU が cpus): 眠っている CPU があれば起こし、
+/// なければ、走っているもののうち一番 CPU を使っている (recent) ものにゆずらせる (preempt)
+fn make_way(n: usize, woken: u32, cpus: u64) {
+    if n == 0 || crate::smp::wake_idle_in(n, cpus) {
+        return;
+    }
+    // 走っているもの (CPU ごとに 1 つ) のうち一番 CPU を使っているもの
+    let mut busiest: Option<(u32, usize)> = None;
+    for (cpu, on) in ON_CPU.iter().enumerate().take(crate::smp::online()) {
+        let k = on.load(core::sync::atomic::Ordering::Relaxed);
+        if k != 0 && cpus >> cpu & 1 != 0 {
+            let p = &procs()[k - 1];
+            if p.state == State::Running && busiest.is_none_or(|(r, _)| p.recent > r) {
+                busiest = Some((p.recent, cpu));
             }
         }
-        if let Some((r, cpu)) = busiest {
-            preempt(woken, r, cpu);
-        }
     }
-    n
+    if let Some((r, cpu)) = busiest {
+        preempt(woken, r, cpu);
+    }
 }
 
 /// タイムスライス (tick)。走りはじめてからタイマの割り込みがこれだけ来たら、ほかに順番をゆずる (/proc/sys は sysctl.rs)
@@ -3413,7 +3367,8 @@ pub fn poll_wake(key: usize) -> bool {
     let n = WAKE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
     WAKE_SEQ[wake_slot(key)].store(n, core::sync::atomic::Ordering::Relaxed);
     let chan = poll_chan();
-    let woke = wake_chan(chan, |p| p.poll_keys.as_ref().is_none_or(|k| k.contains(&key))) > 0;
+    let woke = wake_chan(chan, |p| p.poll_keys.as_ref().is_none_or(|k| k.has(key))) > 0;
+    POLLING.get().iter().filter(|p| p.has(key)).for_each(|p| p.hit.set(true));
     if let Some(f) = POLL_HOOK.val() {
         f(key, n);
     }
@@ -3430,11 +3385,6 @@ pub fn register_poll_hook(f: fn(usize, u64)) {
 /// tid のスレッドが chan で眠っていれば起こす (futex: 待つものはみな同じ chan で眠り、起こすものを選ぶ)
 pub fn wake_tid(tid: u32, chan: usize) -> bool {
     wake_chan(chan, |p| p.pid == tid) > 0
-}
-
-/// タイマから: 期限の来た Proc を起こす
-pub fn wake_expired(now: u64) {
-    wake_list(TIMED, |p| &mut p.tm, |p| p.wake_at != 0 && p.wake_at <= now);
 }
 
 fn kill_proc(p: &mut Proc) {
@@ -5243,6 +5193,11 @@ pub fn find_any(pid: u32) -> Option<&'static mut Proc> {
 
 pub fn find_where(f: impl Fn(&Proc) -> bool) -> Option<&'static mut Proc> {
     live().find(|p| p.state != State::Unused && p.state != State::Zombie && f(p))
+}
+
+/// いま CPU で走っているもの
+pub fn running() -> impl Iterator<Item = &'static mut Proc> {
+    ON_CPU.iter().filter_map(|on| on.load(core::sync::atomic::Ordering::Relaxed).checked_sub(1)).map(|i| &mut procs()[i])
 }
 
 pub fn find_thread(tid: u32) -> Option<&'static mut Proc> {

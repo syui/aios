@@ -194,7 +194,7 @@ extra が要るときは、core に入り口 (フック、登録の表、FileOps
 | 調べもの | debug.rs の入り口 (trace_switch、span、should_failslab など: Linux の trace_*() と should_fail*())。止まっていれば TRACE_ON・PROF_ON・FAIL_ON を 1 回見るだけ。/proc/ai の JSON の文字列 (esc) も | register_trace・register_prof・register_fail。印は /proc/ai/ctl で立てる |
 | 見せるだけのもの | 数えるのは core | 見せ方は procfs、aiproc、sysfs、lockstat |
 | 割り込み | trap.rs は表を引くだけ (名前を知っているのはタイマ、IPI、uart) | 装置が起こすときに irq::request (Linux の request_irq) |
-| tick ごとの仕事 | timer.rs は置いた順に呼ぶ | timer::every (timerfd の期限、来なかったディスクの割り込み、5 tick ごとの smoltcp の poll と TCP の再送) |
+| tick ごとの仕事 | timer.rs は置いた順に呼ぶ | timer::every (CPU の時計の期限、来なかったディスクの割り込み、5 tick ごとの smoltcp の poll と TCP の再送) |
 | メモリの回収 | vm.rs (reclaim、balance: Linux の vmscan.c) | スワップ (swap.rs) は vm::Swap の向こう (register_swap)、ext4 のブロックのキャッシュは vm::register_shrinker |
 | ext4 のロック、/proc/bkl の数 | smp.rs (眠るときに手放すので大きなロックのとなり) | 中の分け方は extfs.rs。数えるのは装置やソケット |
 | ファイルシステム | vfs::mount_nodev (知らない種類は ENODEV)、block::mount_root (ディスクのルートと boot の区画) | main.rs が vfs::register_filesystem (proc、sysfs、securityfs、efivarfs) |

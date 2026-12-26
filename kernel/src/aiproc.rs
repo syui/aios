@@ -387,8 +387,8 @@ pub fn ai_threads() -> alloc::string::String {
         );
         if p.state == State::Sleeping {
             line.push_str(&alloc::format!(",\"slept_s\":{:.2}", now.saturating_sub(p.slept_at) as f64 / hz as f64));
-            if p.wake_at != 0 {
-                line.push_str(&alloc::format!(",\"timeout_s\":{:.2}", p.wake_at.saturating_sub(now) as f64 / hz as f64));
+            if p.wake_ns != 0 {
+                line.push_str(&alloc::format!(",\"timeout_s\":{:.2}", p.wake_ns.saturating_sub(crate::timer::uptime_ns()) as f64 / 1e9));
             }
             line.push_str(",\"wait\":");
             line.push_str(&wait_json(p));
@@ -481,14 +481,14 @@ fn wait_json(p: &mut proc::Proc) -> alloc::string::String {
     }
     if p.chan == proc::poll_chan() {
         // epoll など: 印 (poll_keys) を、そのプロセスの fd に戻す (want はわからない。epoll は true)
-        let Some(keys) = p.poll_keys.clone() else { return "{\"poll\":\"any\"}".into() };
+        let Some(keys) = p.poll_keys.clone().filter(|k| k.keys.is_some()) else { return "{\"poll\":\"any\"}".into() };
         let mut fds = alloc::vec::Vec::new();
         if let Some(files) = p.files.as_ref() {
             let t = files.get();
             for i in 0..t.fds.len() {
                 let Some((f, _)) = t.get_other(i as u64) else { continue };
                 let Ok(of) = f.try_borrow() else { continue };
-                if of.poll_keys().is_some_and(|k| k.iter().any(|k| keys.contains(k))) {
+                if of.poll_keys().is_some_and(|k| k.iter().any(|&k| keys.has(k))) {
                     fds.push(alloc::format!("{}", i));
                 }
             }

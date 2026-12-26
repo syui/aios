@@ -213,6 +213,9 @@ vm::UNMAPPED から drop_unmapped が。Linux の delayed_fput の考え)。
 - 呼ばれるのは、ユーザーのメモリを写すところ (vm の with_page: 64 ページに 1 度見る) と、先に写す道 (MAP_POPULATE、mlock)、
   ファイルからファイルへ写す道。QEMU (TCG) で、ほかの人が待ついちばん長い時間は、mincore で 7580 → 53 ms、getrandom
   (256 MiB) で 5700 → 39 ms (同じ VM の Linux は 89 と 250 ms)
+- fd や領域の数だけ見て回るところも: poll と select は 256 fd ごと、epoll は 256 こ知らせるごと、maps と smaps は 32 KiB と 4096 ページ
+  ごと。ゆずっているあいだに起こされたら (proc::Polling の hit)、poll は眠らずにもう 1 度見る。2 つのプロセスが fd 2 万の poll、epoll、領域 6 万の
+  smaps を全力でくりかえすあいだの、ほかの人の 200 µs の眠りののび (いちばん長いもの) は 9 → 2 ms、24 → 3 ms、238 → 4 ms
 - だから、ユーザーのメモリを写す (copy_in、copy_out、get_user、put_user、user_str) と、そこで眠ることがある (はじめからそう:
   FUSE のページは、サーバーの答えを待つ)。写すあいだ、RefCell の借りも、表 (Bkl) の中への参照も持たない: 先に写してから借りる、
   借りを放してから写す、写したあとに引きなおす。守られているかは `AIOS_YIELD=1` のカーネルで見る (doc/debug.md)

@@ -690,12 +690,27 @@ impl ProcInode {
         }
     }
 
+    /// maps と smaps の、番地 at からの分と、つづきの番地 (None なら終わり)
+    fn map_part(&self, at: usize) -> Result<(String, Option<usize>), i64> {
+        let (pid, make): (u32, fn(&_, _, _) -> _) = match self.node {
+            Node::Maps(p) => (p, crate::vm::maps_text),
+            Node::Smaps(p) => (p, crate::vm::smaps_text),
+            _ => return Err(-ENOENT),
+        };
+        if is_zombie(pid) {
+            return Ok((String::new(), None));
+        }
+        let p = self.opened_task(pid)?;
+        let names = map_names(p);
+        self.mm_of(p).map_or(Ok((String::new(), None)), |mm| make(&mm, names, at))
+    }
+
     /// ファイルの中身
     fn content(&self) -> Result<String, i64> {
         let _v = self.view();
         Ok(match self.node {
             // 終わって回収されていないもの (ゾンビ): アドレス空間から作るものは空か 0
-            Node::Cmdline(p) | Node::Maps(p) | Node::Smaps(p) | Node::CoredumpFilter(p) | Node::Timers(p) if is_zombie(p) => String::new(),
+            Node::Cmdline(p) | Node::CoredumpFilter(p) | Node::Timers(p) if is_zombie(p) => String::new(),
             Node::Statm(p) if is_zombie(p) => "0 0 0 0 0 0 0\n".into(),
             Node::Mounts => crate::vfs::mounts_text()?,
             Node::Cgroups => crate::cgroup::proc_cgroups().into(),
@@ -840,21 +855,14 @@ impl ProcInode {
                 s
             }
             Node::Stat(pid) => stat_line(leader_any(pid)?, true),
-            Node::Maps(pid) => {
-                let p = self.opened_task(pid)?;
-                let Some(mm) = self.mm_of(p) else { return Ok(String::new()) };
-                let n = map_names(p);
-                let pt = &mm.get().pt;
-                let _h = pt.hold();
-                pt.maps_text_named(n)?
-            }
-            Node::Smaps(pid) => {
-                let p = self.opened_task(pid)?;
-                let Some(mm) = self.mm_of(p) else { return Ok(String::new()) };
-                let n = map_names(p);
-                let pt = &mm.get().pt;
-                let _h = pt.hold();
-                pt.smaps_text(n)?
+            Node::Maps(_) | Node::Smaps(_) => {
+                let (mut s, mut more) = (String::new(), Some(0));
+                while let Some(at) = more {
+                    let part = self.map_part(at)?;
+                    s.push_str(&part.0);
+                    more = part.1;
+                }
+                s
             }
             Node::Stack(pid) => {
                 aa_ptrace(pid, false)?;
@@ -977,10 +985,7 @@ impl ProcInode {
             Node::Timers(pid) => timers_text(leader(pid)?),
             Node::Sched(pid) => sched_text(leader_any(pid)?),
             Node::SmapsRollup(pid) => {
-                let mm = self.mm_of(self.opened_task(pid)?).ok_or(-ESRCH)?;
-                let pt = &mm.get().pt;
-                let _h = pt.hold();
-                pt.smaps_rollup_text()
+                crate::vm::smaps_rollup_text(&self.mm_of(self.opened_task(pid)?).ok_or(-ESRCH)?)?
             }
             // mounts の行の device、場所、種類を (Linux の show_vfsstat: nfs などの数はない)
             Node::Mountstats(pid) => crate::vfs::mounts_text_of(leader(pid)?.cred.ns.mnt.clone())?
@@ -1047,7 +1052,7 @@ impl ProcInode {
 /// /proc/PID/timers (Linux の show_timer): 新しいものから、ID、シグナルと値、知らせかたと相手、時計
 fn timers_text(l: &Proc) -> String {
     let mut s = String::new();
-    for t in l.timers.iter().rev() {
+    for t in l.timers.values().rev() {
         let how = match t.notify & !4 {
             1 => "none",
             2 => "thread",
@@ -1799,6 +1804,13 @@ impl Inode for ProcInode {
         match self.node {
             Node::Mem(_) | Node::Pagemap(_) | Node::Auxv(_) | Node::AiTrace | Node::AiWhy | Node::AiCrash(_) => None,
             _ => Some(self.content()),
+        }
+    }
+
+    fn text_part(&self, at: usize) -> Option<Result<(String, Option<usize>), i64>> {
+        match self.node {
+            Node::Maps(_) | Node::Smaps(_) => Some(self.map_part(at)),
+            _ => self.text().map(|r| r.map(|s| (s, None))),
         }
     }
 

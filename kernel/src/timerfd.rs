@@ -1,15 +1,18 @@
 // timerfd (timerfd_create / timerfd_settime / timerfd_gettime)。決めた時刻に読めるようになる fd。
-// read で、前に読んでから何回期限が来たか (u64) が返る。interval があればくりかえす。
-// 期限が来たかは、読むとき・poll のとき・タイマの割り込み (その期限: timer::hr_at。Linux の hrtimer) に見る。
+// read で、前に読んでから何回期限が来たか (u64) が返る。interval があればくりかえす: Linux と同じく、期限が来たら、読まれるまで
+// 次を鳴らさず (expired)、読むときに、そのあいだに何回来たかを数える。くりかえしの短いタイマを何万も動かしておいて、機械を
+// 割り込みで埋めることはできない。
+// 期限が来たかは、読むとき・poll のとき・その期限 (timer::Hr。Linux の hrtimer) に見る。
 // 期限は、その時計の ns で覚える (Linux の hrtimer の base): 壁の時計 (と TAI) の時刻 (TFD_TIMER_ABSTIME) は、時計を合わせたら
 // 合わせた時計で来る。TFD_TIMER_CANCEL_ON_SET もあれば、合わせられたことを read の ECANCELED で知らせる (systemd や cron)。
-// CPU の時計 (CLOCK_PROCESS_CPUTIME_ID と CLOCK_THREAD_CPUTIME_ID: 作ったプロセスかスレッドのもの) は tick ごと (cpu0) に
-// 見る: aios がえらんだちがい (timerfd-cputime)。Linux は EINVAL (timerfd_create(2) の BUGS:
+// CPU の時計 (CLOCK_PROCESS_CPUTIME_ID と CLOCK_THREAD_CPUTIME_ID: 作ったプロセスかスレッドのもの) も使える (tick の
+// 細かさで): aios がえらんだちがい (timerfd-cputime)。Linux は EINVAL (timerfd_create(2) の BUGS:
 // timer_create はできるのに)。シグナルなしで、epoll などで CPU を使いすぎたことを待てる
 use crate::cell::{Bkl, RefCell};
 use crate::file::{self, Kind};
 use crate::proc;
-use crate::timer::{Clock, clock_ns, mono_of};
+use crate::timer::{Clock, Hr, clock_ns};
+use alloc::collections::BTreeMap;
 use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
 
@@ -41,10 +44,13 @@ pub struct TimerFd {
     cancel: bool,
     seen: u64,
     canceled: bool,
-    /// ARMED にのっている
-    listed: bool,
-    /// 次の期限 (base の時計の ns。0 なら止まっている)
+    /// 自分 (chan) と、期限 (timer::Hr。落とすと、やめる)
+    me: usize,
+    due: Hr,
+    /// 次の期限 (base の時計の ns。0 なら止まっている)。expired なら、もう来た期限
     next: u64,
+    /// 期限が来て、まだ読まれていない (Linux の timerfd_ctx::expired): 次の期限は、読むときに (forward)
+    expired: bool,
     interval: u64,
     /// まだ読まれていない期限の数
     ticks: u64,
@@ -53,19 +59,39 @@ pub struct TimerFd {
 
 pub type TimerRef = Rc<RefCell<TimerFd>>;
 
-/// 動いているタイマ (tick で見る)
-static ARMED: Bkl<Vec<Weak<RefCell<TimerFd>>>> = Bkl::new(Vec::new());
+type Weakly = Weak<RefCell<TimerFd>>;
 
-#[track_caller]
-fn armed() -> &'static mut Vec<Weak<RefCell<TimerFd>>> {
-    ARMED.get()
+/// 時計を合わせたら見なおすもの: 壁の時計と TAI の時刻を待つもの
+static WALL: Bkl<BTreeMap<usize, Weakly>> = Bkl::new(BTreeMap::new());
+
+impl Drop for TimerFd {
+    fn drop(&mut self) {
+        WALL.get().remove(&self.me);
+    }
+}
+
+/// 期限を待つ (か、待つのをやめる) ように、のせなおす
+fn arm(t: &TimerRef) {
+    let mut tm = t.borrow_mut();
+    tm.due.cancel();
+    tm.me = chan(t);
+    let live = tm.next != 0 && !tm.expired;
+    if tm.cancel || live && matches!(tm.base, Clock::Real | Clock::Tai) {
+        WALL.get().insert(tm.me, Rc::downgrade(t));
+    } else {
+        WALL.get().remove(&tm.me);
+    }
+    if live {
+        let (c, at, me) = (tm.base, tm.next, tm.me);
+        tm.due.set(c, at, due, me);
+    }
 }
 
 pub fn chan(t: &TimerRef) -> usize {
     Rc::as_ptr(t) as usize
 }
 
-/// 期限が来ていたら ticks を増やして次の期限へ。増えたら true。時計を合わせられたのも、ここで気づく (Linux の
+/// 期限が来ていたら ticks を増やす。増えたら true。時計を合わせられたのも、ここで気づく (Linux の
 /// timerfd_clock_was_set: 起こすために ticks を増やす)
 fn update(t: &mut TimerFd) -> bool {
     let set = t.cancel && !t.canceled && t.seen != crate::timer::sets(t.clock);
@@ -74,24 +100,28 @@ fn update(t: &mut TimerFd) -> bool {
         t.ticks += 1;
         t.generation += 1;
     }
-    if t.next == 0 {
+    // (CPU の時計の相手がもういなければ、もう鳴らない)
+    if t.next == 0 || t.expired || !clock_ns(t.base).is_ok_and(|n| n >= t.next) {
         return set;
     }
-    // CPU の時計の相手がもういなければ、もう鳴らない
-    let Ok(n) = clock_ns(t.base) else { return set };
-    if n < t.next {
-        return set;
-    }
-    if t.interval > 0 {
-        let k = 1 + (n - t.next) / t.interval;
-        t.ticks += k;
-        t.next += k * t.interval;
-    } else {
-        t.ticks += 1;
-        t.next = 0;
-    }
+    t.ticks += 1;
+    t.expired = true;
     t.generation += 1;
     true
+}
+
+/// 来た期限の次へ (Linux の hrtimer_forward_now): くりかえすなら、いままでに来たほかの期限も数えて、次を待つ。なければ止まる
+fn forward(t: &mut TimerFd) {
+    if !core::mem::take(&mut t.expired) {
+        return;
+    }
+    if t.interval == 0 {
+        t.next = 0;
+        return;
+    }
+    let more = clock_ns(t.base).map_or(0, |n| n.saturating_sub(t.next) / t.interval);
+    t.ticks += more;
+    t.next += (more + 1) * t.interval;
 }
 
 /// 時計を合わせられたことを、まだ知らせていなければ知らせた (Linux の timerfd_canceled)
@@ -132,8 +162,10 @@ pub fn create(clock: u64, flags: u64) -> Result<i64, i64> {
         cancel: false,
         seen: 0,
         canceled: false,
-        listed: false,
+        me: 0,
+        due: Hr::new(),
         next: 0,
+        expired: false,
         interval: 0,
         ticks: 0,
         generation: 0,
@@ -168,11 +200,10 @@ fn put_ts(b: &mut [u8], ns: u64) {
 }
 
 /// struct itimerspec { it_interval, it_value } の今の値
-fn current_spec(t: &mut TimerFd) -> [u8; 32] {
-    update(t);
+fn current_spec(t: &TimerFd) -> [u8; 32] {
     let mut b = [0u8; 32];
     put_ts(&mut b[0..16], t.interval);
-    if t.next != 0 {
+    if t.next != 0 && !t.expired {
         let n = clock_ns(t.base).unwrap_or(0);
         put_ts(&mut b[16..32], t.next.saturating_sub(n).max(1));
     }
@@ -181,9 +212,10 @@ fn current_spec(t: &mut TimerFd) -> [u8; 32] {
 
 /// /proc/PID/fdinfo の行 (Linux の timerfd_show): 時計、まだ読まれていない期限の数、settime の印、のこりと間隔
 pub fn fdinfo(t: &TimerRef) -> alloc::string::String {
-    let b = current_spec(&mut t.borrow_mut());
-    let w = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    update(&mut t.borrow_mut());
     let tm = t.borrow();
+    let b = current_spec(&tm);
+    let w = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
     alloc::format!(
         "clockid: {}\nticks: {}\nsettime flags: 0{:o}\nit_value: ({}, {})\nit_interval: ({}, {})\n",
         tm.clockid,
@@ -210,13 +242,15 @@ pub fn settime(fd: u64, flags: u64, new: usize, old: usize) -> Result<i64, i64> 
     let abs = flags & TFD_TIMER_ABSTIME != 0;
     let (prev, canceled) = {
         let mut tm = t.borrow_mut();
-        let prev = current_spec(&mut tm);
+        update(&mut tm);
+        forward(&mut tm);
+        let prev = current_spec(&tm);
         // 時計を合わせたら知らせるのは、壁の時計と TAI の時刻だけ
         tm.cancel = abs && flags & TFD_TIMER_CANCEL_ON_SET != 0 && matches!(tm.clock, Clock::Real | Clock::Tai);
         if tm.cancel && !tm.canceled {
             tm.seen = crate::timer::sets(tm.clock);
         }
-        tm.ticks = 0;
+        (tm.ticks, tm.expired) = (0, false);
         tm.interval = interval;
         tm.base = if !abs && tm.clockid as u64 == CLOCK_REALTIME { Clock::Mono } else { tm.clock };
         tm.next = match value {
@@ -229,22 +263,11 @@ pub fn settime(fd: u64, flags: u64, new: usize, old: usize) -> Result<i64, i64> 
         if !canceled {
             tm.settime_flags = (flags & 3) as u8;
         }
-        // 何度 settime しても、のるのは 1 つだけ (前は決めなおすたびに 1 つずつ増えて、tick ごとにみな見ていた: イベントの
-        // たびに期限を決めなおすプログラムで、どんどん重くなった)
-        if (tm.next != 0 || tm.cancel) && !tm.listed {
-            tm.listed = true;
-            armed().push(Rc::downgrade(&t));
-        }
-        // 壁と起動からの時計は、その期限にこの CPU のタイマを鳴らす
-        if tm.next != 0
-            && let Some(at) = mono_of(tm.base, tm.next)
-        {
-            crate::timer::hr_at(hr, at, false);
-        }
         (prev, canceled)
     };
     // もう過ぎていれば、すぐ知らせる
     let due = update(&mut t.borrow_mut());
+    arm(&t);
     if due {
         wake(&t);
     }
@@ -259,7 +282,18 @@ pub fn settime(fd: u64, flags: u64, new: usize, old: usize) -> Result<i64, i64> 
 
 pub fn gettime(fd: u64, cur: usize) -> Result<i64, i64> {
     let t = timer_of(fd)?;
-    let b = current_spec(&mut t.borrow_mut());
+    // (Linux の do_timerfd_gettime も、来た期限の次を待ちはじめる)
+    let again = {
+        let mut tm = t.borrow_mut();
+        update(&mut tm);
+        let again = tm.expired;
+        forward(&mut tm);
+        again
+    };
+    if again {
+        arm(&t);
+    }
+    let b = current_spec(&t.borrow());
     proc::current().pt().copy_out(cur, &b).ok_or(-EFAULT)?;
     Ok(0)
 }
@@ -269,27 +303,31 @@ pub fn read(t: &TimerRef, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> 
         return Err(crate::why::inval());
     }
     loop {
-        let deadline = {
+        {
             let mut tm = t.borrow_mut();
             update(&mut tm);
             // 時計を合わせられた: 来た期限の数は捨てる (決めなおすのは呼ぶ人)
-            if take_canceled(&mut tm) {
-                tm.ticks = 0;
-                return Err(-ECANCELED);
-            }
-            if tm.ticks > 0 {
-                dst[..8].copy_from_slice(&tm.ticks.to_le_bytes());
-                tm.ticks = 0;
+            let canceled = take_canceled(&mut tm);
+            let again = tm.expired;
+            if canceled || tm.ticks > 0 {
+                forward(&mut tm);
+                let n = core::mem::take(&mut tm.ticks);
+                drop(tm);
+                if again {
+                    arm(t);
+                }
+                if canceled {
+                    return Err(-ECANCELED);
+                }
+                dst[..8].copy_from_slice(&n.to_le_bytes());
                 return Ok(8);
             }
-            // CPU の時計は壁の時刻では来ないので、tick が起こす
-            if tm.next == 0 { 0 } else { mono_of(tm.base, tm.next).unwrap_or(0) }
-        };
+        }
         if nonblock {
             return Err(-EAGAIN);
         }
-        // 期限 (起動からの ns) まで眠る。止まっているタイマなら settime を待つ
-        proc::sleep_until_ns(chan(t), deadline)?;
+        // 期限が来るか (hr)、settime まで。来た期限を読むのは 1 人だけなので、待っていたほかの人はまた眠る
+        proc::sleep(chan(t))?;
     }
 }
 
@@ -303,40 +341,37 @@ pub fn generation(t: &TimerRef) -> u64 {
     t.borrow().generation
 }
 
-/// 期限の来たものの待ち手を起こす。止まったもの・閉じたものは外す。のこりの壁と起動からの時計のいちばん近い期限 (0 は無し) を返す
-pub fn hr() -> u64 {
-    let list = armed();
-    if list.is_empty() {
-        return 0;
+/// 期限が来た (timer::hr_run から。me は、生きているタイマの chan: 落ちるときに Hr がやめる)
+fn due(me: usize) {
+    // SAFETY: me は arm が Rc::as_ptr で作ったもので、TimerFd が落ちれば Hr も落ちて、ここは呼ばれない
+    let t: TimerRef = unsafe {
+        let p = me as *const RefCell<TimerFd>;
+        Rc::increment_strong_count(p);
+        Rc::from_raw(p)
+    };
+    update(&mut t.borrow_mut());
+    wake(&t);
+    // (壁の時計が少しおくれて、まだ来ていなかった)
+    if !t.borrow().expired {
+        arm(&t);
     }
-    let mut fired = Vec::new();
-    let mut next = u64::MAX;
-    list.retain(|w| {
-        let Some(t) = w.upgrade() else { return false };
-        let mut tm = t.borrow_mut();
-        if update(&mut tm) {
-            fired.push(t.clone());
-        }
-        if tm.next != 0
-            && let Some(at) = mono_of(tm.base, tm.next)
-        {
-            next = next.min(at);
-        }
-        tm.listed = tm.next != 0 || tm.cancel;
-        tm.listed
-    });
-    for t in fired {
-        wake(&t);
-    }
-    if next == u64::MAX { 0 } else { next }
 }
 
-/// tick ごと (cpu0): CPU の時計のもの (と、念のためほかのもの)
-pub fn tick() {
-    if !armed().is_empty() {
-        let next = hr();
-        crate::timer::hr_at(hr, next, true);
+/// 期限を待つところを決めなおし、来ていれば起こす
+fn look(m: &mut BTreeMap<usize, Weakly>) {
+    let all: Vec<TimerRef> = m.values().filter_map(|w| w.upgrade()).collect();
+    for t in all {
+        let due = update(&mut t.borrow_mut());
+        arm(&t);
+        if due {
+            wake(&t);
+        }
     }
+}
+
+/// 壁の時計か TAI が合わせられた
+pub fn clock_was_set() {
+    look(WALL.get());
 }
 
 /// システムコール (main.rs が syscall::register で置く。Linux の fs/timerfd.c)
@@ -392,6 +427,9 @@ impl file::FileOps for TimerFile {
     }
     fn readiness(&self) -> (bool, bool, bool) {
         readiness(&self.0)
+    }
+    fn poll_fixed(&self) -> bool {
+        true
     }
     fn poll_keys(&self) -> Option<alloc::vec::Vec<usize>> {
         Some(alloc::vec![chan(&self.0)])

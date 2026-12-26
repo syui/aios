@@ -693,24 +693,57 @@ pub struct OpenFile {
 /// OpenFile の serial
 static SERIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// 文字で作った中身と、次に読む位置 (Linux の seq_file の buf と read_pos)、作ったばかりでまだ読んでいないか
-type Text = Option<alloc::boxed::Box<(String, usize, bool)>>;
+/// 文字で作った中身の、いま持っている分 (Linux の seq_file の buf と read_pos)
+struct Made {
+    s: String,
+    /// s のはじめの位置と、次に読む位置
+    base: usize,
+    next: usize,
+    /// 作ったばかりで、まだ読んでいない
+    fresh: bool,
+    /// つづきを作るところ (Inode::text_part の at)。None なら s が終わりまで
+    more: Option<usize>,
+}
+type Text = Option<alloc::boxed::Box<Made>>;
 
-/// 文字で作るファイル (Inode::text) の off から読む。前の読みのつづきなら、そのとき作ったものを切って渡す: 読むたびに作ると、
-/// 大きいもの (たくさん写しているプロセスの maps や smaps) は、読む回数だけ時間がかかり、そのあいだ大きなロックを放さない。
-/// ほかの位置なら作りなおす。終わり (0) まで読んだら捨てる。文字で作るものでなければ None
-fn read_text(text: &mut Text, ino: &InodeRef, off: usize, dst: &mut [u8]) -> Option<Result<usize, i64>> {
-    if text.as_ref().is_none_or(|t| t.1 != off || off == 0 && !t.2) {
-        *text = match ino.text()? {
-            Ok(s) => Some(alloc::boxed::Box::new((s, off, true))),
+/// 文字で作るファイル (Inode::text_part) の off から want バイト (か、終わりまで) を text に。前の読みのつづきなら、そのとき作った
+/// ものを使う: 読むたびに作ると、大きいもの (たくさん写しているプロセスの maps や smaps) は、読む回数だけ時間がかかる。ほかの位置
+/// なら、はじめから作りなおす。文字で作るものでなければ None。作るあいだ眠ることがある
+fn fill(text: &mut Text, ino: &InodeRef, off: usize, want: usize) -> Option<Result<(), i64>> {
+    if text.as_ref().is_none_or(|t| t.next != off || off == 0 && !t.fresh) {
+        *text = match ino.text_part(0)? {
+            Ok((s, more)) => Some(alloc::boxed::Box::new(Made { s, base: 0, next: off, fresh: true, more })),
             Err(e) => return Some(Err(e)),
         };
     }
     let t = text.as_mut()?;
-    let rest = t.0.as_bytes().get(off..).unwrap_or(&[]);
+    while let Some(at) = t.more
+        && t.base + t.s.len() < off.saturating_add(want)
+    {
+        // もう読んだ分は捨てる
+        let read = off.saturating_sub(t.base).min(t.s.len());
+        t.s.drain(..read);
+        t.base += read;
+        match ino.text_part(at)?.and_then(|(s, more)| crate::heap::line(&mut t.s, format_args!("{}", s)).map(|()| more)) {
+            Ok(more) => t.more = more,
+            // とちゅうで読めなくなった (プロセスが片づいた): あるところまで
+            Err(_) if t.base + t.s.len() > off => t.more = None,
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    Some(Ok(()))
+}
+
+/// 文字で作るファイルの off から読む。終わり (0) まで読んだら捨てる。文字で作るものでなければ None
+fn read_text(text: &mut Text, ino: &InodeRef, off: usize, dst: &mut [u8]) -> Option<Result<usize, i64>> {
+    if let Err(e) = fill(text, ino, off, dst.len())? {
+        return Some(Err(e));
+    }
+    let t = text.as_mut()?;
+    let rest = off.checked_sub(t.base).and_then(|at| t.s.as_bytes().get(at..)).unwrap_or(&[]);
     let n = rest.len().min(dst.len());
     dst[..n].copy_from_slice(&rest[..n]);
-    (t.1, t.2) = (off + n, false);
+    (t.next, t.fresh) = (off + n, false);
     if n == 0 && !dst.is_empty() {
         *text = None;
     }
@@ -1627,7 +1660,8 @@ pub fn read_opt(f: &FileRef, dst: &mut [u8], dontwait: bool) -> Result<usize, i6
                         return if f.borrow().readable() { at_offset(f, |off| o.read_at(off, dst)) } else { Err(-EBADF) };
                     }
                     // 文字で作る中身は、口を借りずに先に作る (ほかのプロセスのメモリを読むものは眠ることがある)
-                    text_ahead(f)?;
+                    let _pos = if matches!(f.borrow().kind, Kind::Inode(..)) { Some(pos_hold(f)?) } else { None };
+                    text_ahead(f, dst.len())?;
                     f.borrow_mut().read(dst)
                 }
             }
@@ -1647,19 +1681,18 @@ pub fn hold_pos(f: &FileRef, g: impl FnOnce()) {
     proc::wakeup(Rc::as_ptr(f) as *const u8 as usize);
 }
 
-/// /proc などの文字の中身を、読むところの分がまだなければ作って、開いた口に持たせておく (read_text がそのまま切って渡す)
-fn text_ahead(f: &FileRef) -> Result<(), i64> {
-    let (ino, off) = {
-        let b = f.borrow();
+/// /proc などの文字の中身を、いまの位置から want バイトの分、先に作って、開いた口に持たせておく (read_text がそのまま切って渡す)
+fn text_ahead(f: &FileRef, want: usize) -> Result<(), i64> {
+    let (ino, off, mut text) = {
+        let b = &mut *f.borrow_mut();
         match &b.kind {
-            Kind::Inode(ino, _) if b.offset == 0 || b.text.as_ref().is_none_or(|t| t.1 != b.offset) => (ino.clone(), b.offset),
+            Kind::Inode(ino, _) => (ino.clone(), b.offset, b.text.take()),
             _ => return Ok(()),
         }
     };
-    if let Some(s) = ino.text() {
-        f.borrow_mut().text = Some(alloc::boxed::Box::new((s?, off, true)));
-    }
-    Ok(())
+    let r = fill(&mut text, &ino, off, want);
+    f.borrow_mut().text = text;
+    r.unwrap_or(Ok(()))
 }
 
 /// 開いたファイル f の位置で io をして、できた分だけ進める。借りずにするので、io は眠ってよい。同じ開いたファイルの位置を使う
@@ -3440,22 +3473,22 @@ pub fn wake_key(key: usize) {
 pub struct PollWatch(crate::heap::Bag<Rc<PipeCell>>, crate::heap::Bag<Rc<dyn FileOps>>);
 
 impl PollWatch {
-    pub fn new<'a>(files: impl Iterator<Item = &'a FileRef>) -> Self {
-        let (mut v, mut us) = (crate::heap::Bag::new(), crate::heap::Bag::new());
-        for f in files {
-            match &f.borrow().kind {
-                Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => {
-                    p.borrow_mut().watchers += 1;
-                    v.push(p.clone());
-                }
-                Kind::Ops(o) => {
-                    o.watch(true);
-                    us.push(o.clone());
-                }
-                _ => {}
+    pub fn new() -> Self {
+        PollWatch(crate::heap::Bag::new(), crate::heap::Bag::new())
+    }
+
+    pub fn add(&mut self, f: &FileRef) {
+        match &f.borrow().kind {
+            Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => {
+                p.borrow_mut().watchers += 1;
+                self.0.push(p.clone());
             }
+            Kind::Ops(o) => {
+                o.watch(true);
+                self.1.push(o.clone());
+            }
+            _ => {}
         }
-        PollWatch(v, us)
     }
 }
 

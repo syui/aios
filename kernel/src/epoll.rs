@@ -384,31 +384,44 @@ fn mask_of(f: &FileRef) -> u32 {
     m
 }
 
+/// ready list を見るところ: from から end まで (そのあとに入ったもの、終わりへ動かしたものは見ない)
+struct Pass {
+    from: u64,
+    end: u64,
+}
+
+/// 1 度に見て渡す数。これだけごとに、大きなロックをゆずるか見る (proc::give_way)
+const BATCH: usize = 256;
+
 impl Epoll {
     /// 知らせることのある (events, data) を Linux の ready list (rdllist) の順で集める。consume なら Linux の ep_send_events と
     /// 同じに list を動かす: EPOLLET と ONESHOT のものは知らせたら外し、ほかは終わりへ。知らせることのなかったものは外す。
-    /// max で見なかったものは前のまま。EPOLLET と ONESHOT の状態も進める。
+    /// max で見なかったものは前のまま (つづきは、返す Pass で walk)。EPOLLET と ONESHOT の状態も進める。
     /// 空で返すのは、知らされたもの (Hot) がみな済んだときだけ (見ているあいだに知らされることもある): 呼ぶほうは、あいだに
     /// 大きなロックを放さずに眠れば、知らせを落とさない
-    fn collect(&mut self, max: usize, consume: bool) -> Bag<(u32, u64)> {
+    fn collect(&mut self, max: usize, consume: bool) -> (Bag<(u32, u64)>, Pass) {
         crate::smp::drain_wakes();
         loop {
             self.enter();
-            let out = self.walk(max, consume);
+            let mut pass = Pass { from: 0, end: self.seq };
+            let out = self.walk(&mut pass, max, consume);
             #[cfg(aios_yield)]
             if consume {
                 self.check();
             }
             if !out.is_empty() || self.hot.list.borrow().is_empty() {
-                return out;
+                return (out, pass);
             }
         }
     }
 
-    /// 知らされたものと、待つたびに見るもののうち知らせることのあるものを、起こされた順で ready list の終わりへ
-    fn enter(&mut self) {
-        let mut fresh = alloc::collections::BTreeSet::new();
-        let rung = core::mem::take(&mut *self.hot.list.borrow_mut());
+    /// 知らされたもののはじめの most こを、起こされた順で fresh へ
+    fn heard(&mut self, most: usize, fresh: &mut BTreeSet<(u64, i32)>) {
+        let rung: Vec<_> = {
+            let mut l = self.hot.list.borrow_mut();
+            let n = l.len().min(most);
+            l.drain(..n).collect()
+        };
         for (at, s) in rung {
             s.queued.set(false);
             // (外したあとの、または同じ番号の前のもの)
@@ -425,6 +438,12 @@ impl Epoll {
                 fresh.insert((at, s.fd));
             }
         }
+    }
+
+    /// 知らされたものと、待つたびに見るもののうち知らせることのあるものを、起こされた順で ready list の終わりへ
+    fn enter(&mut self) {
+        let mut fresh = BTreeSet::new();
+        self.heard(usize::MAX, &mut fresh);
         for fd in self.slow.clone() {
             let Some(e) = self.entries.get_mut(&fd) else { continue };
             let Some(f) = e.file.upgrade() else {
@@ -441,13 +460,12 @@ impl Epoll {
         fresh.into_iter().for_each(|(_, fd)| self.link(fd));
     }
 
-    /// ready list を頭から、max 個になるまで
-    fn walk(&mut self, max: usize, consume: bool) -> Bag<(u32, u64)> {
+    /// ready list を pass のところから、max 個になるまで
+    fn walk(&mut self, pass: &mut Pass, max: usize, consume: bool) -> Bag<(u32, u64)> {
         let mut out = Bag::new();
-        let (mut from, end) = (0, self.seq);
-        while out.len() < max && from <= end {
-            let Some((&rd, &fd)) = self.ready.range(from..=end).next() else { break };
-            from = rd + 1;
+        while out.len() < max && pass.from <= pass.end {
+            let Some((&rd, &fd)) = self.ready.range(pass.from..=pass.end).next() else { break };
+            pass.from = rd + 1;
             let Some(e) = self.entries.get_mut(&fd) else { continue };
             let Some(f) = e.file.upgrade() else {
                 self.remove(fd);
@@ -524,7 +542,7 @@ impl Epoll {
     /// epoll の fd の poll (入れ子の epoll も)。ファイルシステムに聞くものは、前に聞いたビットで (Linux は ready list の
     /// ものに聞きなおす)
     pub fn readable(&mut self) -> bool {
-        !self.collect(1, false).is_empty()
+        !self.collect(1, false).0.is_empty()
     }
 
     /// ファイルシステムに聞くもので、前に聞いてから起こされたものがある (Linux の ep_poll_callback で ready list に)
@@ -765,33 +783,47 @@ pub fn pwait(epfd: i64, events: usize, max: i64, timeout_ns: Option<u64>) -> Res
         if signal.is_none() {
             ask_fs(&ep);
         }
-        let got = {
-            let _p = crate::prof::span("epoll:collect");
+        // たくさん知らされていたら、少しずつ (のこりと、待つたびに見るものは collect が)
+        let steps = hot.list.borrow().len().div_ceil(BATCH);
+        for _ in 1..steps {
+            let mut fresh = BTreeSet::new();
             let mut b = ep.borrow_mut();
-            let got = b.collect(max as usize, true);
-            // 起こされるのは 1 つなので、のこりがあれば次を起こす (Linux の ep_done_scan)
-            if !b.ready.is_empty() || !hot.list.borrow().is_empty() {
-                hot.wake_next();
-            }
-            got
+            b.heard(BATCH, &mut fresh);
+            fresh.into_iter().for_each(|(_, fd)| b.link(fd));
+            drop(b);
+            proc::give_way();
+        }
+        let (mut got, mut pass) = {
+            let _p = crate::prof::span("epoll:collect");
+            ep.borrow_mut().collect((max as usize).min(BATCH), true)
         };
-        if !got.is_empty() {
-            let (n, mut to, mut buf) = (got.len(), events, Vec::with_capacity(got.len().min(256) * EVENT_SIZE));
-            let mut got = got.into_iter();
-            loop {
-                buf.clear();
-                for (ev, data) in got.by_ref().take(256) {
-                    let at = buf.len();
-                    buf.resize(at + EVENT_SIZE, 0);
-                    buf[at..at + 4].copy_from_slice(&ev.to_le_bytes());
-                    buf[at + EVENT_DATA..at + EVENT_DATA + 8].copy_from_slice(&data.to_le_bytes());
-                }
-                if buf.is_empty() {
-                    return Ok(n as i64);
-                }
-                proc::current().pt().copy_out(to, &buf).ok_or(-EFAULT)?;
-                to += buf.len();
+        // Linux の ep_send_events: 渡しながら進む。とちゅうで書けなければ、書けたところまで (1 つも書けなければ EFAULT)
+        let (mut n, mut fault) = (0, false);
+        while !got.is_empty() {
+            let mut buf = Vec::with_capacity(got.len() * EVENT_SIZE);
+            for (ev, data) in got.iter() {
+                let at = buf.len();
+                buf.resize(at + EVENT_SIZE, 0);
+                buf[at..at + 4].copy_from_slice(&ev.to_le_bytes());
+                buf[at + EVENT_DATA..at + EVENT_DATA + 8].copy_from_slice(&data.to_le_bytes());
             }
+            fault = proc::current().pt().copy_out(events + n * EVENT_SIZE, &buf).is_none();
+            n += if fault { 0 } else { got.len() };
+            if fault || got.len() < BATCH || n == max as usize {
+                break;
+            }
+            proc::give_way();
+            got = ep.borrow_mut().walk(&mut pass, (max as usize - n).min(BATCH), true);
+        }
+        // 起こされるのは 1 つなので、のこりがあれば次を起こす (Linux の ep_done_scan)
+        if !ep.borrow().ready.is_empty() || !hot.list.borrow().is_empty() {
+            hot.wake_next();
+        }
+        if fault && n == 0 {
+            return Err(-EFAULT);
+        }
+        if n > 0 {
+            return Ok(n as i64);
         }
         if let Some(e) = signal {
             return Err(e);
@@ -812,7 +844,7 @@ pub fn pwait(epfd: i64, events: usize, max: i64, timeout_ns: Option<u64>) -> Res
         };
         hot.waiters.update(|n| n + 1);
         let woke = match keys {
-            Some(keys) => proc::poll_sleep_ns(keys, deadline.unwrap_or(0)),
+            Some(keys) => proc::Poller::new(keys).sleep(deadline.unwrap_or(0)),
             None => proc::sleep_until_ns(hot.key(), deadline.unwrap_or(0)),
         };
         hot.waiters.update(|n| n - 1);

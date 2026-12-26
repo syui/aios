@@ -1,10 +1,10 @@
 // setitimer・getitimer と POSIX タイマー (timer_create など) (Linux の CONFIG_POSIX_TIMERS: kernel/time/itimer.c、
 // posix-timers.c、posix-cpu-timers.c)。タイマーそのもの (signal::PosixTimer) はプロセスの代表スレッドが持つ (Linux の
-// signal_struct の posix_timers)。期限はその時計の ns で、壁と起動からの時計なら、その時刻にタイマを鳴らす (Linux の
-// hrtimer: timer::hr_at)。CPU の時計のものは tick ごとに見る。main.rs が syscall::register と timer::every、timer::hr_hook でつなぐ
+// signal_struct の posix_timers)。期限はその時計の ns で、壁と起動からの時計なら、その時刻に鳴らす (timer::Hr。Linux の
+// hrtimer)。CPU の時計のものは tick の細かさで。main.rs が syscall::register と timer::every、timer::on_set などでつなぐ
 use crate::proc;
 use crate::signal::{send_group, send_thread, PosixTimer, SigInfo, NSIG, SIGALRM, SI_KERNEL, SI_TIMER};
-use alloc::vec::Vec;
+use crate::timer::Clock;
 
 type R = Result<i64, i64>;
 const EAGAIN: i64 = 11;
@@ -105,8 +105,26 @@ fn cpu_itimers(l: &mut proc::Proc) {
 /// ITIMER_REAL を value ns さきに (0 は止める)、それから interval ごとに
 pub fn set_real(value: u64, interval: u64) {
     let leader = proc::current_leader();
-    leader.itimer = if value == 0 { (0, 0, 0) } else { (crate::timer::uptime_ns().saturating_add(value).max(1), interval, 0) };
-    crate::timer::hr_at(hr, leader.itimer.0, false);
+    real_at(leader, if value == 0 { (0, 0, 0) } else { (crate::timer::uptime_ns().saturating_add(value).max(1), interval, 0) });
+}
+
+/// ITIMER_REAL を (期限、間隔、鳴った時刻) に
+fn real_at(l: &mut proc::Proc, it: (u64, u64, u64)) {
+    l.itimer = it;
+    if it.0 == 0 {
+        l.itimer_due.cancel();
+    } else {
+        l.itimer_due.set(Clock::Mono, it.0, real_due, l.tgid as usize);
+    }
+}
+
+/// ITIMER_REAL の期限が来た: SIGALRM。くり返しは、それを受けとったときに (それまで止まる。無視されて捨てられれば止まったまま:
+/// Linux と同じ)
+fn real_due(tgid: usize) {
+    let Some(l) = proc::find_leader(tgid as u32) else { return };
+    let (deadline, interval, _) = l.itimer;
+    l.itimer = if interval == 0 { (0, 0, 0) } else { (0, interval, deadline) };
+    let _ = send_group(l.tgid, SIGALRM, SigInfo { code: SI_KERNEL, ..SigInfo::ZERO });
 }
 
 /// ITIMER_REAL の残り (ns)。SIGALRM が来ていて受けとられていないあいだは 0 (止まっている)。動いていれば、過ぎていても
@@ -193,11 +211,11 @@ fn timer_create(clock: u64, sev: usize, idp: usize) -> R {
     let id = loop {
         let i = leader.timer_next_id;
         leader.timer_next_id = (i + 1) & i32::MAX;
-        if !leader.timers.iter().any(|t| t.id == i) {
+        if !leader.timers.contains_key(&i) {
             break i;
         }
     };
-    leader.timers.push(PosixTimer {
+    let timer = PosixTimer {
         id,
         clock: c,
         base: c,
@@ -215,14 +233,16 @@ fn timer_create(clock: u64, sev: usize, idp: usize) -> R {
         overrun: 0,
         queued: false,
         sig_seq: 0,
-    });
+        due: crate::timer::Hr::new(),
+    };
+    leader.timers.insert(id, timer);
     // 番号を書けなければ作らない
-    out(idp, &id.to_le_bytes()).inspect_err(|_| leader.timers.retain(|t| t.id != id))?;
+    out(idp, &id.to_le_bytes()).inspect_err(|_| drop(leader.timers.remove(&id)))?;
     Ok(0)
 }
 
 fn timer_of(id: i32) -> Result<&'static mut PosixTimer, i64> {
-    proc::current_leader().timers.iter_mut().find(|t| t.id == id).ok_or_else(|| crate::why::inval())
+    proc::current_leader().timers.get_mut(&id).ok_or_else(crate::why::inval)
 }
 
 fn timer_settime(id: i32, flags: u64, new: usize, old: usize) -> R {
@@ -233,13 +253,13 @@ fn timer_settime(id: i32, flags: u64, new: usize, old: usize) -> R {
     if old != 0 {
         timer_gettime(id, old)?;
     }
+    let tgid = proc::current().tgid;
     let t = timer_of(id)?;
-    // 来ていてまだ受けとられていないシグナルは、受けとるときに捨てる (Linux の it_signal_seq)
-    (t.queued, t.sig_seq) = (false, 0);
+    unqueue(tgid, t);
     // 期限は、その時計の ns で覚える (CPU の時計の相手がもういなければ 0 から)。壁の時計の長さは、時計を合わせても変わらない
     // ように起動からの時計で (Linux の common_hrtimer_arm)。壁の時計の時刻は、合わせた時計で鳴る
     let abs = flags & TIMER_ABSTIME != 0;
-    t.base = if !abs && t.clockid == 0 { crate::timer::Clock::Mono } else { t.clock };
+    t.base = if !abs && t.clockid == 0 { Clock::Mono } else { t.clock };
     t.interval = interval;
     t.deadline = match value {
         0 => 0,
@@ -247,27 +267,101 @@ fn timer_settime(id: i32, flags: u64, new: usize, old: usize) -> R {
         v => crate::timer::clock_ns(t.base).unwrap_or(0).saturating_add(v),
     };
     t.overrun = 0;
-    arm(t);
+    // もう過ぎていれば、すぐ
+    ring(tgid, t);
     Ok(0)
 }
 
-/// 期限にこの CPU のタイマを鳴らす (CPU の時計のものは tick が見る)
-fn arm(t: &PosixTimer) {
-    if t.deadline != 0
-        && let Some(at) = crate::timer::mono_of(t.base, t.deadline)
-    {
-        crate::timer::hr_at(hr, at, false);
+/// 来ていてまだ受けとられていないシグナルを捨てる (Linux は受けとるときに捨てる: it_signal_seq)
+fn unqueue(tgid: u32, t: &mut PosixTimer) {
+    if core::mem::take(&mut t.queued) {
+        crate::signal::unqueue(if t.notify == 4 { Err(t.tid) } else { Ok(tgid) }, t.signo, t.sig_seq);
+    }
+}
+
+/// 期限を待つ (か、待つのをやめる)。知らせないもの (SIGEV_NONE) は、鳴らすことがない (gettime が、いまの目盛りを数える:
+/// Linux の common_timer_set)
+fn arm(tgid: u32, t: &mut PosixTimer) {
+    t.due.cancel();
+    if t.deadline == 0 || t.queued || t.notify == NONE {
+        return;
+    }
+    t.due.set(t.base, t.deadline, due, (tgid as usize) << 32 | t.id as usize);
+}
+
+/// SIGEV_NONE
+const NONE: i32 = 1;
+
+/// 期限が来た (timer::Hr から)
+fn due(arg: usize) {
+    let (tgid, id) = ((arg >> 32) as u32, arg as u32 as i32);
+    if let Some(t) = proc::find_leader(tgid).and_then(|l| l.timers.get_mut(&id)) {
+        ring(tgid, t);
+    }
+}
+
+/// 期限が来ていれば、シグナルを送る。シグナルはタイマーごとに 1 つ: 送ったら受けとられるまで止め (queued)、くり返しは
+/// 受けとったときに鳴らしなおす (dequeued)
+fn ring(tgid: u32, t: &mut PosixTimer) {
+    // (CPU の時計の、もういない相手のものは鳴らない)
+    let Ok(now) = crate::timer::clock_ns(t.base) else { return };
+    if t.queued || t.deadline == 0 || t.notify == NONE || now < t.deadline {
+        return arm(tgid, t);
+    }
+    // 1 回きりのものは止め、くり返しは鳴った時刻のまま受けとられるのを待つ
+    if t.interval == 0 {
+        t.deadline = 0;
+    }
+    t.queued = true;
+    t.sig_seq = SIG_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let (notify, tid, signo) = (t.notify, t.tid, t.signo);
+    let info = SigInfo { code: SI_TIMER, timerid: t.id, value: t.value, addr: t.sig_seq, ..SigInfo::ZERO };
+    if notify != 4 {
+        let _ = send_group(tgid, signo, info);
+    } else if let Some(th) = proc::find_thread(tid) {
+        send_thread(th, signo, info);
+    }
+}
+
+/// sig を無視するのをやめた (signal::on_heard で置く): 無視されて捨てられたタイマーのくり返しを、いま鳴らす (Linux の
+/// posixtimer_sig_unignore)
+pub fn heard(p: &mut proc::Proc, sig: i32) {
+    let tgid = p.tgid;
+    let Some(l) = proc::find_leader(tgid) else { return };
+    let lost = |t: &PosixTimer| t.queued && t.signo == sig && t.interval != 0;
+    let ids: alloc::vec::Vec<i32> = l.timers.values().filter(|t| lost(t)).map(|t| t.id).collect();
+    if ids.is_empty() {
+        return;
+    }
+    // (ブロックしていたものは、無視していても捨てられずに、まだ来ている)
+    let mut here: alloc::collections::BTreeSet<u64> = Default::default();
+    for t in proc::threads_of(tgid) {
+        for shared in [false, true] {
+            here.extend(crate::signal::queued(t, shared, sig).map(|i| i.addr));
+        }
+    }
+    for id in ids {
+        proc::give_way();
+        let Some(t) = l.timers.get_mut(&id) else { continue };
+        if lost(t) && !here.contains(&t.sig_seq) {
+            t.queued = false;
+            ring(tgid, t);
+        }
     }
 }
 
 fn timer_gettime(id: i32, cur: usize) -> R {
-    let t = *timer_of(id)?;
-    // シグナルが来ているあいだのくり返しは、間の目盛りで先へ送って見せる (Linux の common_timer_get)
-    let left = |d: u64, iv: u64, now: u64| {
-        let d = if t.queued && iv != 0 && d != 0 && d <= now { forward(d, iv, now).0 } else { d };
-        if d == 0 { 0 } else { d.saturating_sub(now).max(1) }
+    let t = timer_of(id)?;
+    let now = crate::timer::clock_ns(t.base).unwrap_or(0);
+    // シグナルが来ているあいだのくり返しと、知らせないもの (SIGEV_NONE) は、間の目盛りで先へ送って見せる (Linux の
+    // common_timer_get)
+    let past = t.deadline != 0 && t.deadline <= now;
+    let next = match t.interval {
+        0 if past && t.notify == NONE => 0,
+        iv if past && iv != 0 && (t.queued || t.notify == NONE) => forward(t.deadline, iv, now).0,
+        _ => t.deadline,
     };
-    let left = left(t.deadline, t.interval, crate::timer::clock_ns(t.base).unwrap_or(0));
+    let left = if next == 0 { 0 } else { next.saturating_sub(now).max(1) };
     let mut b = [0u8; 32];
     b[..16].copy_from_slice(&timespec(t.interval));
     b[16..].copy_from_slice(&timespec(left));
@@ -280,18 +374,17 @@ fn timer_getoverrun(id: i32) -> R {
 }
 
 fn timer_delete(id: i32) -> R {
-    let l = proc::current_leader();
-    let before = l.timers.len();
-    l.timers.retain(|t| t.id != id);
-    if l.timers.len() == before { Err(crate::why::inval()) } else { Ok(0) }
+    unqueue(proc::current().tgid, timer_of(id)?);
+    proc::current_leader().timers.remove(&id);
+    Ok(0)
 }
 
 /// タイマーのシグナルの印 (SigInfo の addr: 0 でない。settime の前に来ていたものと見分ける)
 static SIG_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
-/// シグナルが受けとられた (か、なくなった) タイマーのくり返しを鳴らしなおす (Linux の common_hrtimer_rearm と
+/// シグナルが受けとられたタイマーのくり返しを鳴らしなおす (Linux の common_hrtimer_rearm と
 /// posix_cpu_timer_rearm)。とばした数を返す
-fn rearm(t: &mut PosixTimer) -> u64 {
+fn rearm(tgid: u32, t: &mut PosixTimer) -> u64 {
     t.queued = false;
     let Ok(now) = crate::timer::clock_ns(t.base) else { return 0 };
     if t.interval == 0 || t.deadline == 0 || t.deadline > now {
@@ -299,7 +392,7 @@ fn rearm(t: &mut PosixTimer) -> u64 {
     }
     let (n, missed) = forward(t.deadline, t.interval, now);
     t.deadline = n;
-    arm(t);
+    arm(tgid, t);
     missed
 }
 
@@ -320,15 +413,15 @@ pub fn dequeued(p: &mut proc::Proc, sig: i32, info: &mut SigInfo) -> bool {
     if sig == SIGALRM && d == 0 && iv != 0 && fired != 0 {
         let now = crate::timer::uptime_ns();
         let n = if fired <= now { forward(fired, iv, now).0 } else { fired };
-        l.itimer = (n, iv, 0);
-        crate::timer::hr_at(hr, n, false);
+        real_at(l, (n, iv, 0));
     }
     if info.code == SI_TIMER && info.addr != 0 {
-        let Some(t) = l.timers.iter_mut().find(|t| t.id == info.timerid) else { return false };
+        let tgid = l.tgid;
+        let Some(t) = l.timers.get_mut(&info.timerid) else { return false };
         if !t.queued || t.sig_seq != info.addr {
             return false;
         }
-        t.overrun = rearm(t).min(i32::MAX as u64) as i32;
+        t.overrun = rearm(tgid, t).min(i32::MAX as u64) as i32;
         info.status = t.overrun;
         info.addr = 0;
     }
@@ -363,90 +456,21 @@ fn rlimit_cpu(p: &mut proc::Proc) {
     }
 }
 
-/// tick ごと (timer::every、cpu0): CPU の時計のもの (と、念のためほかのもの)
+/// tick ごと (timer::every、cpu0): いま走っているプロセスの RLIMIT_CPU と、CPU の時計の itimer (Linux の run_posix_cpu_timers も、
+/// tick のときに走っているものだけ)
 pub fn tick() {
-    let next = hr();
-    crate::timer::hr_at(hr, next, true);
+    for l in proc::running().filter_map(|p| proc::find_leader(p.tgid)) {
+        rlimit_cpu(l);
+        cpu_itimers(l);
+    }
 }
 
-/// 期限の来た itimer と POSIX タイマーを鳴らす (timer::hr_run から、どの CPU でも)。のこりの壁と起動からの時計のいちばん
-/// 近い期限 (0 は無し) を返す。シグナルはタイマーごとに 1 つ: 送ったら受けとられるまで止め (queued)、くり返しは受けとった
-/// ときに鳴らしなおす (dequeued)
-pub fn hr() -> u64 {
-    let now = crate::timer::uptime_ns();
-    let mut next = u64::MAX;
-    for p in proc::all_leader_procs() {
-        let tgid = p.tgid;
-        rlimit_cpu(p);
-        cpu_itimers(p);
-        let (deadline, interval, _) = p.itimer;
-        if deadline != 0 && deadline <= now {
-            // くり返しは SIGALRM を受けとったときに (それまで止まる。無視されて捨てられれば止まったまま: Linux と同じ)
-            p.itimer = if interval == 0 { (0, 0, 0) } else { (0, interval, deadline) };
-            let _ = send_group(tgid, SIGALRM, SigInfo { code: SI_KERNEL, ..SigInfo::ZERO });
-        }
-        if p.itimer.0 != 0 {
-            next = next.min(p.itimer.0);
-        }
-        // プロセスに来ているシグナル (受けとられていないタイマーのものがあるときだけ見る)
-        let shared = if p.timers.iter().any(|t| t.queued) { proc::threads_of(tgid).iter().fold(0, |a, th| a | th.sig_shared) } else { 0 };
-        let mut fire: Vec<PosixTimer> = Vec::new();
-        for t in p.timers.iter_mut() {
-            if t.queued {
-                // 来ていたシグナルが受けとられずになくなった (無視されて捨てられたなど) なら、受けとったものとして鳴らしなおす
-                let b = 1u64 << (t.signo - 1);
-                let pending = if t.notify == 4 { proc::find_thread(t.tid).is_some_and(|th| th.sig_pending & b != 0) } else { shared & b != 0 };
-                if pending {
-                    continue;
-                }
-                rearm(t);
-            }
-            // その時計が期限をこえたら (CPU の時計の、もういない相手のものは鳴らない)
-            if t.deadline == 0 {
-                continue;
-            }
-            let v = match t.base {
-                crate::timer::Clock::Mono => now,
-                c => match crate::timer::clock_ns(c) {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                },
-            };
-            let (d, iv) = (&mut t.deadline, t.interval);
-            if *d <= v {
-                if t.notify == 1 {
-                    // SIGEV_NONE: 送らないので、すぐ次へ
-                    *d = if iv == 0 { 0 } else { forward(*d, iv, v).0 };
-                } else {
-                    // 1 回きりのものは止め、くり返しは鳴った時刻のまま受けとられるのを待つ
-                    if iv == 0 {
-                        *d = 0;
-                    }
-                    t.queued = true;
-                    t.sig_seq = SIG_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    fire.push(*t);
-                    continue;
-                }
-            }
-            if t.deadline != 0
-                && let Some(at) = crate::timer::mono_of(t.base, t.deadline)
-            {
-                next = next.min(at);
-            }
-        }
-        for t in fire {
-            let info = SigInfo { code: SI_TIMER, timerid: t.id, value: t.value, addr: t.sig_seq, ..SigInfo::ZERO };
-            match t.notify {
-                4 => {
-                    if let Some(th) = proc::find_thread(t.tid) {
-                        send_thread(th, t.signo, info);
-                    }
-                }
-                _ => {
-                    let _ = send_group(tgid, t.signo, info);
-                }
-            }
+/// 壁の時計か TAI が合わせられた: その時計の時刻を待つものの期限を決めなおす
+pub fn clock_was_set() {
+    for l in proc::all_leader_procs() {
+        let tgid = l.tgid;
+        for t in l.timers.values_mut().filter(|t| matches!(t.base, Clock::Real | Clock::Tai)) {
+            arm(tgid, t);
         }
     }
-    if next == u64::MAX { 0 } else { next }
 }

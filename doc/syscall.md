@@ -290,11 +290,15 @@ Landlock (層の数) は aios が足したもの (aish が読む)。RssAnon、Rs
 
 ### maps と smaps
 
-maps (vm.rs の maps_text_named) は major:minor と inode、73 けた目までのそろえ、[heap]、[stack]、[vvar]、[vdso]。smaps と
+maps (vm.rs の maps_text) は major:minor と inode、73 けた目までのそろえ、[heap]、[stack]、[vvar]、[vdso]。smaps と
 smaps_rollup (vm.rs の smaps_text) は Linux と同じ欄と形。何人で写しているかは kalloc の参照の数、Pss は 12 ビットの端数で
 足す。KSM、LazyFree、透明な大きいページ、hugetlb は aios にないので 0。test/madvfree.c は Linux 7.4 と Referenced の 1 行の
 ほかは同じ: Linux は fork のとき子の PTE を old にする (pte_mkold) が、aios は AF をハードウェアで立てない (TCR.HA なし) ので
 子は AF のまま。
+
+どちらも、読んだぶんずつ作る (vfs::Inode::text_part: 32 KiB ごとに、つづきの番地を開いたファイルが持つ。Linux の seq_file)。
+smaps と smaps_rollup は、ページ表を 4096 ページぶんたどるごとに表を放して大きなロックをゆずる (vm::walk と proc::give_way)。前は 1 度に
+みな作ったので、領域 6 万のプロセスが自分の smaps を読むと、ほかの人を 238 ms 待たせた。
 
 ### mem、pagemap、map_files
 
@@ -440,11 +444,15 @@ timer.rs は CPU ごとに次の tick と期限を持ち、期限だけで鳴っ
 だけ)。
 
 - 眠り: nanosleep、clock_nanosleep、poll、ppoll、select、epoll_wait、epoll_pwait2、futex の待ち、sigtimedwait の期限
-  (proc::sleep_until_ns)。timer::hr_arm でタイマを鳴らし、割り込みのたびに (どの CPU でも) 期限の来たものを起こして鳴らし
-  なおす (proc::wake_expired_ns)。仕事のない CPU も、期限があればそのときだけ鳴らす
-- タイマ: timerfd、POSIX タイマー、itimer (ITIMER_REAL) は「精しい期限で呼ぶもの」の表 (timer::hr_hook) から
-  timer::hr_run が呼ぶ (次は少なくとも 10 us あと)。くり返しの次の期限は間の目盛りの上 (hrtimer_forward)。過ぎた期限も割り込み
-  で見るまで残す。眠っている 100 us の itimer と POSIX タイマーは 100 ms で 400〜500 回 (Linux は 530 回)
+  (proc::nap)
+- タイマ: timerfd、POSIX タイマー、itimer (ITIMER_REAL)、キーのくり返し。くり返しの次の期限は間の目盛りの上 (hrtimer_forward)
+- 期限を待つもの (timer::Hr) は、みな 1 本の並びに、時計と時刻の順に入る。タイマの割り込み (どの CPU でも) は、来たものだけを早い順に
+  呼び、次の期限で鳴らしなおす (timer::hr_run)。1 度に呼ぶのは 128 こまでで、のこりは大きなロックを待つものを通してから。前は
+  割り込みのたびに、眠っているものと動いているタイマをみな見ていて、ふつうの人が timerfd を 2 万こ動かすと、ほかの人の open が
+  60 分の 1 になった。仕事のない CPU も、期限があればそのときだけ鳴らす
+- timerfd も、期限が来たら読まれるまで次を鳴らさない (Linux の timerfd_ctx::expired)。とばした数は読むときに数える
+- CPU の時計のもの (timer_create と timerfd) も同じ並びにあり、tick のときに走っているスレッドとそのプロセスの時計だけを見る
+  (timer::cpu_run。Linux の run_posix_cpu_timers)
 - tick のままのもの: CPU の時計のタイマ、ソケットの SO_RCVTIMEO と SO_SNDTIMEO、端末の VTIME (Linux も jiffies)
 
 test/hrsleep.c は Linux 7.4-rc3 (HIGH_RES_TIMERS) と 12 行、test/hrtimers.c は 5 行同じ。
@@ -453,11 +461,12 @@ test/hrsleep.c は Linux 7.4-rc3 (HIGH_RES_TIMERS) と 12 行、test/hrtimers.c 
 
 POSIX タイマーのシグナルはタイマーごとに 1 つ。送ったら受けとられるまで止め (PosixTimer の queued)、受けとるとき
 (posix_timers::dequeued: Linux の posixtimer_deliver_signal) に間の目盛りで鳴らしなおして、とばした数を si_overrun と
-timer_getoverrun と signalfd の ssi_overrun に。来ているあいだに timer_settime か timer_delete されたものは、受けとるときに
-捨てる (Linux の it_signal_seq)。SIGEV_THREAD_ID の相手は自分のプロセスのスレッドだけ (ほかは EINVAL)、SIGEV_THREAD は
-SIGEV_SIGNAL と同じ (スレッドは libc が作る)。itimer (ITIMER_REAL) も鳴ったら止め、SIGALRM を受けとったときに鳴らしなおす。ちがい: 無視
-されて捨てられた POSIX タイマーのシグナルは、tick (cpu0) で見つけて鳴らしなおす (Linux 6.13 からは無視しているあいだ止める)。
-test/timerovr.c と test/itimerq.c は Linux 7.4-rc3 と 8 行と 6 行同じ。
+timer_getoverrun と signalfd の ssi_overrun に。ふつうのシグナルでも、タイマーのものはタイマーごとに並ぶ (同じ SIGALRM のタイマーが
+2 つあれば 2 つとも来る)。来ているあいだに timer_settime か timer_delete されたら、そのシグナルは捨てる (signal::unqueue。
+Linux は受けとるときに: it_signal_seq)。SIGEV_THREAD_ID の相手は自分のプロセスのスレッドだけ (ほかは EINVAL)、SIGEV_THREAD は
+SIGEV_SIGNAL と同じ (スレッドは libc が作る)。itimer (ITIMER_REAL) も鳴ったら止め、SIGALRM を受けとったときに鳴らしなおす。無視されて捨てられた
+くり返しは止まり、無視をやめたときに鳴らす (posix_timers::heard。Linux 6.13 からの posixtimer_sig_unignore)。test/timersig.c は
+Linux と 14 行同じ。test/timerovr.c と test/itimerq.c は Linux 7.4-rc3 と 8 行と 6 行同じ。
 
 ITIMER_VIRTUAL (プロセスのユーザーの時間で SIGVTALRM) と ITIMER_PROF (ユーザーとシステムの時間で SIGPROF) は代表スレッドの
 cpu_itimers にあり、tick ごとに見る (posix_timers::cpu_itimers)。早く鳴らないように 1 tick 足すのは Linux と同じ。fork した子は

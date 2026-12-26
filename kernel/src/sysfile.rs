@@ -4820,31 +4820,15 @@ pub fn poll_until(fds: usize, nfds: usize, deadline: Option<u64>) -> R {
     }
     let mut raw = crate::heap::try_vec(nfds * 8, true)?;
     proc::current().pt().copy_in(&mut raw, fds).ok_or(-EFAULT)?;
-    // 見張るものの印 (どれかわからないものがあれば、何でも起こしてもらう)
-    let mut keys = Some(alloc::vec::Vec::new());
-    for i in 0..nfds {
-        let fd = i32::from_le_bytes(raw[i * 8..i * 8 + 4].try_into().unwrap());
-        if fd >= 0 {
-            match proc::current().files().get(fd as u64).map(|f| f.borrow().poll_keys()) {
-                Some(Some(k)) => keys.as_mut().map_or((), |v: &mut alloc::vec::Vec<usize>| v.extend(k)),
-                Some(None) => keys = None,
-                None => {}
-            }
-        }
-    }
-    // 待つかもしれないなら、見ているパイプに印 (タイムアウト 0 のぞき見はつけない)
     let peek = deadline.is_some_and(|d| d <= crate::timer::uptime_ns());
-    let _watch = (!peek).then(|| {
-        let files = proc::current().files();
-        file::PollWatch::new((0..nfds).filter_map(|i| {
-            let fd = i32::from_le_bytes(raw[i * 8..i * 8 + 4].try_into().unwrap());
-            if fd >= 0 { files.get(fd as u64) } else { None }
-        }))
-    });
+    let (_watch, poller) = poll_watch(peek, (0..nfds).map(|i| i32::from_le_bytes(raw[i * 8..i * 8 + 4].try_into().unwrap())));
     let mut fsp = FsPoll::new(peek);
     loop {
         let mut count = 0;
         for i in 0..nfds {
+            if i % POLL_BATCH == POLL_BATCH - 1 {
+                poller.give_way();
+            }
             let e = &mut raw[i * 8..i * 8 + 8];
             let fd = i32::from_le_bytes(e[0..4].try_into().unwrap());
             let events = i16::from_le_bytes(e[4..6].try_into().unwrap());
@@ -4901,8 +4885,29 @@ pub fn poll_until(fds: usize, nfds: usize, deadline: Option<u64>) -> R {
         if fsp.next_pass() {
             continue;
         }
-        proc::poll_sleep_ns(keys.clone(), deadline.unwrap_or(0))?;
+        poller.sleep(deadline.unwrap_or(0))?;
     }
+}
+
+/// poll と select で、これだけ見るたびに、大きなロックをゆずるか見る (proc::give_way)
+const POLL_BATCH: usize = 256;
+
+/// poll と select で待つ用意: 見る前に、fds みなに印をつけて (file::PollWatch)、起こす印を集める (どれかわからないものがあれば、
+/// 何でも起こしてもらう)。peek (タイムアウト 0 ののぞき見) は待たないので、何もしない
+fn poll_watch(peek: bool, fds: impl Iterator<Item = i32>) -> (file::PollWatch, proc::Poller) {
+    let (mut watch, mut keys) = (file::PollWatch::new(), Some(alloc::vec::Vec::new()));
+    for (i, fd) in fds.enumerate().take_while(|_| !peek) {
+        if i % POLL_BATCH == POLL_BATCH - 1 {
+            proc::give_way();
+        }
+        let Some(f) = proc::current().files().get(fd as i64 as u64).filter(|_| fd >= 0) else { continue };
+        watch.add(f);
+        keys = keys.zip(f.borrow().poll_keys()).map(|(mut v, k)| {
+            v.extend(k);
+            v
+        });
+    }
+    (watch, proc::Poller::new(keys))
 }
 
 /// poll と select で、ファイルシステムに聞くもの (FUSE: Inode::polls) を聞く。1 回目の見回りで、何か見つかる前に
@@ -4971,27 +4976,17 @@ pub fn select_until(nfds: usize, rd: usize, wr: usize, ex: usize, deadline: Opti
     };
     let (want_r, want_w, want_e) = (load(rd)?, load(wr)?, load(ex)?);
     let bit = |b: &[u8], i: usize| b[i / 8] & (1 << (i % 8)) != 0;
-    let mut keys = Some(alloc::vec::Vec::new());
-    for i in 0..nfds {
-        if bit(&want_r, i) || bit(&want_w, i) || bit(&want_e, i) {
-            match proc::current().files().get(i as u64).map(|f| f.borrow().poll_keys()) {
-                Some(Some(k)) => keys.as_mut().map_or((), |v: &mut alloc::vec::Vec<usize>| v.extend(k)),
-                Some(None) => keys = None,
-                None => {}
-            }
-        }
-    }
+    let wanted = |i: &usize| bit(&want_r, *i) || bit(&want_w, *i) || bit(&want_e, *i);
     let peek = deadline.is_some_and(|d| d <= crate::timer::uptime_ns());
-    let _watch = (!peek).then(|| {
-        let files = proc::current().files();
-        let fs: alloc::vec::Vec<FileRef> = (0..nfds).filter(|&i| bit(&want_r, i) || bit(&want_w, i) || bit(&want_e, i)).filter_map(|i| files.get(i as u64).cloned()).collect();
-        file::PollWatch::new(fs.iter())
-    });
+    let (_watch, poller) = poll_watch(peek, (0..nfds).filter(wanted).map(|i| i as i32));
     let mut fsp = FsPoll::new(peek);
     loop {
         let (mut got_r, mut got_w, mut got_e) = (vec![0u8; bytes], vec![0u8; bytes], vec![0u8; bytes]);
         let mut count = 0;
         for i in 0..nfds {
+            if i % POLL_BATCH == POLL_BATCH - 1 {
+                poller.give_way();
+            }
             let (r_, w_, e_) = (bit(&want_r, i), bit(&want_w, i), bit(&want_e, i));
             if !r_ && !w_ && !e_ {
                 continue;
@@ -5049,7 +5044,7 @@ pub fn select_until(nfds: usize, rd: usize, wr: usize, ex: usize, deadline: Opti
         if fsp.next_pass() {
             continue;
         }
-        proc::poll_sleep_ns(keys.clone(), deadline.unwrap_or(0))?;
+        poller.sleep(deadline.unwrap_or(0))?;
     }
 }
 

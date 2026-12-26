@@ -229,7 +229,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   イベントは捨てる: evdev_handle_get_val)、EVIOCGREP / SREP (EV_REP のイベントとして入れる。EV_REP のない装置は
   ENOSYS)、EVIOCSABS、EVIOCGMASK / SMASK (fd ごとに読まない種類と番号)、EVIOCGEFFECTS (0)、EVIOCGMTSLOTS (EINVAL)
   も。知らない ioctl は EINVAL。EV_REP のある装置は押したキーを REP_DELAY (250 ms) のあと REP_PERIOD (33 ms) ごとに
-  value 2 でくり返す (SYN_REPORT は value 1。Linux のソフトのくり返し: timer の hr_hook)。装置を外したときと止めたとき
+  value 2 でくり返す (SYN_REPORT は value 1。Linux のソフトのくり返し: timer::Hr)。装置を外したときと止めたとき
   (inhibited) は、押されているキーをみな放す (input_dev_release_keys。画面のコンソールの Ctrl などがのこらない)。
   /sys/bus/virtio/drivers/virtio_input の unbind ではなすと (Linux の virtinput_remove)、inputN と /dev/input/eventN を
   消し (開いている fd は ENODEV で、読んで待っている人も起きる。poll は POLLHUP と POLLERR)、装置をリセットして

@@ -326,7 +326,7 @@ fn deliver(d: &mut Input, vals: &[(u16, u16, i32)]) {
             if v != 0 && d.rep[0] > 0 && d.rep[1] > 0 {
                 let at = mono + d.rep[0] as u64 * 1_000_000;
                 d.repeat = Some((code, at));
-                crate::timer::hr_at(repeat_tick, at, false);
+                REPEAT.get().sooner(at, repeat_tick, 0);
             }
         }
     }
@@ -404,7 +404,7 @@ fn ff_play(d: &mut Input, now: u64) -> u64 {
 fn ff_update(d: &mut Input) {
     let next = ff_play(d, crate::timer::uptime_ns());
     if next != u64::MAX {
-        crate::timer::hr_at(repeat_tick, next, false);
+        REPEAT.get().sooner(next, repeat_tick, 0);
     }
 }
 
@@ -458,9 +458,11 @@ fn ff_upload(d: &mut Input, id: usize, b: &[u8; 48]) -> Result<i16, i64> {
     Ok(n as i16)
 }
 
-/// キーのくり返しの時刻が来た (timer の hr_hook: Linux の input_repeat_key。まだ押していれば value 2 と、value 1 の
-/// SYN_REPORT)。つぎの時刻 (なければ 0)
-fn repeat_tick() -> u64 {
+/// つぎに repeat_tick を呼ぶ時刻
+static REPEAT: Bkl<crate::timer::Hr> = Bkl::new(crate::timer::Hr::new());
+
+/// キーのくり返しか震えの時刻が来た (Linux の input_repeat_key。まだ押していれば value 2 と、value 1 の SYN_REPORT)
+fn repeat_tick(_: usize) {
     let now = crate::timer::uptime_ns();
     let mut next = u64::MAX;
     for n in 0..devs().len() {
@@ -488,11 +490,10 @@ fn repeat_tick() -> u64 {
             wake(n);
         }
     }
-    if next == u64::MAX { 0 } else { next }
+    if next != u64::MAX {
+        REPEAT.get().sooner(next, repeat_tick, 0);
+    }
 }
-
-/// キーのくり返しを timer に置いた
-static REPEAT_HOOK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn wake(n: usize) {
     proc::wakeup(chan(n));
@@ -622,9 +623,6 @@ fn register(mut d: Input) -> Option<usize> {
     let n = if n < SLOTS { n } else { devs().iter().position(|o| o.gone && o.clients.is_empty())? };
     let ev = (0..MAX).find(|&m| !devs().iter().any(|o| !o.gone && o.ev == m))?;
     d.ev = ev;
-    if !REPEAT_HOOK.swap(true, Ordering::Relaxed) {
-        crate::timer::hr_hook(repeat_tick);
-    }
     println!("input: /dev/input/event{} {}", ev, d.name);
     // 読めれば人の打った字がみな見え、書ければかわりに打てるので、root と input のグループの人だけ
     crate::fs::add_dev_group(&alloc::format!("input/event{}", ev), 0o660, crate::fs::INPUT, false, 13, 64 + ev as u32);

@@ -271,6 +271,11 @@ pub trait Inode {
     fn text(&self) -> Option<Result<String, i64>> {
         None
     }
+    /// text を分けて作る: at から (はじめは 0) 作れた分と、つづきの at (None なら終わり)。長くなるもの (maps、smaps) が、読まれる
+    /// 分だけ作るように (Linux の seq_file の start と next)
+    fn text_part(&self, _at: usize) -> Option<Result<(String, Option<usize>), i64>> {
+        self.text().map(|r| r.map(|s| (s, None)))
+    }
     /// 拡張属性 (Linux の xattr_handler)。name は名前空間つき ("user.a")。持たないファイルシステムは EOPNOTSUPP (Linux の
     /// IOP_XATTR のない inode: 手本の Linux の tmpfs も TMPFS_XATTR なし)。許しは呼ぶほう (sysfile の xattr_permission)
     fn getxattr(&self, _name: &str) -> Result<Vec<u8>, i64> {
