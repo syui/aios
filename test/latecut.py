@@ -41,8 +41,8 @@ poweroff -f
 FINE = r"^$|^e2fsck |^Pass |could be narrower|Optimize|FILE SYSTEM WAS MODIFIED|non-contiguous|recovering journal|[Cc]learing orphaned inode|[Tt]runcating orphaned inode|^Clear\? yes|Inode \d+ extent tree.*(shorter|narrower)"
 
 
-def build(name="latecut", junk=1700):
-    """test/NAME.c と busybox の入った ext4 の像 (junk MiB のごみ /junk も)"""
+def build(name="latecut", junk=1700, mkfs=()):
+    """test/NAME.c と busybox の入った ext4 の像 (junk MiB のごみ /junk も。mkfs は mke2fs に足すひきすう)"""
     prog = os.path.join(out, name)
     zig = glob.glob(os.path.join(vm.top, "build", "zig", "*", "zig"))
     cc = [zig[0], "cc", "-target", "x86_64-linux-musl"] if zig else ["gcc"]
@@ -67,7 +67,7 @@ def build(name="latecut", junk=1700):
     img = os.path.join(out, "base.img")
     with open(img, "wb") as f:
         f.truncate(SIZE)
-    subprocess.run([vm.tool("mke2fs"), "-q", "-F", "-t", "ext4", "-d", r, "-E", "root_owner=0:0", img, "%dk" % ((SIZE - LIST) >> 10)], check=True)
+    subprocess.run([vm.tool("mke2fs"), "-q", "-F", "-t", "ext4", *mkfs, "-d", r, "-E", "root_owner=0:0", img, "%dk" % ((SIZE - LIST) >> 10)], check=True)
     shutil.rmtree(r)
     return img
 

@@ -608,12 +608,12 @@ impl ExtFs {
     }
 
     /// ジャーナルを通さずに本当の場所へ書く前に: 前のトランザクションが、そのあとに再生されて上書きしないように
-    pub(super) fn journal_bypass(&self, j: &mut Journal) -> Result<(), i64> {
-        crate::block::flush(false)?;
+    pub(super) fn journal_bypass(&self, j: &mut Journal, sleep: bool) -> Result<(), i64> {
+        crate::block::flush(sleep)?;
         j.flushed();
         if j.live > 0 {
-            self.journal_point(j, false)?;
-            crate::block::flush(false)?;
+            self.journal_point(j, sleep)?;
+            crate::block::flush(sleep)?;
             j.flushed();
         }
         Ok(())

@@ -1976,7 +1976,6 @@ impl ExtFs {
                     }
                     if has {
                         println!("extfs: journal on");
-                        fs.late.on.set(1);
                     }
                     if let Err(e) = fs.process_orphans() {
                         println!("extfs: orphan list: error {}", e);
@@ -2972,41 +2971,86 @@ impl ExtFs {
         Ok(())
     }
 
-    /// ビットマップ bm の中で、start から n 個のうち空いているビットを 1 つ取る。held (はじめと終わりの次) のものはとばす
+    /// ビットマップ bm の中で、start から n までの空いているビットを 1 つ取る
     // [lockless]
-    fn take_in(&self, bm: u64, start: u32, n: u32, held: &[(u32, u32)]) -> Result<Option<u32>, i64> {
+    fn take_in(&self, bm: u64, start: u32, n: u32) -> Result<Option<u32>, i64> {
         self.modify_block(bm, |d| {
-            let mut from = start;
-            loop {
-                let bit = first_zero(d, from, n)?;
-                // held は並んでいて重ならない: bit より前ではじまるいちばん後ろのものだけ見る
-                let i = held.partition_point(|&(s, _)| s <= bit);
-                if i > 0 && bit < held[i - 1].1 {
-                    from = held[i - 1].1;
-                    continue;
-                }
-                d[(bit / 8) as usize] |= 1 << (bit % 8);
-                return Some(bit);
-            }
+            let bit = first_zero(d, start, n)?;
+            d[(bit / 8) as usize] |= 1 << (bit % 8);
+            Some(bit)
         })
+    }
+
+    /// グループ g の start から n までの空いているブロックを 1 つ取る。放したことがまだコミットされていないものはとばして、
+    /// あったことを held に
+    // [lockless]
+    fn take_free(&self, g: u32, start: u32, n: u32, held: &mut bool) -> Result<Option<u32>, i64> {
+        let (bm, mut from, mut many) = (self.block_bitmap(g), start, 4);
+        while from < n {
+            let (some, upto) = self.held_some(g, from, n, many);
+            let (mut bit, mut i) = (from, 0);
+            let found = self.with_block(bm, |d| {
+                loop {
+                    bit = first_zero(d, bit, upto)?;
+                    while i < some.len() && some[i].1 <= bit {
+                        i += 1;
+                    }
+                    if i == some.len() || bit < some[i].0 {
+                        return Some(bit);
+                    }
+                    (bit, *held) = (some[i].1, true);
+                }
+            })?;
+            if let Some(bit) = found {
+                return self.take_in(bm, bit, bit + 1);
+            }
+            (from, many) = (upto, (many * 8).min(1024));
+        }
+        Ok(None)
+    }
+
+    /// グループ g の [from, to) のビットのうち、放したことがまだコミットされていないつづきを、はじめから many こほど (並んで
+    /// いるが、重なることがある) と、どこまで見たか。みなの一覧 (held_in) を作らない: たくさん消したあとは、1 ブロックとる
+    /// たびに何百こも集めて並べなおし、大きな書きが大きなロックを何秒も持った
+    // [lockless]
+    fn held_some(&self, g: u32, from: u32, to: u32, many: usize) -> (Vec<(u32, u32)>, u32) {
+        if from >= to || self.none_held() {
+            return (Vec::new(), to);
+        }
+        let (gs, c) = (self.group_start(g), self.cache.borrow());
+        let (mut v, mut upto): (Vec<(u32, u32)>, u32) = (Vec::new(), to);
+        for r in [&c.freed, &c.freed_wb] {
+            let at = v.len();
+            v.extend(r.within(gs + from as u64, gs + to as u64).take(many).map(|(s, e)| ((s - gs) as u32, (e - gs) as u32)));
+            if v.len() - at == many {
+                upto = upto.min(v[v.len() - 1].1);
+            }
+        }
+        v.sort_unstable();
+        (v, upto)
+    }
+
+    /// 放したことがまだコミットされていないブロックが、1 つもない
+    // [lockless]
+    fn none_held(&self) -> bool {
+        // いっしょに持っているとき、ALLOC を持っていれば帳簿のロックなしで (freed を変えるのは、いっしょに持つものは
+        // ALLOC の中の放すところ (fast_unlink) だけ、freed_wb はひとりで持つ書き出しだけ)
+        if shared_here() && ALLOC.mine() {
+            let c = unsafe { &*self.cache.0.as_ptr() };
+            return c.freed.is_empty() && c.freed_wb.is_empty();
+        }
+        let c = self.cache.borrow();
+        c.freed.is_empty() && c.freed_wb.is_empty()
     }
 
     /// グループ g (はじめ gs、n ブロック) の、放したことがまだコミットされていないブロック (グループの中のビットで。
     /// はじめの順に並べ、重なるものはまとめる)
     // [lockless]
     fn held_in(&self, gs: u64, n: u32) -> Vec<(u32, u32)> {
-        // いっしょに持っているとき、ALLOC を持っていれば帳簿のロックなしで (freed を変えるのは、いっしょに持つものは
-        // ALLOC の中の放すところ (fast_unlink) だけ、freed_wb はひとりで持つ書き出しだけ)
-        if shared_here() && ALLOC.mine() {
-            let c = unsafe { &*self.cache.0.as_ptr() };
-            if c.freed.is_empty() && c.freed_wb.is_empty() {
-                return Vec::new();
-            }
-        }
-        let c = self.cache.borrow();
-        if c.freed.is_empty() && c.freed_wb.is_empty() {
+        if self.none_held() {
             return Vec::new();
         }
+        let c = self.cache.borrow();
         let hi = gs + n as u64;
         let mut v: Vec<(u32, u32)> = c.freed.within(gs, hi).chain(c.freed_wb.within(gs, hi)).map(|(s, e)| ((s - gs) as u32, (e - gs) as u32)).collect();
         v.sort_unstable();
@@ -3063,15 +3107,15 @@ impl ExtFs {
                     self.init_block_bitmap(g)?;
                 }
                 let n = self.blocks_in_group(g);
+                // goal そのものが空いていれば、それ (いまの extent がそのまま伸びる)
+                if k == 0 && self.free_after(g, gbit, 1) == 1 {
+                    return self.take_bit(g, gbit);
+                }
                 let held = self.held_in(self.group_start(g), n);
                 let bm = self.block_bitmap(g);
                 let found = self.with_block(bm, |d| {
                     if k > 0 {
                         return free_run(d, 0, n, want, &held, align);
-                    }
-                    // goal そのものが空いていれば、それ (いまの extent がそのまま伸びる)
-                    if let Some(r) = free_run(d, gbit, (gbit + 1).min(n), 1, &held, false) {
-                        return Some((r.0, want));
                     }
                     let a = free_run(d, gbit, n, want, &held, align);
                     if a.is_some_and(|a| a.1 >= want) || gbit == 0 {
@@ -3109,12 +3153,11 @@ impl ExtFs {
                 self.init_block_bitmap(g)?;
             }
             let n = self.blocks_in_group(g);
-            let held = if last { Vec::new() } else { self.held_in(self.group_start(g), n) };
-            held_any |= !held.is_empty();
             let from = if k == 0 { (goal - self.group_start(g)) as u32 } else { 0 };
-            let mut found = self.take_in(self.block_bitmap(g), from, n, &held)?;
+            let mut take = |s, e| if last { self.take_in(self.block_bitmap(g), s, e) } else { self.take_free(g, s, e, &mut held_any) };
+            let mut found = take(from, n)?;
             if found.is_none() && from > 0 {
-                found = self.take_in(self.block_bitmap(g), 0, from, &held)?;
+                found = take(0, from)?;
             }
             if let Some(bit) = found {
                 return self.took(g, bit);
@@ -3194,12 +3237,11 @@ impl ExtFs {
     /// グループ g の from から、空いていて放したばかりでないビットがいくつつづくか (max まで。ALLOC の中で)
     // [lockless]
     fn free_after(&self, g: u32, from: u32, max: u32) -> u32 {
-        let gn = self.blocks_in_group(g);
-        let lim = from.saturating_add(max).min(gn);
-        let held = self.held_in(self.group_start(g), gn);
+        let lim = from.saturating_add(max).min(self.blocks_in_group(g));
+        let lim = self.held_some(g, from, lim, 1).0.first().map_or(lim, |h| h.0);
         self.with_block(self.block_bitmap(g), |d| {
             let mut b = from;
-            while b < lim && d[(b / 8) as usize] & (1 << (b % 8)) == 0 && !held.iter().any(|&(s, e)| s <= b && b < e) {
+            while b < lim && d[(b / 8) as usize] & (1 << (b % 8)) == 0 {
                 b += 1;
             }
             b.saturating_sub(from)
@@ -3459,7 +3501,7 @@ impl ExtFs {
             }
             // 予約された inode (最初のグループの 1..first_ino) は飛ばす
             let from = if g == 0 { first_ino - 1 } else { 0 };
-            let Some(bit) = self.take_in(self.inode_bitmap(g), from, self.ipg, &[])? else { continue };
+            let Some(bit) = self.take_in(self.inode_bitmap(g), from, self.ipg)? else { continue };
             self.fresh_inode_block(g, bit)?;
             return Ok(self.inode_taken(g, bit, dir));
         }
@@ -4130,7 +4172,8 @@ impl ExtFs {
             meta >= 2 || data >= most * data_limit
         };
         for _ in 0..8 {
-            while heavy() && self.flushing.get() != 0 && !crate::proc::current().killed {
+            // (中身だけの回をつづけている人がいれば、回と回のあいだも: みなが書き残しの一覧を作りはじめない)
+            while heavy() && (self.flushing.get() != 0 || self.late_writing()) && !crate::proc::current().killed {
                 crate::proc::sleep_nointr(self.flush_chan());
             }
             if !heavy() || crate::proc::current().killed || crate::proc::flush_sleepable(|| self.flush()).is_err() {
@@ -4455,7 +4498,7 @@ impl ExtFs {
                 self.sb_cached_written(meta);
                 return self.journal_done(jr, false).map(|_| true);
             }
-            self.journal_bypass(jr)?;
+            self.journal_bypass(jr, false)?;
         }
         // ジャーナルがない (ext2 など) か、1 つのトランザクションに入りきらない
         self.write_blocks(meta)?;
@@ -4495,12 +4538,11 @@ impl ExtFs {
     /// ページから書く (writeback にあるあいだは捨てず、表から外したページも書き終わるまで返さない: wb_held。書いて
     /// いるあいだに書きかえられたら、ディスクにはまざったものが行くが、印がまたついているので次で正しくなる: Linux の
     /// 安定ページなしと同じ)。メタデータは写しから (ジャーナルにも本当の場所にも同じものを)。
-    /// できない形 (ジャーナルがない、1 つのトランザクションに入りきらない、写しのメモリがない) なら None (呼ぶ側が
-    /// いままでどおり回って書く)
+    /// ジャーナルがない (ext2 など) か、1 つのトランザクションに入りきらないなら、コミットをせずに、写しを本当の場所へ (答えは
+    /// false。前は大きなロックを持ったまま回って書いた: ジャーナルのないディスクに 10 MB/s で書きつづけると、ほかの人が 15 秒
+    /// 待った。test/slowdisk.py)。写しのメモリがなければ None (呼ぶ側が、回って書く)
     fn flush_sleeping(&self, meta: &[u64]) -> Option<Result<bool, i64>> {
-        if !self.journal.borrow().as_ref()?.fits(meta.len(), self.bsize) {
-            return None;
-        }
+        let commit = self.journal.borrow().as_ref().is_some_and(|j| j.fits(meta.len(), self.bsize));
         // ディレクトリのチェックサムを先に (写しに入るように)。ここまでは何も変えていない
         let mut snap: Vec<(u64, Vec<u8>)> = Vec::new();
         if snap.try_reserve_exact(meta.len()).is_err() {
@@ -4580,12 +4622,12 @@ impl ExtFs {
             c.slept_flushes += 1;
             (data, pages)
         };
-        let mut jr = self.journal.borrow_mut().take().expect("extfs: journal went away before a sleeping flush");
+        let mut jr = self.journal.borrow_mut().take();
         self.flushing.set(1);
         self.flush_seq.inc();
         let t0 = crate::timer::uptime_ns();
-        let r = self.flush_sleeping_io(&mut jr, &pages, &snap).map(|_| !snap.is_empty());
-        *self.journal.borrow_mut() = Some(jr);
+        let r = self.flush_sleeping_io(jr.as_mut(), commit, &pages, &snap).map(|_| commit && !snap.is_empty());
+        *self.journal.borrow_mut() = jr;
         self.flushing.set(0);
         self.commit_done(t0);
         self.flush_done.set((self.flush_seq.get(), r));
@@ -4601,9 +4643,7 @@ impl ExtFs {
                 }
                 c.written_data += data.len() as u64;
                 c.written_meta += meta.len() as u64;
-                if !meta.is_empty() {
-                    c.commits += 1;
-                }
+                c.commits += (r == Ok(true)) as u64;
                 c.untrim(true, self.first_data_block, self.bpg);
                 c.freed_wb.clear();
             } else {
@@ -4635,8 +4675,8 @@ impl ExtFs {
         Some(r)
     }
 
-    /// flush_sleeping の、眠って書くところ (data=ordered の順に)
-    fn flush_sleeping_io(&self, jr: &mut jbd2::Journal, pages: &[(u64, *mut u8)], snap: &[(u64, Vec<u8>)]) -> Result<(), i64> {
+    /// flush_sleeping の、眠って書くところ (data=ordered の順に)。commit でなければ、メタデータはジャーナルを通さない
+    fn flush_sleeping_io(&self, mut jr: Option<&mut jbd2::Journal>, commit: bool, pages: &[(u64, *mut u8)], snap: &[(u64, Vec<u8>)]) -> Result<(), i64> {
         const RUN: usize = 256;
         let spb = (self.bsize / crate::block::SECTOR) as u64;
         let run_end = |i: usize, n: usize, at: &dyn Fn(usize) -> u64| {
@@ -4660,8 +4700,12 @@ impl ExtFs {
             return Ok(());
         }
         // 2. メタデータをジャーナルへ (コミットする)。入りきることは確かめてある
-        if !self.journal_commit_snap(jr, snap, true)? {
-            return Err(-EIO);
+        if let Some(jr) = jr.as_deref_mut() {
+            if !commit {
+                self.journal_bypass(jr, true)?;
+            } else if !self.journal_commit_snap(jr, snap, true)? {
+                return Err(-EIO);
+            }
         }
         // 3. メタデータを本当の場所へ (写しから)。写しのスーパーブロックには回復の印がある (journal_mark)
         let mut i = 0;
@@ -4684,7 +4728,10 @@ impl ExtFs {
             self.sb_written(*b, d);
         }
         // 4. ジャーナルの頭を次へ
-        self.journal_done(jr, true)
+        match jr {
+            Some(jr) if commit => self.journal_done(jr, true),
+            _ => Ok(()),
+        }
     }
 
     /// ブロックをディスクの本当の場所へ。となりあうものは 1 回の要求にまとめる
@@ -4927,10 +4974,13 @@ impl ExtFs {
     // [lockless]
     fn bmap(&self, ino: u32, r: &mut Raw, fb: u64, alloc: bool) -> Result<u64, i64> {
         let n = (self.bsize / 4) as u64;
-        let goal = self.group_start(self.group_of(ino));
         let bsize = self.bsize;
-        let fresh = |r: &mut Raw| -> Result<u32, i64> {
-            let b = self.alloc_block(goal)?;
+        // さがしはじめるのは、同じ表のすぐ前のブロックの次、なければ near (その表) の次、それもなければ inode のグループの
+        // はじめ (Linux の ext4_find_near。前はいつもグループのはじめからで、大きく書くと 1 ブロックごとに使っているところを
+        // みな見なおした)
+        let fresh = |r: &mut Raw, before: u32, near: u32| -> Result<u32, i64> {
+            let at = [before, near].into_iter().find(|&b| self.valid(b as u64, 1));
+            let b = self.alloc_block(at.map_or(self.group_start(self.group_of(ino)), |b| b as u64 + 1))?;
             r.add_blocks512((bsize / 512) as i64, bsize);
             Ok(b as u32)
         };
@@ -4951,7 +5001,8 @@ impl ExtFs {
             if !alloc {
                 return Ok(0);
             }
-            b = fresh(r)?;
+            let before = if slot > 0 { r.block(slot - 1) } else { 0 };
+            b = fresh(r, before, 0)?;
             r.set_block(slot, b);
         }
         for l in (0..level).rev() {
@@ -4961,12 +5012,12 @@ impl ExtFs {
             let span = n.pow(l);
             let i = (idx / span) as usize;
             idx %= span;
-            let mut next = self.with_block(b as u64, |d| u32_at(d, i * 4))?;
+            let (mut next, before) = self.with_block(b as u64, |d| (u32_at(d, i * 4), if i > 0 { u32_at(d, i * 4 - 4) } else { 0 }))?;
             if next == 0 {
                 if !alloc {
                     return Ok(0);
                 }
-                next = fresh(r)?;
+                next = fresh(r, before, b)?;
                 self.modify_block(b as u64, |d| put32(d, i * 4, next))?;
             }
             b = next;
