@@ -3749,12 +3749,7 @@ fn exit_status(status: i32) -> ! {
         }
         if p.ptracer != 0 {
             // アドレス空間は残さない
-            crate::vm::deactivate();
-            if let Some(m) = p.mm.as_ref().filter(|m| m.private()) {
-                m.get().pt.release_deferred();
-            }
-            p.mm = None;
-            crate::smp::set_user_pt(0);
+            drop_mm(p);
         }
         p.state = State::Zombie;
         // cgroup から出た (最後の 1 つなら cgroup.events の populated が 0 に)
@@ -3783,7 +3778,12 @@ fn exit_status(status: i32) -> ! {
     drop(_p);
     let _p = crate::debug::span("proc:exit_files");
     exit_files(p);
+    // 片づけに時間がかかるもの (消したファイル、外したマウント) があれば眠るので、/proc が見る空の表を
+    if crate::vfs::untidy() {
+        p.files = Some(empty_files());
+    }
     crate::file::release_deferred(true);
+    p.files = None;
     p.timers.clear();
     drop(_p);
     // アドレス空間はここで捨てる (Linux の exit_mm と同じ)。前は親が wait するまでゾンビが持っていたので、OOM で
@@ -3795,12 +3795,7 @@ fn exit_status(status: i32) -> ! {
     if let Some(m) = p.mm.as_ref() {
         keep_maxrss(p, m);
     }
-    crate::vm::deactivate();
-    if let Some(m) = p.mm.as_ref().filter(|m| m.private()) {
-        m.get().pt.release_deferred();
-    }
-    p.mm = None;
-    crate::smp::set_user_pt(0);
+    drop_mm(p);
     drop(_p);
     if let Some(v) = ns_init {
         zap_pid_ns(p, &v);
@@ -3869,6 +3864,28 @@ pub fn wake_parent(tgid: u32) {
     if let Some(p) = find(tgid) {
         wakeup(p as *mut Proc as usize);
     }
+}
+
+/// アドレス空間を捨てる (exit で。もうユーザーのアドレスにはさわらない)
+fn drop_mm(p: &mut Proc) {
+    crate::vm::deactivate();
+    if p.mm.as_ref().filter(|m| m.private()).is_some_and(|m| !m.get().pt.release_deferred())
+        && let Some(empty) = empty_mm()
+    {
+        // 写したファイルのページを返す (書き戻しに眠り、たくさんならゆずる): /proc などが見ても止まらないように、空のものに入れかえて
+        let old = p.mm.replace(empty);
+        crate::smp::set_user_pt(0);
+        p.files = Some(empty_files());
+        if let Some(m) = &old {
+            m.get().pt.release_slowly();
+        }
+        drop(old);
+        crate::vfs::tidy();
+        p.files = None;
+    }
+    p.mm = None;
+    crate::smp::set_user_pt(0);
+    crate::vfs::leave_later();
 }
 
 /// 空のアドレス空間 (カーネルのスレッドと、終わるところで待つもの)
@@ -4644,6 +4661,9 @@ fn finish_exec(p: &mut Proc, mut img: Image, comm: &str) {
     }
     // 前のアドレス空間 (持っていた前のプログラム)、それから #! のスクリプトを閉じる (Linux はどれも fput の task_work で、
     // execve から戻るときに積んだのと逆の順: O_CLOEXEC の口、exec_mmap の mmput、exec_binprm のスクリプト)
+    if let Some(m) = old.as_ref().filter(|m| m.private()) {
+        m.get().pt.release_slowly();
+    }
     drop(old);
     drop(scripts);
 }

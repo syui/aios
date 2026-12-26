@@ -2262,6 +2262,7 @@ pub fn remount_sb(root: &InodeRef, ro: bool) -> Result<(), i64> {
     const EBUSY: i64 = 16;
     let fs = root.id().0;
     if ro && !sb_ro(fs) {
+        shed_later(|_| true, u64::MAX);
         if in_use_to_write(fs) {
             return Err(-EBUSY);
         }
@@ -2524,6 +2525,8 @@ pub fn umount(path: &str, flags: u64) -> Result<(), i64> {
     const EAGAIN: i64 = 11;
     let detach = flags & MNT_DETACH != 0;
     let ns = current_mnt();
+    // 消したファイルの片づけがのこっていれば、先に (外したあとのディスクに、途中のものを残さない)
+    shed_later(|_| true, u64::MAX);
     let gone = {
         let mut l = ns.list.borrow_mut();
         let i = locate(&l, path, false).filter(|&(i, rel)| rel.is_empty() && !l[i].is_top() && !l[i].fixed).ok_or_else(crate::why::inval)?.0;
@@ -2630,9 +2633,66 @@ fn shed(mut gone: Table, connected: bool) {
     SWEEP.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// 返すのに時間がかかるもの (later に渡す)
+pub trait Later {
+    /// すこしずつ、時刻 until まで返す (何も借りていないところで呼ぶ: 中でゆずる)。終わったら true
+    fn shed(&self, until: u64) -> bool;
+}
+
+struct Shed {
+    /// 手放したスレッドと、その時刻 (ticks)
+    tid: u32,
+    at: u64,
+    what: Rc<dyn Later>,
+}
+
+/// 消したファイルの中身などで、返すのに時間がかかるもの: 借りているもののない、手放した人の
+/// システムコールの終わりに、すこしずつゆずりながら (Linux の fput の task_work と、unlinkat がディレクトリのロックを放してからする
+/// iput)。前は手放したその場で、大きなロックを持ったまま: 6 万に分かれたファイルを消すと、ほかの人が 20 ms 待った
+static LATER: Bkl<Vec<Shed>> = Bkl::new(Vec::new());
+static LATER_ANY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn later(what: Rc<dyn Later>) {
+    LATER.get().push(Shed { tid: crate::proc::try_current().map_or(0, |p| p.pid), at: crate::timer::ticks(), what });
+    LATER_ANY.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// later のうち、mine がはいと言うものを、時刻 until まで。みな終わったら true
+fn shed_later(mine: impl Fn(&Shed) -> bool, until: u64) -> bool {
+    loop {
+        let Some(what) = LATER.get().iter().find(|x| mine(x)).map(|x| x.what.clone()) else { return true };
+        if !what.shed(until) {
+            return false;
+        }
+        LATER.get().retain(|x| !Rc::ptr_eq(&x.what, &what));
+        LATER_ANY.store(!LATER.get().is_empty(), core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 手放した人が自分では片づけないもの (終わった、カーネルのスレッド) か、なかなか片づけないもの (手放した呼び出しの中で長く待っている)
+fn left(x: &Shed) -> bool {
+    crate::timer::ticks() >= x.at + 2 * crate::timer::HZ || crate::proc::find_any(x.tid).is_none_or(|p| p.kthread || p.exiting)
+}
+
+/// アドレス空間を捨てたあとに: 写していた消したファイルが later にあれば、書き出しのスレッドにたのむ (もう眠れない)
+pub fn leave_later() {
+    if LATER_ANY.load(core::sync::atomic::Ordering::Relaxed) {
+        kick_flusher();
+    }
+}
+
+/// tidy に、することがあるか
+pub fn untidy() -> bool {
+    LATER_ANY.load(core::sync::atomic::Ordering::Relaxed) || SWEEP.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// 手放したものがあれば、もうだれも使っていない外したマウントを片づける (システムコールの終わりと、プロセスの終わりに)
 #[inline]
 pub fn tidy() {
+    if LATER_ANY.load(core::sync::atomic::Ordering::Relaxed) {
+        let me = crate::proc::current().pid;
+        shed_later(|x| x.tid == me, u64::MAX);
+    }
     if SWEEP.load(core::sync::atomic::Ordering::Relaxed) {
         sweep();
     }
@@ -3670,6 +3730,10 @@ extern "C" fn flusher() -> ! {
         let t0 = crate::smp::timed_now();
         crate::smp::seg_begin(&Cause::Kthread, t0);
         let sw = SWITCHES.load(Relaxed);
+        // 手放した人がもういないものを、すこしずつ (書き出しを待たせない)
+        if LATER_ANY.load(Relaxed) && !shed_later(left, crate::timer::uptime_ns() + 20_000_000) {
+            *FLUSH_WANTED.get() = true;
+        }
         let _ = sync_all_wait();
         let slept = SWITCHES.load(Relaxed) != sw;
         let t1 = crate::smp::timed_now();

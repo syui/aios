@@ -661,7 +661,7 @@ pub fn page_cache_json() -> alloc::string::String {
 }
 
 /// posix_fadvise の DONTNEED: ino の off から len バイト (0 なら終わりまで) にまるごと入るページを、だれも写していなければ
-/// 表から外す (かかっているだけのページは外さない: Linux と同じ)
+/// 表から外す (かかっているだけのページは外さない: Linux と同じ)。何も借りていないところで: すこしずつ、ゆずりながら
 pub fn uncache(ino: &InodeRef, off: usize, len: usize) {
     let id = ino.id();
     let first = off.div_ceil(PGSIZE);
@@ -669,22 +669,39 @@ pub fn uncache(ino: &InodeRef, off: usize, len: usize) {
     if last < first {
         return;
     }
-    let mut c = PRIV.lock();
-    let keys: Vec<FileKey> = c.pages.range((id.0, id.1, first)..=(id.0, id.1, last)).filter(|(_, p)| p.idle()).map(|(k, _)| *k).collect();
-    for k in keys {
-        if let Some(p) = c.pages.remove(&k) {
-            kalloc::put(p.page);
+    let mut at = first;
+    loop {
+        let mut c = PRIV.lock();
+        let some: Vec<(FileKey, bool)> = c.pages.range((id.0, id.1, at)..=(id.0, id.1, last)).take(SOME).map(|(k, p)| (*k, p.idle())).collect();
+        for (k, _) in some.iter().filter(|x| x.1) {
+            if let Some(p) = c.pages.remove(k) {
+                kalloc::put(p.page);
+            }
         }
+        let end = some.last().map_or(last, |x| x.0.2);
+        if some.len() < SOME || end == last {
+            c.drop_holes(id, first, last);
+            c.forget_if_empty(id);
+            break;
+        }
+        at = end + 1;
+        drop(c);
+        crate::proc::give_way();
     }
-    c.drop_holes(id, first, last);
-    c.forget_if_empty(id);
-    drop(c);
     // 穴の 0 のページも、だれも写していなければ (参照が表だけ)
-    let holes: Vec<FileKey> = shared_file().range((id.0, id.1, first)..=(id.0, id.1, last)).filter(|(_, s)| s.hole && kalloc::refs(s.page) <= 1).map(|(k, _)| *k).collect();
-    for k in holes {
-        if let Some(s) = shared_file().remove(&k) {
-            kalloc::put(s.page);
+    let mut at = first;
+    loop {
+        let some: Vec<(FileKey, bool)> = shared_file().range((id.0, id.1, at)..=(id.0, id.1, last)).take(SOME).map(|(k, s)| (*k, s.hole && kalloc::refs(s.page) <= 1)).collect();
+        for (k, _) in some.iter().filter(|x| x.1) {
+            if let Some(s) = shared_file().remove(k) {
+                kalloc::put(s.page);
+            }
         }
+        match some.last() {
+            Some(x) if some.len() == SOME && x.0.2 < last => at = x.0.2 + 1,
+            _ => break,
+        }
+        crate::proc::give_way();
     }
 }
 
@@ -786,6 +803,21 @@ pub fn shrink_cache_try(n: usize) -> usize {
 
 /// file_changed の数 (読みこんでいるあいだに変わったら、表に入れない)
 static CHANGES: AtomicUsize = AtomicUsize::new(0);
+
+/// 表のロックを放さずに見るページの数 (forget_file と uncache: ほかの CPU のフォルトと read も取る)
+const SOME: usize = 512;
+
+/// file_changed の前に (何も借りず、大きなロックは持たなくてよい): 表にあるそのファイルのページを、すこしずつ捨てておく。あいだに
+/// 入ったものは、file_changed が捨てる
+pub fn forget_file(id: (usize, u64)) {
+    loop {
+        let some: Vec<*mut u8> = PRIV.lock().pages.extract_if((id.0, id.1, 0)..=(id.0, id.1, usize::MAX), |_, _| true).take(SOME).map(|(_, p)| p.page).collect();
+        some.iter().for_each(|&p| kalloc::put(p));
+        if some.len() < SOME {
+            break;
+        }
+    }
+}
 
 /// ファイル (id) の中身が変わる (書く、切りつめる): 表にあるそのファイルのページを捨てる。
 /// 写しているところは自分の参照を持っているのでそのまま (MAP_PRIVATE で、写したあとの変更が見えるかは決まっていない)。
@@ -1577,8 +1609,9 @@ fn forget_unmapped(k: &FileKey) {
 
 /// release_shared を鍵の範囲 (PageTable::shared_ranges) ごとに、表から 64 ずつ取り出して。鍵をみな Vec に並べない:
 /// 3.4 GB のモデルを写したものの munmap では何十万もの鍵になり、メモリが足りないときにその 12 MB がヒープから
-/// 取れずにカーネルが止まった
-fn release_shared_ranges(ranges: impl IntoIterator<Item = (FileKey, FileKey)>) {
+/// 取れずにカーネルが止まった。way なら、すこしごとにゆずる (512 MiB を写したものの munmap で、ほかの人が 23 ms 待った): 何も
+/// 借りておらず、いまのプロセスのアドレス空間がそろっているところだけ
+fn release_shared_ranges(ranges: impl IntoIterator<Item = (FileKey, FileKey)>, way: bool) {
     let mut buf = [(0usize, 0u64, 0usize); 64];
     for (lo, hi) in ranges {
         let mut from = lo;
@@ -1592,6 +1625,9 @@ fn release_shared_ranges(ranges: impl IntoIterator<Item = (FileKey, FileKey)>) {
                 break;
             }
             release_shared(&buf[..n]);
+            if way {
+                crate::proc::give_way();
+            }
             if n < buf.len() {
                 break;
             }
@@ -1626,7 +1662,7 @@ pub fn drop_unmapped() {
         UNMAPPED_N.store(0, Ordering::Relaxed);
         (core::mem::take(&mut u.vmas), core::mem::take(&mut u.ranges))
     };
-    release_shared_ranges(ranges);
+    release_shared_ranges(ranges, false);
     if crate::heap::POISON.load(Ordering::Relaxed) {
         let files = vmas.iter().filter(|v| matches!(v.back, Backing::File { .. })).count();
         DROPPED_UNMAPPED[crate::smp::id()].fetch_add(files, Ordering::Relaxed);
@@ -3156,13 +3192,13 @@ impl PageTable {
     /// exit でいちばん長い (fork と exit をくりかえすと、4 つの CPU で 1 回 70 µs ほど)。表はここで外すので、もうだれにも
     /// たどれない。領域 (ファイルの Rc) はこのあと Drop がロックの中で捨てる。この表をいま使っている人 (mutating のまま
     /// 眠っているもの、fast_users) がいるか、写しの表にこの写しのページ (MAP_SHARED のファイル) があれば何もしない
-    /// (いつもの Drop で: 写しの表はページを返したあとに release_shared がいる)
-    pub fn release_deferred(&mut self) {
+    /// (release_slowly か、いつもの Drop で: 写しの表はページを返したあとに release_shared がいる)。外したら true
+    pub fn release_deferred(&mut self) -> bool {
         if self.mutators.load(Ordering::SeqCst) != 0 || self.fast_users.load(Ordering::SeqCst) != 0 {
-            return;
+            return false;
         }
         if self.shared_ranges().any(|(lo, hi)| shared_file().range(lo..hi).next().is_some()) {
-            return;
+            return false;
         }
         let root = core::mem::replace(&mut self.root, core::ptr::null_mut());
         unload(v2p(root as usize));
@@ -3173,6 +3209,18 @@ impl PageTable {
             free_level(old as *mut u64, ROOT_LEVEL, false);
             RELEASING.fetch_sub(1, Ordering::Relaxed);
         }
+        true
+    }
+
+    /// release_deferred が外さなかったものを、ゆずりながら (書き戻しに眠ることも)。もうだれの mm でもない、自分だけの表に。この
+    /// あとすぐ捨てること
+    pub fn release_slowly(&mut self) {
+        if self.root.is_null() || self.mutators.load(Ordering::SeqCst) != 0 || self.fast_users.load(Ordering::SeqCst) != 0 {
+            return;
+        }
+        unload(self.root_pa());
+        free_level(core::mem::replace(&mut self.root, core::ptr::null_mut()), ROOT_LEVEL, false);
+        release_shared_ranges(self.shared_ranges(), true);
     }
 
     /// TTBR0 に載せる物理アドレス
@@ -3626,11 +3674,11 @@ impl PageTable {
                 return None;
             }
         }
-        self.unmap_inner(start, end);
+        self.unmap_inner(start, end, false);
         // 外したものを放すあいだに眠ると (FUSE に書き出す、閉じる)、ほかのスレッドがそこに写しているかもしれない。
         // 領域を重ねない
         while self.overlaps(start, end) {
-            self.unmap_inner(start, end);
+            self.unmap_inner(start, end, false);
         }
         let nowrite = matches!(back, Backing::Pages { ro: true, .. });
         let prot = if nowrite { prot & !PROT_WRITE } else { prot };
@@ -3653,12 +3701,21 @@ impl PageTable {
 
     /// [start, end) の領域とページを外す
     pub fn unmap(&mut self, start: usize, end: usize) {
+        self.unmap_with(start, end, false);
+    }
+
+    /// unmap を、写していたファイルのページを返すあいだ、ゆずりながら (munmap の終わり: そのあとに、空けたところを使わないとき)
+    pub fn unmap_giving_way(&mut self, start: usize, end: usize) {
+        self.unmap_with(start, end, true);
+    }
+
+    fn unmap_with(&mut self, start: usize, end: usize, way: bool) {
         let _p = crate::debug::span("vm:unmap");
         let (s, e) = (pg_down(start), pg_up(end));
         if s < e {
             self.note(b'u', s, e, 0);
         }
-        self.unmap_inner(start, end);
+        self.unmap_inner(start, end, way);
         // 空になったテーブル: 外して、表をたどる CPU のキャッシュ (walk cache) から消し、ロックなしでたどっている CPU を
         // 待ってから返す
         if s < e {
@@ -3689,7 +3746,7 @@ impl PageTable {
         held
     }
 
-    fn unmap_inner(&mut self, start: usize, end: usize) {
+    fn unmap_inner(&mut self, start: usize, end: usize, way: bool) {
         let _m = self.mutating();
         let (start, end) = (pg_down(start), pg_up(end));
         if start >= end {
@@ -3719,7 +3776,7 @@ impl PageTable {
         });
         g.flush(self);
         drop(_m);
-        release_shared_ranges(held.iter().filter_map(|(s, v)| v.keys(*s)));
+        release_shared_ranges(held.iter().filter_map(|(s, v)| v.keys(*s)), way);
         drop(held);
     }
 
@@ -6704,7 +6761,7 @@ impl Drop for PageTable {
         unload(self.root_pa());
         let _m = self.mutating();
         free_level(self.root, ROOT_LEVEL, false);
-        release_shared_ranges(self.shared_ranges());
+        release_shared_ranges(self.shared_ranges(), false);
     }
 }
 

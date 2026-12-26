@@ -2142,11 +2142,21 @@ fn pick_area(m: &mut proc::Mm, hint: usize, len: usize, low: bool) -> Result<usi
 }
 
 fn sys_munmap(addr: usize, len: usize) -> R {
-    unmap_range(proc::current().pt(), addr, len).map(|_| 0)
+    let pt = proc::current().pt();
+    let end = may_unmap(pt, addr, len)?;
+    pt.unmap_giving_way(addr, end);
+    Ok(0)
 }
 
 /// munmap (Linux の do_vmi_munmap)。mremap で縮める、行き先を空けるのも
 fn unmap_range(pt: &mut crate::vm::PageTable, addr: usize, len: usize) -> Result<(), i64> {
+    let end = may_unmap(pt, addr, len)?;
+    pt.unmap(addr, end);
+    Ok(())
+}
+
+/// [addr, 答え) を外してよいか
+fn may_unmap(pt: &crate::vm::PageTable, addr: usize, len: usize) -> Result<usize, i64> {
     if addr & 0xfff != 0 || len == 0 || addr > crate::vm::MAXVA || len > crate::vm::MAXVA - addr {
         return Err(crate::why::inval());
     }
@@ -2159,8 +2169,7 @@ fn unmap_range(pt: &mut crate::vm::PageTable, addr: usize, len: usize) -> Result
     if !pt.can_unmap(addr, end) {
         return Err(-ENOMEM);
     }
-    pt.unmap(addr, end);
-    Ok(())
+    Ok(end)
 }
 
 /// mseal (Linux 6.10 の do_mseal: flags は 0 だけ、そろっていない番地と、ページにそろえるとあふれる長さは EINVAL、長さ 0 は

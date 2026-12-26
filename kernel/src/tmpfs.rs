@@ -264,9 +264,8 @@ impl Pages {
         // 同じ大きさでも、終わりの先にとってある場所 (KEEP_SIZE の fallocate) は返す (Linux の shmem_setattr)
         if len <= self.len {
             let keep = len.div_ceil(PGSIZE);
-            for (_, f) in self.pages.split_off(&keep) {
-                put_page(&self.sb, self.paid.is_some(), f);
-            }
+            let gone = self.pages.split_off(&keep);
+            self.let_go(gone);
         }
         if len < self.len {
             // 残ったページの後ろを 0 に
@@ -291,10 +290,8 @@ impl Pages {
         if first < last {
             let mut mid = self.pages.split_off(&first);
             let mut rest = mid.split_off(&last);
-            for (_, f) in mid {
-                put_page(&self.sb, self.paid.is_some(), f);
-            }
             self.pages.append(&mut rest);
+            self.let_go(mid);
         }
     }
 
@@ -318,9 +315,55 @@ impl Pages {
 
 impl Drop for Pages {
     fn drop(&mut self) {
-        for (_, f) in core::mem::take(&mut self.pages) {
-            put_page(&self.sb, self.paid.is_some(), f);
+        let gone = core::mem::take(&mut self.pages);
+        self.let_go(gone);
+    }
+}
+
+impl Pages {
+    /// 外したページを返す。たくさんなら、呼び出しの終わりに、すこしずつ (vfs::later: 768 MiB で、ほかの人が 9 ms 待った)
+    fn let_go(&self, gone: BTreeMap<usize, Frame>) {
+        if gone.is_empty() {
+            return;
         }
+        let many = gone.len() > 4096 && crate::smp::holding();
+        let gone = Gone { sb: self.sb.clone(), paid: self.paid.is_some(), pages: RefCell::new(gone.into_iter()) };
+        if many {
+            crate::vfs::later(Rc::new(gone));
+        }
+    }
+}
+
+/// ファイルから外して、まだ返していないページ
+struct Gone {
+    sb: Arc<Sb>,
+    paid: bool,
+    pages: RefCell<alloc::collections::btree_map::IntoIter<usize, Frame>>,
+}
+
+impl Gone {
+    /// n こまで返す。もうなければ false
+    fn put(&self, n: usize) -> bool {
+        let mut left = self.pages.borrow_mut();
+        (0..n).all(|_| left.next().map(|(_, f)| put_page(&self.sb, self.paid, f)).is_some())
+    }
+}
+
+impl crate::vfs::Later for Gone {
+    fn shed(&self, until: u64) -> bool {
+        while self.put(256) {
+            if crate::timer::uptime_ns() >= until {
+                return false;
+            }
+            crate::proc::give_way();
+        }
+        true
+    }
+}
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        self.put(usize::MAX);
     }
 }
 
