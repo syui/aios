@@ -480,7 +480,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   EHCI、ハブの下で: 1 度だけ、いつも、エラー、待っているあいだに抜く、リセットしてももどらない、つないだとたんに答えない。
   USB の ext4 が root で、何度も答えなくなっても、中身がみな正しく e2fsck がきれいで、ほかのプロセスが止まらない)。USB 3 の
   つながりが切れるのは、その cable と cablefs で (test/qemu-inactive.patch をあてた QEMU を AIOS_QEMU に)。同じテストは
-  手本の Linux でも通る (KERNEL に linux:VMLINUZ:MODULES_DIR)。
+  手本の Linux でも通る (KERNEL に linux:VMLINUZ:MODULES_DIR)。遅くてときどき黙るディスクが root で、メモリも足りないときは
+  test/usbfreeze.py (ディスクにさわらない人が待たされないか、そのディスクの上のスワップの中身が入れかわらないか)。
   test/pci.c (ldiff --root) は、ホストブリッジだけと、装置を足したもの (pcie-root-port、pci-bridge、多機能の装置) で、
   DTB と ACPI の両方で手本の Linux と同じ (aios が見せていない of_node のリンクと、msi_irqs/ の中と
   irq の番号のほか)。QEMU に装置を足すのは AIOS_QEMU_ARGS と LINUX_QEMU_ARGS (ldiff の答えの鍵にも入る)。

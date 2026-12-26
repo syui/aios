@@ -331,8 +331,8 @@ fn exec_depth(
     let tracer = crate::proc::try_current().map_or(0, |me| me.ptracer);
     let traced = tracer != 0 && crate::proc::find_leader_any(tracer).is_none_or(|t| !t.cred.capable_noaudit(crate::cred::CAP_SYS_PTRACE));
     // ファイルの capability (security.capability: Linux の get_file_caps。nosuid のマウントのものは見ない)
-    let fcaps = if suid_ok && ino.may_have_xattrs() {
-        match ino.getxattr(crate::cred::FCAPS) {
+    let fcaps = if suid_ok && crate::proc::io_restart(|| ino.may_have_xattrs()) {
+        match crate::proc::io_restart(|| ino.getxattr(crate::cred::FCAPS)) {
             Ok(v) => crate::cred::fcaps_parse(c, &v)?,
             Err(_) => None,
         }

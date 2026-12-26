@@ -280,7 +280,7 @@ impl ExtFs {
         *self.sb_disk.borrow_mut() = self.sb.borrow().clone();
         let recover = super::u32_at(&self.sb.borrow(), 96) & INCOMPAT_RECOVER != 0;
         if recover {
-            self.set_recover(false).map_err(|_| "write error")?;
+            self.set_recover(false, false).map_err(|_| "write error")?;
         }
         Ok(Some(j))
     }
@@ -288,7 +288,7 @@ impl ExtFs {
     /// ext4 のスーパーブロックの needs_recovery を立てる / 消す (直接ディスクへ)。いまのスーパーブロックには、まだジャーナルを
     /// 通していない空きの数や orphan の頭が入っている。それを書くと、指す先の inode がまだディスクにないまま頭だけが行くので、
     /// ディスクにあるもの (sb_disk) の印だけを変えて書く
-    fn set_recover(&self, on: bool) -> Result<(), i64> {
+    fn set_recover(&self, on: bool, sleep: bool) -> Result<(), i64> {
         let flag = |img: &mut [u8]| {
             let v = super::u32_at(img, 96);
             super::put32(img, 96, if on { v | INCOMPAT_RECOVER } else { v & !INCOMPAT_RECOVER });
@@ -302,7 +302,7 @@ impl ExtFs {
             flag(&mut d);
             d.clone()
         };
-        bwrite(2, &data, false)?;
+        bwrite(2, &data, sleep)?;
         // これから書くもの (いまのものと、キャッシュにある、その入ったブロック) にも
         flag(&mut self.sb.borrow_mut());
         self.sb_cached(|img| flag(img));
@@ -313,11 +313,28 @@ impl ExtFs {
     /// ディスクへ行くように、あいだで FLUSH する (マウントして、きれいに止めるまでに 1 度だけ)。書くものの写しをとる前に呼ぶ
     /// (写しのスーパーブロックにも印が入るように)
     pub(super) fn journal_mark(&self) -> Result<(), i64> {
-        let mut j = self.journal.borrow_mut();
-        let Some(j) = j.as_mut().filter(|j| !j.marked) else { return Ok(()) };
-        self.set_recover(true)?;
-        crate::block::flush(false)?;
-        self.journal_point(j, false)?;
+        match self.journal.borrow_mut().as_mut().filter(|j| !j.marked) {
+            Some(j) => self.mark_journal(j, false),
+            None => Ok(()),
+        }
+    }
+
+    /// journal_mark を、眠って待って: 書き出しのはじめ、まだ何も写していないところで (USB のスティックは、起動して 1 度めの FLUSH に
+    /// 何百 ms もかかることがある)。ほかの書き出しは、眠って書いているときと同じく待つ。したら true (番からやりなおす)
+    pub(super) fn journal_mark_wait(&self) -> bool {
+        let Some(mut j) = self.journal.borrow_mut().take_if(|j| !j.marked) else { return false };
+        self.flushing.set(1);
+        let r = self.mark_journal(&mut j, true);
+        *self.journal.borrow_mut() = Some(j);
+        self.flushing.set(0);
+        crate::proc::wakeup(self.flush_chan());
+        r.is_ok()
+    }
+
+    fn mark_journal(&self, j: &mut Journal, sleep: bool) -> Result<(), i64> {
+        self.set_recover(true, sleep)?;
+        crate::block::flush(sleep)?;
+        self.journal_point(j, sleep)?;
         j.marked = true;
         Ok(())
     }
@@ -344,7 +361,7 @@ impl ExtFs {
         j.live = 0;
         j.moved = false;
         j.marked = false;
-        self.set_recover(false)?;
+        self.set_recover(false, false)?;
         crate::block::flush(false)
     }
 

@@ -346,10 +346,7 @@ fn submit(typ: u32, sector: u64, segs: &[(*mut u8, usize)], span: Span, sleep: b
     if write {
         d.unflushed.wrote();
     }
-    crate::smp::dev_wait(0, t0);
-    if sleep {
-        crate::smp::DISK_SLEPT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    }
+    crate::smp::disk_wait(t0, sleep);
     if !sleep {
         d.mmio.ack();
     }

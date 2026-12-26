@@ -637,7 +637,10 @@ extern "C" fn aios_nv_screen(base: &mut u64, whp: &mut [u32; 3]) {
     (*base, *whp) = (s.base, [s.w, s.h, s.stride * 4]);
 }
 
+/// 眠って待つ: GSP のファームウェアは何十 MB もあり、USB のディスクから大きなロックを持ったまま読むと、読みおわるまで何秒も、ほかの
+/// CPU がカーネルに入れない (画面の部品を起こすとき: デスクトップの出る前)
 fn read_file(path: &str) -> Result<(Blob, usize), i64> {
+    let sleep = aios_nv_may_sleep() != 0;
     let (_, ino) = crate::vfs::lookup("", path, true)?;
     let len = ino.meta().size as usize;
     let mut b = Blob { va: 0, pages: Vec::with_capacity(len.div_ceil(PGSIZE)) };
@@ -652,7 +655,7 @@ fn read_file(path: &str) -> Result<(Blob, usize), i64> {
         let buf = unsafe { core::slice::from_raw_parts_mut(page, PGSIZE.min(len - at)) };
         let mut k = 0;
         while k < buf.len() {
-            match ino.read_at(at + k, &mut buf[k..]) {
+            match if sleep { crate::file::read_sleepable(&ino, at + k, &mut buf[k..]) } else { ino.read_at(at + k, &mut buf[k..]) } {
                 Ok(0) => bad = -5,
                 Ok(n) => k += n,
                 Err(e) => bad = e,
@@ -662,6 +665,9 @@ fn read_file(path: &str) -> Result<(Blob, usize), i64> {
             }
         }
         at += buf.len();
+        if sleep && b.pages.len() % 16 == 0 {
+            crate::proc::give_way();
+        }
     }
     if bad == 0 {
         b.va = map(b.pages.len(), 0, |i| b.pages[i]) as usize;

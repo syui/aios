@@ -737,7 +737,7 @@ fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: boo
     loop {
         look();
         if let Some(r) = unsafe { core::ptr::read_volatile(&out) } {
-            crate::smp::dev_wait(0, t0);
+            crate::smp::disk_wait(t0, sleep);
             if let Ok(s) = stor_mut(k) {
                 let now = now_ns();
                 if input {
@@ -749,9 +749,6 @@ fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: boo
                         s.sector_ns = if s.sector_ns == 0 { one } else { (3 * s.sector_ns + one) / 4 };
                     }
                 }
-            }
-            if sleep && input {
-                crate::smp::DISK_SLEPT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
             return r;
         }
