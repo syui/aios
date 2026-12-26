@@ -124,6 +124,7 @@ impl Cred {
     pub const ROOT: Cred = Cred { uid: 0, euid: 0, suid: 0, gid: 0, egid: 0, sgid: 0, fsuid: 0, fsgid: 0, cap_inh: 0, cap_prm: CAP_FULL, cap_eff: CAP_FULL, cap_bset: CAP_FULL, cap_amb: 0, securebits: 0, groups: Vec::new(), no_new_privs: false, sandbox: None, seccomp: None, ns: crate::ns::Ns::INIT, label: None, label_ctx: None, audit_tty: 0, loginuid: u32::MAX, sessionid: u32::MAX };
 
     /// gid の組にいるか (Linux の in_group_p: fsgid と、ほかの組)
+    // [lockless]
     pub fn in_group(&self, gid: u32) -> bool {
         self.fsgid == gid || self.groups.contains(&gid)
     }

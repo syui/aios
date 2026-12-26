@@ -5006,6 +5006,15 @@ impl PageTable {
                 }
                 shared_page(ino, &key, foff, &fault_ra)?
             };
+            // 写せなかった: 自分の参照と、だれも写していなければ表のものも返す (表は inode を持つので、残すと、消したファイルの
+            // ブロックがいつまでももどらない)
+            let give_up = |f: FaultErr| {
+                if !has_page(e) {
+                    kalloc::put(page);
+                    forget_unmapped(&key);
+                }
+                f
+            };
             if wr {
                 let (hole, dirty) = shared_file().get(&key).map_or((false, false), |c| (c.hole, c.dirty));
                 if hole {
@@ -5020,14 +5029,14 @@ impl PageTable {
                                 c.hole = false;
                             }
                         }
-                        _ => return Err(FaultErr::Bus),
+                        _ => return Err(give_up(FaultErr::Bus)),
                     }
                 } else if !dirty && ino.page_written(foff, true).is_err() {
                     // はじめて書く: 書き出す印と更新時刻 (Linux の page_mkwrite。読んだ写し (FUSE) は時刻だけ)
-                    return Err(FaultErr::Bus);
+                    return Err(give_up(FaultErr::Bus));
                 }
             }
-            let c = shared_file().get_mut(&key).ok_or(FaultErr::NoMem)?;
+            let c = shared_file().get_mut(&key).ok_or_else(|| give_up(FaultErr::NoMem))?;
             if wr {
                 if !c.dirty {
                     c.dirtied = crate::timer::ticks();

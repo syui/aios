@@ -798,9 +798,11 @@ fn service(name: &str, m: &Map<String, Value>, top: &Value, at: &At, vars: Vars)
         s.args.extend(["--net".into(), m]);
     }
     for (dst, (src, ro, plain)) in binds {
-        let b = format!("{}:{dst}{}", src.display(), if ro { ":ro" } else { "" });
-        s.args.extend(["-b".into(), b]);
         let named = src.starts_with(&at.volumes);
+        // 名前のついた volume の、ディスクの上限 (Docker の local の driver_opts の size)
+        let size = src.file_name().filter(|_| named).and_then(|n| top["volumes"][n.to_str()?]["driver_opts"]["size"].as_str());
+        let opts: Vec<String> = ro.then(|| "ro".into()).into_iter().chain(size.map(|n| format!("size={n}"))).collect();
+        s.args.extend(["-b".into(), format!("{}:{dst}{}{}", src.display(), if opts.is_empty() { "" } else { ":" }, opts.join(","))]);
         if !ro || named {
             s.made.push((src, (named && !plain).then_some(dst)));
         }
@@ -826,6 +828,17 @@ fn project(v: &Value, dir: &Path, vars: Vars, o: &Options) -> R<Project> {
                             ("networks", "ipam" | "internal" | "enable_ipv6" | "attachable") => true,
                             (_, "name" | "labels") => true,
                             ("networks", "driver_opts") => true,
+                            ("volumes", "driver_opts") => {
+                                let m = v.as_object().map(|m| m.iter()).into_iter().flatten();
+                                for (o, v) in m {
+                                    match o.as_str() {
+                                        "size" if v.as_str().and_then(crate::cage::bytes).is_some_and(|n| n >= crate::volume::LEAST) => {}
+                                        "size" => return Err(format!("{k}.{n}.driver_opts.size: 1m or more, like 10g")),
+                                        o => return Err(format!("{k}.{n}.driver_opts.{o}: not supported (size is)")),
+                                    }
+                                }
+                                true
+                            }
                             _ => false,
                         };
                         if !ok {
@@ -972,6 +985,7 @@ services:
     deploy: {resources: {limits: {cpus: '0.5'}}}
     blkio_config: {device_write_bps: [{path: /d, rate: 10mb}], device_read_iops: [{path: /dev/sda, rate: 100}]}
 networks: {edge: }
+volumes: {cache: {driver_opts: {size: 10g}}}
 ";
         let over = "
 services:
@@ -985,7 +999,7 @@ services:
         assert_eq!(p.name, "myapp");
         let (db, web) = (&p.services[0], &p.services[1]);
         assert_eq!(db.env, [("A".into(), "a".into()), ("K".into(), "v".to_string())]);
-        assert_eq!(db.args, ["-b", "/d/myapp/volumes/cache:/c:ro", "-b", "/p/My.App/data/:/var/lib/pg", "--hostname", "db"]);
+        assert_eq!(db.args, ["-b", "/d/myapp/volumes/cache:/c:ro,size=10g", "-b", "/p/My.App/data/:/var/lib/pg", "--hostname", "db"]);
         assert_eq!(db.grace, Duration::from_secs(60));
         let Check::On(h) = &db.check else { panic!() };
         assert_eq!(health(h).unwrap().test, ["/bin/sh", "-c", "ok $X"]);

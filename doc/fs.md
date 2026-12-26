@@ -312,6 +312,40 @@ ntfs3 と同じ。書くときの印 (discard、prealloc など) は、受ける
 ディスクの中身は信じない (長さ、番号、場所、輪)。test/badntfs.py は、Windows が作った像 (test/ntfs.img.xz。作りかたは
 test/mkntfs.ps1) を、Windows から見た大きさ、sha256、日時の表 (test/ntfs.tsv) とくらべ、そのあと像をこわしながらためす。
 
+### さいごの空き
+
+ext4 は、root のためにブロックをとってある (mkfs の -m。既定は 5%。df の「使える」は、それを引いたもの)。だれがどこまで使えるかは
+extfs::keep が決める (Linux の ext4_has_free_clusters と同じ。箱だけがちがう: doc/linux.md の box-disk-reserve):
+
+| だれ | 残すもの |
+|---|---|
+| root (s_def_resuid)、s_def_resgid の組の人、CAP_SYS_RESOURCE の人 | カーネルのぶん (全部の 2% か 4096 ブロックの小さいほう) |
+| ふつうの人 | そのうえに、root のぶん |
+| 箱の人 (はじめのでないユーザーの namespace。中の root も) | そのうえに、root のぶんをもう 1 つ |
+
+箱の人は、inode も全部の 1/20 を残す (空のファイルだけでも、本体が何も作れなくなる)。
+
+カーネルのぶんは、extent の木のノードのため: fallocate してあったところに書くのは、いっぱいでもしくじらない (extent が分かれて、
+ノードが増えるとき)。データベースが先に場所をとるのは、このため。たしかめは test/diskreserve.c (root、ext4)。
+
+### ディレクトリの木ごとの上限 (project quota)
+
+箱の volume は本体の ext4 の上のディレクトリなので、上限がなければ、1 つの箱が本体のディスクを使いきれる。Linux の project quota と
+同じ口で、ディレクトリの木ごとに、ブロックと inode の数の上限をつける (kernel/src/quota.rs。考えは Docker の overlay2.size と同じ)。
+
+- 番号: ディレクトリに project の番号と PROJINHERIT (FS_IOC_FSSETXATTR の projid と FS_XFLAG_PROJINHERIT) をつけると、中に作る
+  ものはみな受けつぐ。番号を変えられるのははじめのユーザーの namespace の人だけ (箱の中の root は EINVAL)
+- 上限と量: `quotactl_fd(fd, QCMD(cmd, PRJQUOTA), id, &dqblk)` の Q_SETQUOTA / Q_GETQUOTA / Q_GETNEXTQUOTA (CAP_SYS_ADMIN。uid 0 で
+  ないユーザーの namespace からは EPERM)
+- こえると EDQUOT: write、fallocate、mmap した穴に書く (SIGBUS)、大きな xattr、作るもの (open、mkdir、symlink、mknod、O_TMPFILE、
+  rename の whiteout)。inode の中に入る小さなものと、ディレクトリや extent の表のブロックは数えるが、断らないので、上限をすこしこえる
+  ことはある。はじめの namespace の CAP_SYS_RESOURCE の人は、数えるだけで断らない
+- 持ちこめない: 番号のちがうものを、PROJINHERIT のディレクトリに rename、RENAME_EXCHANGE、link すると EXDEV (mv は写しなおす)
+- df: そのディレクトリの statfs は、上限と残りを見せる (箱の中の `df` と、空きを見て動くデータベースのため)
+- 割りあてが 1 つもなければ、量は数えない (ブロックを取るときに見るのは、数 1 つだけ)
+
+Linux とちがうところ (project-no-feature、quota-in-memory) は doc/linux.md。たしかめは test/quota.c (root、ext4)。
+
 ### fstrim (FITRIM)
 
 ext4 の FITRIM (Linux の ext4_trim_fs): ファイルシステムのどのファイルの口からでも、struct fstrim_range の

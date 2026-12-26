@@ -337,5 +337,6 @@ exec ごとに、プログラムの番地を乱数でずらす (kernel/src/aslr.
 ## container image
 
 `aibox --image` は、Docker の既定の seccomp が止めるものを止め、cap をみな捨て、メモリとプロセスの数に上限をつける。
+ディスクは、volume ごとに上限をつけられ (`size=`)、つけなくても、本体のさいごの分は使えない (doc/image.md の「volume のディスクの上限」)。
 ネットワークも分け、この機械のほかのサービスと LAN にはとどかない。
 doc/image.md の「守り」。

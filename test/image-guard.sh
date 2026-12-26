@@ -27,7 +27,7 @@ kills() { sed 's/.*"oom_kills":\([0-9]*\),.*/\1/' /proc/ai/heap; }
 kills0=$(kills)
 [ -n "$NG" ] || { fetch http://10.0.2.2:8000/bin/netgate -o netgate > /dev/null 2>&1 && NG=$D/netgate; }
 [ -n "$NG" ] && cp "$NG" r/bin/netgate && chmod 755 r/bin/netgate
-for c in cat cut dd df echo head id ls sleep stat tail touch wc chroot hostname printf true cp chmod tr test; do ln -s coreutils r/bin/$c; done
+for c in cat cut dd df echo head id ls rm sleep stat tail touch wc chroot hostname printf true cp chmod tr test; do ln -s coreutils r/bin/$c; done
 echo 'app:x:1000:1000::/home/app:/bin/sh' > r/etc/passwd
 mkdir -p r/home/app
 tar -C r -cf layer.tar bin data etc home
@@ -71,6 +71,15 @@ p limits run -m 64m --pids-limit 20 --cpus 0.5 --device-write-bps /:5m --device-
 # ディスク (家) の外のディレクトリに 12 MiB を、fsync なしで: 書き出すのがカーネルでも、1 秒に 5 MiB
 mkdir -p "$HOME/.ig.$$"
 p disk run --device-write-bps "$HOME:5m" -b "$HOME/.ig.$$:/out" $I sh -c 'cut -d . -f 1 /proc/uptime; dd if=/dev/zero of=/out/f bs=65536 count=192 2>/dev/null; cut -d . -f 1 /proc/uptime' &
+# 上限のある volume (前からの 512 KiB も数える)、もう 1 度 (size を大きく)、人のもの、上限のないものはそのまま
+mkdir -p "$HOME/.igv.$$/a/in" "$HOME/.igv.$$/b"
+head -c 524288 /dev/zero > "$HOME/.igv.$$/a/in/old"
+(
+  p volume run -b "$HOME/.igv.$$/a:/data:size=2m" $I sh -c 'dd if=/dev/zero of=/data/f bs=65536 count=64 2>/dev/null; echo $?; df -k /data | tail -1 | tr -s " " | cut -d " " -f 2-4; rm /data/f; dd if=/dev/zero of=/data/in/g bs=65536 count=20 2>/dev/null; echo $?'
+  p volume-more run -b "$HOME/.igv.$$/a:/data:size=8m" $I sh -c 'dd if=/dev/zero of=/data/f bs=65536 count=64 2>/dev/null; echo $?; df -k /data | tail -1 | tr -s " " | cut -d " " -f 2'
+) &
+p volume-none run -b "$HOME/.igv.$$/b:/data" $I sh -c 'dd if=/dev/zero of=/data/f bs=65536 count=64 2>/dev/null; echo $?' &
+p volume-other run -b "/usr:/data:size=2m" $I true &
 p disk-no run --device-write-bps /proc:5m $I true &
 p default run $I sh -c 'cd /sys/fs/cgroup; cat pids.max; [ "$(cat memory.max)" != max ] && echo limited' &
 p tmpfs run --tmpfs /data:size=1m,mode=700 $I sh -c 'stat -c %a /data; dd if=/dev/zero of=/data/f bs=65536 count=64 2>/dev/null; echo $?; stat -c %s /data/f; df -k /data | tail -1 | tr -s " " | cut -d " " -f 2-4' &
@@ -168,6 +177,7 @@ services:
     networks: [away]
     command: netgate serve 5432 private
 networks: {away: }
+volumes: {kept: {driver_opts: {size: 4m}}}
 EOF
   C="$A compose -p guard -f c/compose.yml"
   p c-up $C up -d
@@ -176,6 +186,7 @@ EOF
   p c-again $C up -d
   echo ping | $C exec -T db sh -c 'cat; id -u; hostname; test -e /tmp/up; exit 9' > c-exec.out 2>&1; echo "rc $?" >> c-exec.out
   p c-noexec $C exec flaky true
+  p c-size $C exec -T db sh -c 'df -k /kept | tail -1 | tr -s " " | cut -d " " -f 2'
   p c-args $C exec -T web sh -c 'tr "\0" "\n" < /proc/1/cmdline | head -1'
   $C exec web sleep 96 &
   x=$!
@@ -237,6 +248,11 @@ s=$(tail -2 disk.out | head -1) s0=$(head -1 disk.out)
 t limits-disk "$(stat -c %s "$HOME/.ig.$$/f") $([ $((s - s0)) -ge 1 ] && [ $((s - s0)) -le 15 ] && echo slow)" "12582912 slow"
 t limits-disk-none "$(o disk-no)" "$(printf 'aibox: --device-write-bps /proc:5m: /proc: not on a disk\nrc 2')"
 rm -r "$HOME/.ig.$$"
+t volume-size "$(o volume)" "$(printf '1\n2048 2048 0\n0\nrc 0')"
+t volume-size-more "$(o volume-more)" "$(printf '0\n8192\nrc 0')"
+t volume-size-none "$(o volume-none)" "$(printf '0\nrc 0')"
+t volume-size-other "$(o volume-other)" "$(printf 'aibox: -b size: /usr: not your directory\nrc 125')"
+rm -r "$HOME/.igv.$$"
 t limits-ro "$(sed 1,5d limits.out | grep -c 'Read-only file system\|Permission denied')$(grep -c '^box-' limits.out)" 10
 t limits-default "$(o default)" "$(printf '2048\nlimited\nrc 0')"
 t tmpfs-size "$(o tmpfs)" "$(printf '700\n1\n1048576\n1024 1024 0\nrc 0')"
@@ -283,6 +299,7 @@ if [ -n "$NG" ]; then
   t compose-wrong "$(tail -1 c-wrong.out)$(o c-page4)" "$(printf 'rc 1new\nrc 0')"
   t compose-no-secret-in-args "$(o c-leak)" ""
   t compose-volumes "$(cat c/data/y)" x
+  t compose-volume-size "$(o c-size)" "$(printf '4096\nrc 0')"
   t compose-down "$(o c-down)$(tail -1 c-gone.out)$(tail -1 c-closed.out)" "rc 0rc 1rc 1"
   t compose-stops "$(grep -c 'exited with code 143' c-logs.out)" 3
   t compose-exec "$(o c-exec)" "$(printf 'ping\n1000\ndb\nrc 9')"

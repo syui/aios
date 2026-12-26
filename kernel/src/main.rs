@@ -69,6 +69,7 @@ mod file;
 mod locks;
 mod lsm_syscalls;
 mod lockstat;
+mod quota;
 mod fs;
 mod futex;
 mod heap;
@@ -274,6 +275,7 @@ pub extern "C" fn kmain() -> ! {
     // ファイルのロック (Linux の CONFIG_FILE_LOCKING): flock と、fcntl のロック・閉じたときに外すもの (file::FileLocks)
     file::register_locks(&locks::OPS);
     syscall::register(locks::SYSCALLS, locks::sys);
+    syscall::register(quota::SYSCALLS, quota::sys);
     // LSM のシステムコール (lsm_*: Linux の security/lsm_syscalls.c、landlock_*: security/landlock/syscalls.c)
     syscall::register(lsm_syscalls::SYSCALLS, lsm_syscalls::sys);
     syscall::register(landlock::SYSCALLS, landlock::sys);
