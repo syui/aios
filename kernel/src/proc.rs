@@ -2785,8 +2785,9 @@ pub fn scheduler() -> ! {
     use core::sync::atomic::Ordering::Relaxed;
     loop {
         let mut ran = false;
-        // 長くカーネルにいたもの (give_way) のあと: ロックを放し、来ている割り込みを受けてから選ぶ
-        if STAY[crate::smp::id()].air.swap(false, Relaxed) {
+        // 長くカーネルにいたもの (give_way) のあとや、カーネルの中で眠っては交代するもの (パイプの大きな読み書き) のあいだに
+        // タイマが鳴っていたら: ロックを放し、来ている割り込みを受けてから選ぶ
+        if STAY[crate::smp::id()].air.swap(false, Relaxed) || crate::timer::late() {
             open_air(false);
         }
         let t0 = crate::timer::uptime_ns();
@@ -4864,6 +4865,8 @@ pub fn copied_page() {
 /// 長いくりかえしの中から: 大きなロックを STAY_NS より長く持っていれば、放して、来ている割り込みを受け、ゆずる (Linux の
 /// cond_resched)。カーネルは割り込みを止めて動くので、こうしないと、大きな長さの 1 回の呼び出し (getrandom、mincore) のあいだ、
 /// ほかの CPU はカーネルに入れず、cpu0 ならタイマも止まる: ふつうの人が機械を止められ、20 秒で softlockup の panic になった。
+/// ロックは短く放しながらでも、割り込みは止めたままなので、この CPU のタイマの時刻が過ぎていれば、すぐ (この CPU で期限を決めて
+/// 眠っているものが、ほかの CPU の tick まで 10 ms 待っていた)。起こされたものにゆずる印がついていても、すぐ。
 /// 使った時間は順番と cpu.max にもつける (割り込みが来ないので、tick では数えられない)
 #[cold]
 pub fn give_way() {
@@ -4872,6 +4875,11 @@ pub fn give_way() {
         return;
     }
     let s = &STAY[crate::smp::id()];
+    if crate::timer::late() || take_resched() {
+        account(current());
+        s.air.store(true, Relaxed);
+        return yield_now();
+    }
     let (turn, now) = (crate::smp::turn(), crate::timer::uptime_ns());
     if s.turn.swap(turn, Relaxed) != turn {
         s.since.store(now, Relaxed);

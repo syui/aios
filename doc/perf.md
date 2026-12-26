@@ -218,6 +218,9 @@ vm::UNMAPPED から drop_unmapped が。Linux の delayed_fput の考え)。
 - fd や領域の数だけ見て回るところも: poll と select は 256 fd ごと、epoll は 256 こ知らせるごと、maps と smaps は 32 KiB と 4096 ページ
   ごと。ゆずっているあいだに起こされたら (proc::Polling の hit)、poll は眠らずにもう 1 度見る。2 つのプロセスが fd 2 万の poll、epoll、領域 6 万の
   smaps を全力でくりかえすあいだの、ほかの人の 200 µs の眠りののび (いちばん長いもの) は 9 → 2 ms、24 → 3 ms、238 → 4 ms
+- ロックは短く放していても、割り込みは止めたままなので、give_way とスケジューラは、この CPU のタイマの時刻が過ぎていれば
+  (timer::late)、すぐ割り込みを受ける。前は、この CPU で期限を決めて眠っているものが、ほかの CPU の tick まで待った。mprotect、select、
+  epoll のとなりで、200 µs の眠りののびの 99% めが 1.6 → 0.8 ms、2.7 → 0.9 ms、2.6 → 1.1 ms
 - だから、ユーザーのメモリを写す (copy_in、copy_out、get_user、put_user、user_str) と、そこで眠ることがある (はじめからそう:
   FUSE のページは、サーバーの答えを待つ)。写すあいだ、RefCell の借りも、表 (Bkl) の中への参照も持たない: 先に写してから借りる、
   借りを放してから写す、写したあとに引きなおす。守られているかは `AIOS_YIELD=1` のカーネルで見る (doc/debug.md)
