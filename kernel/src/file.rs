@@ -1814,9 +1814,10 @@ pub fn write_opt2(f: &FileRef, src: &[u8], dontwait: bool, append: Option<bool>)
             Ok(n)
         }
         None => {
-            // 答えを待って眠るもの (FUSE): 借りたまま眠らない
+            // 答えを待って眠るもの (FUSE) と、まるごと受けとって長くかかることがあるもの (cgroup の memory.high と memory.reclaim
+            // は、空くまで回収して、ゆずって、眠る): 借りたまま眠らない
             let sleepy = match &f.borrow().kind {
-                Kind::Inode(ino, path) if ino.sleeps() => Some((ino.clone(), path.here().into_owned())),
+                Kind::Inode(ino, path) if ino.sleeps() || ino.whole_write() => Some((ino.clone(), path.here().into_owned())),
                 _ => None,
             };
             if let Some((ino, path)) = sleepy {
@@ -1844,11 +1845,12 @@ pub fn write_opt2(f: &FileRef, src: &[u8], dontwait: bool, append: Option<bool>)
 
 /// 眠る inode に書く (OpenFile::write_append と同じ決まりで、開いたファイルを借りずに)
 fn write_sleepy(f: &FileRef, ino: &InodeRef, path: &str, src: &[u8], append: Option<bool>) -> Result<usize, i64> {
-    if src.is_empty() {
+    if src.is_empty() && !ino.writes_empty() {
         return Ok(0);
     }
     let (flags, off, nonotify) = {
-        let b = f.borrow();
+        let mut b = f.borrow_mut();
+        b.text = None;
         (b.flags, b.offset, b.nonotify)
     };
     let append = append.unwrap_or(flags & O_APPEND != 0);
