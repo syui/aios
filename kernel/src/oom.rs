@@ -79,7 +79,7 @@ fn hoarder() -> Option<(u32, usize, [u8; 16])> {
         return None;
     }
     crate::println!("oom: uid {} (memcg {}) holds {} bytes of the heap", h.group & 0x1f_ffff, h.group >> 21, h.group_bytes);
-    pick(|p| crate::heap::group(p.memcg, p.cred.uid) == h.group, total, crate::heap::Hoard::default())
+    pick(|p| crate::heap::group(p.memcg, p.cred.uid) == h.group, total, crate::heap::Hoard::default(), false)
 }
 
 /// ページフォルトでページが取れなかった (回収してもだめだった) とき: Linux の pagefault_out_of_memory と同じく、
@@ -211,7 +211,7 @@ pub fn score(p: &crate::proc::Proc) -> i64 {
 
 /// いちばん badness の大きいもの (init とカーネルのスレッドと oom_score_adj -1000 のほか): (tgid, rss, comm)
 fn biggest() -> Option<(u32, usize, [u8; 16])> {
-    pick(|_| true, total_pages(), crate::heap::hoard(|_| true))
+    pick(|_| true, total_pages(), crate::heap::hoard(|_| true), false)
 }
 
 /// 箱 (memcg over と子孫) の中で殺すもの (Linux の select_bad_process の memcg の道: mem_cgroup_scan_tasks で oom_evaluate_task)。
@@ -226,11 +226,12 @@ pub fn pick_in(over: u16, total: i64) -> Option<(u32, usize, [u8; 16])> {
         memcg::subtree(over).for_each(|s| inside[s as usize / 64] |= 1 << (s % 64));
         h = crate::heap::hoard(|s| inside[s as usize / 64] >> (s % 64) & 1 != 0);
     }
-    pick(|p| memcg::descends(p.memcg, over), total, h)
+    pick(|p| memcg::descends(p.memcg, over), total, h, true)
 }
 
-/// inside が true のプロセスで、badness (h がそのものなら、ためているヒープのぶんも足して) のいちばん大きいもの (同じならあとのもの)
-fn pick(inside: impl Fn(&crate::proc::Proc) -> bool, total: i64, h: crate::heap::Hoard) -> Option<(u32, usize, [u8; 16])> {
+/// inside が true のプロセスで、badness (h がそのものなら、ためているヒープのぶんも足して) のいちばん大きいもの。同じなら、later ならあとのもの
+/// (Linux。箱の中)、でなければ先のもの: fork したばかりの子は、親と同じページを分けあっているので、殺しても何も空かない
+fn pick(inside: impl Fn(&crate::proc::Proc) -> bool, total: i64, h: crate::heap::Hoard, later: bool) -> Option<(u32, usize, [u8; 16])> {
     let mut best: Option<(u32, usize, [u8; 16], i64)> = None;
     crate::proc::each_leader(|p| {
         if !inside(p) {
@@ -240,7 +241,7 @@ fn pick(inside: impl Fn(&crate::proc::Proc) -> bool, total: i64, h: crate::heap:
         if p.tgid == h.tgid {
             b += (h.bytes / crate::memlayout::PGSIZE) as i64;
         }
-        if best.is_none_or(|x| b >= x.3) {
+        if best.is_none_or(|x| b > x.3 || later && b == x.3) {
             best = Some((p.tgid, rss, p.comm, b));
         }
     });

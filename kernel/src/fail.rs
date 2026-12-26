@@ -45,6 +45,8 @@ struct Rule {
     left: u32,
     /// 効いた数
     hits: u32,
+    /// さいごに効いたところ (呼び出しの番地。System.map か llvm-symbolizer で名前に)
+    at: [usize; 6],
 }
 
 static RULE: SpinLock<Option<Rule>> = SpinLock::new(None);
@@ -80,6 +82,7 @@ fn take(what: What) -> Option<Rule> {
     }
     r.left -= 1;
     r.hits += 1;
+    r.at = crate::heap::callers_from(3);
     Some(*r)
 }
 
@@ -185,7 +188,7 @@ pub fn ctl(arg: &str) -> Result<(), i64> {
         Some(t) => t.parse::<u32>().map_err(|_| crate::why::inval())?,
         None => 1,
     };
-    *RULE.lock() = Some(Rule { what, pid, name, nr, errno, left: times, hits: 0 });
+    *RULE.lock() = Some(Rule { what, pid, name, nr, errno, left: times, hits: 0, at: [0; 6] });
     ON.store(true, Relaxed);
     Ok(())
 }
@@ -211,5 +214,6 @@ pub fn json() -> alloc::string::String {
         What::Io => alloc::string::String::from("\"what\":\"io\""),
         What::Usb => alloc::string::String::from("\"what\":\"usb\""),
     };
-    format!("{{\"rule\":{{{},{},\"left\":{},\"hits\":{}}}}}\n", target, what, r.left, r.hits)
+    let at: alloc::vec::Vec<_> = r.at.iter().filter(|&&a| a != 0).map(|a| format!("\"{:#x}\"", a)).collect();
+    format!("{{\"rule\":{{{},{},\"left\":{},\"hits\":{},\"at\":[{}]}}}}\n", target, what, r.left, r.hits, at.join(","))
 }
