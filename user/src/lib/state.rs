@@ -584,7 +584,7 @@ fn io_errors(kmsg: &str, mounts: &str, up: f64) -> Option<(&'static str, String)
 /// こわれているところの見つかったファイルシステム (kernel/src/extfs.rs の broken と、マウントしたときの行)
 fn fs_errors(kmsg: &str) -> Option<String> {
     let hits: Vec<&str> = kmsg.lines().map(|l| stamped(l).1).filter(|l| l.starts_with("extfs: error: corrupted") || l.starts_with("extfs: the file system has errors")).collect();
-    Some(format!("the root file system is damaged ({} times in the kernel log): {}", hits.len(), hits.last()?.trim_start_matches("extfs: ")))
+    Some(format!("a file system is damaged ({} times in the kernel log): {}", hits.len(), hits.last()?.trim_start_matches("extfs: ")))
 }
 
 fn health() -> Value {

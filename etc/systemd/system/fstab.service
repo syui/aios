@@ -1,0 +1,10 @@
+[Unit]
+Description=Mount the file systems in /etc/fstab
+Before=sysinit.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/mount -a --wait=10 --guard
+
+[Install]
+WantedBy=multi-user.target
