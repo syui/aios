@@ -92,17 +92,20 @@ static void relay(void) {
     prctl(PR_SET_PDEATHSIG, 0);
   }
 }
-static void sessions(void) {
+static void each_session(long ns) {
   for (;;) {
     pid_t p = fork();
     if (!p) {
       setsid();
-      spin(3 * MS);
+      spin(ns);
       _exit(0);
     }
     waitpid(p, 0, 0);
   }
 }
+static void sessions(void) { each_session(3 * MS); }
+// (1 スライスより短く: 終わったときの使いすぎを、同じセッションのほかの人にはらわせない)
+static void brief(void) { each_session(MS); }
 static void yielder(void) {
   for (;;)
     sched_yield();
@@ -233,8 +236,9 @@ int main(void) {
     void (*f)(void);
     const char *what;
   } c[] = {{chain, "against a chain of short children (%)"}, {threads, "against a chain of short threads (%)"},
-           {sessions, "against a chain of short sessions (%)"}, {relay, "against one that forks and leaves (%)"}};
-  for (int i = 0; i < 4; i++) {
+           {sessions, "against a chain of short sessions (%)"}, {relay, "against one that forks and leaves (%)"},
+           {brief, "against a chain of sessions of 1 ms (%)"}};
+  for (int i = 0; i < 5; i++) {
     p = start(hog, 1, 0);
     pid_t q = start(c[i].f, 1, i == 3);
     v = share(p, 600);

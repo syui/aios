@@ -441,17 +441,25 @@ pub fn ahead(a: usize, ns: u64, b: usize) -> Option<i64> {
     (d > GRAIN).then_some(d)
 }
 
-/// c が終わった: 使いすぎた分を、作った p に引きつぐ (短い子を次々に作るものが、使った時間をすてられないように)
+/// c が終わった: 使いすぎた分を、作った p に引きつぐ (短い子を次々に作るものが、使った時間をすてられないように)。組が分かれていれば
+/// (子が setsid した、べつの cgroup に入った)、p の組と、その中の p に: 組だけに付けると、p のかわりに同じ組のほかの人が待つ
 pub fn done(c: usize, p: usize) {
     let (x, y) = split(c, p);
-    let mut dv = ent(x).v.saturating_sub(ent(y).v);
-    if dv != 0 {
-        climb(y, |e, g| match core::mem::take(&mut dv) {
+    let dv = ent(x).v.saturating_sub(ent(y).v);
+    if dv == 0 {
+        return;
+    }
+    let ns = dv * ent(y).w as u64 / SCALE;
+    let (top, mut above) = (ent(y).up, false);
+    climb(Who::Task(p as u16), |e, g| {
+        let dv = if above { 0 } else if e.up == top { dv } else { span(ns, e.inv) };
+        above |= e.up == top;
+        match dv {
             0 => (),
             dv if e.here => g.advance(e, dv),
             dv => e.v += dv,
-        });
-    }
+        }
+    });
 }
 
 // ---- 組 ----
