@@ -465,6 +465,7 @@ fn copy_inode_range(src: &InodeRef, pos: i64, dst: &InodeRef, opos: i64, len: us
         };
         done += w;
         proc::give_way();
+        vfs::balance_dirty();
         if w < n || proc::current().killed {
             break;
         }
