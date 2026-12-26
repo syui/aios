@@ -35,7 +35,7 @@ base に入っているのは、打つための基本のものだけ。ほかは
 | プラグイン | パッケージ | すること |
 |---|---|---|
 | `aish-complete` | base | Tab の補完 (コマンド、ファイル、`$変数`) |
-| `aish-suggest` | base | 打っている行に続く履歴をグレーで出す |
+| `aish-suggest` | base | 打っている行に続く履歴をグレーで出す。x86_64 で AVX2 があれば、ailang で書いて証明した同じものを `ap -S aish-suggest` で入れて、それに替えられる (次に起きた aish から) |
 | `aish-highlight` | base | 打っている行の色 (zsh-syntax-highlighting の既定の色): あるコマンド (組み込み、alias、関数、PATH) は緑、ないものは太い赤、sudo などの前置きは緑の下線、予約語と文字列は黄、`"..."` の中の `$変数` はシアン、あるファイルは下線、`* ?` は青、コメントは灰 |
 | `aish-time` | base | 長くかかったコマンドの時間と、しくじったときの終了コードを、終わったあとに 1 行で (`-- 12.3s, exit 1`。zsh の REPORTTIME)。`plugin aish-time 秒` で時間を出すしきい値 (既定 3 秒) |
 | `aish-near` | base | 見つからないコマンドが打ちまちがいなら、PATH の中のいちばん近い名前を 1 行で出す (`gti status` に `-- git?`)。出すだけで、動かさない。そのあとは、いつもどおり aish-claude と aish-local へ。近さは、あわせ語の文 (ai/lang の awase) で決める。`AISH_NEAR=0` で止める |

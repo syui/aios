@@ -19,6 +19,7 @@
   {"name":"aish-code","skip":"aios"},
   {"name":"aish-desk","skip":"aios"},
   {"name":"aish-notify","skip":"aios"},
+  {"name":"aish-suggest","skip":"aios"},
   {"name":"aish-sys","skip":"aios"},
   {"name":"aish-term","skip":"aios"},
   {"name":"aish-video","skip":"aios"},

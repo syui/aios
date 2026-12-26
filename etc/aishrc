@@ -12,7 +12,11 @@
 # 打っている行の色 (zsh-syntax-highlighting): あるコマンドは緑、ないものは赤、あるファイルは下線
 # 見つからないコマンドが打ちまちがいなら、近い名前を 1 行で (aish-near。AISH_NEAR=0 で止める)
 # 3 秒より長くかかったコマンドの時間と、しくじったときの終了コードを、終わったあとに出す (plugin aish-time 秒 で変える)
-[ -z "$AISH_MCP" ] && plugin aish-complete && plugin aish-suggest && plugin aish-highlight && plugin aish-time && plugin aish-near
+# suggest は、パッケージ aish-suggest (ailang で書いて、証明したもの) があって、この CPU で動けば、そちらを
+_suggest=/opt/lang/lib/aish/plugins/aish-suggest
+{ [ -x $_suggest ] && $_suggest < /dev/null; } 2>/dev/null || _suggest=aish-suggest
+[ -z "$AISH_MCP" ] && plugin aish-complete && plugin $_suggest && plugin aish-highlight && plugin aish-time && plugin aish-near
+unset _suggest
 plugin aish-pick
 
 # パッケージが置いた設定 (パッケージを入れたら、次に起きた aish から。動いている aish --mcp は、つぎに呼ばれたときに読みなおす)

@@ -1,0 +1,25 @@
+# aish-suggest: aish のプラグイン suggest (打っている行のつづきを、履歴からグレーで) の、ailang で書いて証明したもの
+#   base の Rust のものと同じ答えを出す。入れると、この CPU で動くときだけ、/etc/aishrc がこちらを読む (動かなければ base のもの)
+#   配るのは、証明の判定が作った実行ファイル。../aisum と同じ形で、PROVED=フォルダ で渡す。動く CPU (AVX2 のあるもの) は ../build.sh
+pkgname=aish-suggest
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='aish plugin: the rest of the line from history, proved (ailang, for aios)'
+arch=('x86_64')
+url='https://git.syui.ai/ai/lang'
+license=('custom' 'Apache-2.0')
+depends=('base')
+_commit=93db54cb72c9ae559c6df24a2e4fcace069c43c4
+_suggest=b0f65673b2f467c303bc741c75700b164269afcdafa18ccb1beecd6ad6beddc1
+source=("git+https://git.syui.ai/ai/lang#commit=$_commit")
+sha256sums=('SKIP')
+
+build() {
+  echo "$_suggest  ${PROVED:?}/suggest" | sha256sum -c
+}
+
+package() {
+  install -Dm755 "$PROVED/suggest" "$pkgdir/opt/lang/lib/aish/plugins/aish-suggest"
+  . "$startdir/../build.sh"
+  lang_notices aish-suggest
+}

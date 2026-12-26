@@ -50,7 +50,7 @@ ailang は、aios の部品を証明つきで書くための言語。Anthropic �
 | 0 | パッケージ `ailang` と、種の保存 | まっさらな aios で `ap -Sy ailang` のあと、ツールを作れて証明も通せる | ほぼできた |
 | 1 | aisum と `lib/` のはじめ | `lib/` に 2 つのツールが使うクレートがある。配る 2 つは verdict のもの | できた |
 | 2 | Rust への書き出しと、tlsf の正本の引っこし | aikernel が書き出した `class_of` を使い、両方の CPU で起動する | できた |
-| 3 | カーネルの計算を広げる。ユーザー側は JSON | chacha20 と ext4 の名前のハッシュが正本。aish のプラグインが 1 つ ailang | している。のこりは JSON とプラグイン |
+| 3 | カーネルの計算を広げる。ユーザー側は JSON | chacha20 と ext4 の名前のハッシュが正本。aish のプラグインが 1 つ ailang | できた |
 | 4 | `prove.sh` のすることを、コンパイラの段に | `ailang` の 1 つの段で、フォルダを作って証明できる。作り直しまで通る | |
 | 5 | 機械語でカーネルに入る (x86_64 だけ) | ailang の機械語の関数が 1 つ、aikernel の中で動く | |
 | 6 | AnTT の核を ailang に | Rust なしで証明を調べ直せる | |
@@ -95,7 +95,8 @@ ailang は、aios の部品を証明つきで書くための言語。Anthropic �
 
 - 段 3: ext4 の名前のハッシュは、書き出したもの (`kernel/src/dirhash.rs`) にした (2026-12-26。Linux の `debugfs` の dx_hash と
   3000 の名前で同じ)。外から来たバイトを読む関数 (`dtb.rs`、`initrd.rs`) は L2。
-  ユーザー側は JSON を読む `lib/`。aish のプラグイン (1 行 1 つの JSON で話す別のプログラム) を 1 つ ailang に
+  ユーザー側は、`lib/json` (読む、書く。書いて読むと元の値) と、aish のプラグイン `suggest` (`tool/suggest`。L3)。
+  Rust のものと 2 万行で同じ答え。パッケージ `aish-suggest` (x86_64) を入れると、`/etc/aishrc` がそちらを読む。base の Rust のものはのこす
 - 段 4: コンパイラの段を足す (`rattle/compiler/cli/src/steps.rt`)。うしろの段の証明には触らない。プロセスの起動と
   `mmap` を足すのは、このあと
 - 段 5: カーネル用の入口の橋 (r14 と r15 を用意する)、panic の行き先、新しいターゲットの名前。新しい部分は別のクレートに
