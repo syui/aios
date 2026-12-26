@@ -2355,13 +2355,7 @@ fn mem_events_text(ev: &[core::sync::atomic::AtomicU64]) -> String {
 
 /// memory.stat (Linux の memcg_stat_format の順)。根はシステムぜんたい (Linux の根の memcg は charge しないページも
 /// 数える)。aios が数えないもの (sock など) は 0。無名と shmem はみな inactive_anon に
-const MEM_STAT_ZERO_EVENTS: [&str; 11] = [
-    "workingset_refault_anon",
-    "workingset_refault_file",
-    "workingset_activate_anon",
-    "workingset_activate_file",
-    "workingset_restore_anon",
-    "workingset_restore_file",
+const MEM_STAT_ZERO_EVENTS: [&str; 5] = [
     "workingset_nodereclaim",
     "pgdemote_kswapd",
     "pgdemote_direct",
@@ -2436,6 +2430,11 @@ fn mem_stat_text(id: u64) -> Result<String, i64> {
     ];
     for (k, v) in bytes {
         t += &format!("{} {}\n", k, v * pg);
+    }
+    // 根はシステムぜんたい
+    let ws = if id == ROOT { crate::workingset::totals() } else { [vm[V_WS_REFAULT], vm[V_WS_ACTIVATE], vm[V_WS_RESTORE]] };
+    for (k, v) in ["refault", "activate", "restore"].iter().zip(ws) {
+        t += &format!("workingset_{}_anon 0\nworkingset_{}_file {}\n", k, k, v);
     }
     for k in MEM_STAT_ZERO_EVENTS {
         t += &format!("{} 0\n", k);
@@ -3119,7 +3118,7 @@ fn v1_counts(m: &crate::memcg::Memcg) -> [i64; 19] {
     let vm = |i: usize| m.vm[i].load(Ordering::Relaxed) as i64;
     let (anon, file, shmem) = (st(S_ANON), st(S_FILE), st(S_SHMEM));
     let swap = m.swap.load(Ordering::Relaxed) as i64;
-    [file, anon, shmem, 0, 0, 0, 0, 0, swap, 0, vm(V_PGPGIN), vm(V_PGPGOUT), vm(V_PGFAULT), vm(V_PGMAJFAULT), anon + shmem, 0, (file - shmem).max(0), 0, 0]
+    [file, anon, shmem, 0, 0, 0, 0, vm(V_WS_REFAULT), swap, 0, vm(V_PGPGIN), vm(V_PGPGOUT), vm(V_PGFAULT), vm(V_PGMAJFAULT), anon + shmem, 0, (file - shmem).max(0), 0, 0]
 }
 
 /// 根の数 (システムぜんたい。回数は子の入れもののもの)
@@ -3134,7 +3133,7 @@ fn v1_root_counts() -> [i64; 19] {
         }
     }
     let (anon, file, shmem) = (r.anon as i64, r.file as i64, r.shmem as i64);
-    [file, anon, shmem, 0, 0, 0, 0, 0, (swap.0 - swap.1) as i64, 0, ev[10], ev[11], ev[12], ev[13], anon + shmem, 0, (file - shmem).max(0), 0, 0]
+    [file, anon, shmem, 0, 0, 0, 0, crate::workingset::totals()[0] as i64, (swap.0 - swap.1) as i64, 0, ev[10], ev[11], ev[12], ev[13], anon + shmem, 0, (file - shmem).max(0), 0, 0]
 }
 
 /// v1 の memory.stat (Linux の memcg1_stat_format): その入れものだけの数 (子の入れもののものを引く)、hierarchical_memory_limit
@@ -3150,7 +3149,7 @@ fn mem_v1_stat(s: u16, root: bool) -> Result<String, i64> {
         }
     }
     let pg = crate::memlayout::PGSIZE as i64;
-    let val = |i: usize, v: i64| if (10..14).contains(&i) { v.max(0) } else { v.max(0) * pg };
+    let val = |i: usize, v: i64| if [6, 7, 10, 11, 12, 13].contains(&i) { v.max(0) } else { v.max(0) * pg };
     let mut t = String::new();
     for (i, k) in V1_STAT.iter().enumerate() {
         t += &format!("{} {}\n", k, val(i, local[i]));

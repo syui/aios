@@ -195,13 +195,13 @@ impl FaultRa {
     pub const NONE: FaultRa = FaultRa { rand: false, seq: false, exec: false, first: 0, end: 0, want: 0 };
 }
 
-/// cachestat が 1 度に見るページのまど: from から SPAN ページの、あるもの、汚れたもの、書いているものの印
+/// cachestat が 1 度に見るページのまど: from から SPAN ページの、あるもの、汚れたもの、書いているもの、捨てたものの印
 pub struct CacheBits {
     pub from: u64,
     /// 数えるところ (この中だけ)
     first: u64,
     last: u64,
-    bits: [[u64; CacheBits::SPAN as usize / 64]; 3],
+    bits: [[u64; CacheBits::SPAN as usize / 64]; CacheBits::KINDS],
 }
 
 impl CacheBits {
@@ -209,10 +209,14 @@ impl CacheBits {
     pub const HAVE: usize = 0;
     pub const DIRTY: usize = 1;
     pub const WRITEBACK: usize = 2;
+    /// メモリが足りなくて捨てたもの、そのうちさっきのもの (メモリにあれば数えない)
+    pub const EVICTED: usize = 3;
+    pub const RECENT: usize = 4;
+    pub const KINDS: usize = 5;
 
     /// first から last (含む) のうち、at のあるまど
     pub fn new(at: u64, first: u64, last: u64) -> CacheBits {
-        CacheBits { from: at & !(Self::SPAN - 1), first, last, bits: [[0; Self::SPAN as usize / 64]; 3] }
+        CacheBits { from: at & !(Self::SPAN - 1), first, last, bits: [[0; Self::SPAN as usize / 64]; Self::KINDS] }
     }
 
     /// まどの終わりの次
@@ -228,7 +232,8 @@ impl CacheBits {
     }
 
     pub fn count(&self, kind: usize) -> u64 {
-        self.bits[kind].iter().map(|b| b.count_ones() as u64).sum()
+        let gone = kind >= Self::EVICTED;
+        self.bits[kind].iter().zip(&self.bits[Self::HAVE]).map(|(b, have)| (b & if gone { !have } else { !0 }).count_ones() as u64).sum()
     }
 }
 

@@ -932,6 +932,7 @@ impl Cache {
             self.map.remove(&x);
             self.unread(x, x + 1);
             kalloc::put(p);
+            crate::workingset::evicted(self.fs, x);
             self.evictions += 1;
             return true;
         }
@@ -940,6 +941,8 @@ impl Cache {
 
     /// 捨てられるものをみな捨てる (drop_caches: evict_one は、写されているものがつづくとあきらめる)。捨てた数
     fn evict_all(&mut self) -> usize {
+        // 言われて捨てたものは、読みなおしても「足りなくて捨てた」のではない (Linux の clear_shadow_entries)
+        crate::workingset::clear();
         let (had, order) = (self.evictions, core::mem::take(&mut self.order));
         self.tidying = None;
         // order には同じブロックが何度も入っていることがある (2 度目は map にもうない)
@@ -979,6 +982,7 @@ impl Cache {
             self.map.remove(&x);
             self.unread(x, x + 1);
             kalloc::put(p);
+            crate::workingset::evicted(self.fs, x);
             self.evictions += 1;
             freed += 1;
             Next::Drop
@@ -1163,6 +1167,8 @@ impl Times {
 }
 
 struct Cache {
+    /// ファイルシステムの番号 (捨てたページの影: workingset.rs)
+    fs: usize,
     /// ブロックの大きさ (/proc/PID/io の write_bytes と cancelled_write_bytes に足す数)
     bsize: u64,
     /// cgroup の io に数えるディスク (block::io_disk)
@@ -1944,6 +1950,7 @@ impl ExtFs {
             gdt: Shared::with(Vec::new(), &ALLOC),
             adirty: Shared::with(AllocDirty { sb: false, gd: BTreeSet::new(), bb: BTreeSet::new(), ib: BTreeSet::new() }, &ALLOC),
             cache: Shared::new(Cache {
+                fs: id,
                 bsize: bsize as u64,
                 disk: io,
                 map: BTreeMap::new(),
@@ -2355,6 +2362,8 @@ impl ExtFs {
             }
             None => {
                 c.misses += 1;
+                // lockless-ok: 上と同じく、大きなロックなしの道は shared_here でもどっている
+                let _m = self.refault(b, 1);
                 if cache_full(c.map.len(), self.bsize) {
                     c.evict_one();
                 }
@@ -2398,6 +2407,7 @@ impl ExtFs {
             c.read_begin(b, b + 1)
         };
         let buf = unsafe { core::slice::from_raw_parts_mut(p, self.bsize) };
+        let _m = self.refault(b, 1);
         let r = crate::block::read_wait(&self.disk, b * (self.bsize / crate::block::SECTOR) as u64, buf);
         let mut c = self.cache.borrow_mut();
         let fresh = c.read_end(id);
@@ -2488,6 +2498,7 @@ impl ExtFs {
                     None if !shared && c.evict_one() => kalloc::alloc().ok_or(-ENOSPC)?,
                     None => return Err(-ENOSPC),
                 };
+                crate::workingset::forget(self.fs, b);
                 charge_file(p);
                 if shared {
                     map_edit(|| c.map.insert(b, p));
@@ -2526,6 +2537,12 @@ impl ExtFs {
         if let Some(&p) = self.cache.borrow().map.get(&b) {
             unsafe { core::ptr::write_bytes(p.add(size % bs), 0, end - size % bs) };
         }
+    }
+
+    /// これから [b, b + n) をディスクから読む。使っているものが入りきらなくて、捨ててはまた読んでいるなら、答えを持っているあいだは
+    /// メモリを待っている (psi.rs の memory)
+    fn refault(&self, b: u64, n: u64) -> Option<crate::proc::Stall> {
+        crate::workingset::refault(self.fs, b, n, crate::workingset::room()).then(crate::proc::memstall)
     }
 
     /// いまのタスクが、先読みでためてよいブロックの数: 覚えてよい数か、いる入れものの上限の、小さいほうの半分 (それより多くは、
@@ -2569,6 +2586,7 @@ impl ExtFs {
             return Ok(0);
         }
         let n = pages.0.len() as u64;
+        let _m = self.refault(b, n);
         let read = |sleep| crate::block::read_pages(&self.disk, b * (self.bsize / crate::block::SECTOR) as u64, &pages.0, self.bsize, sleep);
         // 読むだけの道なら眠って待つ (with_block_sleep と同じ: そのあいだに書かれたら、キャッシュに入れてからやりなおす)
         let g0 = self.wgen.get();
@@ -8065,6 +8083,7 @@ impl ExtInode {
             }
             let p = fs.map(self.ino, &mut r, fb, false).ok()?;
             if p != 0 {
+                (p..p + n.min(stop - fb)).for_each(|b| crate::workingset::forget(fs.fs, b));
                 let mut c = fs.cache.borrow_mut();
                 let have: Vec<u64> = c.map.range(p..p + n.min(stop - fb)).filter(|x| kalloc::refs(*x.1) <= 1).map(|x| *x.0).collect();
                 for b in have {
@@ -8919,7 +8938,7 @@ impl Inode for ExtInode {
         }
         let per = (PGSIZE / self.fs.bsize).max(1) as u64;
         let (mut lb, end, eof) = (w.from * per, w.end() * per, r.size().div_ceil(self.fs.bsize as u64));
-        let ext = r.flags() & EXTENTS_FL != 0;
+        let (ext, room) = (r.flags() & EXTENTS_FL != 0, crate::workingset::room());
         while lb < end {
             // 次のデータ (穴と未初期化の extent は飛ばす)。ブロックの表のものは 1 つずつ
             let data = if ext { self.fs.ext_next_data(&r.0[40..100], lb).ok().flatten() } else { (lb < eof).then_some((lb, 1)) };
@@ -8933,6 +8952,14 @@ impl Inode for ExtInode {
                 let c = self.fs.cache.borrow();
                 let page = |k: u64| (k - p + b) / per;
                 c.map.range(p..p + n).for_each(|(&k, _)| w.set(CacheBits::HAVE, page(k)));
+                if crate::workingset::any() {
+                    for (k, recent) in (p..p + n).filter_map(|k| crate::workingset::shadow(self.fs.fs, k, room).map(|r| (k, r))) {
+                        w.set(CacheBits::EVICTED, page(k));
+                        if recent {
+                            w.set(CacheBits::RECENT, page(k));
+                        }
+                    }
+                }
                 c.data.range(p..p + n).for_each(|&k| w.set(CacheBits::DIRTY, page(k)));
                 c.writeback.within(p, p + n).flat_map(|(s, e)| s..e).for_each(|k| w.set(CacheBits::WRITEBACK, page(k)));
             }

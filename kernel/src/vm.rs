@@ -588,9 +588,9 @@ pub fn file_maps(id: (usize, u64), want: impl Fn(&Vma) -> bool) -> usize {
     n
 }
 
-/// ino のページ at から last (含む) のうち、メモリにあるもの、汚れたもの、書いているものの数を、まど (CacheBits) 1 つぶん
+/// ino のページ at から last (含む) のうち、メモリにあるもの、汚れたもの、書いているもの、捨てたもの、さっき捨てたものの数を、まど (CacheBits) 1 つぶん
 /// sum に足す (cachestat)。答えは次に見るところ (なければ None)
-pub fn cache_step(ino: &InodeRef, first: u64, last: u64, at: u64, sum: &mut [u64; 3]) -> Option<u64> {
+pub fn cache_step(ino: &InodeRef, first: u64, last: u64, at: u64, sum: &mut [u64; crate::vfs::CacheBits::KINDS]) -> Option<u64> {
     use crate::vfs::CacheBits;
     let mut w = CacheBits::new(at, first, last);
     let mut next = ino.cache_bits(&mut w);
@@ -616,7 +616,7 @@ pub fn cache_step(ino: &InodeRef, first: u64, last: u64, at: u64, sum: &mut [u64
     c.pages.range(ahead.clone()).next().map(|(k, _)| seen(k));
     c.holes.range(ahead).next().map(seen);
     drop(c);
-    (0..3).for_each(|k| sum[k] += w.count(k));
+    (0..CacheBits::KINDS).for_each(|k| sum[k] += w.count(k));
     (next <= last && next != u64::MAX).then_some(next)
 }
 

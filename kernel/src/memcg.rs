@@ -91,7 +91,11 @@ pub const V_PSWPOUT: usize = 7;
 /// charge と uncharge したユーザーのページ (無名、ファイル、shmem: v1 の memory.stat の pgpgin と pgpgout)
 pub const V_PGPGIN: usize = 8;
 pub const V_PGPGOUT: usize = 9;
-pub const NVM: usize = 10;
+/// 捨てたファイルのページを読みなおしたもの、そのうちすぐのもの、2 度目からのもの (workingset.rs)
+pub const V_WS_REFAULT: usize = 10;
+pub const V_WS_ACTIVATE: usize = 11;
+pub const V_WS_RESTORE: usize = 12;
+pub const NVM: usize = 13;
 
 /// memory.events と memory.swap.events (Linux の enum memcg_memory_event の順)
 pub const E_LOW: usize = 0;
