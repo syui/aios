@@ -149,8 +149,9 @@ jobs:
 
       - name: Broken ext4 test
         # こわれた ext4 のルートで、落ちないか、止まらないか、区画の外に書かないか。正しいものは、どの作りかたでもこわれていると
-        # 言わず、使ったあとも e2fsck がきれいか
+        # 言わず、使ったあとも e2fsck がきれいか。Linux の道具がつけた索引を引けるか (名前のハッシュ)
         run: |
+          AIOS_ACCEL=kvm python3 test/extindex.py build/x86-boot/target/x86_64-unknown-none/release/aios
           AIOS_ACCEL=kvm python3 test/goodext.py build/x86-boot/target/x86_64-unknown-none/release/aios
           AIOS_ACCEL=kvm python3 test/badext.py build/x86-boot/target/x86_64-unknown-none/release/aios 100
 

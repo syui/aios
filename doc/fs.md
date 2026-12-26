@@ -187,7 +187,8 @@ test/fchroot.c は root で Linux と 8 行同じ。
     Linux の errors=remount-ro と panic (s_errors) は見ず、いつも errors=continue と同じ。test/diskerr.py
   - たしかめは test/badext.py (正しい像を、チェックサムを合わせなおしながらこわして、1 つずつ起こす。落ちない、止まらない、
     区画の外に書かない) と、逆の test/goodext.py (mke2fs の作りかたを変えた正しい像を、こわれていると言わない。使ったあとも
-    e2fsck がきれい。手で書いたジャーナルの再生が e2fsck と同じ)
+    e2fsck がきれい。手で書いたジャーナルの再生が e2fsck と同じ)、test/extindex.py (e2fsck がつけた索引を、名前で引く)
+  - 索引の名前のハッシュ (kernel/src/dirhash.rs) は、ai/lang の kernel/dirhash から書き出したもので、証明がある (doc/ailang.md)
 - **ブロックを放すとき**: とちゅうでしくじっても (読めないディスク、キャッシュにないブロック)、放したブロックを指したままの inode を
   のこさない。のこすと、次にそのブロックを取ったファイルと、2 つで持つ。だから、放す前にビットマップがみな読めるかを見て
   (free_blocks)、しくじったら、放したところまでを木と inode に書いてから、エラーを返す (ext_trunc_node、release、truncate)

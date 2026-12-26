@@ -352,12 +352,12 @@ def disk_of(fs, at):
         f.write(GUARD)
 
 
-def compile_init(kernel, to):
+def compile_init(kernel, to, source="badext.c", more=()):
     head = open(kernel, "rb").read(64)
     arm = head[:4] != b"\x7fELF" or head[18] == 183
     zig = sorted(glob.glob(os.path.join(os.environ.get("AIOS_ZIG", os.path.join(fragin.top, "build", "zig")), "*", "zig")))
     cc = [zig[-1], "cc", "-target", ("aarch64" if arm else "x86_64") + "-linux-musl"] if zig else ["gcc"]
-    subprocess.run(cc + ["-O2", "-static", "-w", "-s", "-o", to, os.path.join(fragin.top, "test", "badext.c")], check=True)
+    subprocess.run(cc + ["-O2", "-static", "-w", "-s", "-o", to, *more, os.path.join(fragin.top, "test", source)], check=True)
     return to
 
 

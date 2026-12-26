@@ -48,9 +48,9 @@ ailang は、aios の部品を証明つきで書くための言語。Anthropic �
 | 段 | 作るもの | 終わりの目じるし | いま |
 |---|---|---|---|
 | 0 | パッケージ `ailang` と、種の保存 | まっさらな aios で `ap -Sy ailang` のあと、ツールを作れて証明も通せる | ほぼできた |
-| 1 | aisum と `lib/` のはじめ | `lib/` に 2 つのツールが使うクレートがある。配る 2 つは verdict のもの | している |
-| 2 | Rust への書き出しと、tlsf の正本の引っこし | aikernel が書き出した `class_of` を使い、両方の CPU で起動する | できた。のこりは chacha |
-| 3 | カーネルの計算を広げる。ユーザー側は JSON | chacha20 と ext4 の名前のハッシュが正本。aish のプラグインが 1 つ ailang | |
+| 1 | aisum と `lib/` のはじめ | `lib/` に 2 つのツールが使うクレートがある。配る 2 つは verdict のもの | できた |
+| 2 | Rust への書き出しと、tlsf の正本の引っこし | aikernel が書き出した `class_of` を使い、両方の CPU で起動する | できた |
+| 3 | カーネルの計算を広げる。ユーザー側は JSON | chacha20 と ext4 の名前のハッシュが正本。aish のプラグインが 1 つ ailang | している。のこりは JSON とプラグイン |
 | 4 | `prove.sh` のすることを、コンパイラの段に | `ailang` の 1 つの段で、フォルダを作って証明できる。作り直しまで通る | |
 | 5 | 機械語でカーネルに入る (x86_64 だけ) | ailang の機械語の関数が 1 つ、aikernel の中で動く | |
 | 6 | AnTT の核を ailang に | Rust なしで証明を調べ直せる | |
@@ -74,9 +74,9 @@ ailang は、aios の部品を証明つきで書くための言語。Anthropic �
 
 - [x] `tool/aisum` (sha256sum と同じ形)。1 ブロックの計算と詰めものは L3、読み書きは L1。`sha256sum` と答え合わせ
 - [x] `lib/hex` (aihex と aisum が使う)。`prove.sh` は、クレートの `uses` に 1 行 1 つ書いた `lib/` を読む
-- [ ] `lib/bytes` (書き足しの補題。chacha と aisum の同じもの)
+- [x] `lib/bytes` (ならびに 1 つずつ書いていくくり返しの補題。aisum、chacha、dirhash が使う)
 - [x] パッケージ `aisum` 0.0.1-1。verdict が作ったもの (`PROVED=フォルダ` で渡し、PKGBUILD のハッシュと比べる)
-- [ ] `aihex` の次の版 (いまは 1:0.0.1-1) も、verdict が作ったもので
+- [x] `aihex` 1:0.0.1-2 も、verdict が作ったもので
 - [x] aisum の速さ (下の「速さ」)。SHA-NI の `asm fn` と、その証明 (ai/lang の main)
 
 ### 段 2
@@ -87,12 +87,14 @@ ailang は、aios の部品を証明つきで書くための言語。Anthropic �
 - [x] `kernel/src/tlsf.rs` の 2 つの関数と、クラスの数を、書き出したもの (`kernel/src/tlsf_class.rs`) に替えた (2026-12-24)。
   直すときは ai/lang の `kernel/tlsf` を直して、証明を通して、`python3 tool/rust.py kernel/tlsf > .../kernel/src/tlsf_class.rs`。
   証明されているのは ailang のほうで、書き出したものは rustc を信じる。`requires` (need は 16 の倍数) は、`Tlsf::alloc` を呼ぶ `heap.rs` が守る
-- [ ] `kernel/src/crypto.rs` の chacha の 2 つの関数も替える (`wipe32` は床に残す)
+- [x] `kernel/src/crypto.rs` の chacha の 2 つの関数も、書き出したもの (`kernel/src/chacha.rs`) に替えた (2026-12-26)。
+  まぜる場所は呼ぶ側が渡し、使いおわったら `wipe32` で消す (volatile は ailang にないので、消すのは Rust の床)
 - [x] 書き出したものが正本と同じ字かを見る: `python3 tool/rust.py kernel/tlsf --check .../kernel/src/tlsf_class.rs`
 
 ### 段 3 から先
 
-- 段 3: ext4 の名前のハッシュ (`kernel/src/htree.rs`)。外から来たバイトを読む関数 (`dtb.rs`、`initrd.rs`) は L2。
+- 段 3: ext4 の名前のハッシュは、書き出したもの (`kernel/src/dirhash.rs`) にした (2026-12-26。Linux の `debugfs` の dx_hash と
+  3000 の名前で同じ)。外から来たバイトを読む関数 (`dtb.rs`、`initrd.rs`) は L2。
   ユーザー側は JSON を読む `lib/`。aish のプラグイン (1 行 1 つの JSON で話す別のプログラム) を 1 つ ailang に
 - 段 4: コンパイラの段を足す (`rattle/compiler/cli/src/steps.rt`)。うしろの段の証明には触らない。プロセスの起動と
   `mmap` を足すのは、このあと

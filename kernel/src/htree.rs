@@ -7,8 +7,12 @@
 // 名前を消すときは葉から消すだけ (Linux と同じく、索引は縮めない)。
 use super::*;
 
-const DX_HASH_LEGACY: u8 = 0;
-const DX_HASH_HALF_MD4: u8 = 1;
+// 名前のハッシュは、ai/lang の kernel/dirhash が正本で、証明がある (Linux の fs/ext4/hash.c の式のとおり)
+#[path = "dirhash.rs"]
+mod dirhash;
+use dirhash::dirhash2;
+
+/// いちばん大きい、知っているハッシュの番号 (0 は前からある形、1 は half MD4、2 は TEA)
 const DX_HASH_TEA: u8 = 2;
 /// superblock の s_flags: 名前のハッシュで char を unsigned として扱う
 const FLAGS_UNSIGNED_HASH: u32 = 0x2;
@@ -25,158 +29,13 @@ struct Hasher {
 
 impl Hasher {
     fn hash(&self, n: &[u8]) -> u32 {
-        dirhash(n, self.version, self.unsigned, &self.seed)
+        self.hash2(n).0
     }
     /// (ハッシュ, 小さいハッシュ)
     // [lockless]
     fn hash2(&self, n: &[u8]) -> (u32, u32) {
         dirhash2(n, self.version, self.unsigned, &self.seed)
     }
-}
-
-// ---- ハッシュ (Linux の fs/ext4/hash.c と同じ) ----
-
-// [lockless]
-fn dx_hack_hash(name: &[u8], signed: bool) -> u32 {
-    let (mut hash0, mut hash1) = (0x12a3fe2du32, 0x37abe8f9u32);
-    for &c in name {
-        let v = if signed { c as i8 as i32 } else { c as i32 };
-        let mut hash = hash1.wrapping_add(hash0 ^ (v.wrapping_mul(7152373) as u32));
-        if hash & 0x8000_0000 != 0 {
-            hash = hash.wrapping_sub(0x7fff_ffff);
-        }
-        hash1 = hash0;
-        hash0 = hash;
-    }
-    hash0 << 1
-}
-
-/// 名前を num 個の u32 に詰める (足りないところは長さから作った値)
-// [lockless]
-fn str2hashbuf(msg: &[u8], num: usize, signed: bool) -> [u32; 8] {
-    let len = msg.len();
-    let mut pad = (len as u32) | ((len as u32) << 8);
-    pad |= pad << 16;
-    let mut out = [0u32; 8];
-    let mut k = 0;
-    let mut val = pad;
-    let mut num = num as isize;
-    for (i, &c) in msg.iter().take(num as usize * 4).enumerate() {
-        let v = if signed { c as i8 as i32 as u32 } else { c as u32 };
-        val = v.wrapping_add(val << 8);
-        if i % 4 == 3 {
-            out[k] = val;
-            k += 1;
-            val = pad;
-            num -= 1;
-        }
-    }
-    num -= 1;
-    if num >= 0 {
-        out[k] = val;
-        k += 1;
-    }
-    while num > 0 {
-        out[k] = pad;
-        k += 1;
-        num -= 1;
-    }
-    out
-}
-
-// [lockless]
-fn half_md4(buf: &mut [u32; 4], inp: &[u32; 8]) {
-    let f = |x: u32, y: u32, z: u32| z ^ (x & (y ^ z));
-    let g = |x: u32, y: u32, z: u32| (x & y).wrapping_add((x ^ y) & z);
-    let h = |x: u32, y: u32, z: u32| x ^ y ^ z;
-    let (mut a, mut b, mut c, mut d) = (buf[0], buf[1], buf[2], buf[3]);
-    const K2: u32 = 0x5a82_7999;
-    const K3: u32 = 0x6ed9_eba1;
-    macro_rules! round {
-        ($f:expr, $a:ident, $b:ident, $c:ident, $d:ident, $x:expr, $s:expr) => {
-            $a = $a.wrapping_add($f($b, $c, $d)).wrapping_add($x).rotate_left($s)
-        };
-    }
-    round!(f, a, b, c, d, inp[0], 3);
-    round!(f, d, a, b, c, inp[1], 7);
-    round!(f, c, d, a, b, inp[2], 11);
-    round!(f, b, c, d, a, inp[3], 19);
-    round!(f, a, b, c, d, inp[4], 3);
-    round!(f, d, a, b, c, inp[5], 7);
-    round!(f, c, d, a, b, inp[6], 11);
-    round!(f, b, c, d, a, inp[7], 19);
-    round!(g, a, b, c, d, inp[1].wrapping_add(K2), 3);
-    round!(g, d, a, b, c, inp[3].wrapping_add(K2), 5);
-    round!(g, c, d, a, b, inp[5].wrapping_add(K2), 9);
-    round!(g, b, c, d, a, inp[7].wrapping_add(K2), 13);
-    round!(g, a, b, c, d, inp[0].wrapping_add(K2), 3);
-    round!(g, d, a, b, c, inp[2].wrapping_add(K2), 5);
-    round!(g, c, d, a, b, inp[4].wrapping_add(K2), 9);
-    round!(g, b, c, d, a, inp[6].wrapping_add(K2), 13);
-    round!(h, a, b, c, d, inp[3].wrapping_add(K3), 3);
-    round!(h, d, a, b, c, inp[7].wrapping_add(K3), 9);
-    round!(h, c, d, a, b, inp[2].wrapping_add(K3), 11);
-    round!(h, b, c, d, a, inp[6].wrapping_add(K3), 15);
-    round!(h, a, b, c, d, inp[1].wrapping_add(K3), 3);
-    round!(h, d, a, b, c, inp[5].wrapping_add(K3), 9);
-    round!(h, c, d, a, b, inp[0].wrapping_add(K3), 11);
-    round!(h, b, c, d, a, inp[4].wrapping_add(K3), 15);
-    buf[0] = buf[0].wrapping_add(a);
-    buf[1] = buf[1].wrapping_add(b);
-    buf[2] = buf[2].wrapping_add(c);
-    buf[3] = buf[3].wrapping_add(d);
-}
-
-// [lockless]
-fn tea(buf: &mut [u32; 4], inp: &[u32; 8]) {
-    let (mut sum, mut b0, mut b1) = (0u32, buf[0], buf[1]);
-    let (a, b, c, d) = (inp[0], inp[1], inp[2], inp[3]);
-    for _ in 0..16 {
-        sum = sum.wrapping_add(0x9e37_79b9);
-        b0 = b0.wrapping_add(((b1 << 4).wrapping_add(a)) ^ (b1.wrapping_add(sum)) ^ ((b1 >> 5).wrapping_add(b)));
-        b1 = b1.wrapping_add(((b0 << 4).wrapping_add(c)) ^ (b0.wrapping_add(sum)) ^ ((b0 >> 5).wrapping_add(d)));
-    }
-    buf[0] = buf[0].wrapping_add(b0);
-    buf[1] = buf[1].wrapping_add(b1);
-}
-
-/// 名前のハッシュ (下の 1 ビットは 0。索引では「同じハッシュの続き」の印に使う)
-pub fn dirhash(name: &[u8], version: u8, unsigned: bool, seed: &[u32; 4]) -> u32 {
-    dirhash2(name, version, unsigned, seed).0
-}
-
-/// (ハッシュ, 小さいハッシュ) (Linux の ext4fs_dirhash の hash と minor_hash。readdir の並びと位置に使う)
-// [lockless]
-pub fn dirhash2(name: &[u8], version: u8, unsigned: bool, seed: &[u32; 4]) -> (u32, u32) {
-    let mut buf = if seed.iter().any(|&s| s != 0) { *seed } else { [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476] };
-    let signed = !unsigned;
-    let (hash, minor) = match version {
-        DX_HASH_LEGACY => (dx_hack_hash(name, signed), 0),
-        DX_HASH_HALF_MD4 => {
-            let mut p = name;
-            loop {
-                half_md4(&mut buf, &str2hashbuf(p, 8, signed));
-                if p.len() <= 32 {
-                    break;
-                }
-                p = &p[32..];
-            }
-            (buf[1], buf[2])
-        }
-        _ => {
-            let mut p = name;
-            loop {
-                tea(&mut buf, &str2hashbuf(p, 4, signed));
-                if p.len() <= 16 {
-                    break;
-                }
-                p = &p[16..];
-            }
-            (buf[0], buf[1])
-        }
-    };
-    let hash = hash & !1;
-    (if hash == 0x7fff_ffff << 1 { (0x7fff_ffff - 1) << 1 } else { hash }, minor)
 }
 
 // ---- readdir の並び (Linux の ext4_dx_readdir) ----

@@ -2,60 +2,23 @@
 // core のほかは使わない (ヒープもロックもいらない) ので、開発のマシンでも答え合わせができる:
 // python3 test/crypto.py (rustc でビルドして、Python の hashlib の BLAKE2s と、RFC の例、openssl の ChaCha20 とくらべる)
 
-/// "expand 32-byte k"
-const CONST: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
-
-// [lockless]
-fn le32(b: &[u8]) -> u32 {
-    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-}
-
-/// ChaCha20 の状態 (16 語): 定数 4 語、鍵 8 語、数え (12 語め)、nonce 3 語
-// [lockless]
-pub fn chacha_state(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u32; 16] {
-    let mut s = [0u32; 16];
-    s[..4].copy_from_slice(&CONST);
-    for i in 0..8 {
-        s[4 + i] = le32(&key[i * 4..]);
-    }
-    s[12] = counter;
-    for i in 0..3 {
-        s[13 + i] = le32(&nonce[i * 4..]);
-    }
-    s
-}
-
-// [lockless]
-fn quarter(x: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
-    x[a] = x[a].wrapping_add(x[b]);
-    x[d] = (x[d] ^ x[a]).rotate_left(16);
-    x[c] = x[c].wrapping_add(x[d]);
-    x[b] = (x[b] ^ x[c]).rotate_left(12);
-    x[a] = x[a].wrapping_add(x[b]);
-    x[d] = (x[d] ^ x[a]).rotate_left(8);
-    x[c] = x[c].wrapping_add(x[d]);
-    x[b] = (x[b] ^ x[c]).rotate_left(7);
-}
+// ChaCha20 は、ai/lang の kernel/chacha が正本で、証明がある (はじめの状態も、出す 64 バイトも、RFC 8439 の式のとおり)。
+// path は、test/crypto.py がこのファイルだけをビルドするときも見つかるように
+#[path = "chacha.rs"]
+mod chacha;
+pub use chacha::chacha_state;
 
 /// ChaCha20 の 1 ブロック (64 バイト) を out に。数え (12 語め) を 1 進める (13 語めへのくり上げは呼ぶ側)
 // [lockless]
 pub fn chacha20_block(s: &mut [u32; 16], out: &mut [u8; 64]) {
-    let mut x = *s;
-    for _ in 0..10 {
-        quarter(&mut x, 0, 4, 8, 12);
-        quarter(&mut x, 1, 5, 9, 13);
-        quarter(&mut x, 2, 6, 10, 14);
-        quarter(&mut x, 3, 7, 11, 15);
-        quarter(&mut x, 0, 5, 10, 15);
-        quarter(&mut x, 1, 6, 11, 12);
-        quarter(&mut x, 2, 7, 8, 13);
-        quarter(&mut x, 3, 4, 9, 14);
-    }
-    for i in 0..16 {
-        out[i * 4..i * 4 + 4].copy_from_slice(&x[i].wrapping_add(s[i]).to_le_bytes());
-    }
+    let mut x = [0u32; 16];
+    chacha::chacha20_block(s, &mut x, out);
     wipe32(&mut x);
-    s[12] = s[12].wrapping_add(1);
+}
+
+// [lockless]
+fn le32(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
 const IV: [u32; 8] = [0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19];
