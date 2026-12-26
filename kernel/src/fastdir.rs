@@ -23,6 +23,7 @@
 // もの (開いている、パスの覚えにある、棚にある)、読むブロックがキャッシュにない、そろそろ書き出すころ
 use crate::file::{self, Kind};
 use crate::proc::Proc;
+use crate::statc::Id;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// 数: [0] 作った、[1] 消した、ふつうの道へ: [2] 形 (フラグ、見張り、砂場、マウント、fd の表)、[3] 親が statc の表にない、
@@ -41,11 +42,9 @@ const O_TRUNC: u64 = 0o1000;
 const O_LARGEFILE: u64 = crate::arch::abi::O_LARGEFILE as u64;
 const O_CLOEXEC: u64 = 0o2000000;
 
-/// ロックなしの作る・消す・開く・stat の相手 (ルートの ext4: extfs.rs がルートをマウントしたときに register でつなぐ。
+/// ロックなしの作る・消す・開く・stat の相手 (ext4 1 つ。extfs.rs がルートをマウントしたときに、さがしかたを register でつなぐ。
 /// Linux の RCU-walk と、そこから呼ぶファイルシステムの i_op にあたる)。ext4 の中は ext4 のロックをいっしょに持って
 pub trait FastFs {
-    /// vfs の id の 1 つめ (このファイルシステムの番号)
-    fn fs_id(&self) -> usize;
     /// dir に name を作る (作ったもの、その stat、inode の版)。できなければ None (ふつうの道へ)
     // [lockless]
     fn fast_create(&self, dir: u32, name: &str, mode: u32, c: &crate::cred::Cred) -> Option<(crate::vfs::InodeRef, file::Stat, u64)>;
@@ -81,36 +80,32 @@ pub enum FastUnlink {
     Alone,
 }
 
-static ROOT: crate::cell::Once<&'static dyn FastFs> = crate::cell::Once::new();
+/// マウントしている、番号 fs の ext4 (ext4 のロックを持っているあいだだけ。外すほうは、ひとりで持って外す)
+type Find = fn(&crate::smp::FsGuard, usize) -> Option<&dyn FastFs>;
+static FIND: crate::cell::Once<Find> = crate::cell::Once::new();
 
-/// ルートの ext4 をつなぐ (extfs.rs: ルートをマウントしたとき)
-pub fn register(fs: &'static dyn FastFs) {
-    if ROOT.get().is_none() {
-        ROOT.set(fs);
+/// さがしかたをつなぐ (extfs.rs: ルートをマウントしたとき)
+pub fn register(find: Find) {
+    if FIND.get().is_none() {
+        FIND.set(find);
     }
 }
 
 // [lockless]
-fn root_fs() -> Option<&'static dyn FastFs> {
-    ROOT.get().copied()
+fn find(e: &crate::smp::FsGuard, fs: usize) -> Option<&dyn FastFs> {
+    FIND.get()?(e, fs)
 }
 
-/// 作る・消すに要るもの (ロックの外で見られるもの)。だめなら None
+/// 作る・消すに要るもの (ロックの外で見られるもの)
 // [lockless]
-fn usable(me: &Proc) -> Option<&'static dyn FastFs> {
-    if !me.files.as_ref()?.private() {
-        return None;
-    }
-    usable_any(me)
+fn usable(me: &Proc) -> bool {
+    me.files.as_ref().is_some_and(|f| f.private()) && usable_any(me)
 }
 
 /// 開くのに要るもの (fd の表はほかのスレッドと分けていてもよい: file::fast_open が門を通って見る)
 // [lockless]
-fn usable_any(me: &Proc) -> Option<&'static dyn FastFs> {
-    if crate::debug::FAIL_ON.load(Relaxed) || me.has_cred_work(crate::proc::CRED_SANDBOX) || !watch_free() {
-        return None;
-    }
-    root_fs()
+fn usable_any(me: &Proc) -> bool {
+    !crate::debug::FAIL_ON.load(Relaxed) && !me.has_cred_work(crate::proc::CRED_SANDBOX) && watch_free()
 }
 
 /// 作る・消すのできごとを待つ見張りも、こわすかもしれないリースや delegation もない (ext4 のロックの中でもう一度見る:
@@ -167,10 +162,10 @@ pub fn fast_create(me: &Proc, dirfd: i64, pathp: usize, flags: u64, mode: u64) -
         return None;
     }
     // 開いたものが多ければ、数えるふつうの道 (file::room)
-    let Some(fs) = usable(me).filter(|_| file::roomy()) else {
+    if !usable(me) || !file::roomy() {
         note(2);
         return None;
-    };
+    }
     let files = me.files.as_ref()?;
     let t = files.get();
     // いちばん小さい空いた fd (表を伸ばすのはふつうの道で)。表はこのスレッドだけのものなので、作るあいだも空いたまま
@@ -196,17 +191,17 @@ pub fn fast_create(me: &Proc, dirfd: i64, pathp: usize, flags: u64, mode: u64) -
     }
     let mode = mode as u32 & 0o7777 & !t.umask;
     // 作る前の (親, 名前) の箱の版 (作ったあとに statc::learn_new で、新しい名前を表に書くかどうか)
-    let before = crate::statc::box_ver(crate::statc::name_box((fs.fs_id(), dir), crate::vfs::name_hash(name)));
+    let before = crate::statc::box_ver(crate::statc::name_box(dir, crate::vfs::name_hash(name)));
     let guard = crate::smp::fs_lock_shared();
     let seen = crate::vfs::mounts_ver();
-    let made = if !still(epoch) { None } else { fs.fast_create(dir as u32, name, mode, &me.cred) };
+    let made = if still(epoch) { find(&guard, dir.0).and_then(|fs| fs.fast_create(dir.1 as u32, name, mode, &me.cred)) } else { None };
     let Some((ino, st, ver)) = made else {
         drop(guard);
         note(4);
         return None;
     };
     // 開いたファイル (ふつうの道の open_found と同じ: パスは先頭 / なしの畳んだもの) を fd に置くのも ext4 のロックの中で:
-    // リースを置く人は、このロックをひとりで取って、途中の open が fd を置くのを待つ (locks::Placing)
+    // リースを置く人は、このロックをひとりで取って、途中の open が fd を置くのを待つ (file::Quiet)
     let id = ino.id();
     let key = core::str::from_utf8(&norm[..klen]).unwrap_or("");
     let full = if key.is_empty() { alloc::string::String::from(name) } else { alloc::format!("{}/{}", key, name) };
@@ -214,23 +209,26 @@ pub fn fast_create(me: &Proc, dirfd: i64, pathp: usize, flags: u64, mode: u64) -
     file::fast_install(t, fd, f, flags & O_CLOEXEC != 0);
     drop(guard);
     // 書きかえたあとに (ext4 のロックの外でよい: 版を進めるのは、書きかえたあとならいつでも)
-    crate::vfs::name_changed((fs.fs_id(), dir), name);
+    crate::vfs::name_changed(dir, name);
     // 作ったばかりのファイルの stat も、ロックなしで答えられるように (Linux の d_instantiate)
-    crate::statc::learn_new(me, &norm[..klen], name, (fs.fs_id(), dir), before, id, st, ver);
+    crate::statc::learn_new(me, &norm[..klen], name, dir, before, id, st, ver);
     note(0);
     Some(fd as i64)
 }
 
-/// 大きなロックなしの open の、棚にないもの (file::fast_open から): statc の表で、畳んだパス key がいまも ino (ext4 の
-/// ふつうのファイル) をさし、リンクをたどらずに着くと確かめたもの。親のディレクトリを表で引き、ext4 のロック (いっしょに)
+/// 大きなロックなしの open の、棚にないもの (file::fast_open から): statc の表で、畳んだパス key がいまも at (st_dev と
+/// inode の番号。ext4 のふつうのファイル) をさし、リンクをたどらずに着くと確かめたもの。親のディレクトリを表で引き、ext4 のロック (いっしょに)
 /// の中で、名前がいまも ino をさして呼んだ人が読めれば (書く口なら書けて、動かしているプログラムでもなければ:
 /// ExtFs::fast_open)、ふつうの道の open_found と同じ OpenFile (パスは key。読むだけの口なら、閉じたら棚にしまってよい印
 /// つき) を fd に置く。Linux の open が dcache と inode だけで開くのと同じ。だめなら None (ふつうの道へ)。base は開いている
 /// ディレクトリから引いたときのそのディレクトリ (statc::parent_dir)、mnt は表の答えのマウントの語、epoch は表を引く前に
 /// 読んだ全体の版
 #[allow(clippy::too_many_arguments)]
-pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], ino: u64, flags: u64, base: Option<(usize, u64)>, mnt: u64, epoch: u64) -> Option<i64> {
-    let fs = usable_any(me)?;
+pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], at: (u64, u64), flags: u64, base: Option<(usize, Id)>, mnt: u64, epoch: u64) -> Option<i64> {
+    if !usable_any(me) {
+        return None;
+    }
+    let id = (crate::vfs::dev_fs(at.0)?, at.1);
     let perm = match flags & O_ACCMODE {
         0 => crate::cred::R,
         1 => crate::cred::W,
@@ -239,7 +237,7 @@ pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], ino: u64, flags: u64, 
     let write = perm & crate::cred::W != 0;
     // 読むだけのマウントのものはふつうの道が EROFS を、動かしているかもしれないプログラムは ETXTBSY を。マウントがわからないものも
     // ふつうの道で
-    if mnt == 0 || !file::roomy() || write && (!writable(mnt) || crate::proc::maybe_executing((fs.fs_id(), ino))) {
+    if mnt == 0 || !file::roomy() || write && (!writable(mnt) || crate::proc::maybe_executing(id)) {
         return None;
     }
     let (parent, name) = match key.iter().rposition(|&b| b == b'/') {
@@ -248,18 +246,19 @@ pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], ino: u64, flags: u64, 
     };
     let name = core::str::from_utf8(name).ok().filter(|n| !n.is_empty())?;
     let path = core::str::from_utf8(key).ok()?;
-    let dir = crate::statc::parent_dir(me, parent, base)?;
+    // 親とちがうファイルシステムのもの (ファイルの上にかぶせたもの) は、親の中の名前でない
+    let dir = crate::statc::parent_dir(me, parent, base).filter(|d| d.0 == id.0)?;
     // 開くのも fd に置くのも ext4 のロックの中で (ふつうの道の unlink は、ひとりで持つそのロックの中で、棚と表のものから
     // 印を落とす: file::shelf_forget)。fd を置くときに通る門は、ext4 のロックより先に (順は proc::Gate)
     let _gate = file::gate_wait(me.files.as_ref()?);
-    let _e = crate::smp::fs_lock_shared();
+    let e = crate::smp::fs_lock_shared();
     let ver = crate::vfs::mounts_ver();
     if !still(epoch) {
         return None;
     }
     // O_DIRECTORY (opendir) はディレクトリを (呼ぶ側の file::fast_open が、表でディレクトリと確かめたもの)
     let want_dir = flags & crate::arch::abi::O_DIRECTORY as u64 != 0;
-    let ino = fs.fast_open(dir as u32, name, ino as u32, perm, want_dir, &me.cred)?;
+    let ino = find(&e, id.0)?.fast_open(dir.1 as u32, name, id.1 as u32, perm, want_dir, &me.cred)?;
     let f = file::new(Kind::Inode(ino, crate::home::Spot::fast(alloc::string::String::from(path), mnt, crate::vfs::mnt_tag(me), ver)), crate::sysfile::file_flags(flags));
     // 閉じたら棚にしまってよいのは、読むだけの口のふつうのファイル (ふつうの道の open_found と同じ)
     if !write && !want_dir {
@@ -270,70 +269,54 @@ pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], ino: u64, flags: u64, 
 }
 
 /// 大きなロックなしの stat で、表の答えの stat が古いもの (inode を書いたあと。名前と inode の番号は正しい): ディレクトリ
-/// dir の名前 name がいまも ino をさしていれば、ext4 の inode の覚えからいまの stat (Linux の stat が dentry の先の inode
+/// dir の名前 name がいまも id をさしていれば、ext4 の inode の覚えからいまの stat (Linux の stat が dentry の先の inode
 /// から読むのと同じ)。だめなら None (ふつうの道へ)
 // [lockless]
-pub fn fresh_stat(dir: u64, name: &str, ino: u64) -> Option<file::Stat> {
-    let fs = root_fs()?;
-    let _e = crate::smp::fs_lock_shared();
-    fs.fast_meta(dir as u32, name, ino as u32).map(|m| file::Stat::of_meta(&m, fs.fs_id()))
+pub fn fresh_stat(dir: Id, name: &str, id: Id) -> Option<file::Stat> {
+    let e = crate::smp::fs_lock_shared();
+    let fs = find(&e, id.0).filter(|_| dir.0 == id.0)?;
+    fs.fast_meta(dir.1 as u32, name, id.1 as u32).map(|m| file::Stat::of_meta(&m, id.0))
 }
 
-/// 大きなロックなしの fstat (file::fast_fstat): 開いているファイルの inode id が、ルートの ext4 のものなら、いまの stat
+/// 大きなロックなしの fstat (file::fast_fstat): 開いているファイルの inode id が ext4 のものなら、いまの stat
 // [lockless]
-pub fn open_stat(id: (usize, u64)) -> Option<file::Stat> {
-    let fs = root_fs().filter(|fs| fs.fs_id() == id.0)?;
-    let _e = crate::smp::fs_lock_shared();
-    fs.inode_meta(id.1 as u32).map(|m| file::Stat::of_meta(&m, id.0))
+pub fn open_stat(id: Id) -> Option<file::Stat> {
+    let e = crate::smp::fs_lock_shared();
+    find(&e, id.0)?.inode_meta(id.1 as u32).map(|m| file::Stat::of_meta(&m, id.0))
 }
 
 /// 表の答えの stat が古いもの (inode を書いたあと) を、ext4 の inode の覚え (metas) から (覚えになければ None)。名前が
 /// いまもその inode をさすかは、呼ぶ側が読んだあとで表の版を見なおして確かめる (statc::now_stat)
 // [lockless]
-pub fn cached_stat(ino: u64) -> Option<file::Stat> {
-    let fs = root_fs()?;
-    let _e = crate::smp::fs_lock_shared();
-    fs.cached_meta(ino as u32).map(|m| file::Stat::of_meta(&m, fs.fs_id()))
+pub fn cached_stat(id: Id) -> Option<file::Stat> {
+    let e = crate::smp::fs_lock_shared();
+    find(&e, id.0)?.cached_meta(id.1 as u32).map(|m| file::Stat::of_meta(&m, id.0))
 }
 
-/// ルートの ext4 の vfs の id の 1 つめ (statc が (ディレクトリ, 名前) の箱を引くため)
-// [lockless]
-pub fn root_fs_id() -> Option<usize> {
-    root_fs().map(|fs| fs.fs_id())
-}
-
-/// ルートの ext4 のものの stat か
-// [lockless]
-pub fn on_root(st: &file::Stat) -> bool {
-    root_fs().is_some_and(|fs| crate::vfs::st_dev(fs.fs_id()) == st.dev)
-}
-
-/// ルートの ext4 (fs がその番号) の dir が、いまもある (消されていない) ディレクトリか: 読み終えた口の getdents64 (0 を返すだけ。
+/// ext4 (fs がその番号) の dir が、いまもある (消されていない) ディレクトリか: 読み終えた口の getdents64 (0 を返すだけ。
 /// 消したディレクトリなら ENOENT をふつうの道で) に
 // [lockless]
 pub fn dir_alive(fs: usize, dir: u64) -> bool {
     open_stat((fs, dir)).is_some_and(|s| s.nlink != 0 && s.mode & 0o170000 == 0o040000)
 }
 
-/// 大きなロックなしの getdents64 (file::fast_getdents): ルートの ext4 (fs がその番号) のディレクトリ dir の、位置 pos
+/// 大きなロックなしの getdents64 (file::fast_getdents): ext4 (fs がその番号) のディレクトリ dir の、位置 pos
 /// から先の項目 ((位置, inode, mode, 名前の始まり, 名前の長さ)。名前は names に続けて。linux_dirent64 で max バイトに
 /// 入るぶんと、入らなかったはじめの 1 つ)。ext4 のロック (いっしょに) と dir のロックの中で (ExtFs::fast_readdir)。
 /// 読めなければ None (ふつうの道へ)
 // [lockless]
 pub fn readdir(fs: usize, dir: u64, pos: u64, max: usize, names: &mut alloc::vec::Vec<u8>) -> Option<alloc::vec::Vec<(u64, u32, u32, u32, u8)>> {
-    let root = root_fs().filter(|r| r.fs_id() == fs)?;
-    let _e = crate::smp::fs_lock_shared();
-    root.fast_readdir(u32::try_from(dir).ok()?, pos, max, names)
+    let e = crate::smp::fs_lock_shared();
+    find(&e, fs)?.fast_readdir(u32::try_from(dir).ok()?, pos, max, names)
 }
 
 /// 表にない名前を 1 つ引く (statc::learn_lookup: 親のディレクトリ dir は表で確かめたもの): ext4 のロック (いっしょに) と
 /// dir のロックの中で (ExtFs::fast_lookup)、ないなら Some(None)、あれば Some((inode の番号, stat, 読む前に取った inode の
 /// 版))。引けなければ None (ふつうの道へ)
 // [lockless]
-pub fn lookup_name(me: &Proc, dir: u64, name: &str) -> Option<Option<(u64, file::Stat, u64)>> {
-    let fs = root_fs()?;
-    let _e = crate::smp::fs_lock_shared();
-    fs.fast_lookup(dir as u32, name, &me.cred).map(|r| r.map(|(ino, m, ver)| (ino as u64, file::Stat::of_meta(&m, fs.fs_id()), ver)))
+pub fn lookup_name(me: &Proc, dir: Id, name: &str) -> Option<Option<(u64, file::Stat, u64)>> {
+    let e = crate::smp::fs_lock_shared();
+    find(&e, dir.0)?.fast_lookup(dir.1 as u32, name, &me.cred).map(|r| r.map(|(ino, m, ver)| (ino as u64, file::Stat::of_meta(&m, dir.0), ver)))
 }
 
 /// syscall::fast の unlinkat (flags が 0 のもの)
@@ -342,10 +325,10 @@ pub fn fast_unlink(me: &Proc, dirfd: i64, pathp: usize, flags: u64) -> Option<i6
         note(2);
         return None;
     }
-    let Some(fs) = usable(me) else {
+    if !usable(me) {
         note(2);
         return None;
-    };
+    }
     let mut buf = [0u8; 256];
     let mut name_buf = [0u8; 256];
     let Some((dlen, name)) = split(me, pathp, &mut buf).map(|(d, n)| (d, copy_name(n, &mut name_buf))) else {
@@ -362,20 +345,17 @@ pub fn fast_unlink(me: &Proc, dirfd: i64, pathp: usize, flags: u64) -> Option<i6
         note(2);
         return None;
     }
-    let mut done = {
-        let _e = crate::smp::fs_lock_shared();
-        if still(epoch) { fs.fast_unlink(dir as u32, name, &me.cred) } else { FastUnlink::No }
-    };
+    let unlink = |e: crate::smp::FsGuard| if still(epoch) { find(&e, dir.0).map_or(FastUnlink::No, |fs| fs.fast_unlink(dir.1 as u32, name, &me.cred)) } else { FastUnlink::No };
+    let mut done = unlink(crate::smp::fs_lock_shared());
     // リンクがいくつもあるか、中身のブロックがあるもの: ext4 のロックをひとりで持って
     if done == FastUnlink::Alone {
-        let _e = crate::smp::fs_lock();
-        done = if still(epoch) { fs.fast_unlink(dir as u32, name, &me.cred) } else { FastUnlink::No };
+        done = unlink(crate::smp::fs_lock());
     }
     if done != FastUnlink::Done {
         note(4);
         return None;
     }
-    crate::vfs::name_changed((fs.fs_id(), dir), name);
+    crate::vfs::name_changed(dir, name);
     note(1);
     Some(0)
 }

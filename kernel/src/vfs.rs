@@ -1053,6 +1053,15 @@ pub fn fs_dev(fs: usize) -> (u32, u32) {
     }
 }
 
+/// st_dev が dev の、ブロックデバイスの上のファイルシステムの番号 (いちばん新しいもの)
+// [lockless]
+pub fn dev_fs(dev: u64) -> Option<usize> {
+    use core::sync::atomic::Ordering::{Acquire, Relaxed};
+    let (ma, mi) = decode_dev(dev);
+    let want = ma << 20 | mi & 0xfffff;
+    FS_DEV[..FS_DEVS.load(Acquire)].iter().map(|a| a.load(Relaxed)).find(|v| *v as u32 == want).map(|v| (v >> 32) as usize)
+}
+
 /// statfs(2) の答え (Inode::try_statfs)。f_fsid を持たないファイルシステムは、デバイスの番号から (Linux の simple_statfs
 /// などの u64_to_fsid(huge_encode_dev(s_dev)): proc、sysfs、cgroup2、vfat ほか)。FUSE は 0 のまま (Linux と同じ)
 pub fn statfs(ino: &InodeRef) -> Result<[u8; 120], i64> {
@@ -2313,6 +2322,8 @@ pub fn remount_sb(root: &InodeRef, ro: bool) -> Result<(), i64> {
         }
         // 眠って待てるものを先に。そのあいだに開いたものがないか、もう一度見る
         let _ = sync_one_wait(root, None);
+        // 数えてから印を立てるまで、新しく開かせない
+        let _quiet = crate::file::Quiet::new();
         if in_use_to_write(fs) {
             return Err(-EBUSY);
         }
@@ -2592,6 +2603,8 @@ pub fn umount(path: &str, flags: u64) -> Result<(), i64> {
     let ns = current_mnt();
     // 消したファイルの片づけがのこっていれば、先に (外したあとのディスクに、途中のものを残さない)
     shed_later(|_| true, u64::MAX);
+    // 使っている人を数えてから表を変えるまで、新しく開かせない
+    let quiet = crate::file::Quiet::new();
     let gone = {
         let mut l = ns.list.borrow_mut();
         let i = locate(&l, path, false).filter(|&(i, rel)| rel.is_empty() && !l[i].is_top() && !l[i].fixed).ok_or_else(crate::why::inval)?.0;
@@ -2625,6 +2638,7 @@ pub fn umount(path: &str, flags: u64) -> Result<(), i64> {
         take_tree(&mut l, i)
     };
     dropped(&ns, gone, false);
+    drop(quiet);
     Ok(())
 }
 

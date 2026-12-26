@@ -431,8 +431,8 @@ test/dentsfast.c (IN_ACCESS の見張りのあるときとバイトまで同じ�
 ### 作る・消す・名前を変える (fastdir.rs)
 
 O_CREAT の openat と unlinkat は大きなロックを取らずに、親のディレクトリを statc の表で引き (ふつうの道が
-statc::learn_dir で覚えさせる)、ext4 のロック (いっしょに) とディレクトリのロックの中で ExtFs::fast_create /
-fast_unlink を呼ぶ (Linux も、ちがうディレクトリなら同時に動く)。書きかえる前にみな確かめ (ブロックがみなキャッシュに
+statc::learn_dir で覚えさせる)、ext4 のロック (いっしょに) の中で、そのファイルシステム (st_dev から: vfs::dev_fs) をさがし、
+ディレクトリのロックの中で ExtFs::fast_create / fast_unlink を呼ぶ (Linux も、ちがうディレクトリなら同時に動く)。書きかえる前にみな確かめ (ブロックがみなキャッシュに
 ある、名前がある / ない、すき間がある、消すものが使われていない、書けて通れる)、だめならふつうの道へ。書きかえたあとは
 vfs::name_changed で知らせ、statc に書くふつうの道は、statc の版を読んでからパスの覚えがいまも正しいかを確かめる
 (vfs::fast_stat_trail)。

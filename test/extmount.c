@@ -1,7 +1,8 @@
 // ルートのほかの ext4 / ext3 / ext2 をマウントする (root で: extmount [DIR]。DIR は像を置くところ)
 //   小さな像を自分で作って loop につなぎ、mount(2) の答え (EINVAL、EACCES、EBUSY、EROFS、EPERM)、読み書き、remount、同じ装置をもう 1 度、
 //   外したあとに中身が同じか、きれいに止めた印、すぐ O_EXCL で開けるか、開いたままの MNT_DETACH、とちゅうで写した像のジャーナルの再生、
-//   noload、いっぱい、像を置いたところがいっぱい、入れ子、何人もで書く。Linux (6.x) でも同じく ok になる
+//   noload、いっぱい、像を置いたところがいっぱい、入れ子、何人もで書く、
+//   同じ番号の inode のある 2 つを重ねる、使っている人のいるあいだに外す。Linux (6.x) でも同じく ok になる
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <endian.h>
@@ -587,6 +588,122 @@ static void crowd(void) {
         close(l[i].fd);
 }
 
+/* 同じ番号の inode が 2 つのファイルシステムにあり、片方をもう片方の上にかぶせる: 名前と番号だけで引くと、とりちがえる */
+static void twins(void) {
+    char img[2][300], a[300], b[300], ad[300], bd[300], p[320], q[320];
+    struct loop l[2];
+    struct stat s, u;
+    long miss = 0;
+    for (int i = 0; i < 2; i++) {
+        snprintf(img[i], 300, "%s/c%d.img", dir, i), mkfs(img[i], 4, 4096), l[i] = attach(img[i], 0);
+        yes(mount(l[i].dev, i ? mnt2 : mnt, "ext4", 0, NULL), "mount a twin");
+    }
+    snprintf(a, 300, "%s/x", mnt), snprintf(b, 300, "%s/x", mnt2), snprintf(ad, 300, "%s/d", mnt), snprintf(bd, 300, "%s/d", mnt2);
+    miss |= put(a, "A", 1) | put(b, "B", 1) | mkdir(ad, 0755) | mkdir(bd, 0755);
+    snprintf(p, 320, "%s/1", ad), snprintf(q, 320, "%s/1", bd);
+    miss |= put(p, "a1", 2) | put(q, "b1", 2);
+    stat(a, &s), stat(b, &u);
+    ck(!miss && s.st_ino == u.st_ino && s.st_dev != u.st_dev, "%s", "the twins have the same inode numbers", s.st_ino);
+    for (int i = 0; i < 20; i++)
+        miss += !same(a, "A", 1) + !same(b, "B", 1) + !same(p, "a1", 2) + !same(q, "b1", 2);
+    yes(mount(b, a, NULL, MS_BIND, NULL), "bind a file over its twin"), yes(mount(bd, ad, NULL, MS_BIND, NULL), "bind a directory over its twin");
+    for (int i = 0; i < 20; i++) {
+        miss += !same(a, i ? "BB" : "B", i ? 2 : 1) + !same(p, "b1", 2);
+        /* 親のディレクトリも、カーネルの表にいるように */
+        miss += put(in(mnt, "t"), "t", 1) | unlink(in(mnt, "t")), miss += !same(a, i ? "BB" : "B", i ? 2 : 1);
+        miss += stat(a, &s) != 0 || s.st_dev != u.st_dev;
+        int f = open(a, O_WRONLY | O_CLOEXEC);
+        miss += f < 0 || fstat(f, &s) != 0 || s.st_dev != u.st_dev || write(f, "BB", 2) != 2;
+        close(f);
+        snprintf(p, 320, "%s/n%d", ad, i);
+        miss += put(p, "new", 3) != 0;
+        if (i % 2)
+            miss += unlink(p) != 0;
+        snprintf(p, 320, "%s/1", ad);
+    }
+    ck(miss == 0, "%s", "the one on top answers", miss);
+    no(unlink(a), EBUSY, "unlink what is mounted on");
+    yes(umount(a), "umount the file"), yes(umount(ad), "umount the directory");
+    miss = 0;
+    for (int i = 0; i < 20; i++) {
+        miss += !same(a, "A", 1) + !same(b, "BB", 2) + !same(p, "a1", 2);
+        snprintf(q, 320, "%s/n%d", ad, i), miss += access(q, F_OK) == 0;
+        snprintf(q, 320, "%s/n%d", bd, i), miss += (access(q, F_OK) == 0) != (i % 2 == 0);
+    }
+    ck(miss == 0, "%s", "and the one below is as it was", miss);
+    /* 片方だけ読むだけに */
+    yes(mount(NULL, mnt2, NULL, MS_REMOUNT | MS_RDONLY, NULL), "one twin read-only");
+    no(open(b, O_WRONLY | O_CLOEXEC), EROFS, "write to it"), no(open(in(mnt2, "y"), O_CREAT | O_WRONLY | O_CLOEXEC, 0644), EROFS, "create in it"), no(unlink(b), EROFS, "unlink in it");
+    ck(same(b, "BB", 2) && put(a, "AA", 2) == 0 && put(in(mnt, "y"), "y", 1) == 0 && unlink(in(mnt, "y")) == 0, "%s", "the other is not", -1);
+    yes(umount(mnt), "umount one twin"), yes(umount(mnt2), "umount the other twin");
+    for (int i = 0; i < 2; i++)
+        close(l[i].fd);
+}
+
+/* 作る・開く・消すのとちゅうに外す: 外せたなら、もうだれも使っていない (すぐ O_EXCL で開ける、きれいに止めた印)。外せないなら EBUSY */
+static void comego(void) {
+    char img[300], b[16];
+    long miss = 0, out = 0, busy_n = 0, odd = 0, dirty = 0;
+    snprintf(img, sizeof img, "%s/c0.img", dir), mkfs(img, 4, 8192);
+    struct loop l = attach(img, 0);
+    struct statfs s, e;
+    yes(mount(l.dev, mnt, "ext4", 0, NULL), "mount to come and go");
+    mkdir(in(mnt, "w"), 0777), sync(), statfs(mnt, &s);
+    int *stop = mmap(NULL, BS, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    pid_t c[3];
+    for (int k = 0; k < 3; k++)
+        if (!(c[k] = fork())) {
+            char p[400];
+            for (unsigned i = 0; !*stop; i++) {
+                int n = snprintf(b, sizeof b, "%d-%u", k, i);
+                snprintf(p, sizeof p, "%s/w/%d-%u", mnt, k, i % 8);
+                int f = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+                if (f < 0) {
+                    miss += errno != ENOENT, usleep(50);
+                    continue;
+                }
+                miss += write(f, b, n) != n;
+                close(f);
+                f = open(p, O_RDONLY | O_CLOEXEC);
+                miss += f < 0 ? errno != ENOENT : read(f, p + 380, 16) != n || memcmp(p + 380, b, n);
+                if (f >= 0)
+                    close(f);
+                struct stat st;
+                for (int j = 0; j < 40; j++)
+                    miss += stat(p, &st) < 0 && errno != ENOENT;
+                if (i % 3 == 0)
+                    miss += unlink(p) < 0 && errno != ENOENT;
+            }
+            _exit(miss != 0);
+        }
+    for (int i = 0; i < 400; i++) {
+        if (umount(mnt) < 0) {
+            busy_n++, odd += errno != EBUSY, usleep(i * 37 % 400);
+            continue;
+        }
+        out++;
+        int f = open(l.dev, O_RDWR | O_EXCL | O_CLOEXEC);
+        odd += f < 0, close(f);
+        dirty += (sb16(l.dev, 58) & 1) != 1;
+        odd += mount(l.dev, mnt, "ext4", 0, NULL) != 0;
+        usleep(i * 37 % 400);
+    }
+    *stop = 1;
+    for (int k = 0, st; k < 3; k++)
+        waitpid(c[k], &st, 0), miss += st != 0;
+    printf("     unmounted %ld times, busy %ld times\n", out, busy_n);
+    ck(out > 5 && odd == 0, "%s", "umount while others open and create", odd);
+    ck(dirty == 0, "%s", "every umount left it clean", dirty);
+    ck(miss == 0, "%s", "and they never saw anything else", miss);
+    for (int i = 0; i < 24; i++) {
+        char n[16];
+        snprintf(n, sizeof n, "w/%d-%d", i / 8, i % 8), unlink(in(mnt, n));
+    }
+    sync(), statfs(mnt, &e);
+    ck(s.f_bfree == e.f_bfree && s.f_ffree == e.f_ffree, "%s", "nothing leaked", s.f_bfree - e.f_bfree);
+    yes(umount(mnt), "umount for good"), close(l.fd);
+}
+
 /* loop がひとつも残っていない (この像を指すもの) */
 static void leaks(void) {
     int left = 0;
@@ -619,7 +736,7 @@ int main(int argc, char **argv) {
     }
     for (size_t i = 0; i < sizeof big; i++)
         big[i] = i * 2654435761u >> 13;
-    void (*all[])(void) = {answers, broken, newway, given_up, unprivileged, detach, replay, full, nested, crowd, leaks};
+    void (*all[])(void) = {answers, broken, newway, given_up, unprivileged, detach, replay, full, nested, crowd, twins, comego, leaks};
     kinds(2), kinds(3), kinds(4);
     for (size_t i = 0; i < sizeof all / sizeof *all; i++)
         all[i]();

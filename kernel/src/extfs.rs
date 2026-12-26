@@ -338,7 +338,7 @@ mod late;
 mod more;
 use crate::block::FsDisk;
 pub use more::mount_dev;
-use more::{others, Want, BAD_ROOT, READ_ERROR, WRITE_ERROR};
+use more::{by_id, others, Want, BAD_ROOT, READ_ERROR, WRITE_ERROR};
 
 const MAGIC: u16 = 0xef53;
 const ROOT_INO: u32 = 2;
@@ -2143,15 +2143,13 @@ impl ExtFs {
     /// 起動のときに読んだルートの、根の inode
     pub fn root(self: &Rc<Self>) -> InodeRef {
         let _e = fs_lock();
-        // 大きなロックなしの作る・消す・開く・stat (fastdir.rs) の相手は、ルートの ext4 だけ
         ROOT_FS.set(self.clone());
-        if let Some(fs) = ROOT_FS.get() {
-            crate::fastdir::register(fs);
-        }
+        // 大きなロックなしの作る・消す・開く・stat (fastdir.rs)
+        crate::fastdir::register(|e, id| by_id(e, id).map(|fs| fs as &dyn crate::fastdir::FastFs));
         // 読みたいブロックを眠って読む (proc::io_restart)
         crate::proc::set_io_fetch(|id, b, n| {
             let e = fs_lock();
-            let Some(fs) = ROOT_FS.get().filter(|fs| fs.fs == id).or_else(|| others(&e).iter().find(|fs| fs.fs == id)).cloned() else { return false };
+            let Some(fs) = by_id(&e, id).cloned() else { return false };
             crate::proc::io_sleepable(|| fs.read_ahead(b, n as usize).map_or_else(|e| e == -crate::vfs::ERETRY, |k| k > 0))
         });
         // メモリが足りないときに、だれも写していない古いブロックを捨てる (Linux の super_block の shrinker)
@@ -2167,12 +2165,6 @@ impl ExtFs {
     // [lockless]
     fn is_root(&self) -> bool {
         ROOT_FS.get().is_some_and(|r| r.fs == self.fs)
-    }
-
-    /// vfs の id の 1 つめ (このファイルシステムの番号)
-    // [lockless]
-    pub fn fs_id(&self) -> usize {
-        self.fs
     }
 
     /// メモリが足りないとき (vm::reclaim の shrinker): だれも写していない、書いていない古いブロックを n こまで捨てる。ふだんは
@@ -2264,9 +2256,15 @@ impl ExtFs {
     fn check_rw(&self) -> Result<(), i64> {
         match () {
             _ if self.disk.gone() => Err(-EIO),
-            _ if self.no_write() || self.halted.load(Ordering::Relaxed) => Err(-EROFS),
+            _ if self.shut() => Err(-EROFS),
             _ => Ok(()),
         }
+    }
+
+    /// 新しく書かせない (こわれを見つけて止めたもの (on_error) は、前に書いたものの書き出しだけをつづける)
+    // [lockless]
+    fn shut(&self) -> bool {
+        self.no_write() || self.halted.load(Ordering::Relaxed)
     }
 
     // [lockless]
@@ -7079,7 +7077,7 @@ impl ExtFs {
             crate::file::FAST_WRITE[i].fetch_add(1, Ordering::Relaxed);
             None
         };
-        if self.no_write() || buf.is_empty() || buf.len() > FAST_APPEND_MAX || self.bsize != PGSIZE || !self.extents {
+        if self.shut() || buf.is_empty() || buf.len() > FAST_APPEND_MAX || self.bsize != PGSIZE || !self.extents {
             return refuse(4);
         }
         // io.max をこえて書いた人は、ふつうの道で待つ (blkcg::wait)
@@ -7370,7 +7368,7 @@ impl ExtFs {
     /// 書けないあいだに) 取る: statc::learn_new が、ext4 のロックをひとりで取って meta を引かずにすむように
     // [lockless]
     pub fn fast_create(self: &Rc<Self>, dir: u32, name: &str, mode: u32, c: &crate::cred::Cred) -> Option<(InodeRef, crate::file::Stat, u64)> {
-        if self.no_write() || name.len() > 255 || name.is_empty() || name == "." || name == ".." || self.fast_room().is_none() {
+        if self.shut() || name.len() > 255 || name.is_empty() || name == "." || name == ".." || self.fast_room().is_none() {
             return None;
         }
         // ディレクトリをなめてから書きかえるまで、ほかの作る・消すを入れない (いっしょに持つものどうし: Linux の i_rwsem)
@@ -7432,7 +7430,7 @@ impl ExtFs {
     /// ふつうの道が、パスの覚えを捨ててから (forget_path) 消す
     // [lockless]
     pub fn fast_unlink(&self, dir: u32, name: &str, c: &crate::cred::Cred) -> FastUnlink {
-        if self.no_write() || name.is_empty() || name == "." || name == ".." || self.fast_room().is_none() {
+        if self.shut() || name.is_empty() || name == "." || name == ".." || self.fast_room().is_none() {
             return FastUnlink::No;
         }
         let alone = !shared_here();
@@ -7598,7 +7596,7 @@ impl ExtFs {
     // [lockless]
     pub fn fast_open(self: &Rc<Self>, dir: u32, name: &str, ino: u32, perm: u32, want_dir: bool, c: &crate::cred::Cred) -> Option<InodeRef> {
         let write = perm & crate::cred::W != 0;
-        if (write && self.no_write()) || (write && want_dir) {
+        if write && (self.shut() || want_dir) {
             return None;
         }
         let _d = dir_lock(dir);
@@ -7625,10 +7623,6 @@ pub use crate::fastdir::FastUnlink;
 
 /// ロックなしの作る・消す・開く・stat (fastdir.rs) の相手 (ルートの ext4)
 impl crate::fastdir::FastFs for Rc<ExtFs> {
-    // [lockless]
-    fn fs_id(&self) -> usize {
-        ExtFs::fs_id(self)
-    }
     // [lockless]
     fn fast_create(&self, dir: u32, name: &str, mode: u32, c: &crate::cred::Cred) -> Option<(InodeRef, crate::file::Stat, u64)> {
         ExtFs::fast_create(self, dir, name, mode, c)

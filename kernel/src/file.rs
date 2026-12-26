@@ -134,8 +134,36 @@ pub trait FileLocks: Sync {
     }
 }
 
-/// いま置いてあるリースの数 (locks.rs。0 なら開くときにリースを見ない: ロックなしの open も使える)
+/// いま置いてあるリースの数 (locks.rs) と、Quiet を持つ人の数 (0 なら開くときにリースを見ない: ロックなしの open も使える)
 pub static LEASES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static QUIET: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// リースの数が n になった
+pub fn set_leases(n: usize) {
+    LEASES.store(n + QUIET.load(core::sync::atomic::Ordering::Relaxed), core::sync::atomic::Ordering::SeqCst);
+}
+
+/// 持っているあいだ、大きなロックなしの open (fast_open、fastdir) に、新しく開かせない: 開いている口を数えてから、リースを置く、
+/// ファイルシステムを外す・読むだけにするまで (Linux の generic_add_lease と do_dentry_open の smp_mb、mount_lock)。途中のものが fd を
+/// 置くまで待つ: ext4 のロックの中で開くものは、ひとりで取って放せば出ている (fastdir の still が、取ってから数を見る)。棚から出すものは、
+/// 棚のロックの中で数を見る (数える側は proc::each_open_file で同じロックを取る)
+pub struct Quiet(());
+
+impl Quiet {
+    pub fn new() -> Quiet {
+        QUIET.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        LEASES.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        drop(crate::smp::fs_lock());
+        Quiet(())
+    }
+}
+
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        QUIET.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+        LEASES.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 /// ふつうの道でいま開いている (切りつめている) 途中のファイル ((ファイルシステム, inode), 書く口か)
 static OPENING: crate::cell::Bkl<Vec<((usize, u64), bool)>> = crate::cell::Bkl::new(Vec::new());
@@ -1171,7 +1199,7 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
     // 書く口は棚を見ない (棚は読むだけの口のもの)。stat が古いとき (inode を書いたあと) も: 棚から出すときの許しは、この
     // stat で確かめたもの。どちらもふつうの道は覚えなおしてよいので、seen_set はしない。ディレクトリも (棚はふつうのファイルのもの)
     if acc != O_RDONLY as u64 || !fresh || dir {
-        if plain && let Some(fd) = crate::fastdir::fast_open(me, slot, key, st.ino, flags, base, mnt, epoch) {
+        if plain && let Some(fd) = crate::fastdir::fast_open(me, slot, key, (st.dev, st.ino), flags, base, mnt, epoch) {
             note(7);
             return Some(fd);
         }
@@ -1183,7 +1211,7 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
     let gate = gate_wait(files);
     let t = files.get();
     let mut shelf = t.shelf.0.lock();
-    // はじめに見たあとで、リースを置く人が来たか (locks::Placing: 数を増やしてから、この棚のロックの中で開いている口を数える)
+    // はじめに見たあとで、リースを置く人が来たか (Quiet: 数を増やしてから、この棚のロックの中で開いている口を数える)
     if LEASES.load(Relaxed) != 0 {
         drop(shelf);
         drop(gate);
@@ -1198,7 +1226,7 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
         drop(shelf);
         drop(gate);
         // 棚になければ、ext4 の名前と inode から新しく (Linux の open と同じく。パスは表の鍵: リンクをたどらずに着いたもの)
-        if plain && let Some(fd) = crate::fastdir::fast_open(me, slot, key, st.ino, flags, base, mnt, epoch) {
+        if plain && let Some(fd) = crate::fastdir::fast_open(me, slot, key, (st.dev, st.ino), flags, base, mnt, epoch) {
             note(7);
             return Some(fd);
         }

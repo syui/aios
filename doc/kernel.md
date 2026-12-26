@@ -204,7 +204,7 @@ extra が要るときは、core に入り口 (フック、登録の表、FileOps
 | AF_UNIX の gc とロックなしの読み書き | file.rs の closed と release_deferred (Linux の fput から release) | register_release_deferred、register_fast_rw_sock (unix.rs) |
 | ファイルの出来事 | vfs::notify (Linux の fsnotify) | inotify と fanotify (vfs::notify::register と register_fan) |
 | 名前のないものを開く (quirk tty-root-fdlink) | /dev/stdin や /proc/self/fd/N | sysfile::register_fd_link (procfs.rs) |
-| ロックなしの作る・消す・開く・stat | fastdir::FastFs の入り口 (Linux の RCU-walk が i_op を呼ぶところ) | ルートの ext4 がマウントしたとき |
+| ロックなしの作る・消す・開く・stat | fastdir::FastFs の入り口 (Linux の RCU-walk が i_op を呼ぶところ) | extfs.rs (番号から、マウントしている ext4 を) |
 
 LSM のフックの順と見るときも Linux と同じ: landlock が先、はじめの Err が勝つ。O_CREAT は作る前に security::path_mknod、
 開くのは作ったあとに security::file_open (開けなくても作ったものは残る)。link と rename でディレクトリをまたぐのは、
