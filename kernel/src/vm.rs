@@ -2156,9 +2156,10 @@ fn alloc_charged_fast() -> Option<*mut u8> {
     None
 }
 
-/// fork の前半 (PageTable::prefork): PTE を写した表 (領域はまだ空) と、写した領域
+/// fork の前半 (PageTable::prefork): PTE を写した表 (領域はまだ空) と、写した領域、写しはじめる前の PageTable::edits
 pub struct Prefork {
     pt: PageTable,
+    edits: usize,
     areas: Vec<(usize, usize, u8, bool)>,
 }
 
@@ -2221,6 +2222,9 @@ pub struct PageTable {
     /// 大きなロックを持ってこの表 (領域か PTE) を変えている途中の数。0 でないあいだ fast_fault は
     /// ふつうの道 (大きなロック) へ回る。変える側は増やしてから quiesce する (Mutating)
     mutators: AtomicUsize,
+    /// 大きなロックを持ってこの表を変えた数 (Mutating。かならず mutators を増やしてから): ロックの外で写した表 (prefork) が、まだ
+    /// いまのものか
+    edits: AtomicUsize,
     /// 領域の許しは変えて、ページのほうを少しずつそろえているとちゅうの mprotect の数 (resync)。そのあいだ、PTE をそのまま写す・
     /// 動かすもの (fork、mremap) は待つ (settled)
     uneven: AtomicUsize,
@@ -3268,7 +3272,7 @@ impl PageTable {
         let root = kalloc::alloc()? as *mut u64;
         init_root(root);
         TABLES.fetch_add(1, Ordering::Relaxed);
-        Some(Self { root, vmas: BTreeMap::new(), named: 0, name_dirs: (0, [0; 4]), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), uneven: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0), commit: 0, guards: 0 })
+        Some(Self { root, vmas: BTreeMap::new(), named: 0, name_dirs: (0, [0; 4]), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), edits: AtomicUsize::new(0), uneven: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0), commit: 0, guards: 0 })
     }
 
     /// exit で (大きなロックを持って、自分だけの表に。このあとすぐ捨てること): ページとテーブルを返すのは、この CPU が
@@ -5555,6 +5559,7 @@ impl PageTable {
     /// いなくなるのを待つ。返ったものを持っているあいだが「変えている途中」
     fn mutating(&self) -> Mutating {
         self.mutators.fetch_add(1, Ordering::SeqCst);
+        self.edits.fetch_add(1, Ordering::SeqCst);
         fence(Ordering::SeqCst);
         self.quiesce();
         Mutating(&self.mutators)
@@ -6116,12 +6121,13 @@ impl PageTable {
     }
 
     /// 領域ごとの (先頭, 終わり, prot, 共有か) (fork が PTE を写すときに見るもの)。fork でこわす領域 (wipe) は入れない:
-    /// 子は 0 のページから。共有メモリ (shmem) も: 子は、さわったときに写す (Linux の vma_needs_copy)
+    /// 子は 0 のページから。共有で写したファイル (shmem も) も: 子は、さわったときに写す (Linux の vma_needs_copy)。前は写していて、
+    /// fsync や穴あけと重なると、書いた印のつかない書ける写しや、もうないページが、子にのこった (test/forkmap.c)
     // [lockless]
     fn areas(&self) -> Option<Vec<(usize, usize, u8, bool)>> {
         let mut v = Vec::new();
         crate::heap::room_in(&mut v, self.vmas.len()).ok()?;
-        v.extend(self.vmas.iter().filter(|(_, v)| !v.wipe && !v.dontcopy && !v.shmem).map(|(&s, v)| (s, v.end, v.prot, v.shared)));
+        v.extend(self.vmas.iter().filter(|(_, v)| !v.wipe && !v.dontcopy && !(v.shared && matches!(v.back, Backing::File { .. }))).map(|(&s, v)| (s, v.end, v.prot, v.shared)));
         Some(v)
     }
 
@@ -6565,6 +6571,8 @@ impl PageTable {
     /// 変えたり読んだりするもの (スワップの追い出し、/proc) は、fast_users が 0 になるのを待つ (quiesce)
     // [lockless]
     pub fn prefork(&mut self) -> Option<Prefork> {
+        // 入る前に見る: このあとに変えはじめた人は、mutators のあとに edits を増やす
+        let edits = self.edits.load(Ordering::SeqCst);
         if !self.fast_enter() {
             return None;
         }
@@ -6577,16 +6585,16 @@ impl PageTable {
             // 親の PTE を書きこみ禁止にしたので、しくじっても消す
             fence(Ordering::SeqCst);
             flush_all_in(self.root_pa());
-            ok.then_some(Prefork { pt: new, areas })
+            ok.then_some(Prefork { pt: new, edits, areas })
         });
         self.fast_leave();
         r
     }
 
-    /// prefork で作っておいた表を使って fork を終える (大きなロックの中で)。そのあとに領域が変わっていれば (ないはず
-    /// だが) 捨てて、いつもの fork
+    /// prefork で作っておいた表を使って fork を終える (大きなロックの中で)。ロックを待つあいだに、だれかがこの表を変えていれば
+    /// (ファイルの切りつめ、穴あけ、スワップ) 捨てて、いつもの fork
     pub fn fork_from(&mut self, pre: Prefork) -> Option<PageTable> {
-        if self.areas()? != pre.areas {
+        if self.edits.load(Ordering::SeqCst) != pre.edits || self.areas()? != pre.areas {
             drop(pre);
             return self.fork();
         }

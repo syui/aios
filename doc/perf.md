@@ -760,7 +760,10 @@ munmap のあと、外した範囲にかかる 2 MiB と 1 GiB のまどのう�
 - **fork**: 大きなロックを取る前の syscall::fast で、PTE を写した新しい表を作っておき (prefork。自分だけの表のとき)、
   clone はロックの中で領域を写すだけ (fork_from)。写すあいだは fast_users を増やしておく。表を変えている人がいる、ス
   ワップがある、メモリが足りないときはいつもの fork へ。clone が使わなかったものは、その例外のおしまいに trap.rs が捨
-  てる。CLONE_CHILD_SETTID は、子がはじめて走るとき (forkret) にロックを放してから書く (Linux の schedule_tail)
+  てる。ロックを待つあいだに、だれかが親の表を変えていれば (PageTable::edits)、写しを捨てていつもの fork へ。共有で写した
+  ファイルのページは写さず、子が触ったときに (Linux の vma_needs_copy)。前は、写したあとの fsync や穴あけが子の表には届かず、
+  子の書いたものに書いた印がつかないこと (捨てられれば、なくなる) や、もうないページが見えつづけることがあった
+  (test/forkmap.c: 直す前は 200 回のうち 30 回)。CLONE_CHILD_SETTID は、子がはじめて走るとき (forkret) にロックを放してから書く (Linux の schedule_tail)
 - **exit と exec**: そのプロセスだけの表なら、ロックの中ではページ表の根を外すだけ (vm::PageTable::release_deferred)
   で、ページとテーブルは、その CPU がどのみちロックを放すところ (free_deferred) で返す (Linux の mmdrop)。外すのは mm
   を None にするのと同じロックの中なので、半分返した表はだれも見ない。領域 (ファイルの Rc) はロックの中で捨てる。アド
