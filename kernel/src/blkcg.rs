@@ -3,7 +3,10 @@
 //
 //   入れもの   io を持つ cgroup ごとに 1 つ (番号 1..NSLOT。0 は根: 数えない。根の io.stat はディスクの数)。親の番号と、
 //              ディスクの読み書きの数 (rbytes、wbytes、rios、wios: 子孫のものもふくむ。Linux の blkg_iostat を rstat で
-//              親へ足したもの)、io.stat に行を出すか (Linux の blkg ができた: 読み書きしたか、io.max を書いた)
+//              親へ足したもの)、io.stat に行を出すか (Linux の blkg ができた: 読み書きしたか、io.max を書いた)。数と上限は
+//              ディスクごと (Blkg。番号は block.rs の io_disks): root のあるディスク (0) のものはいつもあり、ほかはそのディスクを
+//              はじめて使ったときにつなぐ (つないだものは放さない: ロックなしでたどる)。loop の上のファイルシステムは、もとの
+//              ファイルのあるディスクに
 //   数える     読み書きしたタスクの入れもの (Proc の iocg: cgroup.rs が cgroup と入れものが変わるたびになおす) から根の
 //              手前まで (Linux の blk_cgroup_bio_start: バイトは bio ごと、回数は分けたあとの要求ごと)。カーネルの
 //              スレッド (書き出し) のものは根に
@@ -21,15 +24,19 @@
 //              決めてから (ACTIVE: Linux の blk_throtl_init のあとの blk_should_throtl)
 //   重さ       iocost (Linux の blk-iocost.c) が enable のあいだ (COST_ON: cgroup.rs の io.cost.qos)、v2 の入れものの
 //              読み書きの重さを入れものと祖先と根に足す (io.stat の cost.usage)。重さは io.cost.model の係数から
-//              (Linux の calc_vtime_cost: 前の読み書きの終わり (cursor) から 4096 ページより飛べば randio、でなければ
+//              (root のあるディスクだけ。Linux の calc_vtime_cost: 前の読み書きの終わり (cursor) から 4096 ページより飛べば randio、でなければ
 //              seqio に、ページの数 × page)。単位は vtime (1 秒 = 1 << 37: Linux の VTIME_PER_SEC)
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::*};
+use alloc::boxed::Box;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU64, Ordering::*};
 
 /// 入れものの数の上限 (番号 0 は根)
 pub const NSLOT: usize = 256;
 /// io.max の "max" (bps は U64_MAX、iops は UINT_MAX: Linux の throtl_grp)
 pub const BPS_MAX: u64 = u64::MAX;
 pub const IOPS_MAX: u64 = u32::MAX as u64;
+const NO_LIMIT: [u64; 4] = [BPS_MAX, BPS_MAX, IOPS_MAX, IOPS_MAX];
+/// どのディスクでもない (tmpfs の上の loop など): 数えない
+pub const NO_DISK: u8 = u8::MAX;
 /// 使わなかったぶんをためる長さ (Linux の DFL_THROTL_SLICE: HZ / 10)
 const SLICE_NS: u64 = 100_000_000;
 /// ディスクの上限を決めたことがある (Linux の blk_throtl_activated: io.max か blkio.throttle.* に書いた。消えない)
@@ -62,10 +69,18 @@ pub struct Blkcg {
     used: AtomicBool,
     /// 親の入れもの (0 は根)
     pub parent: AtomicU16,
-    /// io.stat に行を出す (Linux の blkg ができた)
-    seen: AtomicBool,
     /// v1 の木の入れもの (上限は自分のものだけ、数は local に)
     v1: AtomicBool,
+    /// root のあるディスク (0) のものと、つないだほかのディスクのもの
+    first: Blkg,
+}
+
+/// 入れものの、1 つのディスクのぶん (Linux の blkcg_gq と throtl_grp)
+struct Blkg {
+    disk: u8,
+    next_disk: AtomicPtr<Blkg>,
+    /// io.stat に行を出す (Linux の blkg ができた)
+    seen: AtomicBool,
     /// io.stat の数 (RBYTES WBYTES RIOS WIOS DBYTES DIOS)
     stat: [AtomicU64; 6],
     /// v1 の自分の数 (Linux の blkg の stat_bytes と stat_ios: ACTIVE のあとだけ)
@@ -81,17 +96,76 @@ pub struct Blkcg {
 
 impl Blkcg {
     const fn new() -> Self {
-        Blkcg {
-            used: AtomicBool::new(false),
-            parent: AtomicU16::new(0),
+        Blkcg { used: AtomicBool::new(false), parent: AtomicU16::new(0), v1: AtomicBool::new(false), first: Blkg::new(0) }
+    }
+
+    /// つないである、ディスクごとのもの
+    // [lockless]
+    fn disks(&self) -> impl Iterator<Item = &Blkg> {
+        // SAFETY: つないだ Blkg は放さない
+        core::iter::successors(Some(&self.first), |g| unsafe { g.next_disk.load(Acquire).as_ref() })
+    }
+
+    /// ディスク disk のもの (まだ使っていなければ None)
+    // [lockless]
+    fn find(&self, disk: u8) -> Option<&Blkg> {
+        self.disks().find(|g| g.disk == disk)
+    }
+
+    /// ディスク disk のもの。なければ終わりにつなぐ
+    // [lockless]
+    fn on(&self, disk: u8) -> &Blkg {
+        if let Some(g) = self.find(disk) {
+            return g;
+        }
+        let new = Box::into_raw(Box::new(Blkg::new(disk)));
+        let mut last = &self.first;
+        loop {
+            match last.next_disk.compare_exchange(core::ptr::null_mut(), new, AcqRel, Acquire) {
+                // SAFETY: つないだら放さない
+                Ok(_) => return unsafe { &*new },
+                // SAFETY: 同じ
+                Err(n) => last = unsafe { &*n },
+            }
+            if last.disk == disk {
+                // ほかの CPU が先に
+                // SAFETY: new はまだだれにも見せていない
+                drop(unsafe { Box::from_raw(new) });
+                return last;
+            }
+        }
+    }
+}
+
+impl Blkg {
+    const fn new(disk: u8) -> Self {
+        Blkg {
+            disk,
+            next_disk: AtomicPtr::new(core::ptr::null_mut()),
             seen: AtomicBool::new(false),
-            v1: AtomicBool::new(false),
             stat: [const { AtomicU64::new(0) }; 6],
             local: [const { AtomicU64::new(0) }; 4],
             lim: [AtomicU64::new(BPS_MAX), AtomicU64::new(BPS_MAX), AtomicU64::new(IOPS_MAX), AtomicU64::new(IOPS_MAX)],
             next: [const { AtomicU64::new(0) }; 4],
             cost: AtomicU64::new(0),
             cursor: AtomicU64::new(0),
+        }
+    }
+
+    /// 使っていないときの形に
+    fn clear(&self) {
+        self.seen.store(false, Relaxed);
+        for v in self.stat.iter().chain(&self.local).chain(&self.next).chain([&self.cost, &self.cursor]) {
+            v.store(0, Relaxed);
+        }
+        self.limit(NO_LIMIT);
+    }
+
+    /// 上限を lim に。待ちの時刻は新しく数えなおす (Linux の tg_conf_updated)
+    fn limit(&self, lim: [u64; 4]) {
+        for (i, v) in lim.into_iter().enumerate() {
+            self.lim[i].store(v, Relaxed);
+            self.next[i].store(0, Relaxed);
         }
     }
 }
@@ -120,21 +194,8 @@ fn chain(s: u16) -> impl Iterator<Item = &'static Blkcg> {
 pub fn create(parent: u16, v1: bool) -> Option<u16> {
     let (s, b) = SLOTS.iter().enumerate().skip(1).find(|(_, b)| !b.used.load(Acquire))?;
     b.parent.store(parent, Relaxed);
-    b.seen.store(false, Relaxed);
     b.v1.store(v1, Relaxed);
-    for v in &b.stat {
-        v.store(0, Relaxed);
-    }
-    for i in 0..4 {
-        b.local[i].store(0, Relaxed);
-        b.next[i].store(0, Relaxed);
-    }
-    b.lim[RBPS].store(BPS_MAX, Relaxed);
-    b.lim[WBPS].store(BPS_MAX, Relaxed);
-    b.lim[RIOPS].store(IOPS_MAX, Relaxed);
-    b.lim[WIOPS].store(IOPS_MAX, Relaxed);
-    b.cost.store(0, Relaxed);
-    b.cursor.store(0, Relaxed);
+    b.disks().for_each(Blkg::clear);
     b.used.store(true, Release);
     Some(s as u16)
 }
@@ -146,22 +207,31 @@ pub fn release(s: u16) {
     }
 }
 
-/// io.stat の数 (行を出さないなら None)
-pub fn stat(s: u16) -> Option<[u64; 6]> {
-    let b = get(s).filter(|b| b.seen.load(Relaxed))?;
+/// ディスクを外した (block.rs の free_disk): 数も上限も消える (Linux の blkg_destroy_all。番号は、あとでべつのディスクが使う)
+pub fn forget(disk: u8) {
+    SLOTS.iter().filter_map(|b| b.find(disk)).for_each(Blkg::clear);
+}
+
+/// io.stat の、ディスク disk の数 (行を出さないなら None)
+pub fn stat(s: u16, disk: u8) -> Option<[u64; 6]> {
+    let b = get(s)?.find(disk).filter(|b| b.seen.load(Relaxed))?;
     Some(core::array::from_fn(|i| b.stat[i].load(Relaxed)))
 }
 
 /// v1 の数 (blkio.throttle.io_service_bytes ほか: 行を出さないなら None。recursive なら子孫の和も: Linux の
 /// blkg_rwstat_recursive_sum。根は行がいつもある)
-pub fn stat_v1(s: u16, recursive: bool, root: bool) -> Option<[u64; 4]> {
-    let b = get(s).filter(|b| ACTIVE.load(Relaxed) && (root || b.seen.load(Relaxed)))?;
+pub fn stat_v1(s: u16, disk: u8, recursive: bool, root: bool) -> Option<[u64; 4]> {
+    let b = get(s)?;
+    let g = b.find(disk);
+    if !ACTIVE.load(Relaxed) || !(root || g.is_some_and(|g| g.seen.load(Relaxed))) {
+        return None;
+    }
     if !recursive {
-        return Some(core::array::from_fn(|i| b.local[i].load(Relaxed)));
+        return Some(core::array::from_fn(|i| g.map_or(0, |g| g.local[i].load(Relaxed))));
     }
     let mut v = [0; 4];
     for t in (1..NSLOT as u16).filter(|&t| chain(t).any(|x| core::ptr::eq(x, b))) {
-        let x = &SLOTS[t as usize];
+        let Some(x) = SLOTS[t as usize].find(disk) else { continue };
         for (i, v) in v.iter_mut().enumerate() {
             *v += x.local[i].load(Relaxed);
         }
@@ -171,10 +241,8 @@ pub fn stat_v1(s: u16, recursive: bool, root: bool) -> Option<[u64; 4]> {
 
 /// blkio.reset_stats (Linux の blkcg_reset_stats: その入れものの数を 0 に)
 pub fn reset_v1(s: u16) {
-    if let Some(b) = get(s) {
-        for i in 0..4 {
-            b.local[i].store(0, Relaxed);
-        }
+    for v in get(s).iter().flat_map(|b| b.disks()).flat_map(|g| &g.local) {
+        v.store(0, Relaxed);
     }
 }
 
@@ -184,20 +252,17 @@ pub fn activate() {
 }
 
 /// io.max の上限 (rbps wbps riops wiops)
-pub fn limits(s: u16) -> [u64; 4] {
-    get(s).map_or([BPS_MAX, BPS_MAX, IOPS_MAX, IOPS_MAX], |b| core::array::from_fn(|i| b.lim[i].load(Relaxed)))
+pub fn limits(s: u16, disk: u8) -> [u64; 4] {
+    get(s).and_then(|b| b.find(disk)).map_or(NO_LIMIT, |b| core::array::from_fn(|i| b.lim[i].load(Relaxed)))
 }
 
-/// io.max を書いた (Linux の blkg_conf_prep: その入れものと祖先に blkg を作る。上限は lim が Some のとき)。待ちの
-/// 時刻は新しく数えなおす (Linux の tg_conf_updated)
-pub fn configure(s: u16, lim: Option<[u64; 4]>) {
+/// ディスク disk の io.max を書いた (Linux の blkg_conf_prep: その入れものと祖先に blkg を作る。上限は lim が Some のとき)
+pub fn configure(s: u16, disk: u8, lim: Option<[u64; 4]>) {
     for b in chain(s) {
-        b.seen.store(true, Relaxed);
+        b.on(disk).seen.store(true, Relaxed);
     }
-    let (Some(b), Some(lim)) = (get(s), lim) else { return };
-    for i in 0..4 {
-        b.lim[i].store(lim[i], Relaxed);
-        b.next[i].store(0, Relaxed);
+    if let (Some(b), Some(lim)) = (get(s), lim) {
+        b.on(disk).limit(lim);
     }
 }
 
@@ -217,13 +282,13 @@ pub fn set_cost(on: bool, u: &[u64; 7]) {
 
 /// 入れもの s (0 は根) の読み書きの重さ (µs: Linux の cost.usage。vrate はいつも 100%)
 pub fn cost_us(s: u16) -> u64 {
-    let v = if s == 0 { ROOT_COST.load(Relaxed) } else { get(s).map_or(0, |b| b.cost.load(Relaxed)) };
+    let v = if s == 0 { ROOT_COST.load(Relaxed) } else { get(s).map_or(0, |b| b.first.cost.load(Relaxed)) };
     v / (VTIME_PER_SEC / 1_000_000)
 }
 
 /// 入れもの b がディスクの sector から bytes バイト読み書きする重さ (Linux の calc_vtime_cost_builtin)
 // [lockless]
-fn vcost(b: &Blkcg, write: bool, sector: u64, bytes: u64) -> u64 {
+fn vcost(b: &Blkg, write: bool, sector: u64, bytes: u64) -> u64 {
     let c = &COEF[write as usize];
     let sectors = bytes / 512;
     let cur = b.cursor.swap(sector + sectors, Relaxed);
@@ -232,15 +297,15 @@ fn vcost(b: &Blkcg, write: bool, sector: u64, bytes: u64) -> u64 {
     io + (sectors >> 3).max(1) * c[0].load(Relaxed)
 }
 
-/// bytes バイトを ios 回で捨てた (block.rs の count_hw: Linux の blk_cgroup_bio_start の BLKG_IOSTAT_DISCARD)。入れものと
+/// ディスク disk の bytes バイトを ios 回で捨てた (block.rs の count_hw: Linux の blk_cgroup_bio_start の BLKG_IOSTAT_DISCARD)。入れものと
 /// 祖先の io.stat の dbytes と dios に (v2 だけ。aios は捨てるのを io.max の上限にかけない)
-pub fn account_discard(bytes: u64, ios: u64) {
+pub fn account_discard(disk: u8, bytes: u64, ios: u64) {
     let Some(p) = crate::proc::try_current() else { return };
     let s = p.iocg;
     if s == 0 || p.kthread || get(s).is_some_and(|b| b.v1.load(Relaxed)) {
         return;
     }
-    for b in chain(s) {
+    for b in chain(s).map(|b| b.on(disk)) {
         b.seen.store(true, Relaxed);
         b.stat[DBYTES].fetch_add(bytes, Relaxed);
         b.stat[DIOS].fetch_add(ios, Relaxed);
@@ -258,16 +323,16 @@ fn early(p: &crate::proc::Proc) -> u16 {
     if p.memcg != 0 && !p.kthread && get(p.iocg).is_some_and(|b| !b.v1.load(Relaxed)) { p.iocg } else { 0 }
 }
 
-/// いまのタスクが、きれいだったブロック block (bytes バイト) を汚した: /proc/PID/io の write_bytes (Linux の
+/// いまのタスクが、ディスク disk (か NO_DISK) のきれいだったブロック block (bytes バイト) を汚した: /proc/PID/io の write_bytes (Linux の
 /// folio_account_dirtied) と、入れものの数に。もう数えたもの (paid) なら何もしない
 // [lockless]
-pub fn dirtied(block: u64, bytes: u64) {
+pub fn dirtied(disk: u8, block: u64, bytes: u64) {
     let Some(p) = crate::proc::try_current().filter(|p| !p.io_paid) else { return };
     p.ioac.add(crate::proc::IO_WRITE_BYTES, bytes);
     let s = early(p);
-    if s != 0 {
+    if s != 0 && disk != NO_DISK {
         let more = follows(&mut p.io_dirtied, block, bytes);
-        p.io_until = p.io_until.max(charge(s, true, block * bytes / 512, bytes, !more as u64));
+        p.io_until = p.io_until.max(charge(s, disk, true, block * bytes / 512, bytes, !more as u64));
     }
 }
 
@@ -279,10 +344,10 @@ fn follows(last: &mut u64, block: u64, bytes: u64) -> bool {
 
 /// 入れもの s のタスクが大きなロックなしの pwrite (vm::write_fast) で書いていたブロックが、きれいなものだったと、いまわかった
 /// (last は前のもの)。書いた人は、次に書く前に待つ (pace)
-pub fn dirtied_by(s: u16, last: &mut u64, block: u64, bytes: u64) {
-    if s != 0 {
+pub fn dirtied_by(s: u16, disk: u8, last: &mut u64, block: u64, bytes: u64) {
+    if s != 0 && disk != NO_DISK {
         let more = follows(last, block, bytes);
-        charge(s, true, block * bytes / 512, bytes, !more as u64);
+        charge(s, disk, true, block * bytes / 512, bytes, !more as u64);
     }
 }
 
@@ -295,14 +360,14 @@ pub fn paid<T>(f: impl FnOnce() -> T) -> T {
     r
 }
 
-/// ファイルに書くまえに (何も借りていないところ): 入れものが、もう 1 スライスより多く先まで使っていれば、そこまで待つ。1 度の大きな write
+/// ディスク disk のファイルに書くまえに (何も借りていないところ): 入れものが、もう 1 スライスより多く先まで使っていれば、そこまで待つ。1 度の大きな write
 /// が、上限よりずっと多く汚さないように (Linux の balance_dirty_pages)
-pub fn pace() {
+pub fn pace(disk: u8) {
     if crate::proc::current().io_paid || !crate::proc::may_throttle() {
         return;
     }
-    let limit = |b: &Blkcg, k: usize, max| if b.lim[k].load(Relaxed) < max { b.next[k].load(Relaxed) } else { 0 };
-    let until = chain(dirtier()).map(|b| limit(b, WBPS, BPS_MAX).max(limit(b, WIOPS, IOPS_MAX))).max().unwrap_or(0);
+    let limit = |b: &Blkg, k: usize, max| if b.lim[k].load(Relaxed) < max { b.next[k].load(Relaxed) } else { 0 };
+    let until = chain(dirtier()).filter_map(|b| b.find(disk)).map(|b| limit(b, WBPS, BPS_MAX).max(limit(b, WIOPS, IOPS_MAX))).max().unwrap_or(0);
     if until > crate::timer::uptime_ns() + SLICE_NS {
         let p = crate::proc::current();
         p.io_until = p.io_until.max(until);
@@ -310,19 +375,19 @@ pub fn pace() {
     }
 }
 
-/// ディスクの sector から bytes バイト、ios 回 読んだ・書いた (block.rs の count: 読み書きしたタスクの中で。大きなロック
+/// ディスク disk の sector から bytes バイト、ios 回 読んだ・書いた (block.rs の count: 読み書きしたタスクの中で。大きなロック
 /// なしでも)
-pub fn account(write: bool, sector: u64, bytes: u64, ios: u64) {
+pub fn account(disk: u8, write: bool, sector: u64, bytes: u64, ios: u64) {
     // 起動のとき (まだタスクがない) と、カーネルのスレッド (根にいる) は数えない
     let Some(p) = crate::proc::try_current() else { return };
     if p.iocg != 0 && !p.kthread && !(write && p.io_paid && early(p) != 0) {
-        p.io_until = p.io_until.max(charge(p.iocg, write, sector, bytes, ios));
+        p.io_until = p.io_until.max(charge(p.iocg, disk, write, sector, bytes, ios));
     }
 }
 
 /// 入れもの s と祖先に足す。io.max の上限をこえていれば、待つ時刻 (Proc の io_until。でなければ 0)
 // [lockless]
-fn charge(s: u16, write: bool, sector: u64, bytes: u64, ios: u64) -> u64 {
+fn charge(s: u16, disk: u8, write: bool, sector: u64, bytes: u64, ios: u64) -> u64 {
     let (sb, si) = if write { (WBYTES, WIOS) } else { (RBYTES, RIOS) };
     let (lb, li) = if write { (WBPS, WIOPS) } else { (RBPS, RIOPS) };
     let now = crate::timer::uptime_ns();
@@ -331,13 +396,13 @@ fn charge(s: u16, write: bool, sector: u64, bytes: u64, ios: u64) -> u64 {
     let v1 = get(s).is_some_and(|b| b.v1.load(Relaxed));
     // 重さは自分の cursor で決めて、祖先と根にも
     let cost = match get(s) {
-        Some(b) if !v1 && bytes != 0 && COST_ON.load(Relaxed) => vcost(b, write, sector, bytes),
+        Some(b) if !v1 && disk == 0 && bytes != 0 && COST_ON.load(Relaxed) => vcost(&b.first, write, sector, bytes),
         _ => 0,
     };
     if cost != 0 {
         ROOT_COST.fetch_add(cost, Relaxed);
     }
-    for (n, b) in chain(s).enumerate() {
+    for (n, b) in chain(s).map(|b| b.on(disk)).enumerate() {
         b.seen.store(true, Relaxed);
         if v1 {
             if n > 0 {

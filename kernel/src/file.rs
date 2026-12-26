@@ -16,6 +16,7 @@ pub const ESPIPE: i64 = 29;
 pub const EPIPE: i64 = 32;
 pub const ENOTDIR: i64 = 20;
 
+pub const O_EXCL: u32 = 0o200;
 pub const O_ACCMODE: u32 = 3;
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
@@ -74,18 +75,17 @@ pub fn release_deferred(force: bool) {
 
 static RELEASE_DEFERRED: crate::cell::Early<Option<fn(bool)>> = crate::cell::Early::new(None);
 
-/// AF_UNIX のソケットで送っている途中の、まだ受けとられていないファイルをみな f に (main.rs が register_sent で unix.rs のものを置く)
-pub fn each_sent(f: &mut dyn FnMut(&FileRef)) {
-    if let Some(each) = SENT.val() {
-        each(f);
-    }
+/// プロセスの fd のほかで持たれているファイルをみな f に: AF_UNIX で送っている途中のもの、loop のもと、スワップファイル (main.rs が
+/// on_each_kept でつなぐ)。プロセスの fd にもあるものは、2 度
+pub fn each_kept(f: &mut dyn FnMut(&FileRef)) {
+    KEPT.get().iter().for_each(|each| each(f));
 }
 
-type EachSent = fn(&mut dyn FnMut(&FileRef));
-static SENT: crate::cell::Early<Option<EachSent>> = crate::cell::Early::new(None);
+type EachKept = fn(&mut dyn FnMut(&FileRef));
+static KEPT: crate::cell::Bkl<alloc::vec::Vec<EachKept>> = crate::cell::Bkl::new(alloc::vec::Vec::new());
 
-pub fn register_sent(f: EachSent) {
-    SENT.set(Some(f));
+pub fn on_each_kept(f: EachKept) {
+    KEPT.get().push(f);
 }
 
 pub fn register_release_deferred(f: fn(bool)) {
@@ -301,6 +301,10 @@ pub trait FileOps: core::any::Any {
     /// ブロック装置なら (読むだけか、論理ブロックの大きさ) (Linux の bdev_read_only と bdev_logical_block_size: fuseblk の
     /// マウントのもとに)
     fn bdev(&self) -> Option<(bool, u32)> {
+        None
+    }
+    /// loop なら、もとのファイルのあるブロック装置の番号 (つないだものがブロック装置なら、それ)
+    fn under(&self) -> Option<(u32, u32)> {
         None
     }
     /// ちぎれずに書ける口なら (unit_min, unit_max) (Linux の FMODE_CAN_ATOMIC_WRITE: ディスクが atomic write を
@@ -1773,7 +1777,7 @@ pub fn read_sleepable(ino: &InodeRef, off: usize, dst: &mut [u8]) -> Result<usiz
         return ino.read_at(off, dst);
     }
     // 起動のとき (init の exec) は、まだ眠れるプロセスがない
-    if proc::try_current().is_none() {
+    if proc::try_current().is_none() || proc::awake_on() {
         return crate::vm::read_cached(ino, off, dst);
     }
     crate::vm::free_room(dst.len().min(256 << 10));

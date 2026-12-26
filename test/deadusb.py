@@ -38,6 +38,7 @@ top = os.path.dirname(here)
 out = os.path.join(top, "build", "deadusb-%d" % os.getpid())
 prog = "deadusb"  # /init にするもの (dropcache.py は自分のものに)
 MB = 1 << 20
+ROOT = "16M"
 READ, WRITE, FLUSH = 0, 1, 3
 MODS = "crc16 mbcache jbd2 ext4 scsi_common scsi_mod sd_mod usb-common usbcore xhci-hcd xhci-pci ehci-hcd ehci-pci usb-storage".split()
 
@@ -240,7 +241,7 @@ def tree(arm):
 def root(arm):
     to = os.path.join(out, "root-" + ("arm" if arm else "x86"))
     if not os.path.exists(to):
-        subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-E", "root_owner=0:0", "-d", tree(arm), to, "16M"], check=True, env=ENV, stderr=subprocess.DEVNULL)
+        subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-E", "root_owner=0:0", "-d", tree(arm), to, ROOT], check=True, env=ENV, stderr=subprocess.DEVNULL)
     return to
 
 

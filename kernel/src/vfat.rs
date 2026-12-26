@@ -79,7 +79,7 @@ impl Dev {
     /// 書きこみのキャッシュをディスクへ (loop なら、もとのファイルの fsync)
     fn flush(&self) -> Result<(), i64> {
         match self {
-            Dev::Part(p, _) => block::flush_part(p, true),
+            Dev::Part(p, _) => block::flush(p, true),
             Dev::Node(o, _) => o.fsync(),
         }
     }
@@ -233,20 +233,19 @@ pub fn mount_dev(source: Option<&str>, _data: &str, ro: bool) -> Result<InodeRef
     const EACCES: i64 = 13;
     const EBUSY: i64 = 16;
     let bd = crate::sysfile::lookup_bdev(source.ok_or_else(crate::why::inval)?)?;
-    MOUNTED.get().retain(|(_, w)| w.strong_count() > 0);
-    if let Some(fs) = MOUNTED.get().iter().find(|(d, _)| *d == bd).and_then(|(_, w)| w.upgrade()) {
-        if crate::vfs::sb_ro(fs.id) != ro {
-            return Err(-EBUSY);
-        }
-        return Ok(fs.root());
+    let find = || MOUNTED.get().iter().find(|(d, _)| *d == bd).and_then(|(_, w)| w.upgrade());
+    if crate::vfs::still_mounted(&|| find().map(|fs| fs.id))? {
+        let fs = find().ok_or(-EBUSY)?;
+        return if crate::vfs::sb_ro(fs.id) != ro { Err(-EBUSY) } else { Ok(fs.root()) };
     }
+    MOUNTED.get().retain(|(_, w)| w.strong_count() > 0);
     let (dev, dev_ro) = match block::part_of_dev(bd.0, bd.1) {
         Some(p) => {
             let ro = block::read_only(&p);
             (Dev::Part(p, block::DiskRef::new(&p, true)?), ro)
         }
         None => {
-            let Kind::Ops(o) = crate::file::open_blkdev(bd.0, bd.1, if ro { crate::file::O_RDONLY } else { crate::file::O_RDWR })? else { return Err(-6) };
+            let Kind::Ops(o) = crate::file::open_blkdev(bd.0, bd.1, crate::file::O_EXCL | if ro { crate::file::O_RDONLY } else { crate::file::O_RDWR })? else { return Err(-6) };
             let (dev_ro, lbs) = o.bdev().unwrap_or((false, SECTOR as u32));
             // 512 バイトずつ読み書きできないもの (Linux の「logical sector size too small for device」)
             if lbs as usize > SECTOR {

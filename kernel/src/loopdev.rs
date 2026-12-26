@@ -83,8 +83,6 @@ struct Dev {
     state: State,
     /// つないだファイル (Linux の lo_backing_file)
     file: Option<FileRef>,
-    /// そのファイルのあるマウントを外せないように
-    pin: Option<crate::vfs::Pin>,
     offset: u64,
     sizelimit: u64,
     flags: u32,
@@ -95,15 +93,22 @@ struct Dev {
     bsize: u32,
     /// 開いている口の数 (Linux の disk_openers)
     openers: usize,
+    /// ひとりじめしている口がある (O_EXCL とマウント。Linux の bd_holder)
+    held: bool,
 }
 
 impl Dev {
     fn new(num: u32) -> Dev {
-        Dev { num, state: State::Unbound, file: None, pin: None, offset: 0, sizelimit: 0, flags: 0, name: [0; LO_NAME_SIZE], size: 0, bsize: SECTOR as u32, openers: 0 }
+        Dev { num, state: State::Unbound, file: None, offset: 0, sizelimit: 0, flags: 0, name: [0; LO_NAME_SIZE], size: 0, bsize: SECTOR as u32, openers: 0, held: false }
     }
 }
 
 static DEVS: Bkl<BTreeMap<u32, Rc<RefCell<Dev>>>> = Bkl::new(BTreeMap::new());
+
+/// つないでいるファイルをみな f に (file::each_kept: そのマウントは、外すまで umount できない)
+pub fn each_kept(f: &mut dyn FnMut(&FileRef)) {
+    DEVS.get().values().filter_map(|d| d.try_borrow().ok()?.file.clone()).for_each(|x| f(&x));
+}
 
 fn dev(num: u32) -> Option<Rc<RefCell<Dev>>> {
     DEVS.get().get(&num).cloned()
@@ -139,14 +144,18 @@ pub fn init() {
     }
 }
 
-/// /dev/loopN を開く (Linux の lo_open: 外している途中なら ENXIO)
+/// /dev/loopN を開く (Linux の lo_open: 外している途中なら ENXIO。O_EXCL は、だれかがひとりじめしていれば EBUSY)
 fn open(minor: u32, flags: u32) -> Option<Result<Kind, i64>> {
     let d = dev(minor)?;
     if d.borrow().state == State::Rundown {
         return Some(Err(-ENXIO));
     }
+    let hold = flags & file::O_EXCL != 0;
+    if hold && core::mem::replace(&mut d.borrow_mut().held, true) {
+        return Some(Err(-EBUSY));
+    }
     d.borrow_mut().openers += 1;
-    Some(Ok(Kind::Ops(Rc::new(LoopFile { dev: d, write: flags & file::O_ACCMODE != file::O_RDONLY }))))
+    Some(Ok(Kind::Ops(Rc::new(LoopFile { dev: d, write: flags & file::O_ACCMODE != file::O_RDONLY, hold }))))
 }
 
 /// /dev/loop-control
@@ -201,6 +210,8 @@ pub struct LoopFile {
     dev: Rc<RefCell<Dev>>,
     /// 書く口 (Linux の BLK_OPEN_WRITE)
     write: bool,
+    /// ひとりじめしている口
+    hold: bool,
 }
 
 /// つないだファイルの大きさ (Linux の lo_calculate_size: offset を引き、sizelimit まで、セクタに切り下げ)
@@ -431,7 +442,6 @@ impl LoopFile {
         }
         d.bsize = bs;
         d.size = calc_size(&d, &f);
-        d.pin = f.borrow().node().map(|(_, s)| crate::vfs::Pin::new(s.mnt()));
         d.file = Some(f);
         d.state = State::Bound;
         Ok(0)
@@ -615,14 +625,31 @@ impl FileOps for LoopFile {
     fn size(&self) -> Option<i64> {
         Some(self.dev.borrow().size as i64)
     }
-    /// もとのファイルを (Linux の lo_req_flush の vfs_fsync)
+    /// もとのファイルだけを (Linux の lo_req_flush の vfs_fsync)。ほかのファイルシステムも書き出すと、この loop の上のものの書き出しの中から、
+    /// それをもう 1 度書き出すことになる
     fn fsync(&self) -> Result<(), i64> {
-        let f = self.dev.borrow().file.clone();
-        f.map_or(Ok(()), |f| crate::sysfile::sync_file(&f, Some(false)))
+        let Some(f) = self.dev.borrow().file.clone() else { return Ok(()) };
+        let i = match &f.borrow().kind {
+            Kind::Inode(i, _) => i.clone(),
+            Kind::Ops(o) => return o.fsync(),
+            _ => return Ok(()),
+        };
+        if crate::proc::awake_on() {
+            return i.sync_this(false);
+        }
+        crate::vfs::sync_one_wait(&i, Some(false))
     }
     fn bdev(&self) -> Option<(bool, u32)> {
         let d = self.dev.borrow();
         Some((d.flags & LO_FLAGS_READ_ONLY != 0, d.bsize))
+    }
+    fn under(&self) -> Option<(u32, u32)> {
+        let f = self.dev.borrow().file.clone()?;
+        match &f.borrow().kind {
+            Kind::Inode(i, _) => Some(crate::vfs::fs_dev(i.id().0)),
+            Kind::Ops(o) => Some(crate::vfs::decode_dev(o.stat().rdev)),
+            _ => None,
+        }
     }
     fn stat(&self) -> file::Stat {
         file::Stat::dev(crate::vfs::S_IFBLK | 0o660, crate::vfs::encode_dev((MAJOR, self.dev.borrow().num)))
@@ -661,6 +688,7 @@ impl Drop for LoopFile {
         let file = {
             let mut d = self.dev.borrow_mut();
             d.openers -= 1;
+            d.held &= !self.hold;
             if d.openers > 0 {
                 return;
             }
@@ -677,7 +705,6 @@ impl Drop for LoopFile {
             d.size = 0;
             d.bsize = SECTOR as u32;
             d.state = State::Unbound;
-            d.pin = None;
             d.file.take()
         };
         // つないだファイルを閉じるのは借りを返してから (下の loop の release が呼ばれることがある)

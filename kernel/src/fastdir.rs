@@ -302,6 +302,12 @@ pub fn root_fs_id() -> Option<usize> {
     root_fs().map(|fs| fs.fs_id())
 }
 
+/// ルートの ext4 のものの stat か
+// [lockless]
+pub fn on_root(st: &file::Stat) -> bool {
+    root_fs().is_some_and(|fs| crate::vfs::st_dev(fs.fs_id()) == st.dev)
+}
+
 /// ルートの ext4 (fs がその番号) の dir が、いまもある (消されていない) ディレクトリか: 読み終えた口の getdents64 (0 を返すだけ。
 /// 消したディレクトリなら ENOENT をふつうの道で) に
 // [lockless]

@@ -1,3 +1,5 @@
-# /etc/fstab: ルートと /boot はカーネルが決める (root= と ESP)。ここは swapon -a が読む swap の行だけ
+# /etc/fstab: ルートと /boot はカーネルが決める (root= と ESP)。ここは、ほかのディスク (mount -a) と swap (swapon -a)
+# UUID は blkid で。nofail は、なくてもしくじりにしない
 # <device>   <dir>  <type>  <options>
+#UUID=...    /data  ext4    noatime
 #/dev/vda3   none   swap    defaults

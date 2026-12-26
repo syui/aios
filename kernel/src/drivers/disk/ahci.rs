@@ -1209,7 +1209,7 @@ fn probe(p: &mut Port) {
 fn attach(k: usize) {
     let Some(i) = port(k).ident.as_ref() else { return };
     let index = block::next_sd();
-    let name = crate::usbstor::sd_name(index);
+    let name = block::disk_letters("sd", index);
     // queue/ に見せるもの (Linux の libata と sd: 1 つの要求は 65535 セクタまで、タグは NCQ の深さ)
     let hw = crate::blkqueue::Hw {
         rotational: !i.ssd,
@@ -1246,7 +1246,8 @@ fn attach(k: usize) {
         seq: 0,
         info: Vec::new(),
         dead: false,
-        lost: false,
+        hidden: None,
+        lost: 0,
         opens: 0,
         release: |_| {},
     };

@@ -2350,12 +2350,14 @@ pub fn emergency_remount() {
 /// あるか。写したもの (mmap) は、開いたものをもっている。もっていなければ (大きなロックなしの mmap)、書ける共有の写しだけ
 fn in_use_to_write(fs: usize) -> bool {
     let (mut writes, mut open) = (false, Vec::new());
-    crate::proc::each_open_file(|of| {
+    let mut see = |of: &crate::file::OpenFile| {
         if let Some((ino, _)) = of.node().filter(|n| n.0.id().0 == fs) {
             writes |= of.writable();
             open.push(ino.clone());
         }
-    });
+    };
+    crate::proc::each_open_file(&mut see);
+    crate::file::each_kept(&mut |f| _ = f.try_borrow().map(|of| see(&of)));
     crate::proc::each_vma(|v| {
         if let crate::vm::Backing::File { ino, .. } = &v.back
             && ino.id().0 == fs
@@ -2547,7 +2549,7 @@ pub const MNT_EXPIRE: u64 = 4;
 /// MNT_EXPIRE の印をつけたマウントの番号 (Linux の mnt_expiry_mark)
 static EXPIRING: crate::spinlock::SpinLock<Vec<u32>> = crate::spinlock::SpinLock::new(Vec::new());
 
-/// 使っている人 (開いたもの、写したもの、動かしているプログラム、cwd、根、送っている途中のもの、カーネル (Pin)) のいるマウントの番号 (Linux の
+/// 使っている人 (開いたもの、写したもの、動かしているプログラム、cwd、根、送っている途中のもの、loop のもと、スワップ) のいるマウントの番号 (Linux の
 /// mnt_count)。/dev/null などの装置と bind したソケットは、aios ではパスを持たないので数えない (名前つきのパイプは数える: node)
 fn users() -> alloc::collections::BTreeSet<u32> {
     let tables = all_tables();
@@ -2564,35 +2566,12 @@ fn users() -> alloc::collections::BTreeSet<u32> {
             crate::proc::Held::Name(n, id) => named(ns, n, Some(id.0)),
         });
     });
-    crate::file::each_sent(&mut |f| {
+    crate::file::each_kept(&mut |f| {
         if let Ok(of) = f.try_borrow() {
             used.extend(of.node().map(|(_, s)| s.mnt()));
         }
     });
-    used.extend(PINNED.get().iter());
     used
-}
-
-/// カーネルが使っているファイル (スワップファイル、loop につないだもの) のあるマウントの番号
-static PINNED: Bkl<Vec<u32>> = Bkl::new(Vec::new());
-
-/// マウント (番号) を外せないようにしておくしるし (Linux の mntget と、落とすときの mntput)
-pub struct Pin(u32);
-
-impl Pin {
-    pub fn new(mnt: u32) -> Pin {
-        PINNED.get().push(mnt);
-        Pin(mnt)
-    }
-}
-
-impl Drop for Pin {
-    fn drop(&mut self) {
-        let l = PINNED.get();
-        if let Some(i) = l.iter().position(|&m| m == self.0) {
-            l.swap_remove(i);
-        }
-    }
 }
 
 /// path (たどったあと) に、あとからかぶせたものがあれば、そのいちばん上の根 (Linux の LOOKUP_MOUNTPOINT の handle_lookup_down):
@@ -2771,30 +2750,6 @@ pub fn leave_later() {
     }
 }
 
-/// 外したファイルシステムの片づけ (extfs::reap: 書いて、ディスクを放す。のこりがあれば true)
-static REAPER: Bkl<Option<fn() -> bool>> = Bkl::new(None);
-/// 外したばかりのものがある (その人のシステムコールの終わりに) か、まだ使っている人がいた (書き出しのスレッドの回ごとに)
-static BURY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static BURY_LATER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-pub fn register_reaper(f: fn() -> bool) {
-    *REAPER.get() = Some(f);
-}
-
-/// ファイルシステムが、どこにもマウントしていないものになった (Inode::unmounted から): あとで片づける
-pub fn bury() {
-    BURY.store(true, core::sync::atomic::Ordering::Relaxed);
-}
-
-fn reap() {
-    use core::sync::atomic::Ordering::Relaxed;
-    BURY.store(false, Relaxed);
-    if let Some(f) = *REAPER.get() {
-        let more = f();
-        BURY_LATER.store(more, Relaxed);
-    }
-}
-
 /// ファイルシステム fs を外した: パスの覚えが、その inode を持ったままにしない
 pub fn forget_fs(fs: usize) {
     PATHS.get().retain(|_, e| !e.found.as_ref().is_some_and(|(_, x)| x.id().0 == fs));
@@ -2802,8 +2757,7 @@ pub fn forget_fs(fs: usize) {
 
 /// tidy に、することがあるか
 pub fn untidy() -> bool {
-    use core::sync::atomic::Ordering::Relaxed;
-    LATER_ANY.load(Relaxed) || SWEEP.load(Relaxed) || BURY.load(Relaxed)
+    LATER_ANY.load(core::sync::atomic::Ordering::Relaxed) || SWEEP.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// 手放したものがあれば、もうだれも使っていない外したマウントを片づける (システムコールの終わりと、プロセスの終わりに)
@@ -2815,9 +2769,6 @@ pub fn tidy() {
     }
     if SWEEP.load(core::sync::atomic::Ordering::Relaxed) {
         sweep();
-    }
-    if BURY.load(core::sync::atomic::Ordering::Relaxed) {
-        reap();
     }
 }
 
@@ -3316,6 +3267,12 @@ pub fn detached_new(root: InodeRef, source: &str, fstype: &str, ro: bool, attrs:
     Ok(detach(alloc::vec![Rc::new(m)]))
 }
 
+/// 作ったのに、マウントしなかったファイルシステム (mount(2) のとちゅうでだめになった、fsmount しないで口を閉じた): 口のない、はなれた
+/// マウントにして捨てる。ほかにマウントがなければ、片づけ (sweep) が Inode::unmounted を呼んで、装置を放す
+pub fn unused(root: InodeRef) {
+    detach(alloc::vec![Rc::new(Mount::new(root, "none", "none", true, 0))]);
+}
+
 /// 木 mounts を、はなれたマウントに。番号を返す
 fn detach(mounts: Vec<Rc<Mount>>) -> u32 {
     let mounts: Table = mounts.into();
@@ -3576,6 +3533,24 @@ fn all_roots() -> Vec<InodeRef> {
         roots.extend(t.list.borrow().iter().map(|m| m.root.clone()));
     }
     roots
+}
+
+/// 同じ装置を、もうマウントしているか (find は、その装置の、まだあるファイルシステムの番号)。外したばかりのものは、いま書いて止めて
+/// いるか、書き出しのスレッドなどが少しのあいだ持っている: なくなるのを待つ (Linux の grab_super)。使いまわすと、読むだけかの印も、
+/// 覚えた中身も、外す前のものになる
+pub fn still_mounted(find: &dyn Fn() -> Option<usize>) -> Result<bool, i64> {
+    let end = crate::timer::uptime_ns() + 30_000_000_000;
+    while let Some(fs) = find() {
+        if fs_mounted(fs) {
+            return Ok(true);
+        }
+        let now = crate::timer::uptime_ns();
+        if now >= end {
+            return Err(-16);
+        }
+        crate::proc::sleep_until_ns(&raw const GONE_FS as usize, now + 1_000_000)?;
+    }
+    Ok(false)
 }
 
 /// ファイルシステム fs が、どこかにマウントしてあるか
@@ -3979,9 +3954,6 @@ extern "C" fn flusher() -> ! {
                 *FLUSH_WANTED.get() = true;
             }
             flush_pass();
-            if BURY_LATER.load(Relaxed) {
-                reap();
-            }
         });
         FLUSH_PASSES.get().1 += 1;
         crate::proc::wakeup(flush_done_chan());

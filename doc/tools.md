@@ -98,6 +98,29 @@ dmesg -T                               # カーネル (/proc/kmsg)。-w、-l err
 「この時刻に、ここまで」を `/var/log/init.at/UNIT` に書き (user/src/lib/logmark.rs)、`journalctl` がそこから行の時刻を引く (1 秒まで)。
 しるしのつく前からあった行は `(no time)` と出て、`--since`、`--until`、`-b` では、何行はずしたかを言う。
 
+## ディスク (mount、umount、blkid、/etc/fstab)
+
+どれも 1 つの小さなプログラム (user/src/bin/mount.rs)。オプションと終わりの番号は util-linux と同じ (test/mountcmds.sh)。
+
+```sh
+blkid                                  # どのディスクに何があるか: UUID、LABEL、TYPE。1 つだけなら blkid -s UUID -o value /dev/sda1
+sudo mkfs.ext4 -L data /dev/sda1       # (e2fsprogs)
+sudo mount UUID=... /data              # 種類は中身から決める (ext4、ext3、ext2、vfat、ntfs3)。ファイルなら loop に。-m で /data も作る
+sudo mount -o remount,ro /data         # --bind、--rbind、--move も
+sudo umount /data                      # 使っていれば、だれが何を使っているかを言う。-R は中のものも、-l は使っていても
+```
+
+起動のときにつけるものは `/etc/fstab` に。名前 (sda) はつながった順で変わるので `UUID=` で書く:
+
+```
+UUID=1b4e28ba-2fa1-11d2-883f-0016d3cca427  /data  ext4  noatime
+```
+
+fstab.service (`mount -a --wait=10 --guard`) が、ほかのサービスより先につける。USB のディスクのように、あとから出てくるものは、合わせて 10 秒まで
+待つ。つけられなければ、そのまま起動して、fstab.service が failed になり (`aios health`、`systemctl status fstab`)、そのディレクトリは**空の
+読むだけ**になる (`df` に missing と出る): データベースが、ディスクがないと知らずに、ルートのディスクに空のものを新しく作りはじめない。直ったら
+`sudo mount /data`。`nofail` のものは、なくてもしくじりにせず、ディレクトリもそのまま。同じ UUID のディスクが 2 つある (まるごと写した) ときは、どちらもつけない。
+
 ## パッケージを戻す (ap log と ap undo)
 
 「きのうまで動いていたのに」のとき、何が変わったかを見て、1 回ぶんを前に戻す (pacman にはない)。

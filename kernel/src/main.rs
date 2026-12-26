@@ -296,7 +296,9 @@ pub extern "C" fn kmain() -> ! {
     vfs::notify::register_fan(&fanotify::OPS);
     // AF_UNIX: fd を閉じたあとの gc (システムコールの終わり) と、大きなロックなしの read / write (syscall::fast)
     file::register_release_deferred(unix::gc_check);
-    file::register_sent(unix::each_sent);
+    file::on_each_kept(unix::each_sent);
+    file::on_each_kept(loopdev::each_kept);
+    file::on_each_kept(swap::each_kept);
     file::register_fast_rw_sock(unix::fast_rw);
     syscall::register(socket::SYSCALLS, socket::sys);
     syscall::register(module::SYSCALLS, module::sys);
@@ -371,10 +373,10 @@ pub extern "C" fn kmain() -> ! {
     // FUSE (/dev/fuse とマウント: fuse.rs)
     vfs::register_filesystem("fuse", fuse::mount);
     vfs::register_filesystem_dev("fuseblk", fuse::mount_blk);
-    // ルートでないディスクの ext4 (ext2 と ext3 の名前でも。Linux の ext4_init_fs の順)
-    vfs::register_filesystem_dev("ext3", extfs::mount_ext3);
-    vfs::register_filesystem_dev("ext2", extfs::mount_ext2);
-    vfs::register_filesystem_dev("ext4", extfs::mount_ext4);
+    // ルートのほかの ext4 (Linux の ext4_init_fs の順)
+    vfs::register_filesystem_dev("ext3", |s, d, ro| extfs::mount_dev("ext3", s, d, ro));
+    vfs::register_filesystem_dev("ext2", |s, d, ro| extfs::mount_dev("ext2", s, d, ro));
+    vfs::register_filesystem_dev("ext4", |s, d, ro| extfs::mount_dev("ext4", s, d, ro));
     vfs::register_filesystem_dev("vfat", vfat::mount_dev);
     // mount が装置を見てつける名前は ntfs (Linux では、いまは別の口)
     vfs::register_filesystem_dev("ntfs3", ntfs::mount_dev);

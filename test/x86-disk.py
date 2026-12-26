@@ -3,6 +3,7 @@
 #   BUSYBOX は静的な x86_64 のもの。カーネルはここでビルドする (AIOS_KERNEL に ELF があればそれを)。/dev/kvm が使えれば KVM で
 #   ほかの OS のはいった NVMe (GPT に ESP と、読めない中身の区画と、ext4) と、USB のストレージ 2 つ (root の ext4 と ESP のある
 #   もの、ただの ext4 のもの) をつないで起こし、触ってはいけないディスクは、終わったあとに 1 バイトも変わっていないことを見る。
+#   同じ像を virtio-blk や 2 台の NVMe にもして、2 台めも見えるか、書いてよいか、root にできるかも。
 #   USB のコントローラは AIOS_USB (qemu-xhci。usb-ehci で EHCI)。AIOS_QEMU_ARGS は QEMU にそのまま足す。しくじった数を終了コードで
 import binascii
 import hashlib
@@ -28,7 +29,7 @@ mount -t proc proc /proc; mount -t sysfs sys /sys
 echo "root: $(cat /which) on $(grep ' / ' /proc/mounts | cut -d' ' -f1,3)"
 echo "boot: $(cat /boot/esp 2>&1)"
 echo "disks: $(awk 'NR>2 {print $4}' /proc/partitions | sort | tr '\n' ' ')"
-for d in sda sdb nvme0n1; do
+for d in sda sdb vda vdb nvme0n1 nvme1n1; do
   [ -e /dev/$d ] || continue
   if dd if=/dev/zero of=/dev/$d bs=512 seek=40 count=1 conv=notrunc 2>/tmp/e; then w=yes; else w=$(sed -n 's/.*: //p' /tmp/e | head -1); fi
   echo "write $d: $w (ro $(blockdev --getro /dev/$d), $(cat /sys/block/$d/ro))"
@@ -147,15 +148,20 @@ def kernel():
     return os.path.join(out, "target", "x86_64-unknown-none", "release", "aios")
 
 
-def boot(elf, name, args):
+USB = ("nvme:nvme", "usb:stick", "usb:other")
+
+
+def boot(elf, name, args, disks=USB):
+    """disks は (つなぎ方:像) を、つなぐ順に"""
     accel = os.environ.get("AIOS_ACCEL", "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
     img = lambda n: os.path.join(out, "img", n + ".img")
     qemu = ["qemu-system-x86_64", "-M", "q35", "-accel", accel, "-cpu", "host" if accel == "kvm" else "max", "-smp", "4", "-m", "2G", "-nographic", "-no-reboot",
             "-kernel", elf, "-append", "console=ttyS0 " + args,
-            "-drive", "if=none,id=n,format=raw,cache=writeback,file=" + img("nvme"), "-device", "nvme,drive=n,serial=win",
-            "-device", os.environ.get("AIOS_USB", "qemu-xhci"),
-            "-drive", "if=none,id=s,format=raw,file=" + img("stick"), "-device", "usb-storage,drive=s,port=1",
-            "-drive", "if=none,id=o,format=raw,file=" + img("other"), "-device", "usb-storage,drive=o,port=2"]
+            "-device", os.environ.get("AIOS_USB", "qemu-xhci")]
+    for k, d in enumerate(disks):
+        bus, image = d.split(":")
+        qemu += ["-drive", "if=none,id=d%d,format=raw,cache=writeback,file=%s" % (k, img(image)),
+                 "-device", {"nvme": "nvme,serial=n%d" % k, "usb": "usb-storage,port=%d" % k, "virtio": "virtio-blk-pci"}[bus] + ",drive=d%d" % k]
     p = subprocess.Popen(qemu + os.environ.get("AIOS_QEMU_ARGS", "").split(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     buf, end = b"", time.time() + 180
     while time.time() < end and p.poll() is None and b"panic:" not in buf and b"x86-disk: done" not in buf:
@@ -219,6 +225,19 @@ def main():
           ["root: stick on /dev/sda2 ext4", "nvme0n1 nvme0n1p1 nvme0n1p2 nvme0n1p3", "write nvme0n1: yes (ro 0, 0)", "write sdb: yes (ro 0, 0)", "count: 4"] + good, [])
     log = boot(elf, "nvme", "root=/dev/nvme0n1p3")
     check("root on the NVMe disk by name", log, ["root: nvme on /dev/nvme0n1p3 ext4", "boot: win", "write nvme0n1: yes", "count: 1", "fsync: ok"] + good, ["stick", "other"])
+    # 2 台めの virtio-blk と NVMe
+    log = boot(elf, "more", "rd.modules_load=nvme root=PARTUUID=%s" % stick, ("virtio:stick", "nvme:nvme", "nvme:other"))
+    check("two NVMe disks beside a virtio root are there, and nothing writes to them", log,
+          ["root: stick on /dev/vda2 ext4", "disks: nvme0n1 nvme0n1p1 nvme0n1p2 nvme0n1p3 nvme1n1 nvme1n1p1 vda vda1 vda2 \n", "write vda: yes (ro 0, 0)",
+           "write nvme0n1: Operation not permitted (ro 1, 1)", "write nvme1n1: Operation not permitted (ro 1, 1)"] + good, ["nvme", "other"])
+    log = boot(elf, "more-hidden", "rd.modules_load=nvme root=PARTUUID=%s" % linux, ("virtio:other", "nvme:nvme"))
+    check("... and are not taken as the root", log, ["block: PARTUUID=%s not found" % linux], ["nvme", "other"])
+    log = boot(elf, "more-nvme", "root=/dev/nvme1n1p1", ("nvme:nvme", "nvme:other", "virtio:stick"))
+    check("root on the second NVMe disk by name: the others are not written to", log,
+          ["root: other on /dev/nvme1n1p1 ext4", "write nvme1n1: yes (ro 0, 0)", "write nvme0n1: Operation not permitted (ro 1, 1)", "write vda: Operation not permitted (ro 1, 1)"] + good, ["nvme", "stick"])
+    log = boot(elf, "more-virtio", "aios.disks=all root=/dev/vdb1", ("virtio:stick", "virtio:other", "nvme:nvme"))
+    check("root on the second virtio disk by name, aios.disks=all", log,
+          ["root: other on /dev/vdb1 ext4", "write vda: yes (ro 0, 0)", "write vdb: yes (ro 0, 0)", "write nvme0n1: yes (ro 0, 0)"] + good, [])
     print("x86-disk: %d failed" % bad)
     return min(bad, 125)
 

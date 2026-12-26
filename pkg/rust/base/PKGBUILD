@@ -3,7 +3,7 @@
 pkgname=base
 pkgver=0.0.1
 pkgrel=1
-pkgdesc='aios base system: init, aish (and its basic plugins), aipkg, systemctl, login, which, swapon and /etc'
+pkgdesc='aios base system: init, aish (and its basic plugins), aipkg, systemctl, login, which, mount, swapon and /etc'
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
 # base + aikernel + aiboot で使える aios になる (Arch の base + linux のように)。
@@ -73,7 +73,7 @@ package() {
     ln -s usr/lib "$pkgdir/lib64"
     ln -s lib "$pkgdir/usr/lib64"
   fi
-  for p in init aish aipkg fetch systemctl journalctl dmesg login passwd su which mkswap swapon free resize aios aiosd aiwatch ip networkd timesyncd chsh modprobe useradd sysctl aibox; do
+  for p in init aish aipkg fetch systemctl journalctl dmesg login passwd su which mkswap swapon mount free resize aios aiosd aiwatch ip networkd timesyncd chsh modprobe useradd sysctl aibox; do
     install -m755 "$bin/$p" "$pkgdir/usr/bin/$p"
   done
   # カーネルは /init を動かす
@@ -84,6 +84,8 @@ package() {
     ln -s systemctl "$pkgdir/usr/bin/$p"
   done
   ln -s swapon "$pkgdir/usr/bin/swapoff"
+  ln -s mount "$pkgdir/usr/bin/umount"
+  ln -s mount "$pkgdir/usr/bin/blkid"
   # networkctl list | status | reload | reconfigure IF | renew IF
   ln -s networkd "$pkgdir/usr/bin/networkctl"
   for p in lsmod rmmod insmod; do

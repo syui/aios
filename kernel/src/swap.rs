@@ -58,15 +58,18 @@ const BAD: u16 = u16::MAX;
 /// スワップに使うもの
 pub enum Source {
     Part(Part),
-    /// ext4 の上のファイル (と、そのマウントの番号)
-    File(crate::vfs::InodeRef, u32),
+    /// ext4 の上のファイル (と、使っているあいだ持つ口: 書いている人として数える)
+    File(crate::vfs::InodeRef, crate::file::FileRef),
 }
 
 struct Area {
     part: Part,
     /// ファイルなら、そのページの場所 (ファイルのページ, 区画の中のセクタ, ページ数)。区画なら空
     map: Vec<(u64, u64, u64)>,
-    file: Option<(crate::vfs::InodeRef, crate::vfs::Pin)>,
+    file: Option<crate::vfs::InodeRef>,
+    kept: Option<crate::file::FileRef>,
+    /// 区画なら、そのひとりじめ: 抜かれても、番号がべつのディスクのものにならない
+    _hold: Option<block::DiskRef>,
     name: String,
     key: (usize, u64),
     /// スロットごとの参照の数 (0 は空き、BAD は見出しと悪いページ)
@@ -145,7 +148,12 @@ fn key(src: &Source) -> (usize, u64) {
 }
 
 fn swap_file(a: &Area) -> Option<&crate::extfs::ExtInode> {
-    a.file.as_ref()?.0.as_any().downcast_ref::<crate::extfs::ExtInode>()
+    a.file.as_ref()?.as_any().downcast_ref::<crate::extfs::ExtInode>()
+}
+
+/// スワップファイルをみな f に (file::each_kept: そのマウントは umount も読むだけにもできない)
+pub fn each_kept(f: &mut dyn FnMut(&crate::file::FileRef)) {
+    areas().iter().flatten().filter_map(|a| a.kept.clone()).for_each(|x| f(&x));
 }
 
 /// swapon: 区画かファイル (名前は name) をスワップに使う
@@ -155,15 +163,12 @@ pub fn on(src: Source, name: String) -> Result<(), i64> {
     }
     let i = areas().iter().position(|a| a.is_none()).ok_or(-EPERM)?;
     // マウントしているものなどは、だめ (Linux の claim_swapfile)
-    if let Source::Part(p) = &src
-        && block::claimed(p)
-    {
-        return Err(-EBUSY);
-    }
-    let k = key(&src);
+    let hold = if let Source::Part(p) = &src { Some(block::DiskRef::new(p, true)?) } else { None };
+    let (k, mut kept) = (key(&src), None);
     let (part, map, file, max) = match src {
         Source::Part(p) => (p, Vec::new(), None, p.len as usize * SECTOR / PGSIZE),
-        Source::File(ino, mnt) => {
+        Source::File(ino, f) => {
+            kept = Some(f);
             let ext = ino.as_any().downcast_ref::<crate::extfs::ExtInode>().ok_or_else(|| crate::why::inval())?;
             // ファイルの書きかけを出してから (Linux の iomap_swapfile_activate の vfs_fsync)。ほかの人の書き出しの途中なら、また
             crate::vfs::sync_all_wait();
@@ -179,13 +184,13 @@ pub fn on(src: Source, name: String) -> Result<(), i64> {
             };
             let max = map.last().map_or(0, |&(p, _, n)| (p + n) as usize);
             // ファイルのページは、はじめから穴なくつづいている
-            if map.first().is_none_or(|&(p, _, _)| p != 0) {
+            if block::on_file(&ext.part()) || map.first().is_none_or(|&(p, _, _)| p != 0) {
                 return Err(crate::why::inval());
             }
-            (ext.part(), map, Some((ino, crate::vfs::Pin::new(mnt))), max)
+            (ext.part(), map, Some(ino), max)
         }
     };
-    let mut a = Area { part, map, file, name, key: k, refs: Vec::new(), owner: Vec::new(), size: 0, used: 0, next: 1, draining: false, give_up: false, broken: false };
+    let mut a = Area { part, map, file, kept, _hold: hold, name, key: k, refs: Vec::new(), owner: Vec::new(), size: 0, used: 0, next: 1, draining: false, give_up: false, broken: false };
     let mut h = vec![0u8; PGSIZE];
     block::read_part(&a.part, sector_of_page(&a, 0), &mut h)?;
     if &h[PGSIZE - 10..] != b"SWAPSPACE2" || u32_at(&h, 1024) != 1 {
@@ -675,7 +680,7 @@ fn source(pathp: usize) -> Result<(Source, String), i64> {
         return Err(-cred::EPERM);
     }
     let path = crate::sysfile::user_str(pathp)?;
-    let (full, ino) = crate::sysfile::at_full(crate::sysfile::AT_FDCWD, &path, 0)?;
+    let (at, ino) = crate::sysfile::at_full(crate::sysfile::AT_FDCWD, &path, 0)?;
     match ino.meta().mode & vfs::S_IFMT {
         vfs::S_IFBLK => {
             let (ma, mi) = crate::fs::dev_of(&ino).ok_or_else(|| crate::why::inval())?;
@@ -685,7 +690,8 @@ fn source(pathp: usize) -> Result<(Source, String), i64> {
         }
         vfs::S_IFREG => {
             let name = if path.starts_with('/') { path } else { alloc::format!("/{}/{}", crate::home::plain(&crate::proc::current().files().cwd()), path).replace("//", "/") };
-            Ok((Source::File(ino, crate::home::Spot::new(full).mnt()), name))
+            let f = crate::file::new(crate::file::Kind::Inode(ino.clone(), crate::home::Spot::new(at)), crate::file::O_RDWR);
+            Ok((Source::File(ino, f), name))
         }
         _ => Err(crate::why::inval()),
     }

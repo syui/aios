@@ -84,11 +84,6 @@ impl Journal {
         self.seq
     }
 
-    /// 回復の印を立ててある (きれいに止めていない)
-    pub(super) fn marked(&self) -> bool {
-        self.marked
-    }
-
     /// 1 つのトランザクションに使えるブロックの数
     // [lockless]
     pub fn capacity(&self) -> usize {
@@ -104,11 +99,6 @@ impl Journal {
         put_be32(b, 4, kind);
         put_be32(b, 8, seq);
     }
-}
-
-/// ディスクへ書く。sleep なら眠って待つ (眠って書く書き出し: extfs の flush_sleeping。buf はそのあいだ呼ぶ側のもの)
-pub(super) fn bwrite(p: &crate::block::Part, sector: u64, buf: &[u8], sleep: bool) -> Result<(), i64> {
-    if sleep { crate::block::write_wait(p, sector, buf) } else { crate::block::write(p, sector, buf) }
 }
 
 impl Journal {
@@ -135,7 +125,7 @@ impl Journal {
 impl ExtFs {
     fn jwrite(&self, j: &Journal, lb: u32, data: &[u8], sleep: bool) -> Result<(), i64> {
         let spb = (self.bsize / crate::block::SECTOR) as u64;
-        bwrite(&self.part, j.blocks[lb as usize] * spb, data, sleep)
+        self.disk.write(j.blocks[lb as usize] * spb, data, sleep)
     }
 
     /// lb から (輪のように) 続くブロックを書く。ディスクの上で続いているところは 1 回の要求にまとめる
@@ -149,7 +139,7 @@ impl ExtFs {
                 k += 1;
             }
             let buf: Vec<u8> = blocks[i..k].concat();
-            bwrite(&self.part, start * spb, &buf, sleep)?;
+            self.disk.write(start * spb, &buf, sleep)?;
             i = k;
         }
         Ok(())
@@ -160,19 +150,8 @@ impl ExtFs {
         // こわれたジャーナルの、外を指す番号
         let at = *j.blocks.get(lb as usize).ok_or(-super::EIO)?;
         let mut b = vec![0u8; self.bsize];
-        self.mount_read(at * spb, &mut b)?;
+        self.disk.first_read(at * spb, &mut b)?;
         Ok(b)
-    }
-
-    /// マウントのとちゅうで、眠って待ってよいか: ルートでないものは、だれかのシステムコールの中 (ほかの人は、そのあいだ
-    /// 動ける: 遅い USB のディスクの、長い再生)。ルートのものは起動のとちゅうで、まだ眠れない
-    fn may_nap(&self) -> bool {
-        !self.name.is_empty()
-    }
-
-    /// 区画のセクタ at から buf に (マウントのとき)
-    fn mount_read(&self, at: u64, buf: &mut [u8]) -> Result<(), i64> {
-        if self.may_nap() { crate::block::read_wait(&self.part, at, buf) } else { crate::block::read(&self.part, at, buf) }
     }
 
     /// ジャーナルのスーパーブロックを (チェックサムを直して) 書く
@@ -208,7 +187,7 @@ impl ExtFs {
         };
         let spb = (self.bsize / crate::block::SECTOR) as u64;
         let mut sb = vec![0u8; self.bsize];
-        self.mount_read(place(0)? * spb, &mut sb).map_err(|_| "read error")?;
+        self.disk.first_read(place(0)? * spb, &mut sb).map_err(|_| super::READ_ERROR)?;
         if be32(&sb, 0) != MAGIC || be32(&sb, 4) != SB_V2 && be32(&sb, 4) != 3 {
             return Err("bad journal superblock");
         }
@@ -242,10 +221,10 @@ impl ExtFs {
         if incompat & !KNOWN_INCOMPAT != 0 {
             // 再生するものがあるのに読めない: ジャーナルなしで書くと、あとで Linux が古いものを上に再生する
             if be32(&sb, 0x1c) != 0 {
-                println!("extfs: {}journal features {:#x} not supported", self.name, incompat & !KNOWN_INCOMPAT);
+                println!("extfs: journal features {:#x} not supported", incompat & !KNOWN_INCOMPAT);
                 return Err("journal needs recovery");
             }
-            println!("extfs: {}journal features {:#x} not supported, writing without journal", self.name, incompat & !KNOWN_INCOMPAT);
+            println!("extfs: journal features {:#x} not supported, writing without journal", incompat & !KNOWN_INCOMPAT);
             return Ok(None);
         }
         let mut blocks = Vec::new();
@@ -289,13 +268,13 @@ impl ExtFs {
             j.sb[0x50] = CRC32C_CHKSUM;
             j.v3 = true;
             j.bit64 = bit64;
-            self.write_jsb(&mut j, false).map_err(|_| "write error")?;
+            self.write_jsb(&mut j, false).map_err(|_| super::WRITE_ERROR)?;
         }
         // 回復の印が残っていれば消す (はじめて書くときに、また立てる: journal_mark)
         *self.sb_disk.borrow_mut() = self.sb.borrow().clone();
         let recover = super::u32_at(&self.sb.borrow(), 96) & INCOMPAT_RECOVER != 0;
         if recover {
-            self.set_recover(false, false).map_err(|_| "write error")?;
+            self.set_recover(false, false).map_err(|_| super::WRITE_ERROR)?;
         }
         Ok(Some(j))
     }
@@ -335,7 +314,7 @@ impl ExtFs {
             flag(&mut d);
             d.clone()
         };
-        bwrite(&self.part, 2, &data, sleep)?;
+        self.disk.write(2, &data, sleep)?;
         // これから書くもの (いまのものと、キャッシュにある、その入ったブロック) にも
         flag(&mut self.sb.borrow_mut());
         self.sb_cached(|img| flag(img));
@@ -376,7 +355,7 @@ impl ExtFs {
 
     fn mark_journal(&self, j: &mut Journal, sleep: bool) -> Result<(), i64> {
         self.set_recover(true, sleep)?;
-        crate::block::flush_part(&self.part, sleep)?;
+        self.disk.flush(sleep)?;
         self.journal_point(j, sleep)?;
         j.marked = true;
         Ok(())
@@ -394,7 +373,7 @@ impl ExtFs {
     /// きれいに止める (読むだけにする、電源を切る): ジャーナルを空にしてから、回復の印を消す。みな書き終えたあとに呼ぶ。
     /// このあとまた書けば、また印が立つ。sleep なら眠って待ち (ジャーナルは取りだしておく)、ほかの書き出しはそのあいだ待つ
     pub(super) fn journal_settle(&self, sleep: bool) -> Result<(), i64> {
-        let flush = || crate::block::flush_part(&self.part, sleep);
+        let flush = || self.disk.flush(sleep);
         let Some(mut j) = self.journal.borrow_mut().take_if(|j| j.marked) else {
             if self.unclean.get() {
                 self.alone(|| flush().and_then(|_| self.set_valid(true, sleep)).and_then(|_| flush()))?;
@@ -504,7 +483,7 @@ impl ExtFs {
                         }
                         sums.clear();
                         if !ok {
-                            println!("extfs: {}journal transaction {} is incomplete, dropped", self.name, seq);
+                            println!("extfs: journal transaction {} is incomplete, dropped", seq);
                             break;
                         }
                     }
@@ -541,21 +520,21 @@ impl ExtFs {
                 put_be32(&mut d, 0, MAGIC);
             }
             // こわれた行き先の、ディスクの外を指す番号
-            bwrite(&self.part, target.checked_mul(spb).ok_or(-super::EIO)?, &d, self.may_nap())?;
+            self.disk.first_write(target.checked_mul(spb).ok_or(-super::EIO)?, &d)?;
             replayed += 1;
         }
         if replayed > 0 {
-            println!("extfs: {}journal replayed {} blocks (up to transaction {})", self.name, replayed, seq.wrapping_sub(1));
+            println!("extfs: journal replayed {} blocks (up to transaction {})", replayed, seq.wrapping_sub(1));
         }
-        crate::block::flush_part(&self.part, self.may_nap())?;
+        self.disk.flush(self.disk.may_nap())?;
         // 書きかけのトランザクションがこの番号で残っているかもしれないので、1 つとばす (Linux の ++info.end_transaction)
         j.seq = seq.wrapping_add(1);
         put_be32(&mut j.sb, 0x1c, 0);
         put_be32(&mut j.sb, 0x18, j.seq);
-        self.write_jsb(j, self.may_nap())?;
+        self.write_jsb(j, self.disk.may_nap())?;
         // スーパーブロックとグループディスクリプタは再生で変わったかもしれないので読みなおす
         let mut sb = vec![0u8; 1024];
-        self.mount_read(2, &mut sb)?;
+        self.disk.first_read(2, &mut sb)?;
         *self.sb.borrow_mut() = sb;
         Ok(())
     }
@@ -594,12 +573,12 @@ impl ExtFs {
             if !j.moved {
                 self.journal_point(j, sleep)?;
             }
-            crate::block::flush_part(&self.part, sleep)?;
+            self.disk.flush(sleep)?;
             j.flushed();
         }
         if j.torn {
             self.jwrite(j, start, &vec![0u8; self.bsize], sleep)?;
-            crate::block::flush_part(&self.part, sleep)?;
+            self.disk.flush(sleep)?;
             j.flushed();
         }
         j.torn = true;
@@ -657,7 +636,7 @@ impl ExtFs {
             let c = crc32c(j.seed, &commit);
             put_be32(&mut commit, 16, c);
         }
-        if j.v3 && !crate::block::disk_write_cache(self.part.disk) {
+        if j.v3 && !crate::block::write_cache(self.disk.disk) {
             // チェックサムで確かめられ、書いた順にディスクへ行くので、コミットも一緒に書く
             out.push(commit);
             self.jwrite_blocks(j, start, &out, sleep)?;
@@ -665,13 +644,13 @@ impl ExtFs {
             // 中身を書き終えてからコミットを書く (チェックサムがないか、ディスクのキャッシュが順を入れかえる: 中身を
             // ディスクへ送ってから。Linux の jbd2 のコミットのブロックの REQ_PREFLUSH)
             self.jwrite_blocks(j, start, &out, sleep)?;
-            crate::block::flush_part(&self.part, sleep)?;
+            self.disk.flush(sleep)?;
             j.flushed();
             self.jwrite(j, j.at(start, out.len()), &commit, sleep)?;
         }
         // コミットがディスクのキャッシュからディスクへ行ってから、本当の場所へ書く (Linux のコミットのブロックの REQ_FUA)。
         // トランザクションと fsync は、ここで確かになる
-        crate::block::flush_part(&self.part, sleep)?;
+        self.disk.flush(sleep)?;
         j.flushed();
         j.torn = false;
         j.live += total as u32;
@@ -683,17 +662,17 @@ impl ExtFs {
     /// 本当の場所へ書き終えたら、ジャーナルの頭を次へ
     pub(super) fn journal_done(&self, j: &mut Journal, sleep: bool) -> Result<(), i64> {
         // 本当の場所へ書いたものがディスクへ行ってから (Linux の jbd2_cleanup_journal_tail の flush)
-        crate::block::flush_part(&self.part, sleep)?;
+        self.disk.flush(sleep)?;
         self.journal_point(j, sleep)
     }
 
     /// ジャーナルを通さずに本当の場所へ書く前に: 前のトランザクションが、そのあとに再生されて上書きしないように
     pub(super) fn journal_bypass(&self, j: &mut Journal, sleep: bool) -> Result<(), i64> {
-        crate::block::flush_part(&self.part, sleep)?;
+        self.disk.flush(sleep)?;
         j.flushed();
         if j.live > 0 {
             self.journal_point(j, sleep)?;
-            crate::block::flush_part(&self.part, sleep)?;
+            self.disk.flush(sleep)?;
             j.flushed();
         }
         Ok(())

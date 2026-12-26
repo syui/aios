@@ -772,26 +772,15 @@ static MOUNTED: crate::cell::Bkl<Vec<((u32, u32), Weak<NtfsFs>)>> = crate::cell:
 pub fn mount_dev(source: Option<&str>, data: &str, _ro: bool) -> Result<InodeRef, i64> {
     let opt = Opts::parse(data)?;
     let bd = crate::sysfile::lookup_bdev(source.ok_or_else(crate::why::inval)?)?;
-    // 外したばかりのものは、書き出しのスレッドなどがまだ少し持っている: なくなるのを待つ (Linux の grab_super)。使いまわすと、
-    // 印も、覚えた中身も、外す前のものになる
-    let end = crate::timer::uptime_ns() + 1_000_000_000;
-    let old = loop {
-        MOUNTED.get().retain(|(_, w)| w.strong_count() > 0);
-        let old = MOUNTED.get().iter().find(|(d, _)| *d == bd).and_then(|(_, w)| w.upgrade());
-        let now = crate::timer::uptime_ns();
-        if now >= end || old.as_ref().is_none_or(|fs| crate::vfs::fs_mounted(fs.id)) {
-            break old;
-        }
-        drop(old);
-        crate::proc::sleep_until_ns(&raw const MOUNTED as usize, now + 1_000_000)?;
-    };
-    if let Some(fs) = old {
-        return Ok(fs.node(REC_ROOT, None)?);
+    let find = || MOUNTED.get().iter().find(|(d, _)| *d == bd).and_then(|(_, w)| w.upgrade());
+    if crate::vfs::still_mounted(&|| find().map(|fs| fs.id))? {
+        return Ok(find().ok_or(-16)?.node(REC_ROOT, None)?);
     }
+    MOUNTED.get().retain(|(_, w)| w.strong_count() > 0);
     let src = match block::part_of_dev(bd.0, bd.1) {
         Some(p) => Src::Part(p, block::DiskRef::new(&p, true)?),
         None => {
-            let Kind::Ops(o) = crate::file::open_blkdev(bd.0, bd.1, crate::file::O_RDONLY)? else { return Err(-6) };
+            let Kind::Ops(o) = crate::file::open_blkdev(bd.0, bd.1, crate::file::O_EXCL)? else { return Err(-6) };
             // 512 バイトずつ読めないもの
             if o.bdev().is_some_and(|(_, lbs)| lbs as usize > SECTOR) {
                 return Err(-EIO);

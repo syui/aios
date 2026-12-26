@@ -455,14 +455,16 @@ io.latency (systemd の IODeviceLatencyTargetSec)、blk-ioprio.c の io.prio.cla
 - memory.reclaim: のこりの 1/4 ずつ回収し、空かないことが 16 回をこえたら EAGAIN (Linux の user_proactive_reclaim。根は
   ページキャッシュを捨てる。swappiness=0 ならファイルのページだけ)。memory.stat は Linux と同じ 54 の言葉で、pgscan と pgsteal は direct と proactive を数える。
   数えないものは 0
-- io.stat (blkcg.rs): 読み書きしたタスクの入れもの (Proc の iocg) と祖先に、root のディスク (SATA や USB でも) の rbytes、wbytes、
+- io.stat (blkcg.rs): 読み書きしたタスクの入れもの (Proc の iocg) と祖先に、ディスクごとの rbytes、wbytes、
   rios、wios を足す (block.rs の charge: バイトは bio ごと、回数は分けたあとの要求ごと)。読み書きしたか io.max を書いたディスクだけ行を出す
   (Linux の blkg)。+memory もある入れもののタスクがファイルに書いたものは、書き出すときでなく、きれいなブロックを汚したときに、
   書いた人の入れものに (blkcg::dirtied。Linux の cgroup writeback と同じく、書き出すのがだれでも)。write、書きなおし、
   MAP_SHARED の写し (はじめて書くフォルト) のどれも 1 度だけで、書き出し (blkcg::paid) では数えない。+memory がなければ
-  書き出した人のもので、書き出しのスレッドのものは根に (Linux も同じ)。test/iowb.c。aios は O_DIRECT もページキャッシュを通る
+  書き出した人のもので、書き出しのスレッドのものは根に (Linux も同じ)。test/iowb.c。aios は O_DIRECT もページキャッシュを通る。
+  loop の上のファイルシステムのものは、もとのファイルのあるディスクに 1 度だけ (Linux の loop も、書かせた人の cgroup で、もとのファイルに
+  書く。/sys/block/loopN はまだないので、loop の行はない)。ディスクを外せば、その行も上限も消える
 - io.max: "MAJ:MIN rbps= wbps= riops= wiops=" (Linux の tg_set_limit の書きかたとエラー: 0 は ERANGE、ない・分けた
-  ディスクは ENODEV)。読み書きするたびに上限ごとの「次に出せる時刻」を進め (使わなかったぶんは 100 ms まで: Linux の
+  ディスクは ENODEV)。ディスクごとで、データのディスクにも (test/datadisk.py の limit)。読み書きするたびに上限ごとの「次に出せる時刻」を進め (使わなかったぶんは 100 ms まで: Linux の
   DFL_THROTL_SLICE)、いちばん遅いものまで、ユーザーへ戻るときにタスクを眠らせる (SIGKILL だけで起きる)。親の上限は
   子孫にもかかる。write の前にも、入れものがもう 100 ms より多く先まで使っていれば待つ (blkcg::pace: 1 度の大きな write が
   たくさん汚さない)。待つのは何も持っていないところなので、ほかの人は待たない。ちがい: Linux は bio をためておいて出す
@@ -481,7 +483,7 @@ io.latency (systemd の IODeviceLatencyTargetSec)、blk-ioprio.c の io.prio.cla
   cost.vrate (根) と cost.usage (blkcg.rs が読み書きのたびに係数から重さを足す: Linux の calc_vtime_cost。根は子孫の和)
 - io.prio.class (根にも、v1 の blkio.prio.class にも): no-change、promote-to-rt、restrict-to-be、idle、none-to-rt
   (sysfs_match_string: 終わりの改行 1 つはよい)
-- まだ: 重みで分けること、io.latency の待たせ、vrate を動かすこと (cost.vrate はいつも 100.00)、io.prio.class で読み書きの
+- まだ: iocost と io.latency を、root のあるディスクのほかにも (書けば EOPNOTSUPP)、重みで分けること、io.latency の待たせ、vrate を動かすこと (cost.vrate はいつも 100.00)、io.prio.class で読み書きの
   優先度を変えること。書いた値を持って見せるだけ
 
 ### ファイルの知らせ (cgroup.events)
