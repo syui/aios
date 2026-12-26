@@ -1,7 +1,10 @@
 // おそいディスクに、たくさんの人が書きつづけても、ほかの人は止まらないか (test/slowdisk.py が、書きこみをしぼった QEMU の中で動かす)
 //   slowdisk DIR SECS [N [MS]]   SECS 秒、N 人 (既定 64、待ってよいのは MS ミリ秒まで: 既定 1000): 書く人たち (飛び飛びの 4 KiB、小さなファイルを作って消す、大きな write) と、時計の人
+//   slowdisk DIR SECS N MS wide  書く人は、大きなファイル (256 MiB) を上から書きつづける人と、小さなファイルを作って消す人だけ
 // 時計の人は、大きなロックの要る小さなシステムコール (ディスクはさわらない) を 1 ms ごとにして、いちばん長くかかった時間を言う
-// (Linux: 書く人だけが balance_dirty_pages で待つ)。書いたものは、さいごに読んで合っていること
+// (Linux: 書く人だけが balance_dirty_pages で待つ)。ログの人は、同じディスクに 0.1 秒ごとに 1 行だけ足す: たくさん書く人のせいで
+// 長く待たないこと (Linux は書いた量に合わせて待たせる。wide ではいちばん長い待ち、ほかでは平均)。書いたものは、さいごに読んで
+// 合っていること
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -17,6 +20,9 @@
 #include <unistd.h>
 
 enum { B = 4096, MB = 1 << 20, SPAN = 40000, MAXW = 256 };
+// ログの人の待ち。since は、いま待っていれば、その始まり
+static struct { double worst, sum, since; unsigned long n; } *line;
+static int wide;
 static double now(void) {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
@@ -69,7 +75,19 @@ static void big(int me) {
   snprintf(name, sizeof name, "b%d", me);
   int fd = open(name, O_RDWR | O_CREAT | O_TRUNC, 0644);
   for (;; ops[me]++)
-    if (pwrite(fd, b, n, 0) != (ssize_t)n) die("big");
+    if (pwrite(fd, b, n, wide ? ops[me] % 16 * n : 0) != (ssize_t)n) die("big");
+}
+
+static void lines(void) {
+  line->since = now();
+  int fd = open("log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+  for (;; usleep(100000), line->since = now()) {
+    if (dprintf(fd, "one line of a log\n") < 0) die("log");
+    double d = now() - line->since;
+    line->since = 0;
+    if (d > line->worst) line->worst = d;
+    line->sum += d, line->n++;
+  }
 }
 
 int main(int argc, char **argv) {
@@ -78,10 +96,16 @@ int main(int argc, char **argv) {
   if (argc < 2 || chdir(argv[1])) die("chdir");
   seen = mmap(0, (size_t)W * SPAN * 4, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   ops = mmap(0, B, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-  static void (*const f[])(int) = {scatter, scatter, scatter, churn, churn, churn, big, scatter};
+  line = mmap(0, B, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  static void (*const mix[])(int) = {scatter, scatter, scatter, churn, churn, churn, big, scatter};
+  static void (*const large[])(int) = {big, big, big, churn, big, big, big, churn};
+  wide = argc > 5 && !strcmp(argv[5], "wide");
+  void (*const *f)(int) = wide ? large : mix;
   pid_t p[MAXW];
   for (int i = 0; i < W; i++)
     if (!(p[i] = fork())) f[i % 8](i);
+  pid_t log = fork();
+  if (!log) lines();
   double limit = (argc > 4 ? atoi(argv[4]) : 1000) / 1e3, t0 = now(), worst = 0, when = 0, last = t0;
   unsigned long rounds = 0, slow = 0;
   while (now() < t0 + secs) {
@@ -105,7 +129,11 @@ int main(int argc, char **argv) {
       fflush(stdout);
     }
   }
+  double stuck = line->since ? now() - line->since : 0;
+  if (stuck > line->worst) line->worst = stuck;
+  line->sum += stuck;
   for (int i = 0; i < W; i++) kill(p[i], SIGKILL);
+  kill(log, SIGKILL), waitpid(log, 0, 0);
   for (int i = 0; i < W; i++) waitpid(p[i], 0, 0);
   // 書いたものは、キャッシュから捨てられていても、ディスクからでも同じ
   unsigned long bad = 0, n = 0;
@@ -126,6 +154,9 @@ int main(int argc, char **argv) {
   }
   printf("%s %lu blocks read back, %lu wrong\n", bad ? "FAIL" : "ok", n, bad);
   printf("%s the others wait %.0f ms at most (at %.0f s; %lu of %lu longer than 100 ms)\n", worst < limit ? "ok" : "FAIL", worst * 1e3, when, slow, rounds);
-  printf("slowdisk: %d failed\n", (bad != 0) + (worst >= limit));
-  return bad || worst >= limit;
+  double mean = line->sum / (line->n ?: 1);
+  int late = !line->n || (wide ? line->worst : mean) >= limit;
+  printf("%s a line of a log waits %.0f ms at most (%.0f ms on the average of %lu)\n", late ? "FAIL" : "ok", line->worst * 1e3, mean * 1e3, line->n);
+  printf("slowdisk: %d failed\n", (bad != 0) + (worst >= limit) + late);
+  return bad || late || worst >= limit;
 }

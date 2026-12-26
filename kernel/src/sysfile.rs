@@ -768,6 +768,7 @@ fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>
     };
     let mut done = 0;
     loop {
+        vfs::balance_dirty();
         if shrink {
             chunk = chunk.min(crate::vm::free_room((len - done).min(chunk)).max(1));
         }
@@ -953,6 +954,7 @@ fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
     let nowhere = nowhere(&f);
     let mut done = 0;
     while done < len {
+        vfs::balance_dirty();
         if ino.is_some() {
             chunk = chunk.min(crate::vm::free_room((len - done).min(chunk)).max(1));
         }

@@ -364,7 +364,7 @@ fn dirty_base(bsize: usize) -> usize {
     CACHE_BLOCKS.min(crate::memlayout::ram_size() / 8 / bsize).max(64)
 }
 
-/// 書いていない中身 (data) をためてよい数 (ブロック)。こえたら書き出しのスレッドを起こし、2 倍で書く人を待たせる。
+/// 書いていない中身 (data) をためてよい数 (ブロック)。こえたら書き出しのスレッドを起こし、1.5 倍から 2 倍で書く人を待たせる。
 /// 使えるメモリ (空きのページと、覚えているブロック: Linux の global_dirtyable_memory) の 1/10 (Linux の
 /// dirty_background_ratio。2 倍は dirty_ratio の 20%)。少なくとも dirty_base の 1/4 (前はいつもこれ: 16 MiB で、4 つの
 /// プロセスが大きく書くと書き出しとディスクを待ってほとんど伸びなかった)。すぐに切りつめたり消したりするもの (一時の
@@ -380,6 +380,12 @@ fn data_limit(bsize: usize, cached: usize) -> usize {
 // [lockless]
 fn data_least(bsize: usize) -> usize {
     (dirty_base(bsize) / 4).max(512)
+}
+
+/// 書いていない中身がこれまでなら、書く人を待たせない (data_limit の 1.5 倍: Linux の dirty_freerun_ceiling)
+// [lockless]
+fn no_wait(limit: usize) -> usize {
+    limit + limit / 2
 }
 
 /// 覚えておくブロックの数の上限: RAM の半分まで (Linux のページキャッシュのように、空いたメモリを使う。前は 64 MiB までで、
@@ -1332,6 +1338,10 @@ pub struct ExtFs {
     flush_seq: ACell,
     /// さいごに終わった眠って書く書き出しの番号と、その答え (flush_inner の)
     flush_done: Cell<(u64, Result<bool, i64>)>,
+    /// さいごの書き出しのしくじり (errno。0 なら書けた)
+    flush_err: Cell<i64>,
+    /// ディスクが中身の 1 ブロックを書くのにかかる時間 (ns。ならしたもの。0 はまだ知らない): 書く人を待たせる長さに (brake)
+    block_ns: Cell<u64>,
     /// 名前を消すたびに増える (探しているあいだにディスクを待って眠り、そのあいだに消されたら覚えない。増やすのと
     /// くらべるのは names を借りているあいだに)
     names_gen: ACell,
@@ -1938,6 +1948,8 @@ impl ExtFs {
             flushing: ACell::new(0),
             flush_seq: ACell::new(0),
             flush_done: Cell::new((0, Ok(false))),
+            flush_err: Cell::new(0),
+            block_ns: Cell::new(0),
             names_gen: ACell::new(0),
             metas: Shared::with(BTreeMap::new(), &META_BOOK),
             meta_ver: ACell::new(0),
@@ -4049,47 +4061,73 @@ impl ExtFs {
     /// 書きかえたものをディスクへ。となりあうブロックは 1 回の要求にまとめる
     /// たまっていれば (メタデータはジャーナルの 1/4 か 512 ブロック、中身はキャッシュの 1/4)、
     /// または 5 秒たっていれば、書き出しのスレッド (vfs::kick_flusher) に頼む: 書く人はディスクを待たず、書き出しは
-    /// 大きなロックを放して眠りながら (Linux の jbd2 の kjournald2 と同じ)。追いつかずに 2 倍までたまったら、書いた人を
-    /// システムコールの終わりで待たせ (vfs::balance_dirty。Linux の balance_dirty_pages)、次に書きかえる操作は、減るまで始めない
-    /// (make_room)。ここで大きなロックを持ったまま書くのは、スレッドがまだいない (起動のとちゅう) ときと、メタデータがジャーナルに
-    /// 入りきらなくなりそうなときだけ (前は 3 倍までたまると、おそいディスクでは 20 秒をこえて機械が止まった)。
+    /// 大きなロックを放して眠りながら (Linux の jbd2 の kjournald2 と同じ)。追いつかずに 1.5 倍までたまったら、書いた人を
+    /// システムコールの終わりで待たせ (vfs::balance_dirty と brake。Linux の balance_dirty_pages)、メタデータが 2 倍か中身が 3 倍を
+    /// こえたら、次に書きかえる操作は、減るまで始めない (make_room)。ここで大きなロックを持ったまま書くのは、スレッドがまだいない (起動のとちゅう) ときと、
+    /// メタデータがジャーナルに入りきらなくなりそうなときだけ (前は 3 倍までたまると、おそいディスクでは 20 秒をこえて機械が止まった)。
     /// ほかは sync、暇なとき (vfs::idle_sync)、再起動のときにまとめて 1 つのトランザクションで
-    /// メタデータ (ジャーナルを通す) と中身 (直接書く) は別に数える (backlog)。中身は data_limit までためる
-    fn maybe_flush(&self) -> Result<(), i64> {
+    /// メタデータ (ジャーナルを通す) と中身 (直接書く) は別に数える (backlog)。中身は data_limit までためる。
+    /// wrote は、この人がきれいなものを書いていないものにした、ブロックの数
+    fn maybe_flush(&self, wrote: usize) -> Result<(), i64> {
         self.take_fast_writes();
-        let (meta, data, data_limit) = self.backlog(&self.journal.borrow(), &self.cache.borrow(), 0);
-        if meta >= 1 || data >= data_limit || crate::timer::coarse_ticks() >= self.last_flush.get() + 5 * crate::timer::HZ {
-            let tight = || {
-                let c = self.cache.borrow();
-                let n = c.dirty.len() - c.times.len();
-                self.journal.borrow().as_ref().is_some_and(|j| !j.fits(n + n / 4, self.bsize))
-            };
-            if tight() || !crate::vfs::kick_flusher() {
-                return self.flush();
-            }
-            if meta >= 2 || data >= 2 * data_limit {
-                crate::vfs::throttle_me();
-            }
-            // 書けないディスク: たまりつづけるなら、書いた人に知らせる
-            if meta >= 3 || data >= 3 * data_limit.max(data_least(self.bsize)) {
-                self.flush_done.get().1?;
-            }
+        let (meta, data, limit) = self.backlog(&self.journal.borrow(), &self.cache.borrow(), 0);
+        if meta < 1 && data < limit && crate::timer::coarse_ticks() < self.last_flush.get() + 5 * crate::timer::HZ {
+            return Ok(());
         }
-        Ok(())
+        let tight = || {
+            let c = self.cache.borrow();
+            let n = c.dirty.len() - c.times.len();
+            self.journal.borrow().as_ref().is_some_and(|j| !j.fits(n + n / 4, self.bsize))
+        };
+        if tight() || !crate::vfs::kick_flusher() {
+            return self.flush();
+        }
+        if meta >= 2 || data > no_wait(limit) {
+            crate::vfs::throttle_me(self.fs, wrote);
+        }
+        // ディスクに書けないまま、ためつづけない
+        match self.flush_err.get() {
+            e if e != 0 && (meta >= 3 || data >= 3 * limit.max(data_least(self.bsize))) => Err(e),
+            _ => Ok(()),
+        }
     }
 
-    /// 書きかえる操作の前に (Inode::ready: 何も借りていないところ): 書き残しが 2 倍 (maybe_flush) までたまっていれば、減るまで
-    /// 始めない。ほかの書き出しが動いていれば待ち、いなければ自分で、どちらも眠って (Linux の balance_dirty_pages と、
+    /// まだ書いていないブロックの数
+    fn unwritten(&self) -> usize {
+        let c = self.cache.borrow();
+        c.dirty.len() + c.data.len()
+    }
+
+    /// wrote ブロック書いた人を待たせるか (vfs::balance_dirty)。中身は、no_wait から上限 (2 倍) までのまん中でディスクの速さと同じに
+    /// なるように、上限に近いほど長く (Linux の wb_position_ratio)。上限か、メタデータの 2 倍をこえていれば、下がるまで
+    fn brake(&self, wrote: u32) -> Option<crate::vfs::Brake> {
+        let (meta, data, limit) = self.backlog(&self.journal.borrow(), &self.cache.borrow(), 0);
+        let (free, max) = (no_wait(limit), 2 * limit);
+        let full = meta >= 2 || data >= max;
+        if !full && data <= free {
+            return None;
+        }
+        // (Linux の INIT_BW: はじめは 100 MB/s と見る)
+        let each = match self.block_ns.get() {
+            0 => self.bsize as u64 * 10,
+            n => n,
+        };
+        let ns = if full { data.saturating_sub(max) as u64 * each } else { wrote as u64 * each * (max - free) as u64 / (2 * (max - data) as u64) };
+        Some(crate::vfs::Brake { ns, full, failing: self.flush_err.get() != 0, idle: self.flushing.get() == 0 && !self.late_writing() })
+    }
+
+    /// 書きかえる操作の前に (Inode::ready: 何も借りていないところ): 書き残しが、メタデータは 2 倍 (maybe_flush)、中身は most 倍まで
+    /// たまっていれば、減るまで始めない (中身は、書いた人だけが先に balance_dirty で待つので、ここは 3 倍の、さいごの上限)。ほかの書き出しが動いていれば待ち、いなければ自分で、どちらも眠って (Linux の balance_dirty_pages と、
     /// トランザクションが空くのを待つ jbd2 の start_this_handle)。書き出しのスレッドだけを待つと、そのスレッドが FUSE の
     /// デーモンを待ち、デーモンがここで待つことがある
-    fn make_room(&self) {
+    fn make_room(&self, most: usize) {
         if self.ro || !crate::proc::may_throttle() {
             return;
         }
         let _e = fs_lock();
         let heavy = || {
             let (meta, data, data_limit) = self.backlog(&self.journal.borrow(), &self.cache.borrow(), 0);
-            meta >= 2 || data >= 2 * data_limit
+            meta >= 2 || data >= most * data_limit
         };
         for _ in 0..8 {
             while heavy() && self.flushing.get() != 0 && !crate::proc::current().killed {
@@ -4195,6 +4233,7 @@ impl ExtFs {
             r => r.map(|_| ()),
         };
         crate::proc::flush_sleep_restore(saved);
+        self.flush_err.set(r.err().unwrap_or(0));
         r
     }
 
@@ -6281,14 +6320,16 @@ impl ExtFs {
     /// maybe_flush が書き出すころか。大きなロックなしの作る・消すは書き出さない (ディスクを待つのは大きなロックの中の仕事):
     /// そうなら、ふつうの道に任せる (そちらが書き出す)
     // [lockless]
-    /// たまりぐあい: 0 まだ、1 書き出すころ (maybe_flush が書き出しのスレッドを起こすところ)、2 たまりすぎ (maybe_flush が
-    /// 書いた人を待たせるところの手前)
+    /// たまりぐあい: 0 まだ、1 書き出すころ (maybe_flush が書き出しのスレッドを起こすところ)、2 書いた人を待たせるころ、3 上限
+    /// (maybe_flush が書いた人を下がるまで待たせるところの手前)
     // [lockless]
     fn dirty_level(&self) -> u8 {
         let level = |j: &Option<jbd2::Journal>, c: &Cache| {
             // いくつもの CPU がいっしょに書くので、のこりに 1 つ 16 ずつ
             let (meta, data, data_limit) = self.backlog(j, c, 16 * crate::smp::MAXCPU);
             if meta >= 2 || data >= 2 * data_limit {
+                3
+            } else if data > no_wait(data_limit) {
                 2
             } else if meta >= 1 || data >= data_limit || crate::timer::coarse_ticks() >= self.last_flush.get() + 5 * crate::timer::HZ {
                 1
@@ -6304,21 +6345,22 @@ impl ExtFs {
         level(&self.journal.borrow(), &self.cache.borrow())
     }
 
-    /// 大きなロックなしの道 (書きたし、作る・消す) が書きかえてよいか: たまりすぎ (dirty_level 2) ならふつうの道へ (書いた
-    /// 人を待たせる: vfs::balance_dirty)。書き出すころ (1) なら、書き出しのスレッドを 1 度だけ起こして、そのまま書く
+    /// 大きなロックなしの道 (書きたし、作る・消す) が書きかえてよいか (だめなら None): たまりすぎ (dirty_level 3) ならふつうの道へ
+    /// (書いた人を待たせる: vfs::balance_dirty)。Some(true) なら、書いたぶんだけ待つ (vfs::throttle_fast)。書き出すころ (1) から
+    /// は、書き出しのスレッドを 1 度だけ起こして、そのまま書く
     /// (Linux の dirty_background_ratio をこえたときと同じ: 書く人は止めず、うしろで書き出す。前はここでふつうの道へ
     /// 行き、大きなロックを取って起こすだけだったので、4 つの CPU が書きたすと大きなロックに並んだ)
     // [lockless]
-    fn fast_room(&self) -> bool {
+    fn fast_room(&self) -> Option<bool> {
         match self.dirty_level() {
-            0 => true,
-            1 => {
+            0 => Some(false),
+            3.. => None,
+            n => {
                 if !self.flush_kicked.swap(true, Ordering::Relaxed) {
                     crate::vfs::kick_flusher_lockless();
                 }
-                true
+                Some(n == 2)
             }
-            _ => false,
         }
     }
 
@@ -6350,9 +6392,7 @@ impl ExtFs {
         if self.ro || buf.is_empty() || buf.len() > FAST_APPEND_MAX || self.bsize != PGSIZE || !self.extents {
             return refuse(4);
         }
-        if !self.fast_room() {
-            return refuse(2);
-        }
+        let Some(slow) = self.fast_room() else { return refuse(2) };
         let _i = dir_lock(ino);
         let id = (self.fs, ino as u64);
         let Some(r) = crate::proc::noio(|| self.read_inode(ino).ok()) else { return refuse(1) };
@@ -6492,6 +6532,9 @@ impl ExtFs {
             }
         }
         crate::vm::file_written(id, ver, off / PGSIZE, end.max(off + 1).div_ceil(PGSIZE) - 1, fresh);
+        if slow && done.is_some() {
+            crate::vfs::throttle_fast(self.fs, want);
+        }
         done.map(|(n, _)| (n, off + n))
     }
 
@@ -6627,7 +6670,7 @@ impl ExtFs {
     /// 書けないあいだに) 取る: statc::learn_new が、ext4 のロックをひとりで取って meta を引かずにすむように
     // [lockless]
     pub fn fast_create(self: &Rc<Self>, dir: u32, name: &str, mode: u32, c: &crate::cred::Cred) -> Option<(InodeRef, crate::file::Stat, u64)> {
-        if self.ro || name.len() > 255 || name.is_empty() || name == "." || name == ".." || !self.fast_room() {
+        if self.ro || name.len() > 255 || name.is_empty() || name == "." || name == ".." || self.fast_room().is_none() {
             return None;
         }
         // ディレクトリをなめてから書きかえるまで、ほかの作る・消すを入れない (いっしょに持つものどうし: Linux の i_rwsem)
@@ -6689,7 +6732,7 @@ impl ExtFs {
     /// ふつうの道が、パスの覚えを捨ててから (forget_path) 消す
     // [lockless]
     pub fn fast_unlink(&self, dir: u32, name: &str, c: &crate::cred::Cred) -> FastUnlink {
-        if self.ro || name.is_empty() || name == "." || name == ".." || !self.fast_room() {
+        if self.ro || name.is_empty() || name == "." || name == ".." || self.fast_room().is_none() {
             return FastUnlink::No;
         }
         let alone = !shared_here();
@@ -7032,7 +7075,7 @@ impl ExtInode {
             let _p = crate::prof::span("extfs:release");
             let fs = &self.fs;
             let res = fs.orphan_del(self.ino).and_then(|_| fs.read_inode(self.ino)).and_then(|mut r| if r.links() == 0 { fs.release(self.ino, &mut r) } else { Ok(()) });
-            if res.is_err() || fs.maybe_flush().is_err() {
+            if res.is_err() || fs.maybe_flush(0).is_err() {
                 println!("extfs: could not free orphan inode {}", self.ino);
             }
         }
@@ -7173,8 +7216,9 @@ impl ExtInode {
         // 眠ってディスクを待っている読みに、書いたことを知らせる (起きたらやりなおす)。この中の読みは眠らない
         fs.wgen.inc();
         fs.writing.inc();
+        let had = fs.unwritten();
         let r = f();
-        let fl = fs.maybe_flush();
+        let fl = fs.maybe_flush(fs.unwritten().saturating_sub(had));
         fs.writing.dec();
         fs.wgen.inc();
         r.and_then(|v| fl.map(|_| v))
@@ -7644,7 +7688,7 @@ impl Inode for ExtInode {
     fn ready(&self, what: Soon) {
         crate::vm::free_room(0);
         if what.changes() {
-            self.fs.make_room();
+            self.fs.make_room(3);
         }
         crate::proc::io_restart(|| {
             let _e = fs_lock();
@@ -8595,6 +8639,15 @@ impl Inode for ExtInode {
     fn fs_dirty(&self) -> (u64, u64) {
         let _e = fs_lock();
         self.fs.dirty_bytes()
+    }
+
+    fn brake(&self, wrote: u32) -> Option<crate::vfs::Brake> {
+        let _e = fs_lock();
+        self.fs.brake(wrote)
+    }
+
+    fn make_room(&self) {
+        self.fs.make_room(2);
     }
 
     fn statfs(&self) -> [u8; 120] {

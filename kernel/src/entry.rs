@@ -48,6 +48,9 @@ pub fn enter(tf: &mut TrapFrame, ev: Event, info: u64) {
             if done {
                 crate::smp::fs_check_released();
                 events_due_fast(|| crate::smp::Cause::sys(nr, a0));
+                if crate::vfs::throttle_due() {
+                    throttled(tf, nr, a0);
+                }
                 // 読むのを待つあいだに切りかわった
                 crate::rseq::leave(proc::current(), tf);
                 return;
@@ -174,6 +177,26 @@ fn fast_fetch(want: (u64, u64), nr: u64, a0: u64) -> bool {
     ok
 }
 
+/// 速い道で、書き出しが追いつかないほど書いた (vfs::throttle_fast): 大きなロックを取って、眠って待つ
+#[cold]
+fn throttled(tf: &mut TrapFrame, nr: u64, a0: u64) {
+    proc::kernel_enter();
+    let cause = crate::smp::Cause::sys(nr, a0);
+    let t0 = crate::smp::lock();
+    crate::smp::seg_begin(&cause, t0);
+    let sw = crate::smp::SWITCHES.load(Ordering::Relaxed);
+    crate::vfs::balance_dirty();
+    proc::check_killed();
+    signal::deliver(tf, None);
+    crate::smp::fs_check_released();
+    let slept = crate::smp::SWITCHES.load(Ordering::Relaxed) != sw;
+    let t1 = crate::smp::timed_now();
+    crate::smp::account(cause, t1.saturating_sub(t0), slept, t1);
+    crate::smp::unlock_at(t1);
+    crate::vm::free_deferred();
+    proc::kernel_leave();
+}
+
 /// ロックなしの道 (速いフォルトとシステムコール) で charge したページが、v1 の memory のしきい値を見る印をつけたら、
 /// ユーザーへ戻る前に大きなロックを取って知らせる (Linux は charge のその場で見る。次に大きなロックの道へ入るまで待つと、
 /// そのあいだにロックなしで外したページの数で見てしまう)
@@ -222,10 +245,8 @@ fn system_call(tf: &mut TrapFrame) {
     } else if p.pt_syscall {
         signal::ptrace_syscall(tf, false);
     }
-    // 書き出しが追いつかないほど書いた: 書き出しのスレッドを待つ
-    if proc::current().dirtied {
-        crate::vfs::balance_dirty();
-    }
+    // 書き出しが追いつかないほど書いた: 待つ
+    crate::vfs::balance_dirty();
     // cgroup の memory.high をこえた: 回収して待つ (Linux の mem_cgroup_handle_over_high)
     if proc::current().memcg_high != 0 {
         crate::memcg::handle_high();
