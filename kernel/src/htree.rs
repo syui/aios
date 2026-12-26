@@ -184,90 +184,107 @@ pub fn dirhash2(name: &[u8], version: u8, unsigned: bool, seed: &[u32; 4]) -> (u
 // 読む。読む位置 (telldir / d_off / lseek) は (ハッシュ >> 1) << 32 | 小さいハッシュ、終わりは i64::MAX。
 // 名前が増えたり減ったりしても位置がずれない (読みながら消してもとばさない)
 
-/// (読む位置, inode, 名前, 種類 (ft))
-type Hashed = (u64, u32, String, u8);
-
 impl ExtFs {
-    /// readdir_hashed の読み方: ハッシュのしかたと、索引があるか。この読み方をしないディレクトリ (dir_index がない、
-    /// 索引なしで 2 ブロック以上、知らないハッシュ) は None
+    /// ハッシュの求め方。version はディスクに書かれた番号 (3 から 5 は unsigned の版)。知らないもの (casefold の siphash など) は None
     // [lockless]
-    fn hashed_order(&self, dir: u32, r: &mut Raw) -> Result<Option<(Hasher, bool)>, i64> {
+    fn hasher(&self, version: u8) -> Option<Hasher> {
+        let sb = self.sb.borrow();
+        let seed = [u32_at(&sb, 0xec), u32_at(&sb, 0xf0), u32_at(&sb, 0xf4), u32_at(&sb, 0xf8)];
+        let (version, unsigned) = if version <= DX_HASH_TEA { (version, u32_at(&sb, 0x160) & FLAGS_UNSIGNED_HASH != 0) } else { (version - 3, true) };
+        (version <= DX_HASH_TEA).then_some(Hasher { version, unsigned, seed })
+    }
+
+    /// dir の位置 pos から先の項目を、位置の順に f へ ((位置, inode, 種類 (ft), 名前) を、false を返すまで)。葉を 1 つ (同じハッシュが
+    /// つぎの葉に続いていれば、それも) ずつ読んでならべるので、名前がいくつあっても、持つのはその分だけ (Linux の ext4_dx_readdir)。
+    /// ハッシュの順に読まないディレクトリ (dir_index がない、索引なしで 2 ブロック以上、知らないハッシュ、索引がこわれている) は None
+    // [lockless]
+    pub(super) fn dir_from(&self, dir: u32, pos: u64, f: &mut dyn FnMut(u64, u32, u8, &[u8]) -> bool) -> Result<Option<()>, i64> {
         const COMPAT_DIR_INDEX: u32 = 0x20;
-        let (compat, def, seed, sflags) = {
-            let sb = self.sb.borrow();
-            (u32_at(&sb, 0x5c), sb[0xfc], [u32_at(&sb, 0xec), u32_at(&sb, 0xf0), u32_at(&sb, 0xf4), u32_at(&sb, 0xf8)], u32_at(&sb, 0x160))
-        };
+        let mut r = self.read_inode(dir)?;
         let indexed = r.flags() & INDEX_FL != 0;
-        if compat & COMPAT_DIR_INDEX == 0 || (!indexed && r.size() != self.bsize as u64) {
+        let (compat, def) = {
+            let sb = self.sb.borrow();
+            (u32_at(&sb, 0x5c), sb[0xfc])
+        };
+        if compat & COMPAT_DIR_INDEX == 0 || !indexed && r.size() != self.bsize as u64 {
             return Ok(None);
         }
-        // 索引があれば根に書かれたもの、なければ superblock の s_def_hash_version (3 から 5 は unsigned の版)
-        let version = if indexed { self.with_block(self.dir_map(dir, r, 0)?, |d| d[0x1c])? } else { def };
-        let (version, unsigned) = if version <= DX_HASH_TEA { (version, sflags & FLAGS_UNSIGNED_HASH != 0) } else { (version - 3, true) };
-        if version > DX_HASH_TEA {
-            return Ok(None);
-        }
-        Ok(Some((Hasher { version, unsigned, seed }, indexed)))
-    }
-
-    /// dir をハッシュの順に。位置の順に並べて。この読み方をしないディレクトリは None (ブロックの順に)
-    pub(super) fn readdir_hashed(&self, dir: u32) -> Result<Option<Vec<Hashed>>, i64> {
-        let mut r = self.read_inode(dir)?;
-        let Some((h, indexed)) = self.hashed_order(dir, &mut r)? else { return Ok(None) };
-        let mut v: Vec<Hashed> = self
-            .dir_entries(dir)?
-            .into_iter()
-            .filter(|e| e.2 != 0)
-            .map(|e| (hashed_pos(&h, indexed, e.4.as_bytes()), e.2, e.4, e.5))
-            .collect();
-        v.sort_by_key(|e| e.0);
-        Ok(Some(v))
-    }
-
-    /// 大きなロックなしの getdents64 (ExtFs::fast_readdir): readdir_hashed と同じ (位置, inode, ft, 名前の始まり, 名前の
-    /// 長さ) を位置の順に。名前は names に続けて書く (名前ごとに文字列を作らない)。この読み方をしないディレクトリと、
-    /// 名前が UTF-8 でないもの (readdir_hashed は置きかえた文字の名前とそのハッシュで答える) は None
-    // [lockless]
-    pub(super) fn readdir_hashed_raw(&self, dir: u32, names: &mut Vec<u8>) -> Result<Option<Vec<RawHashed>>, i64> {
-        let mut r = self.read_inode(dir)?;
-        let Some((h, indexed)) = self.hashed_order(dir, &mut r)? else { return Ok(None) };
-        let mut v = Vec::new();
-        let mut odd = false;
-        // lockless-ok: r は inode のバイトの写し (Rc ではない)
-        self.scan_dir(dir, r.clone(), |_, d, o, _| {
-            let (i, rl, nl, ft) = (u32_at(d, o), u16_at(d, o + 4) as usize, d[o + 6] as usize, d[o + 7]);
-            if i == 0 {
-                return None;
+        // 葉への道 (索引がなければ空で、葉はブロック 0)
+        let (h, mut path) = if indexed {
+            match self.dx_descend(dir, &mut r, |_| (pos >> 32 << 1) as u32) {
+                Ok((h, _, path)) => (h, path),
+                Err(_) => return Ok(None),
             }
-            let name = &d[o + 8..o + 8 + nl.min(rl - 8)];
-            if core::str::from_utf8(name).is_err() {
-                odd = true;
-                return Some(());
-            }
-            v.push((hashed_pos(&h, indexed, name), i, ft, names.len() as u32, name.len() as u8));
-            names.extend_from_slice(name);
-            None
-        })?;
-        if odd {
-            return Ok(None);
+        } else {
+            let Some(h) = self.hasher(def) else { return Ok(None) };
+            (h, Vec::new())
+        };
+        if pos >= DIR_END {
+            return Ok(Some(()));
         }
-        v.sort_by_key(|e| e.0);
-        Ok(Some(v))
+        // 葉の項目: (位置, inode, ft, 名前の始まり, 名前の長さ)
+        let (mut v, mut names): (Vec<(u64, u32, u8, u32, u8)>, Vec<u8>) = (Vec::new(), Vec::new());
+        let mut from = pos;
+        // . と .. は葉になく、索引の根の頭に (位置はハッシュ 0 と 2: いちばん先の葉のものとならべる)
+        if let Some((root, _)) = path.first()
+            && path.iter().all(|p| p.1 == 0)
+        {
+            for (at, p, len) in [(0, 0, 1), (12, 1 << 32, 2)] {
+                v.push((p, u32_at(&root.data, at), root.data[at + 7], names.len() as u32, len));
+                names.extend_from_slice(&b".."[..len as usize]);
+            }
+        }
+        loop {
+            let next = loop {
+                let lb = path.last().map_or(0, |(dx, at)| dx.get(*at).1);
+                let pb = self.dir_map(dir, &mut r, lb as u64)?;
+                self.with_block(pb, |d| {
+                    let mut o = 0;
+                    while o + 8 <= self.bsize {
+                        let Some((i, rl, nl, ft)) = dirent(d, o, self.bsize, self.inodes) else {
+                            broken();
+                            break;
+                        };
+                        if i != 0 {
+                            let name = &d[o + 8..o + 8 + nl.min(rl - 8)];
+                            v.push((hashed_pos(&h, name), i, ft, names.len() as u32, name.len() as u8));
+                            names.extend_from_slice(name);
+                        }
+                        o += rl;
+                    }
+                })?;
+                match self.dx_next(dir, &mut r, &mut path)? {
+                    Some(h) if h & 1 != 0 => {}
+                    h => break h,
+                }
+            };
+            // この葉のものは、つぎの葉のはじめより前 (こわれていて、ほかの葉のものがいれば、見せない: 位置が後もどりする)
+            let end = next.map_or(DIR_END, |h| ((h >> 1) as u64) << 32);
+            v.retain(|e| (from..end).contains(&e.0));
+            v.sort_by_key(|e| e.0);
+            for &(p, i, ft, at, len) in &v {
+                if !f(p, i, ft, &names[at as usize..at as usize + len as usize]) {
+                    return Ok(Some(()));
+                }
+            }
+            if next.is_none() {
+                return Ok(Some(()));
+            }
+            v.clear();
+            names.clear();
+            from = end;
+        }
     }
 }
 
-/// readdir_hashed_raw の 1 つ: (位置, inode, ft, 名前の始まり, 名前の長さ)
-pub type RawHashed = (u64, u32, u8, u32, u8);
+/// 終わりの位置 (Linux の EXT4_HTREE_EOF_64BIT)
+pub const DIR_END: u64 = i64::MAX as u64;
 
-/// 名前の読む位置: (ハッシュ >> 1) << 32 | 小さいハッシュ。索引のあるディレクトリの . と .. は、ハッシュ 0 と 2 (いちばん先)
+/// 名前の読む位置: (ハッシュ >> 1) << 32 | 小さいハッシュ
 // [lockless]
-fn hashed_pos(h: &Hasher, indexed: bool, name: &[u8]) -> u64 {
-    let pos = |(major, minor): (u32, u32)| (((major >> 1) as u64) << 32) | minor as u64;
-    match (indexed, name) {
-        (true, b".") => 0,
-        (true, b"..") => pos((2, 0)),
-        _ => pos(h.hash2(name)),
-    }
+fn hashed_pos(h: &Hasher, name: &[u8]) -> u64 {
+    let (major, minor) = h.hash2(name);
+    ((major >> 1) as u64) << 32 | minor as u64
 }
 
 // ---- 索引のブロック ----
@@ -377,9 +394,9 @@ impl ExtFs {
         }
     }
 
-    /// 根を読んで、名前のハッシュを求める関数と、根から葉への道を返す
+    /// 根を読んで、名前のハッシュを求める関数と、探すハッシュ (aim がそれで求める) と、根からその葉への道を返す
     // [lockless]
-    fn dx_descend(&self, dir: u32, r: &mut Raw, name: &str) -> Result<(Hasher, u32, Vec<(Dx, usize)>), i64> {
+    fn dx_descend(&self, dir: u32, r: &mut Raw, aim: impl FnOnce(&Hasher) -> u32) -> Result<(Hasher, u32, Vec<(Dx, usize)>), i64> {
         let root_pb = self.dir_map(dir, r, 0)?;
         let rdata = self.read_block(root_pb)?;
         let info_len = rdata[0x1d] as usize;
@@ -389,41 +406,53 @@ impl ExtFs {
         if levels > 1 || info_len != 8 || rdata[0x1f] & 1 != 0 {
             return Err(broken());
         }
-        let mut version = rdata[0x1c];
-        let (seed, sflags) = {
-            let sb = self.sb.borrow();
-            ([u32_at(&sb, 0xec), u32_at(&sb, 0xf0), u32_at(&sb, 0xf4), u32_at(&sb, 0xf8)], u32_at(&sb, 0x160))
-        };
-        let unsigned = sflags & FLAGS_UNSIGNED_HASH != 0;
-        // 3 より上は unsigned の版 (ディスクに書かれていることもある)
-        if version > DX_HASH_TEA {
-            version -= 3;
-        }
-        if version > DX_HASH_TEA {
-            // siphash (casefold) などは知らない
-            return Err(-EROFS);
-        }
-        let hasher = Hasher { version, unsigned, seed };
-        let hash = hasher.hash(name.as_bytes());
+        let Some(hasher) = self.hasher(rdata[0x1c]) else { return Err(-EROFS) };
+        let hash = aim(&hasher);
 
         // 根から葉へ
         let mut path: Vec<(Dx, usize)> = vec![];
         let mut dx = Dx { pb: root_pb, data: rdata, off };
-        for level in 0..=levels {
-            // 入るだけの数か、いまの数がそれをこえないか (dx_probe の dx_get_limit と dx_get_count)
-            if dx.limit() != self.dx_limit(dx.off) || dx.count() == 0 || dx.count() > dx.limit() {
-                return Err(broken());
-            }
+        self.dx_sane(&dx)?;
+        loop {
             let at = dx.find(hash);
             let blk = dx.get(at).1;
             path.push((dx, at));
-            if level == levels {
-                break;
+            if path.len() > levels {
+                return Ok((hasher, hash, path));
             }
-            let pb = self.dir_map(dir, r, blk as u64)?;
-            dx = Dx { pb, data: self.read_block(pb)?, off: 8 };
+            dx = self.dx_node(dir, r, blk)?;
         }
-        Ok((hasher, hash, path))
+    }
+
+    /// 入るだけの数か、いまの数がそれをこえないか (dx_probe の dx_get_limit と dx_get_count)
+    // [lockless]
+    fn dx_sane(&self, dx: &Dx) -> Result<(), i64> {
+        if dx.limit() != self.dx_limit(dx.off) || dx.count() == 0 || dx.count() > dx.limit() {
+            return Err(broken());
+        }
+        Ok(())
+    }
+
+    // [lockless]
+    fn dx_node(&self, dir: u32, r: &mut Raw, blk: u32) -> Result<Dx, i64> {
+        let pb = self.dir_map(dir, r, blk as u64)?;
+        let dx = Dx { pb, data: self.read_block(pb)?, off: 8 };
+        self.dx_sane(&dx)?;
+        Ok(dx)
+    }
+
+    /// 道 path を、つぎの葉へ。その葉のはじめのハッシュ (下の 1 ビットは、前の葉のさいごのハッシュが続いている印)。もうなければ None
+    /// (Linux の ext4_htree_next_block)
+    // [lockless]
+    fn dx_next(&self, dir: u32, r: &mut Raw, path: &mut [(Dx, usize)]) -> Result<Option<u32>, i64> {
+        let Some(up) = path.iter().rposition(|(dx, at)| at + 1 < dx.count()) else { return Ok(None) };
+        path[up].1 += 1;
+        let (hash, mut blk) = path[up].0.get(path[up].1);
+        for p in &mut path[up + 1..] {
+            *p = (self.dx_node(dir, r, blk)?, 0);
+            blk = p.0.get(0).1;
+        }
+        Ok(Some(hash))
     }
 
     /// 索引で名前を探す。Ok(None) はない、Err(EAGAIN) は索引では決められない (全部を読んで探す)
@@ -484,7 +513,7 @@ impl ExtFs {
     // [lockless]
     fn dx_locate(&self, dir: u32, name: &str) -> Result<Option<(u64, u32)>, i64> {
         let mut r = self.read_inode(dir)?;
-        let Ok((_, hash, path)) = self.dx_descend(dir, &mut r, name) else { return Err(-EAGAIN) };
+        let Ok((_, hash, path)) = self.dx_descend(dir, &mut r, |h| h.hash(name.as_bytes())) else { return Err(-EAGAIN) };
         let (node, at) = path.last().unwrap();
         let mut at = *at;
         loop {
@@ -513,7 +542,7 @@ impl ExtFs {
     // [lockless]
     pub(super) fn dx_new_slot(&self, dir: u32, name: &str) -> Result<Option<Slot>, i64> {
         let mut r = self.read_inode(dir)?;
-        let Ok((_, hash, path)) = self.dx_descend(dir, &mut r, name) else { return Err(-EAGAIN) };
+        let Ok((_, hash, path)) = self.dx_descend(dir, &mut r, |h| h.hash(name.as_bytes())) else { return Err(-EAGAIN) };
         let (node, first) = path.last().unwrap();
         let first_pb = self.dir_map(dir, &mut r, node.get(*first).1 as u64)?;
         // もうないか (同じハッシュが続く葉も: dx_locate と同じ)
@@ -610,7 +639,7 @@ impl ExtFs {
     // [lockless]
     pub(super) fn dx_add_entry(&self, dir: u32, r: &mut Raw, name: &str, ino: u32, mode: u32) -> Result<(), i64> {
         let generation = r.gen_no();
-        let (hasher, hash, path) = self.dx_descend(dir, r, name)?;
+        let (hasher, hash, path) = self.dx_descend(dir, r, |h| h.hash(name.as_bytes()))?;
         let hash_of = |n: &[u8]| hasher.hash(n);
         let (last, at) = path.last().unwrap();
         let leaf_lb = last.get(*at).1;

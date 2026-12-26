@@ -4712,6 +4712,21 @@ impl PageTable {
         self.reading().copy_out(dst, src)
     }
 
+    /// copy_out_nofault を、長くても (1 ページずつ)、まだ写っていなくても (fast_fault で写して)。false なら、はじめのほうは書いたかもしれない
+    // [lockless]
+    pub fn copy_out_fast(&self, dst: usize, src: &[u8]) -> bool {
+        let mut done = 0;
+        while done < src.len() {
+            let at = dst + done;
+            let part = &src[done..src.len().min(done + PGSIZE - at % PGSIZE)];
+            if !self.copy_out_nofault(at, part) && !(self.fast_fault(at, true, false) && self.copy_out_nofault(at, part)) {
+                return false;
+            }
+            done += part.len();
+        }
+        true
+    }
+
     /// copy_out_nofault の、門に入っているもの (Reading::copy_out)
     // [lockless]
     fn copy_out_entered(&self, dst: usize, src: &[u8]) -> bool {

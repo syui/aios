@@ -375,9 +375,9 @@ test/gaterace.c、test/closeshared.c、test/bigtree.c (木をたどるスレッ�
 次の項目の位置、終わりは i64::MAX) で、ext4 のロック (いっしょに) とディレクトリのロックの中で、ブロックのキャッシュか
 ら読む。読んで写すあいだは fd の表の門の外 (同じ表のほかのスレッドの close を待たせない) で、位置を進める前に、いまも同じ
 口か (OpenFile の serial) を見る。位置は位置の札を取って進め、ふつうの道の覚え (OpenFile の dirents) にはさわらない。名前が UTF-8 でないもの、
-ハッシュの順に読まないディレクトリ、キャッシュにないブロック、IN_ACCESS の見張りがあるときはふつうの道へ。名前が 64 よ
-り多いディレクトリの並びは 8 つまで覚える (extfs::DIR_LIST。ディレクトリのブロックを変える modify_dir_block が版を進め
-る。musl の readdir は 2 KiB ずつ呼ぶので)。test/dentsfast.c (IN_ACCESS の見張りのあるときとバイトまで同じか)。
+ハッシュの順に読まないディレクトリ、キャッシュにないブロック、IN_ACCESS の見張りがあるときはふつうの道へ。どちらの道も、位置の
+ハッシュから索引をたどって、葉を 1 つずつ読む (ExtFs::dir_from)。名前がいくつあっても、葉 1 つぶんしか持たない。
+test/dentsfast.c (IN_ACCESS の見張りのあるときとバイトまで同じか)、test/extdents.c (大きなディレクトリ)。
 
 ### read と pwrite (上書き)
 

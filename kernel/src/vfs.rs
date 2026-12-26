@@ -398,9 +398,8 @@ pub trait Inode {
     fn lookup(&self, name: &str) -> Result<InodeRef, i64>;
     /// . と .. は含めない
     fn readdir(&self) -> Result<Vec<DirEntry>, i64>;
-    /// Linux と同じ位置で読めるディレクトリ (ext4 の dir_index): (読む位置, 項目)。. と .. もふくめ、位置の順。
-    /// 終わりの位置は i64::MAX。None ならこのディレクトリは readdir で (位置は何番めか)
-    fn readdir_cookies(&self) -> Option<Result<Vec<(u64, DirEntry)>, i64>> {
+    /// readdir_offsets の、位置が名前のハッシュで、. と .. もふくむもの (ext4 の dir_index)。終わりの位置は i64::MAX
+    fn readdir_hashed(&self, _pos: u64, _f: &mut dyn FnMut(u64, &str, u64, u32) -> bool) -> Option<Result<(), i64>> {
         None
     }
     /// lseek の SEEK_DATA (hole が false) と SEEK_HOLE: off (ファイルの中) から先の、データか穴の始まり。
@@ -4004,7 +4003,6 @@ pub fn names_changed() {
 /// しか持たないので、みな古くする (ディレクトリの chmod や chown はまれ)
 pub fn dir_changed(dir: (usize, u64)) {
     PATHS_INVAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    DIR_GENS[gen_slot(dir)].fetch_add(1, core::sync::atomic::Ordering::Release);
     gen_bump(dir, ATTR);
     crate::statc::epoch_bump();
 }
@@ -4013,7 +4011,6 @@ pub fn dir_changed(dir: (usize, u64)) {
 /// (その下のものも) だけが古い。ほかの名前の覚えは残る (Linux の dcache も名前ごと)
 pub fn name_changed(dir: (usize, u64), name: &str) {
     PATHS_INVAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    DIR_GENS[gen_slot(dir)].fetch_add(1, core::sync::atomic::Ordering::Release);
     let h = name_hash(name);
     gen_bump(dir, h);
     crate::statc::name_bump(dir, h);
@@ -4093,18 +4090,6 @@ pub fn remember_new(full: &str, parent: &InodeRef, name: &str, ino: &InodeRef) {
         gates.push(Gate { mode: m.mode, uid: m.uid, gid: m.gid });
     }
     cache.insert(PathKey::new(mnt, full.to_string(), true), PathEntry::new(Some((full.to_string(), ino.clone())), dirs, gates));
-}
-
-/// ディレクトリの中が変わった数。id で 256 の箱に分けて数える (同じ箱のほかのディレクトリで増えることもある)。
-/// 開いたディレクトリの一覧を読みなおすかどうか (file.rs の getdents)
-static DIR_GENS: [core::sync::atomic::AtomicU64; 256] = [const { core::sync::atomic::AtomicU64::new(0) }; 256];
-
-fn gen_slot(dir: (usize, u64)) -> usize {
-    ((dir.1 ^ (dir.0 as u64).rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize
-}
-
-pub fn dir_gen(dir: (usize, u64)) -> u64 {
-    DIR_GENS[gen_slot(dir)].load(core::sync::atomic::Ordering::Acquire)
 }
 
 /// 大きなロックなしの stat (statc.rs) が覚えるもの: パスの覚えに norm (先頭 / なし、畳んだもの) があって、いまも正しく、

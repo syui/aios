@@ -638,8 +638,9 @@ pub struct OpenFile {
     pub kind: Kind,
     pub offset: usize,
     pub flags: u32,
-    /// ディレクトリ: getdents で読んだ一覧。続きはここから返す
-    dirents: Option<Rc<Dirents>>,
+    /// ディレクトリ: getdents で読んだ一覧 (位置から読めないもの (vfs の readdir_offsets と readdir_hashed) だけ。位置は何番めか)。はじめ
+    /// の getdents (位置 0) で読んだものを使い続ける: 読みながら消しても番号がずれず、読み飛ばさない。rewinddir で 0 に戻れば読みなおす
+    dirents: Option<Rc<Vec<vfs::DirEntry>>>,
     /// ふつうのファイルを読んでいる途中 (read_inode_file。ディスクを眠って待つことがある)。同じ開いたファイルを
     /// 読むほかの人は、終わるまで待つ (オフセットを同時に進めない)
     reading: bool, // 位置を使っている途中 (pos_hold)
@@ -725,19 +726,6 @@ pub fn pread_inode(f: &FileRef, ino: &InodeRef, off: usize, dst: &mut [u8]) -> R
 }
 
 pub type FileRef = Rc<RefCell<OpenFile>>;
-
-/// 開いたディレクトリの一覧 (getdents の続き)
-pub struct Dirents {
-    /// (読む位置, inode, 名前, mode)。位置の順
-    list: Vec<(u64, u64, String, u32)>,
-    /// ext4 (dir_index) のハッシュの位置 (Linux と同じ): 終わりは i64::MAX。ディレクトリが変わったら、いまの
-    /// 位置から先を読みなおす (位置は名前で決まるのでずれない)。でなければ位置は何番めか (0 が .、1 が ..)。
-    /// こちらは最初の getdents (offset 0) で読んだものを使い続ける (読みながら消しても番号がずれず、
-    /// 読み飛ばさない。rewinddir で 0 に戻れば読みなおす)
-    hashed: bool,
-    /// 読んだときのディレクトリの版 (vfs::dir_gen)
-    generation: u64,
-}
 
 /// pidfd の印 (Linux の PIDFD_THREAD = O_EXCL): そのスレッドを指す pidfd (open のときだけの印なので、ほかのファイルには残らない)
 pub const PIDFD_THREAD: u32 = 0o200;
@@ -2560,7 +2548,7 @@ impl OpenFile {
         Ok(self.offset)
     }
 
-    /// linux_dirent64 を詰める。offset は次に読む位置 (Dirents)
+    /// linux_dirent64 を詰める。offset は次に読む位置 (名前のハッシュか、並びの番号)
     pub fn getdents(&mut self, out: &mut Vec<u8>, max: usize) -> Result<(), i64> {
         let Kind::Inode(dir, path) = &self.kind else { return Err(-ENOTDIR) };
         if !dir.meta().is_dir() {
@@ -2570,78 +2558,25 @@ impl OpenFile {
         if dir.meta().nlink == 0 {
             return Err(-vfs::ENOENT);
         }
-        // tmpfs: 全部をコピーせずに、名前の位置 (offset) から (Linux 6.18 の tmpfs と同じ位置と順)
+        // 位置から読めるものは、全部をコピーせずに
         let (d, p) = (dir.clone(), path.here().into_owned());
         if let Some(r) = self.getdents_stream(d, p, out, max) {
             return r;
         }
         let Kind::Inode(dir, path) = &self.kind else { return Err(-ENOTDIR) };
-        // ハッシュの位置なら、ディレクトリが変わったら読みなおす (Linux と同じく、まだ読んでいない位置に入った名前も
-        // 見える)。大きなものは読みなおさずに、返す名前がまだあるかだけ確かめる (rm -rf のように消しながら読むと、
-        // 毎回全部を読むことになるので)
-        const RELOAD_MAX: usize = 512;
-        let changed = |d: &Dirents| d.hashed && d.generation != vfs::dir_gen(dir.id());
-        let fresh = match &self.dirents {
-            Some(d) if self.offset != 0 => changed(d) && d.list.len() <= RELOAD_MAX,
-            _ => true,
-        };
-        if fresh {
-            let generation = vfs::dir_gen(dir.id());
-            let d = match dir.readdir_cookies() {
-                Some(r) => Dirents { list: r?.into_iter().map(|(p, e)| (p, e.ino, e.name, e.mode)).collect(), hashed: true, generation },
-                None => {
-                    let parent = vfs::dotdot(&path.here(), dir);
-                    let mut list = Vec::new();
-                    list.push((0, dir.meta().ino, String::from("."), vfs::S_IFDIR));
-                    list.push((1, parent.meta().ino, String::from(".."), vfs::S_IFDIR));
-                    for (i, e) in dir.readdir()?.into_iter().enumerate() {
-                        list.push((i as u64 + 2, e.ino, e.name, e.mode));
-                    }
-                    Dirents { list, hashed: false, generation }
-                }
-            };
-            self.dirents = Some(Rc::new(d));
+        if self.offset == 0 || self.dirents.is_none() {
+            let up = vfs::dotdot(&path.here(), dir);
+            let dot = |name: &str, i: &InodeRef| vfs::DirEntry { name: String::from(name), ino: i.meta().ino, mode: vfs::S_IFDIR };
+            let mut list = dir.readdir()?;
+            list.splice(0..0, [dot(".", dir), dot("..", &up)]);
+            self.dirents = Some(Rc::new(list));
         }
-        let d = self.dirents.clone().unwrap();
-        let check = changed(&d);
-        // 終わりの位置 (ハッシュなら Linux の EXT4_HTREE_EOF_64BIT)
-        let end = if d.hashed { i64::MAX as u64 } else { d.list.len() as u64 };
-        let pos = self.offset as u64;
-        if pos >= end {
-            return Ok(());
-        }
-        let first = d.list.partition_point(|e| e.0 < pos);
-        // 終わりまで返したら (残りが消えていたものだけでも) 位置は終わり
-        let mut all = true;
-        for k in first..d.list.len() {
-            let (_, ino, name, mode) = &d.list[k];
-            let (ino, mode) = match check {
-                false => (*ino, *mode),
-                true => match dir.lookup(name) {
-                    Ok(i) => (i.meta().ino, i.meta().mode),
-                    Err(_) => continue,
-                },
-            };
-            let next = d.list.get(k + 1).map_or(end, |e| e.0);
-            let reclen = (19 + name.len() + 1 + 7) & !7;
-            if out.len() + reclen > max {
-                if out.is_empty() {
-                    return Err(crate::why::inval());
-                }
-                all = false;
-                break;
+        let list = self.dirents.clone().unwrap();
+        while let Some(e) = list.get(self.offset) {
+            if !put_dirent(out, max, e.ino, &e.name, e.mode, self.offset as u64 + 1) {
+                return if out.is_empty() { Err(crate::why::inval()) } else { Ok(()) };
             }
-            let start = out.len();
-            out.extend_from_slice(&ino.to_le_bytes());
-            out.extend_from_slice(&(next as i64).to_le_bytes());
-            out.extend_from_slice(&(reclen as u16).to_le_bytes());
-            out.push(dtype(mode));
-            out.extend_from_slice(name.as_bytes());
-            out.resize(start + reclen, 0);
-            self.offset = next as usize;
-        }
-        if all {
-            self.offset = end as usize;
+            self.offset += 1;
         }
         Ok(())
     }
@@ -2649,40 +2584,37 @@ impl OpenFile {
 
 impl OpenFile {
     fn getdents_stream(&mut self, dir: InodeRef, path: String, out: &mut Vec<u8>, max: usize) -> Option<Result<(), i64>> {
-        use crate::tmpfs::DIR_OFFSET_EOD;
-        // 使えるか (空の f で読んでみる)
-        dir.readdir_offsets(DIR_OFFSET_EOD, &mut |_, _, _, _| false)?.ok()?;
+        // 使えるか (終わりの位置で読んでみる)。hashed は . と .. もふくむ
+        let (hashed, end) = match dir.readdir_offsets(crate::tmpfs::DIR_OFFSET_EOD, &mut |_, _, _, _| false) {
+            Some(_) => (false, crate::tmpfs::DIR_OFFSET_EOD),
+            None => {
+                let _ = dir.readdir_hashed(i64::MAX as u64, &mut |_, _, _, _| false)?;
+                (true, i64::MAX as u64)
+            }
+        };
         // Linux の filldir64 と同じく、項目の d_off は次の項目の位置 (入れるときに前のものを書きかえる)、最後の
         // ものは読み終えたときの位置
         let mut prev: Option<usize> = None;
         let mut put = |out: &mut Vec<u8>, ino: u64, name: &str, mode: u32, pos: u64| -> bool {
-            let reclen = (19 + name.len() + 1 + 7) & !7;
-            if out.len() + reclen > max {
+            let start = out.len();
+            if !put_dirent(out, max, ino, name, mode, 0) {
                 return false;
             }
-            if let Some(p) = prev {
+            if let Some(p) = prev.replace(start) {
                 out[p + 8..p + 16].copy_from_slice(&(pos as i64).to_le_bytes());
             }
-            let start = out.len();
-            prev = Some(start);
-            out.extend_from_slice(&ino.to_le_bytes());
-            out.extend_from_slice(&0i64.to_le_bytes());
-            out.extend_from_slice(&(reclen as u16).to_le_bytes());
-            out.push(dtype(mode));
-            out.extend_from_slice(name.as_bytes());
-            out.resize(start + reclen, 0);
             true
         };
-        // . が位置 0、.. が 1 (dir_emit_dots)。名前はそれぞれの offset、読み終えたら DIR_OFFSET_EOD
+        // . が位置 0、.. が 1 (dir_emit_dots)。名前はそれぞれの offset、読み終えたら end
         let mut pos = self.offset as u64;
         let mut full = false;
-        if pos == 0 {
+        if pos == 0 && !hashed {
             full = !put(out, dir.meta().ino, ".", vfs::S_IFDIR, 0);
             if !full {
                 pos = 1;
             }
         }
-        if pos == 1 && !full {
+        if pos == 1 && !full && !hashed {
             let parent = vfs::dotdot(&path, &dir);
             full = !put(out, parent.meta().ino, "..", vfs::S_IFDIR, 1);
             if !full {
@@ -2690,21 +2622,20 @@ impl OpenFile {
             }
         }
         // 終わりの位置かその先 (lseek で) は読まない (Linux の offset_readdir: ctx->pos < DIR_OFFSET_EOD のときだけ)
-        if !full && pos < DIR_OFFSET_EOD {
-            let r = dir.readdir_offsets(pos, &mut |off, name, ino, mode| {
+        if !full && pos < end {
+            let (start, before) = (pos, out.len());
+            let mut give = |off: u64, name: &str, ino: u64, mode: u32| {
                 pos = off;
-                if put(out, ino, name, mode, off) {
-                    true
-                } else {
-                    full = true;
-                    false
-                }
-            })?;
-            if let Err(e) = r {
-                return Some(Err(e));
-            }
-            if !full {
-                pos = DIR_OFFSET_EOD;
+                full = !put(out, ino, name, mode, off);
+                !full
+            };
+            let r = if hashed { dir.readdir_hashed(start, &mut give) } else { dir.readdir_offsets(start, &mut give) };
+            match r? {
+                Ok(()) if !full => pos = end,
+                Ok(()) => {}
+                // 読めたところまでは渡す (Linux の getdents64)。しくじりは、つぎの呼び出しで
+                Err(_) if out.len() != before => pos += 1,
+                Err(e) => return Some(Err(e)),
             }
         }
         if let Some(p) = prev {
@@ -2717,6 +2648,21 @@ impl OpenFile {
         }
         Some(Ok(()))
     }
+}
+
+/// linux_dirent64 を 1 つ、out の終わりに (next は次の項目の位置)。max バイトに入らなければ false
+fn put_dirent(out: &mut Vec<u8>, max: usize, ino: u64, name: &str, mode: u32, next: u64) -> bool {
+    let (start, reclen) = (out.len(), (19 + name.len() + 1 + 7) & !7);
+    if start + reclen > max {
+        return false;
+    }
+    out.extend_from_slice(&ino.to_le_bytes());
+    out.extend_from_slice(&next.to_le_bytes());
+    out.extend_from_slice(&(reclen as u16).to_le_bytes());
+    out.push(dtype(mode));
+    out.extend_from_slice(name.as_bytes());
+    out.resize(start + reclen, 0);
+    true
 }
 
 // [lockless]
@@ -3354,7 +3300,7 @@ fn fast_getdents_inner(me: &proc::Proc, fd: u64, va: usize, len: usize) -> Resul
         out.extend_from_slice(name);
         out.resize(start + reclen, 0);
     }
-    if !out.is_empty() && !me.pt().copy_out_nofault(va, &out) {
+    if !me.pt().copy_out_fast(va, &out) {
         return Err(4);
     }
     // 位置を進めるのは、いまも同じ口のときだけ。読んでいるあいだに閉じられていれば、ふつうの道が答える (そこにあるものか EBADF)
