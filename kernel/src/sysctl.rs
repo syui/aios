@@ -4,7 +4,7 @@
 //   /proc/sys/kernel/ostype, osrelease       読むだけ
 //   /proc/sys/kernel/panic, softlockup_panic 落ちたとき起こしなおすまでの秒数と、止まった CPU で落ちるか (lastwords.rs)
 //   /proc/sys/kernel/sysrq                   キーボードの SysRq のどれを許すか (0、1、印の組: sysrq.rs)
-//   /proc/sys/kernel/sched_timeslice_ms      ほかに順番をゆずるまで走る長さ (tick の倍数に切り上げ)
+//   /proc/sys/kernel/sched_timeslice_ms      ほかに順番をゆずるまで走る長さ
 //   /proc/sys/kernel/sched_rr_timeslice_ms   SCHED_RR のものが、同じ優先度のものにゆずるまで走る長さ
 //   /proc/sys/kernel/sched_wakeup_preempt    1 なら、起こされたものが CPU を使い続けているものに割りこむ
 //   /proc/sys/kernel/random/entropy_avail    乱数のもとのビット (256 なら ready。rand.rs)。poolsize は 256
@@ -46,7 +46,7 @@ static RR_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new
 use crate::aslr::RANDOMIZE;
 use crate::exec::SUID_DUMPABLE;
 use crate::inotify::INOTIFY_MAX_QUEUED;
-use crate::proc::{SCHED_TIMESLICE_TICKS, SCHED_WAKEUP_PREEMPT};
+use crate::proc::{SCHED_TIMESLICE, SCHED_WAKEUP_PREEMPT};
 
 pub struct Entry {
     /// /proc/sys の下のパス
@@ -416,13 +416,9 @@ pub static TABLE: &[Entry] = &[
     },
     Entry {
         path: "kernel/sched_timeslice_ms",
-        get: || format!("{}", SCHED_TIMESLICE_TICKS.load(Ordering::Relaxed) as u64 * 1000 / crate::timer::HZ),
-        // 1 tick (10 ms) から 1 秒。tick の倍数に切り上げる
-        set: Some(|s| {
-            let ms = num(s, 1, 1000)? as u64;
-            let tick = 1000 / crate::timer::HZ;
-            Ok(SCHED_TIMESLICE_TICKS.store(ms.div_ceil(tick) as usize, Ordering::Relaxed))
-        }),
+        get: || format!("{}", SCHED_TIMESLICE.load(Ordering::Relaxed) / 1_000_000),
+        // 1 ms から 1 秒
+        set: Some(|s| Ok(SCHED_TIMESLICE.store(num(s, 1, 1000)? as u64 * 1_000_000, Ordering::Relaxed))),
     },
     // SCHED_RR が続けて走れる時間 (ms。0 以下なら既定の 100 に: Linux の sched_rr_handler)
     Entry {

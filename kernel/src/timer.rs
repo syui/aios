@@ -17,20 +17,42 @@ pub fn freq() -> u64 {
 /// hrtimer のかわり: 期限が次の tick より前なら、そのときにも鳴らす (tick にはしない)
 static NEXT_TICK: [AtomicU64; crate::smp::MAXCPU] = [const { AtomicU64::new(0) }; crate::smp::MAXCPU];
 static HR: [AtomicU64; crate::smp::MAXCPU] = [const { AtomicU64::new(0) }; crate::smp::MAXCPU];
+/// CPU ごとの、走っているものの番の終わり (0 はなし: 待つものがいない) と、タイマに入れてある時刻
+static TURN: [AtomicU64; crate::smp::MAXCPU] = [const { AtomicU64::new(0) }; crate::smp::MAXCPU];
+static ARMED: [AtomicU64; crate::smp::MAXCPU] = [const { AtomicU64::new(0) }; crate::smp::MAXCPU];
 
-/// 次の tick と perf の期限の早いほうでタイマを鳴らす
+/// 次の tick と、perf の期限と、番の終わりの、いちばん早いものでタイマを鳴らす
 fn program(cpu: usize) {
-    let t = NEXT_TICK[cpu].load(Ordering::Relaxed);
-    let h = HR[cpu].load(Ordering::Relaxed);
-    let at = if h != 0 && h < t { h } else { t };
+    let at = [&HR[cpu], &TURN[cpu]].iter().map(|t| t.load(Ordering::Relaxed)).filter(|&t| t != 0).fold(NEXT_TICK[cpu].load(Ordering::Relaxed), u64::min);
+    ARMED[cpu].store(at, Ordering::Relaxed);
     timer_arm(at);
+}
+
+/// この CPU で走っているものの番は、ns ののちに終わる (0 はなし)。タイマがそれより早く鳴ることになっていれば、入れなおすのは鳴って
+/// から: 切りかえのたびに書くと、VM の中では高い (Linux の hrtick のかわり)
+pub fn turn(ns: u64) {
+    let cpu = crate::smp::id();
+    if ns == 0 {
+        TURN[cpu].store(0, Ordering::Relaxed);
+        return;
+    }
+    let at = counter() + ns / 1000 * freq() / 1_000_000;
+    TURN[cpu].store(at, Ordering::Relaxed);
+    if at < ARMED[cpu].load(Ordering::Relaxed) {
+        program(cpu);
+    }
+}
+
+/// この CPU で走っているものの番の終わりを、決めてあるか
+pub fn has_turn() -> bool {
+    TURN[crate::smp::id()].load(Ordering::Relaxed) != 0
 }
 
 /// この CPU のタイマの時刻が、もう過ぎているか (割り込みを止めて動くカーネルの中で: 鳴ったのに、まだ受けていない)
 pub fn late() -> bool {
     let cpu = crate::smp::id();
     let now = counter();
-    [&HR[cpu], &NEXT_TICK[cpu]].iter().any(|t| {
+    [&HR[cpu], &TURN[cpu], &NEXT_TICK[cpu]].iter().any(|t| {
         let t = t.load(Ordering::Relaxed);
         t != 0 && now >= t
     })
@@ -376,6 +398,7 @@ const WATCH_SECS: u64 = 4;
 /// cpu1 だけは WATCH_SECS おきに起きる: cpu0 が大きなロックをはなさないまま止まり、ほかがみな眠っていると、ロックを
 /// 待つものがなく、だれも気づかない (lastwords.rs の Watch は、ロックを待つものが見る)
 pub fn idle(on: bool) {
+    turn(0);
     if crate::smp::id() == 0 {
         return;
     }
@@ -416,14 +439,15 @@ pub fn init_cpu() {
     rearm();
 }
 
-/// タイマの割り込み (CPU ごと)。時刻を進めるなどは cpu0 だけ。tick でなく perf の期限だけで鳴ったなら false
+/// タイマの割り込み (CPU ごと)。時刻を進めるなどは cpu0 だけ。tick でなく、perf の期限か番の終わりだけで鳴ったなら false
 pub fn tick() -> bool {
     let cpu = crate::smp::id();
     let now = counter();
     crate::lastwords::watch_others();
-    let h = HR[cpu].load(Ordering::Relaxed);
-    if h != 0 && now >= h {
-        HR[cpu].store(0, Ordering::Relaxed);
+    for t in [&HR[cpu], &TURN[cpu]] {
+        if now >= t.load(Ordering::Relaxed) {
+            t.store(0, Ordering::Relaxed);
+        }
     }
     let next = NEXT_TICK[cpu].load(Ordering::Relaxed);
     if next != 0 && now < next {

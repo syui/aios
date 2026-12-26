@@ -204,6 +204,8 @@ pub struct Mm {
     /// exec で開いたもの (プログラムと ld.so: Linux の mm->exe_file と、ELF を写した vma の vm_file)。fork した写しも持つ
     /// ので、閉じる (CLOSE_NOWRITE) のは最後に持っていたものが終わるか exec したとき (exec::Image::held)
     pub files: Vec<FileRef>,
+    /// each_pagetable が見おわった印
+    pub walked: u64,
 }
 
 /// coredump_filter の既定 (MMF_DUMP_FILTER_DEFAULT: 無名の private と shared、ELF の頭、hugetlb の private)
@@ -1181,9 +1183,6 @@ pub struct Proc {
     woken_ns: u64,
     /// sched_yield で順番をゆずった (CPU からおりるときに、後ろに回す)
     pub yielded: bool,
-    /// いま走りはじめてから来たタイマの割り込みの数。タイムスライス (sysctl kernel.sched_timeslice_ms) に
-    /// 着いたらゆずる
-    slice: u32,
     /// 回収した子 (とその子孫) の utime
     pub cutime: u64,
     /// 作った tick (/proc/PID/stat の starttime)
@@ -1412,7 +1411,6 @@ impl Proc {
         read_hint: crate::vfs::FaultRa::NONE,
         woken_ns: 0,
         yielded: false,
-        slice: 0,
         cutime: 0,
         chan: 0,
         last_sys: (0, 0, 0),
@@ -1529,7 +1527,7 @@ impl Proc {
         self.personality = self.exec_personality(img.per_clear);
         // exec で受けつぐ印 (PR_SET_THP_DISABLE と coredump_filter) は、呼ぶ側が前のアドレス空間から写す (exec はここへ来る
         // 前に前のものを外している)
-        self.mm = Some(Mm::shared(Mm { id: mm_id(), pt: img.pagetable, heap_start: img.brk, brk: img.brk, start_stack: img.sp, vdso: img.vdso, mmap_next: img.mmap, exe: img.exe, exe_id: img.exe_id, args: img.args, dumpable: 1, user_ns: if img.nondump { crate::ns::INIT_USER } else { self.cred.ns.user_id() }, auxv: img.auxv, thp_disable: 0, mdwe: 0, def_lock: 0, membarrier: AtomicU32::new(0), cids: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: img.held }));
+        self.mm = Some(Mm::shared(Mm { walked: 0, id: mm_id(), pt: img.pagetable, heap_start: img.brk, brk: img.brk, start_stack: img.sp, vdso: img.vdso, mmap_next: img.mmap, exe: img.exe, exe_id: img.exe_id, args: img.args, dumpable: 1, user_ns: if img.nondump { crate::ns::INIT_USER } else { self.cred.ns.user_id() }, auxv: img.auxv, thp_disable: 0, mdwe: 0, def_lock: 0, membarrier: AtomicU32::new(0), cids: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: img.held }));
         self.tf().start_user(img.entry as u64, img.sp as u64);
         // PR_SPEC_DISABLE_NOEXEC は exec で外れる。PSTATE.SSBS は印から
         crate::cpuvuln::exec(&mut self.spec_ssb);
@@ -2583,14 +2581,12 @@ pub fn each_pagetable(f: impl FnMut(&mut PageTable)) {
 
 /// each_pagetable の、keep に合うプロセスのものだけ (memory の入れものの中のもの: vm::reclaim_memcg)
 pub fn each_pagetable_of(keep: impl Fn(&Proc) -> bool, mut f: impl FnMut(&mut PageTable)) {
-    let mut seen: Vec<usize> = Vec::new();
+    let walk = mm_id();
     for p in live() {
         let Some(mm) = p.mm.as_ref().filter(|_| p.state != State::Unused && keep(p)) else { continue };
-        if seen.contains(&mm.id()) {
-            continue;
+        if core::mem::replace(&mut mm.get().walked, walk) != walk {
+            f(&mut mm.get().pt);
         }
-        seen.push(mm.id());
-        f(&mut mm.get().pt);
     }
 }
 
@@ -2815,7 +2811,6 @@ pub fn scheduler() -> ! {
                 crate::smp::dev_wait(3, p.woken_ns);
                 p.woken_ns = 0;
             }
-            p.slice = 0;
             // 前の印は、選びなおしたので要らない
             take_resched();
             // ほかの CPU から移った (Linux の set_task_cpu の nr_migrations。はじめて走るときは数えない)
@@ -2854,6 +2849,7 @@ pub fn scheduler() -> ! {
                 // 切りかえはいつもカーネルの中なので、走りはじめはカーネルの時間から
                 let t = crate::timer::uptime_ns().max(1);
                 (p.ran_at, p.kern_at, p.charged_at) = (t, t, t);
+                crate::timer::turn(if rt::prio(p) == 0 && sched::waiting(crate::smp::id()) { SCHED_TIMESLICE.load(Relaxed) } else { 0 });
                 // 走れるようになってから待った時間と、走らせた回数 (Linux の sched_info_arrive: /proc/PID/schedstat)
                 if p.queued_at != 0 {
                     p.run_delay += t.saturating_sub(p.queued_at);
@@ -3299,6 +3295,13 @@ fn make_way(n: usize, woken: usize, cpus: u64) {
     if n == 0 || crate::smp::wake_idle_in(n, cpus) || SCHED_WAKEUP_PREEMPT.load(Ordering::Relaxed) == 0 {
         return;
     }
+    // ここで走っているものに、いままで待つものがいなかったなら、番の終わりを
+    if let Some(i) = cur()
+        && !crate::timer::has_turn()
+        && rt::prio(&procs()[i]) == 0
+    {
+        turn_over(&procs()[i]);
+    }
     // SCHED_BATCH と SCHED_IDLE は割りこまない
     if matches!(procs()[woken].policy, 3 | 5) {
         return;
@@ -3323,8 +3326,8 @@ fn make_way(n: usize, woken: usize, cpus: u64) {
     }
 }
 
-/// タイムスライス (tick)。走りはじめてからタイマの割り込みがこれだけ来たら、ほかに順番をゆずる (/proc/sys は sysctl.rs)
-pub static SCHED_TIMESLICE_TICKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+/// タイムスライス (ns)。走りはじめてからこれだけたったら、待つものに順番をゆずる (/proc/sys は sysctl.rs)
+pub static SCHED_TIMESLICE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(sched::SLICE);
 /// 起こされたものが、走っているものに割りこむか
 pub static SCHED_WAKEUP_PREEMPT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
 
@@ -3891,7 +3894,7 @@ fn drop_mm(p: &mut Proc) {
 /// 空のアドレス空間 (カーネルのスレッドと、終わるところで待つもの)
 fn empty_mm() -> Option<Shared<Mm>> {
     let pt = PageTable::new()?;
-    Some(Mm::shared(Mm { id: mm_id(), pt, heap_start: 0, brk: 0, start_stack: 0, vdso: 0, mmap_next: crate::aslr::MMAP, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, user_ns: crate::ns::INIT_USER, auxv: Vec::new(), thp_disable: 0, mdwe: 0, def_lock: 0, membarrier: AtomicU32::new(0), cids: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }))
+    Some(Mm::shared(Mm { walked: 0, id: mm_id(), pt, heap_start: 0, brk: 0, start_stack: 0, vdso: 0, mmap_next: crate::aslr::MMAP, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, user_ns: crate::ns::INIT_USER, auxv: Vec::new(), thp_disable: 0, mdwe: 0, def_lock: 0, membarrier: AtomicU32::new(0), cids: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }))
 }
 
 /// 空の fd の表
@@ -4215,7 +4218,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
             None => m.pt.fork(),
         };
         let pt = pt.ok_or(-ENOMEM)?;
-        Mm::shared(Mm { id: mm_id(), pt, heap_start: m.heap_start, brk: m.brk, start_stack: m.start_stack, vdso: m.vdso, mmap_next: m.mmap_next, exe: m.exe.clone(), exe_id: m.exe_id, args: m.args, dumpable: m.dumpable, user_ns: m.user_ns, auxv: m.auxv.clone(), thp_disable: m.thp_disable, mdwe: m.mdwe_child(), def_lock: 0, membarrier: AtomicU32::new(m.membarrier.load(core::sync::atomic::Ordering::Relaxed)), cids: 0, peak_vm: m.peak_vm, coredump_filter: m.coredump_filter, files: m.files.clone() })
+        Mm::shared(Mm { walked: 0, id: mm_id(), pt, heap_start: m.heap_start, brk: m.brk, start_stack: m.start_stack, vdso: m.vdso, mmap_next: m.mmap_next, exe: m.exe.clone(), exe_id: m.exe_id, args: m.args, dumpable: m.dumpable, user_ns: m.user_ns, auxv: m.auxv.clone(), thp_disable: m.thp_disable, mdwe: m.mdwe_child(), def_lock: 0, membarrier: AtomicU32::new(m.membarrier.load(core::sync::atomic::Ordering::Relaxed)), cids: 0, peak_vm: m.peak_vm, coredump_filter: m.coredump_filter, files: m.files.clone() })
     };
     let files = if flags & CLONE_FILES != 0 {
         parent.files.clone().unwrap()
@@ -4836,7 +4839,6 @@ pub fn account_tick() {
         let p = &mut procs()[i];
         p.utime += 1;
         account(p);
-        p.slice = p.slice.saturating_add(1);
     }
 }
 
@@ -4994,14 +4996,26 @@ pub fn slice_ns(p: &Proc) -> u64 {
     700_000 * (1 + (63 - cpus.leading_zeros() as u64))
 }
 
-/// タイマの割り込みから: いま動いているものがタイムスライスを使いきって、この CPU で走れるものが待っているか (ゆずるか)
-pub fn slice_expired() -> bool {
-    let (ticks, cpu) = (SCHED_TIMESLICE_TICKS.load(core::sync::atomic::Ordering::Relaxed) as u32, crate::smp::id());
+/// タイマの割り込みから (real は tick か): いま動いているものがタイムスライスを使いきって、この CPU で走れるものが待っているか (ゆずるか)
+pub fn slice_expired(real: bool) -> bool {
     let Some(p) = cur().map(|i| &mut procs()[i]) else { return false };
     if rt::prio(p) != 0 {
-        return rt::tick(p);
+        return real && rt::tick(p);
     }
-    p.slice >= ticks && sched::waiting(cpu) || rt::over_fair(cpu)
+    turn_over(p) || real && rt::over_fair(crate::smp::id())
+}
+
+/// 走っているふつうのもの p が、番を使いきったか。番の終わりを決めていなければ (走りはじめたときは、待つものがいなかった)、決める:
+/// もう使いきっていれば、いま待ちはじめたもののために 1 ms ののちに
+fn turn_over(p: &Proc) -> bool {
+    if !sched::waiting(crate::smp::id()) {
+        return false;
+    }
+    let left = SCHED_TIMESLICE.load(core::sync::atomic::Ordering::Relaxed).saturating_sub(crate::timer::uptime_ns().saturating_sub(p.ran_at));
+    if !crate::timer::has_turn() {
+        crate::timer::turn(left.max(1_000_000));
+    }
+    left == 0
 }
 
 /// sched_yield: 順番をゆずる (1 スライスぶん後ろに。FIFO / RR は、同じ優先度のもののうしろに)。この CPU で待っているものがいなければ、

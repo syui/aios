@@ -261,6 +261,27 @@ int main(void) {
     stop();
   }
 
+  // 計算しつづけるものが 10 こ: 1 まわりは、番の長さ (3 ms ほど) の 9 こぶん。まん中の長さで
+  start(hog, 9, 0);
+  if (!(p = fork())) {
+    static long t[1000];
+    pin(0);
+    nap(100 * MS);
+    int n = 0;
+    for (long last = now(), end = last + 800 * MS; last < end && n < 1000;) {
+      long a = now();
+      if (a - last > MS)
+        t[n++] = a - last;
+      last = a;
+    }
+    qsort(t, n, sizeof *t, cmp);
+    _exit(t[n / 2] / MS > 255 ? 255 : t[n / 2] / MS);
+  }
+  int st;
+  waitpid(p, &st, 0);
+  ck(WEXITSTATUS(st) < 60, "one of ten hogs on one CPU comes back (ms)", WEXITSTATUS(st));
+  stop();
+
   // 起こされたものは、計算しつづけるものの間でもすぐ走る
   start(hog, 4, 0);
   if (!(p = fork())) {
@@ -274,7 +295,6 @@ int main(void) {
     qsort(t, 200, sizeof *t, cmp);
     _exit(t[100] / 100000 > 255 ? 255 : t[100] / 100000);
   }
-  int st;
   waitpid(p, &st, 0);
   ck(WEXITSTATUS(st) < 60, "a sleeper wakes up among four hogs (0.1 ms)", WEXITSTATUS(st));
   stop();

@@ -1179,7 +1179,7 @@ impl Inode for TmpInode {
             s |= F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
         }
         // 書ける (mprotect で書けるようにできる) 共有の写しが残っていれば EBUSY: 封のあとに中身が変わってはいけない
-        if s & F_SEAL_WRITE != 0 && cur & F_SEAL_WRITE == 0 && crate::vm::file_maps(|i, v| v.shared && !v.nowrite && i.id() == self.id()) > 0 {
+        if s & F_SEAL_WRITE != 0 && cur & F_SEAL_WRITE == 0 && crate::vm::file_maps(self.id(), |v| v.shared && !v.nowrite) > 0 {
             return Err(-16); // EBUSY
         }
         self.seals.set(Some(cur | s));

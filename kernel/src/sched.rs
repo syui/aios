@@ -5,7 +5,7 @@
 // スレッドを何百も作っても、その組の取り分は変わらない。時間は tick でなく本当に走った ns で数える: tick の直前にいつも眠る
 // プログラムも、使っただけ数えられる。
 //
-// v は、組の中の平均 (vt) から、重みに合わせて 2 スライス分より離れない (Linux の EEVDF の lag の上限): 1 つの CPU しか使えないもの
+// v は、組の中の平均 (vt) から、重みに合わせて 2 スライスと 1 tick (LAG) より離れない (Linux の EEVDF の lag の上限): 1 つの CPU しか使えないもの
 // (スレッドが 1 つ、sched_setaffinity) が、使えなかった分をためて、あとでほかを止めたりしない。長く眠っていたものは 1 スライス分だけ前に
 // 入る (起きたらすぐ走れる)。
 //
@@ -35,8 +35,10 @@ impl Gid {
 
 /// 重み 1024 (nice 0) で 64 ns が v の 1
 const SCALE: u64 = 16;
-/// 1 度に走る長さ (ns: sysctl の sched_timeslice_ms のはじめの値)
-const SLICE: u64 = crate::timer::TICK_NS;
+/// 1 度に走る長さ (ns: sysctl の sched_timeslice_ms のはじめの値)。Linux の 0.7 ms × (1 + log2 CPU の数) を、1 ms の tick に切り上げたもの
+pub const SLICE: u64 = 3_000_000;
+/// 平均から離れてよい長さ (Linux の entity_lag: 2 スライスと、数えるのが遅れる 1 tick)
+const LAG: u64 = 2 * SLICE + crate::timer::TICK_NS;
 /// 起こされたものが、走っているものよりこれだけ (v) 前なら、割りこむ (1 ms)
 const GRAIN: i64 = (1_000_000 * SCALE / 1024) as i64;
 
@@ -164,7 +166,7 @@ impl Group {
 
     /// 平均から離れてよいところまで (前は front だけ)
     fn fit(&self, e: &Ent, front: u64) -> u64 {
-        let (v, far) = (self.vt(), 2 * e.slice);
+        let (v, far) = (self.vt(), e.slice * (LAG / 1_000_000) / (SLICE / 1_000_000));
         e.v.clamp(v.saturating_sub(far.min(front)), v + far)
     }
 

@@ -2,6 +2,7 @@
 //   threads N   N このスレッドをいちどに (みな動きだして、番号 (tid) がみなちがい、自分のスタックの値がこわれていない)
 //   again       終わったあとに、もう 1 度 (返したスタックの番地をまた使う: 古い TLB が残っていれば、ここでこわれる)
 //   procs N     N このプロセスをいちどに fork して、みな wait で回収できる (終わりの番号もあう)
+//   cut         そのあいだも、だれも写していないファイルを短くするのは、同じくらい速い (前は、みなのメモリの表を見て回った: 8000 で 7 ms)
 //   churn       たまりと空きを行き来しながら (半分ずつ終わらせて、また作る)
 //   limit       RLIMIT_NPROC を、いま自分の uid で動いているタスクの数より 150 多くすると、150 にとどくころに EAGAIN (root で
 //               なければ。前からいるものが多ければ、それが何かも書く)
@@ -17,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -101,12 +103,35 @@ static void threads(int n, const char *name) {
     free(t), free(tids);
 }
 
+// ファイルを短くするのにかかる時間 (us、まん中)
+static double cut(void) {
+    char b[8192] = {1};
+    double d[101];
+    int fd = memfd_create("cut", 0);
+    for (int i = 0; i < 101; i++) {
+        if (pwrite(fd, b, sizeof b, 0) != sizeof b)
+            exit(2);
+        double a = now();
+        if (ftruncate(fd, 4096))
+            exit(2);
+        d[i] = (now() - a) * 1e6;
+    }
+    close(fd);
+    for (int i = 0; i <= 50; i++)
+        for (int k = i + 1; k < 101; k++)
+            if (d[k] < d[i]) {
+                double x = d[i];
+                d[i] = d[k], d[k] = x;
+            }
+    return d[50];
+}
+
 static void procs(int n) {
     pid_t *p = calloc(n, sizeof *p);
     int fd[2], made = 0, e = 0, wrongst = 0;
     if (pipe(fd))
         exit(2);
-    double t0 = now();
+    double few = cut(), t0 = now();
     for (; made < n; made++) {
         p[made] = fork();
         if (p[made] < 0) {
@@ -121,7 +146,7 @@ static void procs(int n) {
             _exit(made % 251);
         }
     }
-    double t1 = now();
+    double t1 = now(), many = cut(), t2 = now();
     close(fd[0]), close(fd[1]);
     for (int i = 0; i < made; i++) {
         int st;
@@ -131,7 +156,9 @@ static void procs(int n) {
     char b[200];
     snprintf(b, sizeof b, "%d of %d (%s), %d wrong status", made, n, e ? strerror(e) : "no error", wrongst);
     say(made == n && !wrongst, "procs", b);
-    fprintf(stderr, "# procs: fork %.3f s (%.1f us each), finish %.3f s\n", t1 - t0, (t1 - t0) / made * 1e6, now() - t1);
+    fprintf(stderr, "# procs: fork %.3f s (%.1f us each), finish %.3f s\n", t1 - t0, (t1 - t0) / made * 1e6, now() - t2);
+    snprintf(b, sizeof b, "%.1f us, before them %.1f us", many, few);
+    say(many < few * 20 + 20, "cut", b);
     free(p);
 }
 

@@ -39,7 +39,7 @@ use crate::memlayout::{p2v, v2p, PGSIZE};
 use crate::vfs::{FaultRa, InodeRef};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{fence, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{fence, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::paging::*;
 pub use crate::arch::paging::MAXVA;
@@ -409,7 +409,9 @@ pub fn drop_file_pages(id: (usize, u64), first: usize, last: usize, cows: bool) 
     if first > last {
         return;
     }
-    crate::proc::each_pagetable(|pt| pt.drop_file_range(id, first, last, cows));
+    if mapped(id) {
+        crate::proc::each_pagetable(|pt| pt.drop_file_range(id, first, last, cows));
+    }
     let keys: Vec<FileKey> = shared_file().range((id.0, id.1, first)..=(id.0, id.1, last)).map(|(k, _)| *k).collect();
     for k in keys {
         if let Some(c) = shared_file().remove(&k) {
@@ -572,13 +574,16 @@ static PRIV: SpinLock<PageCache> = SpinLock::new(PageCache {
     groups: crate::memcg::Lists::new(),
 });
 
-/// ファイルを写した領域のうち want に合うものの数 (アドレス空間ごとに 1 度: スレッドは同じ空間を持つ)
-pub fn file_maps(want: impl Fn(&InodeRef, &Vma) -> bool) -> usize {
+/// ファイル id を写した領域のうち want に合うものの数 (アドレス空間ごとに 1 度: スレッドは同じ空間を持つ)
+pub fn file_maps(id: (usize, u64), want: impl Fn(&Vma) -> bool) -> usize {
     let mut n = 0;
+    if !mapped(id) {
+        return n;
+    }
     crate::proc::each_pagetable(|pt| {
         // ロックなしの mmap / munmap が領域の木を変えている途中でないように
         let _h = pt.hold();
-        n += pt.vmas_iter().filter(|(_, v)| matches!(&v.back, Backing::File { ino, .. } if want(ino, v))).count();
+        n += pt.vmas_iter().filter(|(_, v)| matches!(&v.back, Backing::File { ino, .. } if ino.id() == id && want(v))).count();
     });
     n
 }
@@ -1795,6 +1800,60 @@ pub struct Vma {
     /// 見張りのところ (MADV_GUARD_INSTALL)。1 度でも置いたら Some のまま (Linux の VM_MAYBE_GUARD も外れない)
     pub guard: Option<alloc::boxed::Box<Guards>>,
     pub special: Special,
+    /// ファイルを写していれば、その印 (mapped)
+    _seen: Counted,
+}
+
+/// ファイルを写している領域の数。inode の番号の hash ごと (同じ hash のほかのファイルのものも入る)
+static MAPPED: [AtomicU32; 4096] = [const { AtomicU32::new(0) }; 4096];
+
+/// ファイル id を写している領域が、どこかにあるか (ないと言えば、ない。あると言っても、ほかのファイルのものかもしれない)。写して
+/// いないファイルを短くするたびに、すべてのアドレス空間をなめないように (Linux の mapping_mapped)
+fn mapped(id: (usize, u64)) -> bool {
+    MAPPED[Counted::slot(id)].load(Ordering::SeqCst) != 0
+}
+
+/// 領域の、MAPPED に数えた印 (写せばふえ、落とせばへる)
+struct Counted(Option<u16>);
+
+impl Counted {
+    // [lockless]
+    fn slot(id: (usize, u64)) -> usize {
+        ((id.0 as u64 ^ id.1).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize
+    }
+
+    // [lockless]
+    fn new(back: &Backing) -> Counted {
+        let i = match back {
+            Backing::File { ino, .. } => Some(Counted::slot(ino.id()) as u16),
+            _ => None,
+        };
+        Counted::count(i)
+    }
+
+    // [lockless]
+    fn count(i: Option<u16>) -> Counted {
+        if let Some(i) = i {
+            MAPPED[i as usize].fetch_add(1, Ordering::SeqCst);
+        }
+        Counted(i)
+    }
+}
+
+impl Clone for Counted {
+    // [lockless]
+    fn clone(&self) -> Counted {
+        Counted::count(self.0)
+    }
+}
+
+impl Drop for Counted {
+    // [lockless]
+    fn drop(&mut self) {
+        if let Some(i) = self.0 {
+            MAPPED[i as usize].fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 }
 
 /// 見張りのところ (はじめ → 終わり。重ならず、となりあうものはつなぐ): さわれば SEGV_MAPERR で、中身はない (Linux の
@@ -3708,7 +3767,7 @@ impl PageTable {
             (back, None)
         };
         let shmem = shared && matches!(&back, Backing::File { ino, .. } if !ino.mapped_writeback());
-        self.vmas.insert(start, Vma { end, prot, shared, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite, acct, noreserve, shmem, ra: 0, fix: None, guard: None, special: Special::No });
+        self.vmas.insert(start, Vma { _seen: Counted::new(&back), end, prot, shared, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite, acct, noreserve, shmem, ra: 0, fix: None, guard: None, special: Special::No });
         if acct {
             self.charge(pages as isize);
         }
@@ -4019,7 +4078,7 @@ impl PageTable {
                     }
                 }
                 _ => {
-                    self.vmas.insert(old_end, Vma { end: new_end, prot: PROT_RW, shared: false, back: Backing::Anon, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct: true, noreserve: false, shmem: false, ra: 0, fix: None, guard: None, special: Special::No });
+                    self.vmas.insert(old_end, Vma { _seen: Counted(None), end: new_end, prot: PROT_RW, shared: false, back: Backing::Anon, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct: true, noreserve: false, shmem: false, ra: 0, fix: None, guard: None, special: Special::No });
                     self.charge(pages as isize);
                 }
             }
@@ -5858,7 +5917,7 @@ impl PageTable {
                 self.note(b'm', va, end, prot);
                 self.last_end = end;
                 self.named += name.is_some() as u64;
-                self.vmas.insert(va, Vma { end, prot, shared: false, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct, noreserve, shmem: false, ra: 0, fix: None, guard: None, special: Special::No });
+                self.vmas.insert(va, Vma { _seen: Counted::new(&back), end, prot, shared: false, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct, noreserve, shmem: false, ra: 0, fix: None, guard: None, special: Special::No });
                 if acct {
                     self.charge((len / PGSIZE) as isize);
                 }
