@@ -19,7 +19,9 @@
 //              root_control が答える (Linux の hcd.c の rh_call_control。ポートの状態とハブの descriptor は Hcd が)
 //   もどす     答えなくなった装置は、ポートをリセットして、番地と設定をつけなおす (reset_start と reset_poll: Linux の
 //              usb_reset_device)。待つ人のだれもが 1 歩ずつ進められる (眠れない人も、いる)。もどらなければ、抜いて差したことに
-//              して数えなおす (Linux の hub_port_logical_disconnect)
+//              して数えなおす (Linux の hub_port_logical_disconnect)。つながりの切れた USB 3 のポート (SS.Inactive) は、
+//              ハブの thread が、ほんとうに抜いたのでなければ warm reset で、装置をつないだままもどす (port_change の
+//              reset_here。Linux の port_event)
 //   割り込み   コントローラの線 (xHCI は MSI-X、EHCI は INTx) と、来なかったときのためのタイマ
 //
 // 数えた装置の descriptor と文字列は、ルートハブとともに sysusb.rs の /sys/bus/usb に (buses)。モジュール usbhid
@@ -72,6 +74,12 @@ const TRIES: usize = 3;
 pub const RECOVERY_MS: u64 = 50;
 /// 装置をもどす 1 段 (ポートのリセット、番地、たしかめ、設定) の時間切れ
 const STAGE_MS: u64 = 2000;
+/// ポートのリセットをくり返す数と、リセットのあとにつながりなおすのを待つ長さ (Linux の PORT_RESET_TRIES と HUB_RESET_TIMEOUT)
+pub const PORT_RESET_TRIES: usize = 5;
+pub const RECONNECT_MS: u64 = 800;
+/// つながりの切れたポートを、抜いたのかもしれないと見る数と間 (Linux の DETECT_DISCONNECT_TRIES)
+const DETECT_TRIES: u8 = 5;
+const DETECT_MS: u64 = 20;
 /// しくじった割り込みの転送を出しなおすまで (tick。Linux の hid_io_error: 13 ms から倍々に 104 ms まで)
 const RETRY: (u64, u64) = (2, 10);
 
@@ -113,6 +121,18 @@ pub struct RootHub {
     pub ltm: bool,
 }
 
+/// ルートのポートのいま
+#[derive(Clone, Copy)]
+pub struct PortNow {
+    pub connected: bool,
+    pub enabled: bool,
+    /// 変わった印が、どれかあった。そのうち、つながりの変わった印 (C_PORT_CONNECTION)
+    pub any: bool,
+    pub changed: bool,
+    /// USB 3 の、つながりの切れたポート: warm reset でしかもどらない (Linux の hub_port_warm_reset_required)
+    pub broken: bool,
+}
+
 /// コントローラ (Linux の struct hc_driver と usb_hcd)。装置は add が返す番号で
 pub trait Hcd {
     /// メッセージの頭
@@ -124,8 +144,10 @@ pub trait Hcd {
     /// 割り込みを入れる (数えおわって、service を呼べるようになったら)
     fn start(&mut self);
 
-    /// ポートの変わった印を消す。つながっているか、使えるか、つながりが変わっていたか
-    fn port_clear(&mut self, port: u32) -> (bool, bool, bool);
+    /// ポートの変わった印を消す。消す前のポートのようす
+    fn port_clear(&mut self, port: u32) -> PortNow;
+    /// ポートのようすを見るだけ
+    fn port_now(&self, port: u32) -> PortNow;
     /// ポートにつながっている装置を使えるようにする (again なら、使えていてもリセットする)。速さ。空いているか、使えなければ
     /// None
     fn port_reset(&mut self, port: u32, again: bool) -> Option<u32>;
@@ -229,8 +251,9 @@ struct Host {
     found: Vec<(u32, usize, UsbDev)>,
     /// 下のポートをまだ見ていないハブ (Dev の id)
     hubq: Vec<u32>,
-    /// ハブの thread が装置を数えたり外したりしている
+    /// ハブの thread が装置を数えたり外したりしている。そのあいだに、リセットしたい人がいた (let_resets)
     busy: bool,
+    wanted: bool,
     /// 状態の変わったルートのポート (ハブの thread が見る)
     changed: Vec<u32>,
     /// まだ 1 度も見ていないルートのポート (Linux の hub_activate の change_bits: 変わった印がなくても見る)
@@ -332,6 +355,13 @@ pub fn ep0_guess(speed: u32) -> u32 {
     }
 }
 
+/// 文字列の descriptor (UTF-16LE) の字
+fn text(b: &[u8]) -> String {
+    let n = (b[0] as usize).clamp(2, b.len());
+    let u: Vec<u16> = b[2..n].chunks(2).filter(|c| c.len() == 2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    String::from_utf16_lossy(&u).trim_end_matches('\0').trim().into()
+}
+
 impl Host {
     /// 装置 d への制御転送 (Linux の usb_control_msg)。中身は hc.buf() (len バイトまで)
     fn control(&mut self, d: usize, rt: u8, req: u8, value: u16, index: u16, len: u16) -> Result<(), i64> {
@@ -352,10 +382,7 @@ impl Host {
         if idx == 0 {
             return None;
         }
-        let b = self.descriptor(d, 0x80, 3, idx, lang, 255).ok()?;
-        let n = (b[0] as usize).clamp(2, b.len());
-        let u: Vec<u16> = b[2..n].chunks(2).filter(|c| c.len() == 2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        Some(String::from_utf16_lossy(&u).trim_end_matches('\0').trim().into())
+        Some(text(&self.descriptor(d, 0x80, 3, idx, lang, 255).ok()?))
     }
 
     /// ハブのポートの状態 (GET_STATUS: wPortStatus と wPortChange)
@@ -434,7 +461,7 @@ fn bring_up() {
             let Some(hc) = (if class == 0x0c0320 { crate::ehci::probe(i, base) } else { crate::xhci::probe(i, base) }) else { continue };
             let mut changed: Vec<u32> = [hc.ports(false), hc.ports(true)].concat();
             changed.sort();
-            let mut host = Host { hc, devs: Vec::new(), found: Vec::new(), hubq: Vec::new(), busy: false, first: changed.clone(), changed, hubchg: Vec::new(), halted: Vec::new(), lost: Vec::new() };
+            let mut host = Host { hc, devs: Vec::new(), found: Vec::new(), hubq: Vec::new(), busy: false, wanted: false, first: changed.clone(), changed, hubchg: Vec::new(), halted: Vec::new(), lost: Vec::new() };
             add_buses(&mut buses, &host, i, hosts().len());
             // 割り込みを入れる (つながっていなくても動かしておく: あとでつないだものを数える)
             host.hc.start();
@@ -484,6 +511,7 @@ fn attach(host: &mut Host, port: u32) {
             Err(e) => println!("{}: port {}: {}", host.hc.name(), port, e),
         }
         host.hc.port_disable(port);
+        let_resets(host);
     }
 }
 
@@ -525,6 +553,7 @@ fn hub_port(host: &mut Host, d: usize, q: u8) {
             Err(e) => println!("{}: hub port {}.{}: {}", host.hc.name(), root, q, e),
         }
         let _ = host.control(d, 0x23, 1, HF_PORT_ENABLE, q as u16, 0);
+        let_resets(host);
     }
 }
 
@@ -894,24 +923,36 @@ fn unhalt(host: &mut Host, id: u32, ep: u8) {
 /// コントローラ h のルートのポート port の状態が変わった (Linux の port_event と hub_port_connect_change)。つながったものが
 /// ハブなら、その下は hubs が見る
 fn port_change(h: usize, port: u32) {
-    let (connected, enabled, mut new) = hosts()[h].hc.port_clear(port);
+    let mut p = hosts()[h].hc.port_clear(port);
     let first = hosts()[h].first.iter().position(|&p| p == port);
     if let Some(k) = first {
         hosts()[h].first.remove(k);
-        new = true;
+        (p.any, p.changed) = (true, true);
     }
     let at = |bu: &Bus| bu.hports.iter().position(|&q| q == port).filter(|_| bu.hc == h);
     let Some((b, k)) = BUSES.get().iter().enumerate().find_map(|(b, bu)| Some((b, at(bu)? as u8 + 1))) else { return };
     if let Some(i) = BUSES.get()[b].devs.iter().position(|u| u.as_ref().is_some_and(|u| u.port == k && u.hub.is_empty())) {
-        // つながったままで使える (起こしたときに数えたもの): そのまま
-        if connected && enabled {
+        // つながったままで使える: そのまま。つながりが変わっていれば、まだ答えるか (USB 3 のポートは、つなぎなおすとひとりでに
+        // 使えるようになる。装置は番地をなくしている)
+        if p.connected && p.enabled && (!p.changed || answers(h, b, i)) {
+            return;
+        }
+        // 抜けていないのに使えなくなった (つながりの切れた USB 3 のポートか、雑音で止まった USB 2 のポート): つないだまま
+        // もどす。ディスクなら、開いているファイルも root も、そのまま使える
+        if (p.connected || p.broken) && stays(b, i, p.changed) && reset_here(h, b as u8, i as u8) {
             return;
         }
         disconnect(h, b, i);
-        new = true;
+        p = PortNow { any: true, changed: true, ..hosts()[h].hc.port_clear(port) };
+    }
+    // 装置のいない、つながりの切れたポート: ポートだけ warm reset で (Linux の「do warm reset, port only」)
+    if p.broken && p.any {
+        let up = hosts()[h].hc.port_reset(port, true).is_some();
+        let q = hosts()[h].hc.port_clear(port);
+        p = PortNow { connected: up && q.connected, changed: p.changed || q.changed, ..q };
     }
     // つながったままで、ほかの印だけ (リセットの終わりなど): 数えそこねた装置を、その知らせでまた数えない
-    if !connected || !new {
+    if !p.connected || !p.changed {
         return;
     }
     // つながりが落ちつくまで (Linux の hub_port_debounce: 100 ms)。はじめからつながっているものは、コントローラを起こしたときに
@@ -921,6 +962,58 @@ fn port_change(h: usize, port: u32) {
     }
     attach(&mut hosts()[h], port);
     settle(h);
+}
+
+/// バス b の i 番目の装置が、番地をなくさずに、まだ同じ descriptor を答えるか (Linux の hub_port_connect_change の「Try to
+/// resuscitate an existing device」)
+fn answers(h: usize, b: usize, i: usize) -> bool {
+    let host = &mut hosts()[h];
+    let Some(d) = host.devs.iter().position(|x| x.sys == Some((b as u8, i as u8))) else { return false };
+    let Ok(v) = host.descriptor(d, 0x80, 1, 0, 0, 18) else { return false };
+    BUSES.get()[b].devs[i].as_ref().is_some_and(|u| u.dd[..] == v[..])
+}
+
+/// 使えなくなった装置を、外さずにもどすか。ハブ (下の装置も数えなおす) と USB の LAN (部品の用意からやりなおす) は、外して
+/// 数えなおす。つながりが 1 度切れていれば、入れかわったかもしれないので、通し番号でたしかめられるディスクだけ
+fn stays(b: usize, i: usize, changed: bool) -> bool {
+    let Some(u) = &BUSES.get()[b].devs[i] else { return false };
+    let any = |f: fn(u8, u8, u8) -> bool| (0..32).any(|k| f(b as u8, i as u8, k));
+    u.nports == 0 && !any(crate::ax88772::claimed) && (!changed || u.serial.is_some() && any(crate::usbstor::claimed))
+}
+
+/// ハブの thread で、装置をつないだままもどす (Linux の port_event の「do warm reset, full device」)。もどったか、もどらないので
+/// lost に入れた (次に hub_work が外して数えなおす) なら true。もう抜いていたら false
+fn reset_here(h: usize, b: u8, d: u8) -> bool {
+    // メモリが足りなければ、できるまで (外してしまうと、root のディスクはもどらない)
+    let mut n = 0;
+    while !reset_begin(b, d, Stage::Settle, &ANSWER_CHAN as *const u8 as usize) {
+        n += 1;
+        if n > 200 {
+            return false;
+        }
+        delay_ms(10);
+    }
+    loop {
+        match reset_poll(b, d) {
+            Ok(r) => return r.is_ok() || hosts()[h].lost.contains(&(b, d)),
+            Err(_) => delay_ms(1),
+        }
+    }
+}
+
+/// 数えなおすあいだに、待っているディスクのリセット (reset_start) を先に (Linux は 1 回ごとに address0_mutex を放す)
+fn let_resets(host: &mut Host) {
+    if !core::mem::take(&mut host.wanted) || !in_hub() {
+        return;
+    }
+    let Some(h) = hosts().iter().position(|x| core::ptr::eq(x, host)) else { return };
+    host.busy = false;
+    delay_ms(20);
+    while resetting(h) {
+        delay_ms(1);
+        reset_advance(h);
+    }
+    host.busy = true;
 }
 
 /// 数えた装置を /sys と /dev/bus/usb に出し、割り込みの端点に受けるところを出す。数えそこねたもの (/sys に出さな
@@ -1048,6 +1141,8 @@ struct Reset {
     end: u64,
     next: u64,
     tries: usize,
+    /// 待っている人の数 (ハブの thread がもどしているところへ、usbstor も来る)
+    refs: u8,
     /// 出した制御転送の番号 (0 は、待っていない) と終わり、その中身のページ。終わったら chan を起こす
     urb: u64,
     chan: usize,
@@ -1058,9 +1153,13 @@ struct Reset {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
+    /// つながりの切れたポートが、ほんとうに抜いたのではないか、すこし待って見る (Linux の port_event: USB 3 の装置を抜くと、
+    /// まず SS.Inactive になり、12 ms あとに空く)
+    Settle,
     Port,
     Address,
-    /// 装置の descriptor (はじめの 8 バイトで端点 0 の最大のパケット、それから 18 バイト: 同じ装置か)
+    /// 装置の descriptor (はじめの 8 バイトで端点 0 の最大のパケット、それから 18 バイト) と通し番号: 同じ装置か (Linux の
+    /// descriptors_changed)
     Verify,
     Config,
 }
@@ -1088,14 +1187,23 @@ fn resetting(h: usize) -> bool {
 }
 
 /// バス b の d 番目の装置のポートのリセットを始める。装置がもうないか、ハブの thread がそのコントローラで装置を数えていれば
-/// (番地 0 を使っている) false。始めたら、答えが出るまで reset_poll を (次に見るときまでか、chan が起こされるまで眠ってよい)
+/// (番地 0 を使っている) false。ハブの thread がこの装置をもどしているところなら、いっしょに待つ。始めたら、答えが出るまで
+/// reset_poll を (次に見るときまでか、chan が起こされるまで眠ってよい)
 pub fn reset_start(b: u8, d: u8, chan: usize) -> bool {
     let Some((host, _)) = locate(b, d) else { return false };
-    if host.busy || RESETS.get().iter().any(|r| (r.b, r.d) == (b, d)) {
-        return false;
+    if let Some(r) = RESETS.get().iter_mut().find(|r| (r.b, r.d) == (b, d)) {
+        if r.res.is_none() {
+            (r.refs, r.chan) = (r.refs + 1, chan);
+        }
+        return r.res.is_none();
     }
+    host.wanted |= host.busy;
+    !host.busy && reset_begin(b, d, Stage::Port, chan)
+}
+
+fn reset_begin(b: u8, d: u8, stage: Stage, chan: usize) -> bool {
     let Some(buf) = crate::kalloc::alloc_low() else { return false };
-    RESETS.get().push(Reset { b, d, stage: Stage::Port, k: 0, end: 0, next: 0, tries: 0, urb: 0, chan, st: None, buf, res: None });
+    RESETS.get().push(Reset { b, d, stage, k: 0, end: 0, next: 0, tries: 0, refs: 1, urb: 0, chan, st: None, buf, res: None });
     true
 }
 
@@ -1105,10 +1213,13 @@ pub fn reset_poll(b: u8, d: u8) -> Result<Result<(), i64>, u64> {
         reset_advance(bu.hc);
     }
     let Some(k) = RESETS.get().iter().position(|r| (r.b, r.d) == (b, d)) else { return Ok(Err(-ENODEV)) };
-    let r = &RESETS.get()[k];
+    let r = &mut RESETS.get()[k];
     match r.res {
         Some(x) => {
-            RESETS.get().remove(k);
+            r.refs -= 1;
+            if r.refs == 0 {
+                RESETS.get().remove(k);
+            }
             Ok(x)
         }
         None => Err(r.next),
@@ -1120,14 +1231,17 @@ fn reset_advance(h: usize) {
     service(h);
     let Some(r) = RESETS.get().iter_mut().find(|r| r.res.is_none() && BUSES.get()[r.b as usize].hc == h) else { return };
     let ms = |ms: u64| crate::timer::uptime_ns() + ms * 1_000_000;
+    let finish = |r: &mut Reset, x: Result<(), i64>| {
+        r.res = Some(x);
+        crate::proc::wakeup(r.chan);
+    };
     loop {
         let now = ms(0);
         if now < r.next && r.st.is_none() {
             return;
         }
         let Some((host, x)) = locate(r.b, r.d) else {
-            r.res = Some(Err(-ENODEV));
-            return;
+            return finish(r, Err(-ENODEV));
         };
         if r.end == 0 {
             r.end = ms(STAGE_MS);
@@ -1144,16 +1258,15 @@ fn reset_advance(h: usize) {
             }
             Step::Done(()) => {
                 let next = match r.stage {
+                    Stage::Settle => Stage::Port,
                     Stage::Port => Stage::Address,
                     Stage::Address => Stage::Verify,
                     Stage::Verify => Stage::Config,
-                    Stage::Config => {
-                        r.res = Some(Ok(()));
-                        return;
-                    }
+                    Stage::Config => return finish(r, Ok(())),
                 };
                 (r.stage, r.k, r.end, r.next) = (next, 0, 0, 0);
             }
+            Step::Fail if r.stage == Stage::Settle => return finish(r, Err(-ENODEV)),
             Step::Fail => {
                 if r.urb != 0 {
                     host.hc.cancel(r.urb, -ENOENT);
@@ -1163,9 +1276,8 @@ fn reset_advance(h: usize) {
                 if r.tries >= TRIES {
                     println!("{}: port {}: the device did not come back from a reset", host.hc.name(), host.devs[x].at.root);
                     host.lost.push((r.b, r.d));
-                    r.res = Some(Err(-ENODEV));
                     crate::proc::wakeup(&HUB_CHAN as *const u8 as usize);
-                    return;
+                    return finish(r, Err(-ENODEV));
                 }
             }
         }
@@ -1190,14 +1302,30 @@ fn reset_ctrl(host: &mut Host, id: u32, r: &mut Reset, setup: [u8; 8]) -> Step<(
 /// いまの段の 1 歩。制御転送の終わり (r.st) は、次の歩が見る (しくじっていればここで Fail)
 fn reset_step(host: &mut Host, x: usize, r: &mut Reset) -> Step<()> {
     let (id, at) = (host.devs[x].id, host.devs[x].at.clone());
-    let got = r.st.take();
-    if got.is_some_and(|(st, _)| st < 0) {
+    let bad = r.st.take().is_some_and(|(st, _)| st < 0);
+    // (言語の一覧を答えない装置もある: 数えるときと同じく、英語で)
+    if bad && (r.stage, r.k) != (Stage::Verify, 3) {
         return Step::Fail;
     }
-    let data = unsafe { core::slice::from_raw_parts(r.buf, 18) };
+    let data = unsafe { core::slice::from_raw_parts(r.buf, 255) };
+    let known = BUSES.get()[r.b as usize].devs[r.d as usize].as_ref();
+    // 別の装置になった (ファームウェアを読みこんだあとや、差しかえたあと): くり返さない
+    let other = |r: &mut Reset| {
+        r.tries = TRIES;
+        Step::Fail
+    };
     match (r.stage, r.k) {
+        (Stage::Settle, k) => {
+            let p = host.hc.port_now(at.root);
+            if p.broken && k < DETECT_TRIES {
+                r.k += 1;
+                return Step::Wait(DETECT_MS);
+            }
+            if p.connected { Step::Done(()) } else { Step::Fail }
+        }
         (Stage::Port, _) if at.hub.is_empty() => match host.hc.port_reset_step(at.root, &mut r.k) {
-            Step::Done(speed) if speed == at.speed => {
+            // USB 3 は、つなぎなおすと速さが変わることも (Linux の hub_port_wait_reset は udev->speed を入れなおす)
+            Step::Done(speed) if speed == at.speed || speed > SPEED_HIGH && at.speed > SPEED_HIGH => {
                 reset_say(r, &at);
                 Step::Done(())
             }
@@ -1236,14 +1364,17 @@ fn reset_step(host: &mut Host, x: usize, r: &mut Reset) -> Step<()> {
             }
             reset_ctrl(host, id, r, [0x80, 6, 0, 1, 0, 0, 18, 0])
         }
-        (Stage::Verify, _) => match &BUSES.get()[r.b as usize].devs[r.d as usize] {
-            Some(u) if u.dd[..] == data[..] => Step::Done(()),
-            // 別の装置になった (ファームウェアを読みこんだあとなど)
-            _ => {
-                r.tries = TRIES;
-                Step::Fail
-            }
+        (Stage::Verify, 2) => match known {
+            Some(u) if u.dd[..] == data[..18] && u.serial.is_none() => Step::Done(()),
+            Some(u) if u.dd[..] == data[..18] => reset_ctrl(host, id, r, [0x80, 6, 0, 3, 0, 0, 4, 0]),
+            _ => other(r),
         },
+        (Stage::Verify, 3) => {
+            let (idx, lang) = (known.map_or(0, |u| u.dd[16]), if !bad && data[0] >= 4 { [data[2], data[3]] } else { 0x0409u16.to_le_bytes() });
+            reset_ctrl(host, id, r, [0x80, 6, idx, 3, lang[0], lang[1], 255, 0])
+        }
+        (Stage::Verify, _) if known.and_then(|u| u.serial.as_ref()).is_some_and(|s| *s == text(data)) => Step::Done(()),
+        (Stage::Verify, _) => other(r),
         (Stage::Config, 0) => {
             let n = BUSES.get()[r.b as usize].devs[r.d as usize].as_ref().and_then(|u| u.cds.first()).map_or(1, |cd| cd[5]);
             reset_ctrl(host, id, r, [0, 9, n, 0, 0, 0, 0, 0])

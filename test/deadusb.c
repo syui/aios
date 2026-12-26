@@ -129,7 +129,8 @@ static void raw(void) {
 
 /// ときどき答えない (deadusb.py) ディスクの ext4 に、4 人で書いて fsync し、読みなおす。中身は deadusb.py も見る。aios では、その
 /// ディスクが root (/w に)。そのあいだ、ディスクに触らない人が、いちばん長くて何 ms 動けなかったかも
-static void files(int root) {
+/// long_ なら 8 秒くりかえす (つながりを何度も切られながら)
+static void files(int root, int long_) {
     const char *d = root ? "/w" : "/m";
     mkdir(d, 0755);
     if (!root && mount("/dev/sda", d, "ext4", 0, 0)) return (void)printf("deadusb: mount: %s\n", strerror(errno));
@@ -145,7 +146,7 @@ static void files(int root) {
         char n[40];
         int fails = 0;
         char *back = aligned_alloc(4096, 64 << 10);
-        for (int i = 0; i < 40; i++) {
+        for (int i = 0; i < 40 || (long_ && now() < t + 8 && (i = 0, 1)); i++) {
             snprintf(n, sizeof n, "%s/f%d-%d", d, p, i);
             if (i % 5 == 2) put("/proc/sys/vm/drop_caches", "3\n");  // メタデータも、ディスクから読みなおす
             memset(buf, 'a' + (p * 40 + i) % 26, 64 << 10);
@@ -165,6 +166,44 @@ static void files(int root) {
     printf("deadusb: files: %d failed in %d ms\n", bad, (int)((now() - t) * 1000));
 }
 
+/// USB 3 のポートの、つながりだけが切れる (SS.Inactive: deadusb.py が、行を見て切る)。装置は抜けていないので、同じディスクのまま、
+/// 読み書きがつづくはず
+static void cable(void) {
+    int fd = open("/dev/sda", O_RDWR | O_DIRECT);
+    if (fd < 0) return (void)printf("deadusb: /dev/sda: %s\n", strerror(errno));
+    io("plain read", fd, 0, 0);
+    printf("deadusb: cut: idle\n"), usleep(1500000);
+    printf("deadusb: still the same disk: %s\n", until("/sys/block/sda", 1, 0.1) && !until("/sys/block/sdb", 1, 0.1) ? "yes" : "NO");
+    io("read, cut while idle", fd, 1, 0);
+    // 読みつづけているあいだに切る。もどしているところで、もう 1 度切るのも
+    for (int k = 0; k < 2; k++) {
+        double t = now(), most = 0;
+        int n = 0, bad = 0;
+        printf("deadusb: cut: %s\n", k ? "twice" : "busy");
+        while (now() < t + 4) {
+            double a = now();
+            long r = pread(fd, buf, 4096, (off_t)(n++ % 8) * MB);
+            bad += r != 4096 || *(unsigned *)buf != (n - 1) % 8 * 2048u;
+            if (now() - a > most) most = now() - a;
+        }
+        printf("deadusb: reads, cut %s: %d bad, the longest %d ms\n", k ? "twice" : "once", bad, (int)(most * 1000));
+    }
+    io("write after it", fd, 2, 1);
+    io("read it back", fd, 2, 0);
+    // だれもいないポートのつながりが切れていて、そこへつなぐ
+    printf("deadusb: cut: empty\n");
+    printf("deadusb: a disk in the port that was cut: %s\n", until("/sys/block/sdb", 1, 10) ? "yes" : "NO");
+    // warm reset でももどらない: 外れて、読みはエラー。直ってつなぎなおせば、また出る
+    printf("deadusb: cut: dead\n"), usleep(500000);
+    double t = now();
+    long r = pread(fd, buf, 4096, 0);
+    say("read, cut for good", r > 0 ? r : -1, r < 0 ? errno : EIO, t, "");
+    printf("deadusb: the disk went away: %s\n", until("/sys/block/sda", 0, 15) ? "yes" : "NO");
+    close(fd);
+    printf("deadusb: cut: mended\n");
+    printf("deadusb: a new disk: %s\n", until("/sys/block/sda", 1, 10) || until("/sys/block/sdc", 1, 1) ? "yes" : "NO");
+}
+
 int main(void) {
     mount("devtmpfs", "/dev", "devtmpfs", 0, 0);
     if (fcntl(1, F_GETFD) < 0) for (int i = open("/dev/console", O_RDWR); i >= 0 && i < 2;) i = dup(i);
@@ -179,7 +218,7 @@ int main(void) {
     usleep(300000);
     int many = strstr(c, "deadusb.files") != 0, r = put("/sys/block/sda/device/timeout", many ? "3\n" : "1\n");
     printf("deadusb: timeout %s s%s%s\n", get("/sys/block/sda/device/timeout"), r ? ": " : "", r ? strerror(-r) : "");
-    many ? files(strstr(c, "root=/dev/sda") != 0) : raw();
+    many ? files(strstr(c, "root=/dev/sda") != 0, strstr(c, "deadusb.files=long") != 0) : strstr(c, "deadusb.cable") ? cable() : raw();
     printf("deadusb: done\n");
     sync();
     reboot(RB_POWER_OFF);

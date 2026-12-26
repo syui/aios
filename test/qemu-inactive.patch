@@ -1,0 +1,156 @@
+QEMU (11.2.0) の xHCI に、USB 3 のポートのつながりが切れたふりをさせる (動いているあいだに QMP の qom-set で
+/machine/peripheral/ID/xhci-core の inactive を)。test/deadusb.py の cable と cablefs で使う。ほかの test/qemu-*.patch と、どれが
+先でもよい
+  cd qemu-11.2.0 && patch -p1 < qemu-inactive.patch && ./configure --target-list=x86_64-softmmu,aarch64-softmmu && ninja -C build
+
+--- a/hw/usb/hcd-xhci.c
++++ b/hw/usb/hcd-xhci.c
+@@ -27,6 +27,8 @@
+ #include "migration/vmstate.h"
+ #include "hw/core/qdev-properties.h"
+ #include "trace.h"
++#include "qapi/visitor.h"
++#include "qapi/qapi-builtin-type-infos.h"
+ #include "qapi/error.h"
+ 
+ #include "hcd-xhci.h"
+@@ -573,6 +575,20 @@
+     return &xhci->ports[index];
+ }
+ 
++/* 試験: つながりの切れたポート (SS.Inactive) の装置へは、何も届かない */
++static void xhci_handle_packet(XHCITransfer *xfer)
++{
++    XHCIState *xhci = xfer->epctx->xhci;
++    USBPort *uport = xhci->slots[xfer->epctx->slotid - 1].uport;
++    XHCIPort *port = uport ? xhci_lookup_port(xhci, uport) : NULL;
++
++    if (port && port->uport == uport && get_field(port->portsc, PORTSC_PLS) == PLS_INACTIVE) {
++        xfer->packet.status = USB_RET_IOERROR;
++        return;
++    }
++    usb_handle_packet(xfer->packet.ep->dev, &xfer->packet);
++}
++
+ static void xhci_intr_update(XHCIState *xhci, int v)
+ {
+     int level = 0;
+@@ -1765,7 +1781,7 @@
+     }
+     xfer->packet.parameter = trb_setup->parameter;
+ 
+-    usb_handle_packet(xfer->packet.ep->dev, &xfer->packet);
++    xhci_handle_packet(xfer);
+     xhci_try_complete_packet(xfer);
+     return 0;
+ }
+@@ -1863,7 +1879,7 @@
+     if (xhci_setup_packet(xfer) < 0) {
+         return -1;
+     }
+-    usb_handle_packet(xfer->packet.ep->dev, &xfer->packet);
++    xhci_handle_packet(xfer);
+     xhci_try_complete_packet(xfer);
+     return 0;
+ }
+@@ -1946,7 +1962,7 @@
+         if (xhci_setup_packet(xfer) < 0) {
+             return;
+         }
+-        usb_handle_packet(xfer->packet.ep->dev, &xfer->packet);
++        xhci_handle_packet(xfer);
+         if (xfer->packet.status == USB_RET_NAK) {
+             xhci_xfer_unmap(xfer);
+             return;
+@@ -2690,6 +2706,12 @@
+ static void xhci_port_reset(XHCIPort *port, bool warm_reset)
+ {
+     trace_usb_xhci_port_reset(port->portnr, warm_reset);
++    port->xhci->resets[warm_reset]++;
++    if (get_field(port->portsc, PORTSC_PLS) == PLS_INACTIVE && (!warm_reset || port->xhci->inactive & 0x200)) {
++        port->portsc |= warm_reset ? PORTSC_WRC : 0;
++        xhci_port_notify(port, PORTSC_PRC);
++        return;
++    }
+ 
+     if (!xhci_port_have_device(port)) {
+         return;
+@@ -2708,7 +2730,7 @@
+     case USB_SPEED_HIGH:
+         set_field(&port->portsc, PLS_U0, PORTSC_PLS);
+         trace_usb_xhci_port_link(port->portnr, PLS_U0);
+-        port->portsc |= PORTSC_PED;
++        port->portsc |= PORTSC_PED | PORTSC_CCS;
+         break;
+     }
+ 
+@@ -3702,6 +3724,48 @@
+                      DeviceState *),
+ };
+ 
++/*
++ * 試験: USB 3 の n 番目 (1 から) のポートのつながりが切れたことにする (qom-set PATH/xhci-core inactive n)。出ている転送は
++ * Transaction Error で終わり、warm reset でもどる。+0x100 なら、つながっている印 (CCS) も消える。+0x200 なら、warm reset でも
++ * もどらない。読めば、これまでの hot reset の数と、warm reset の数の 65536 倍
++ */
++static void xhci_set_inactive(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    XHCIState *xhci = XHCI(obj);
++    XHCIPort *port;
++    uint32_t n;
++
++    if (!visit_type_uint32(v, name, &n, errp)) {
++        return;
++    }
++    xhci->inactive = n;
++    if (!(n & 0xff) || (n & 0xff) > xhci->numports_3) {
++        return;
++    }
++    port = &xhci->ports[(n & 0xff) - 1];
++    set_field(&port->portsc, PLS_INACTIVE, PORTSC_PLS);
++    port->portsc &= ~(PORTSC_PED | (n & 0x100 ? PORTSC_CCS : 0));
++    for (int i = 0; i < xhci->numslots; i++) {
++        if (xhci->slots[i].enabled && xhci->slots[i].uport == port->uport) {
++            for (int e = 1; e <= 31; e++) {
++                XHCIEPContext *epctx = xhci->slots[i].eps[e - 1];
++                if (epctx && xhci_ep_nuke_xfers(xhci, i + 1, e, CC_USB_TRANSACTION_ERROR)) {
++                    xhci_set_ep_state(xhci, epctx, NULL, EP_HALTED);
++                }
++            }
++        }
++    }
++    xhci_port_notify(port, PORTSC_PLC | (n & 0x100 ? PORTSC_CSC : 0));
++}
++
++static void xhci_get_inactive(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    XHCIState *xhci = XHCI(obj);
++    uint32_t n = xhci->resets[0] | xhci->resets[1] << 16;
++
++    visit_type_uint32(v, name, &n, errp);
++}
++
+ static void xhci_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+@@ -3711,6 +3775,7 @@
+     device_class_set_legacy_reset(dc, xhci_reset);
+     device_class_set_props(dc, xhci_properties);
+     dc->user_creatable = false;
++    object_class_property_add(klass, "inactive", "uint32", &uint32_type_info, xhci_get_inactive, xhci_set_inactive, NULL, NULL);
+ }
+ 
+ static const TypeInfo xhci_info = {
+--- a/hw/usb/hcd-xhci.h
++++ b/hw/usb/hcd-xhci.h
+@@ -223,6 +223,10 @@
+     XHCIRing cmd_ring;
+ 
+     bool nec_quirks;
++
++    /* 試験: つながりの切れたポート (hcd-xhci.c の xhci_set_inactive) と、hot と warm の reset の数 */
++    uint32_t inactive;
++    uint32_t resets[2];
+ } XHCIState;
+ 
+ extern const VMStateDescription vmstate_xhci;

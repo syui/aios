@@ -18,7 +18,7 @@
 //   割り込み   MSI-X の口 0 (なければ MSI、INTx: 線は分けあう)
 use crate::memlayout::v2p;
 use crate::mmio::{r32, w32};
-use crate::usb::{At, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EOPNOTSUPP, EOVERFLOW, EPIPE, EPROTO, ESHUTDOWN, ETIMEDOUT, Event, Hcd, RECOVERY_MS, RootHub, SPEED_HIGH, Seg, Step, Urb, delay_ms, ep0_guess, sleep_until, wait_until};
+use crate::usb::{At, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EOPNOTSUPP, EOVERFLOW, EPIPE, EPROTO, ESHUTDOWN, ETIMEDOUT, Event, Hcd, PORT_RESET_TRIES, PortNow, RECONNECT_MS, RECOVERY_MS, RootHub, SPEED_HIGH, Seg, Step, Urb, delay_ms, ep0_guess, sleep_until, wait_until};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -70,11 +70,17 @@ const PORT_PED: u32 = 1 << 1;
 const PORT_PR: u32 = 1 << 4;
 const PORT_PP: u32 = 1 << 9;
 const PORT_CSC: u32 = 1 << 17;
+const PORT_WRC: u32 = 1 << 19;
 const PORT_PRC: u32 = 1 << 21;
+const PORT_PLC: u32 = 1 << 22;
+/// リセットの終わりの印 (warm reset なら WRC も。つながりの状態も変わる)
+const PORT_RESET_DONE: u32 = PORT_PRC | PORT_WRC | PORT_PLC;
 /// Port Link State、Cold Attach Status、Device Removable
 const PORT_PLS: u32 = 0xf << 5;
 const PORT_CAS: u32 = 1 << 24;
 const PORT_DR: u32 = 1 << 30;
+/// warm reset (USB 3 のポートだけ)
+const PORT_WPR: u32 = 1 << 31;
 /// 変わった印 (RW1C: CSC、PEC、WRC、OCC、PRC、PLC、CEC)
 const PORT_CHANGES: u32 = 0x7f << 17;
 /// 書くときに残すもの (Linux の xhci_port_state_to_neutral: XHCI_PORT_RO と XHCI_PORT_RWS。RW1C の変化の印と PED は
@@ -555,6 +561,21 @@ impl Hc {
         self.op + PORTSC + 0x10 * (port as usize - 1)
     }
 
+    /// USB 3 のポートか
+    fn ss(&self, port: u32) -> bool {
+        self.protos.iter().any(|&(m, first, n)| m == 3 && port >= first && port < first + n)
+    }
+
+    /// PORTSC が v のポートは、つながりが切れていて、warm reset でしかもどらないか (Linux の hub_port_warm_reset_required:
+    /// SS.Inactive (6) と Compliance Mode (10)。CAS も、Linux は Compliance Mode と見せる)
+    fn broken(&self, port: u32, v: u32) -> bool {
+        (v & PORT_CAS != 0 || matches!((v & PORT_PLS) >> 5, 6 | 10)) && self.ss(port)
+    }
+
+    fn now(&self, port: u32, v: u32) -> PortNow {
+        PortNow { connected: v & PORT_CCS != 0, enabled: v & PORT_PED != 0, any: v & PORT_CHANGES != 0, changed: v & PORT_CSC != 0, broken: self.broken(port, v) }
+    }
+
     /// 装置 d の input の context を渡して Configure Endpoint
     fn configure(&mut self, d: usize) -> Result<(), u32> {
         barrier();
@@ -697,13 +718,17 @@ impl Hcd for Hc {
         w32(self.op + USBCMD, r32(self.op + USBCMD) | CMD_INTE);
     }
 
-    fn port_clear(&mut self, port: u32) -> (bool, bool, bool) {
+    fn port_clear(&mut self, port: u32) -> PortNow {
         let sc = self.portsc(port);
         let v = r32(sc);
         if v & PORT_CHANGES != 0 {
             w32(sc, v & PORT_KEEP | v & PORT_CHANGES);
         }
-        (v & PORT_CCS != 0, v & PORT_PED != 0, v & PORT_CSC != 0)
+        self.now(port, v)
+    }
+
+    fn port_now(&self, port: u32) -> PortNow {
+        self.now(port, r32(self.portsc(port)))
     }
 
     fn port_reset(&mut self, port: u32, again: bool) -> Option<u32> {
@@ -714,41 +739,59 @@ impl Hcd for Hc {
             delay_ms(20);
             v = r32(sc);
         }
-        if v & PORT_CCS == 0 {
+        if v & PORT_CCS == 0 && !self.broken(port, v) {
             return None;
         }
-        // USB 2 のポートはリセットで使えるように (USB 3 はつないだときに使えるようになっている)
-        if v & PORT_PED == 0 || again {
-            w32(sc, v & PORT_KEEP | PORT_PR);
-            if !sleep_until(500, || r32(sc) & PORT_PRC != 0) {
-                println!("xhci: port {} reset timed out", port);
-                return None;
+        // USB 2 のポートはリセットで使えるように (USB 3 はつないだときに使えるようになっている)。つながりが切れていれば warm
+        // reset で、ふつうのリセットのあとに切れても、もう一度 (Linux の hub_port_reset)
+        if v & PORT_PED == 0 || again || self.broken(port, v) {
+            for _ in 0..PORT_RESET_TRIES {
+                let v = r32(sc);
+                w32(sc, v & PORT_KEEP | if self.broken(port, v) { PORT_WPR } else { PORT_PR });
+                if !sleep_until(500, || r32(sc) & PORT_PRC != 0) {
+                    println!("xhci: port {} reset timed out", port);
+                    return None;
+                }
+                // つながりなおすまで (hub_port_wait_reset)。もう抜いていれば、そのまま
+                let ss = self.ss(port);
+                sleep_until(if ss { RECONNECT_MS } else { 0 }, || r32(sc) & PORT_CCS != 0);
+                w32(sc, r32(sc) & PORT_KEEP | PORT_RESET_DONE);
+                delay_ms(10);
+                if !self.broken(port, r32(sc)) {
+                    break;
+                }
             }
-            w32(sc, r32(sc) & PORT_KEEP | PORT_PRC);
-            delay_ms(10);
         }
         let v = r32(sc);
         (v & PORT_PED != 0).then_some((v >> 10) & 0xf)
     }
 
-    /// USB 3 の、つながりの切れたポート (SS.Inactive) の warm reset はまだ
+    /// Linux の hub_port_reset (udev のあるとき: つながりの変わった印も消す)。つながりが切れていれば warm reset で。リセットのあとに
+    /// 切れていれば Fail で、次は warm reset になる
     fn port_reset_step(&mut self, port: u32, k: &mut u8) -> Step<u32> {
         let sc = self.portsc(port);
         let v = r32(sc);
+        const DONE: u8 = 2 + (RECONNECT_MS / 10) as u8;
         match *k {
             0 => {
-                if v & PORT_CCS == 0 {
+                let broken = self.broken(port, v);
+                if v & PORT_CCS == 0 && !broken {
                     return Step::Fail;
                 }
-                w32(sc, v & PORT_KEEP | PORT_PRC);
-                w32(sc, v & PORT_KEEP | PORT_PR);
+                w32(sc, v & PORT_KEEP | PORT_RESET_DONE);
+                w32(sc, v & PORT_KEEP | if broken { PORT_WPR } else { PORT_PR });
                 *k = 1;
                 Step::Wait(1)
             }
             1 if v & PORT_PRC == 0 => Step::Wait(1),
-            1 => {
-                w32(sc, v & PORT_KEEP | PORT_PRC);
-                *k = 2;
+            // つながりなおすまで (hub_port_wait_reset)
+            1..DONE if v & PORT_CCS == 0 && self.ss(port) => {
+                *k += 1;
+                Step::Wait(10)
+            }
+            1..DONE => {
+                w32(sc, v & PORT_KEEP | PORT_RESET_DONE | PORT_CSC);
+                *k = DONE;
                 Step::Wait(RECOVERY_MS)
             }
             _ if v & PORT_PED != 0 => Step::Done((v >> 10) & 0xf),
