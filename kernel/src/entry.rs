@@ -254,8 +254,9 @@ fn system_call(tf: &mut TrapFrame) {
     signal::deliver(tf, intr);
 }
 
-/// ユーザーへ戻る前に、使いすぎた人を待たせる (システムコールからも、フォルトからも: 写したところに書くだけのプログラムにも効く)
-fn pay() {
+/// ユーザーへ戻る前に、使いすぎた人を待たせる (システムコールからも、フォルトからも: 写したところに書くだけのプログラムにも効く)。
+/// 1 つのシステムコールでたくさん読むもの (ExtFs の WILLNEED) は、とちゅうでも
+pub fn pay() {
     // 書き出しが追いつかないほど書いた: 待つ
     crate::vfs::balance_dirty();
     // cgroup の memory.high をこえた: 回収して待つ (Linux の mem_cgroup_handle_over_high)
@@ -275,11 +276,11 @@ fn pay() {
 /// フォルトが自分で読む
 fn fault_wait(addr: usize) {
     for _ in 0..16 {
-        let Some((ino, foff)) = proc::current().pt().fault_reads(addr) else { return };
-        match proc::io_sleepable(|| ino.page_frame(foff, false)) {
+        let Some((ino, foff, ra)) = proc::current().pt().fault_reads(addr) else { return };
+        match proc::io_sleepable(|| ino.page_frame(foff, false, &ra)) {
             Ok(Some(p)) => return crate::kalloc::put(p),
             Err(e) if e == -crate::vfs::ERETRY => {}
-            Err(e) if e == -crate::vfs::ENODEV => return ino.ready(crate::vfs::Soon::Read(foff, crate::memlayout::PGSIZE)),
+            Err(e) if e == -crate::vfs::ENODEV => return ino.ready(crate::vfs::Soon::Read(foff, ra)),
             _ => return,
         }
     }

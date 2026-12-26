@@ -1169,6 +1169,8 @@ pub struct Proc {
     pub noio: u32,
     /// 新しく読んだものをキャッシュに残さない区間 (RWF_DONTCACHE)
     pub dontcache: u32,
+    /// read のとちゅう: 開いた口の先読みの知らせと、のこりのページの数 (64 KiB ずつ読むので、キャッシュの下からは見えない)
+    read_hint: crate::vfs::FaultRa,
     /// io_restart の中か: 中なら、ディスクから読みたいところ (はじめのブロック, 数。まだなければ数が 0)
     io_want: Option<(u64, u64)>,
     /// 大きなロックなしの道 (syscall::fast) が、キャッシュになくてやめたブロック [b, b + n) (fast_want)
@@ -1404,6 +1406,7 @@ impl Proc {
         io_want: None,
         fast_want: None,
         dontcache: 0,
+        read_hint: crate::vfs::FaultRa::NONE,
         woken_ns: 0,
         yielded: false,
         slice: 0,
@@ -5502,6 +5505,19 @@ pub fn noio<R>(f: impl FnOnce() -> R) -> R {
 // [lockless]
 pub fn dontcache_on() -> bool {
     cur().is_some_and(|i| procs()[i].dontcache > 0)
+}
+
+/// いまの read の先読みの知らせ (read_hinted)
+pub fn read_hint() -> crate::vfs::FaultRa {
+    cur().map_or(crate::vfs::FaultRa::NONE, |i| procs()[i].read_hint)
+}
+
+/// f のあいだの読みは、hint のもの (ExtFs::window)
+pub fn read_hinted<R>(hint: crate::vfs::FaultRa, f: impl FnOnce() -> R) -> R {
+    current().read_hint = hint;
+    let r = f();
+    current().read_hint = crate::vfs::FaultRa::NONE;
+    r
 }
 
 pub fn dontcache<R>(f: impl FnOnce() -> R) -> R {

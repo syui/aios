@@ -377,8 +377,8 @@ pub fn write_wait(sector: u64, buf: &[u8]) -> Result<(), i64> {
     rw(sector, buf.as_ptr() as *mut u8, buf.len(), true, true)
 }
 
-/// 眠って待つ write で、pages (each バイトずつ、max_segs こまで) をつづけて sector から (写さずに)
-pub fn write_pages_wait(sector: u64, pages: &[*const u8], each: usize) -> Result<(), i64> {
-    let segs: alloc::vec::Vec<(*mut u8, usize)> = pages.iter().map(|&p| (p as *mut u8, each)).collect();
-    rw_segs(sector, &segs, true, true)
+/// pages (each バイトずつ、max_segs こまで) へ、つづけて sector から読み書きする (写さずに)
+pub fn rw_pages(sector: u64, pages: &[*mut u8], each: usize, write: bool, sleep: bool) -> Result<(), i64> {
+    let segs: alloc::vec::Vec<(*mut u8, usize)> = pages.iter().map(|&p| (p, each)).collect();
+    rw_segs(sector, &segs, write, sleep)
 }

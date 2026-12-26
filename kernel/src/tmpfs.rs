@@ -985,7 +985,7 @@ impl Inode for TmpInode {
     /// ファイルの foff のページそのもの (参照をひとつ足して)。Linux の tmpfs (shmem_fault) と同じく、読むだけでも
     /// ページをとる (穴は 0 のページに。上限なら ENOSPC: SIGBUS)。まわりのページ (fault-around: noio で呼ぶ) の穴は
     /// None で、ページを作らない (Linux の filemap_map_pages はページキャッシュにあるものだけを写す)
-    fn page_frame(&self, foff: usize, _alloc: bool) -> Result<Option<*mut u8>, i64> {
+    fn page_frame(&self, foff: usize, _alloc: bool, _ra: &crate::vfs::FaultRa) -> Result<Option<*mut u8>, i64> {
         if foff % PGSIZE != 0 {
             return Err(crate::why::inval());
         }

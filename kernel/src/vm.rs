@@ -36,7 +36,7 @@ use crate::kalloc;
 use crate::smp::MAXCPU;
 use crate::spinlock::SpinLock;
 use crate::memlayout::{p2v, v2p, PGSIZE};
-use crate::vfs::InodeRef;
+use crate::vfs::{FaultRa, InodeRef};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
@@ -379,7 +379,7 @@ pub fn zero_eof_tail(ino: &InodeRef, off: usize, len: usize) {
     let zero = |page: *mut u8| unsafe { core::ptr::write_bytes(page.add(n), 0, PGSIZE - n) };
     if !ino.mapped_writeback() {
         // 共有メモリ (tmpfs) は写しの表を通らない (Vma::shmem): ファイルのページがあれば、それ
-        if let Ok(Some(page)) = crate::proc::noio(|| ino.page_frame(pg_down(size), false)) {
+        if let Ok(Some(page)) = crate::proc::noio(|| ino.page_frame(pg_down(size), false, &FaultRa::NONE)) {
             zero(page);
             kalloc::put(page);
         }
@@ -1149,13 +1149,15 @@ pub fn read_cached(ino: &InodeRef, off: usize, buf: &mut [u8]) -> Result<usize, 
         return Ok(0);
     }
     let n = buf.len().min(size - off);
+    let hint = crate::proc::read_hint();
+    let last = (off / PGSIZE + hint.want).max((off + n).div_ceil(PGSIZE));
     let mut done = 0;
     while done < n {
         let pos = off + done;
         let po = pos % PGSIZE;
         let k = (PGSIZE - po).min(n - done);
         let changes = CHANGES.load(Ordering::SeqCst);
-        match file_page_or_hole(ino, pos - po, &crate::vfs::FaultRa::default()) {
+        match file_page_or_hole(ino, pos - po, &FaultRa { want: last - pos / PGSIZE, ..hint }) {
             Some(Some(page)) => {
                 unsafe { core::ptr::copy_nonoverlapping(page.add(po), buf[done..].as_mut_ptr(), k) };
                 kalloc::put(page);
@@ -1329,7 +1331,7 @@ pub fn meta_ver(m: &crate::vfs::Meta) -> (u64, u64) {
 pub static MISS_LOG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// exec なら、実行できるように写すページ (命令キャッシュもあわせる)
-fn file_page(ino: &InodeRef, foff: usize, ra: &crate::vfs::FaultRa) -> Option<*mut u8> {
+fn file_page(ino: &InodeRef, foff: usize, ra: &FaultRa) -> Option<*mut u8> {
     let exec = ra.exec;
     match file_page_or_hole(ino, foff, ra)? {
         Some(page) => Some(page),
@@ -1339,7 +1341,7 @@ fn file_page(ino: &InodeRef, foff: usize, ra: &crate::vfs::FaultRa) -> Option<*m
 
 /// file_page と同じ。ただし穴 (ブロックがない) なら Some(None) で、写しの表に 0 のページを作らない
 /// (read から。0 のページは写す file_page だけが作る: 写すのをやめるときに表から外れる)
-fn file_page_or_hole(ino: &InodeRef, foff: usize, ra: &crate::vfs::FaultRa) -> Option<Option<*mut u8>> {
+fn file_page_or_hole(ino: &InodeRef, foff: usize, ra: &FaultRa) -> Option<Option<*mut u8>> {
     let exec = ra.exec;
     if foff % PGSIZE != 0 {
         return None;
@@ -1380,7 +1382,7 @@ fn file_page_or_hole(ino: &InodeRef, foff: usize, ra: &crate::vfs::FaultRa) -> O
     let changes = CHANGES.load(Ordering::SeqCst);
     // ファイルのページそのもの (ファイルシステムが持っている 1 枚)。穴なら、写しの表が持つ 0 のページ (表には入れない)。
     // ページで持たないものなら読んだ写し
-    let (page, owned) = match ino.page_frame(foff, false) {
+    let (page, owned) = match ino.page_frame(foff, false, ra) {
         Ok(Some(p)) => (p, true),
         Ok(None) => return Some(None),
         Err(e) if e == -crate::vfs::ENODEV => {
@@ -1408,7 +1410,7 @@ fn file_page_cached(ino: &InodeRef, foff: usize, ver: (u64, u64), exec: bool) ->
         return Some(p);
     }
     let changes = CHANGES.load(Ordering::SeqCst);
-    let page = match crate::proc::noio(|| ino.page_frame(foff, false)) {
+    let page = match crate::proc::noio(|| ino.page_frame(foff, false, &FaultRa::NONE)) {
         Ok(Some(p)) => p,
         _ => return None,
     };
@@ -1472,7 +1474,7 @@ fn hole_page(ino: &InodeRef, foff: usize, exec: bool) -> Option<*mut u8> {
 
 /// 写しているファイルのページ (参照をひとつ足して): 表にあればそれ。なければファイルシステムのページそのもの
 /// (穴なら 0 のページ、ページで持たないものなら読んだ写し) を表に入れて
-fn shared_page(ino: &InodeRef, key: &FileKey, foff: usize, ra: &crate::vfs::FaultRa) -> Result<*mut u8, FaultErr> {
+fn shared_page(ino: &InodeRef, key: &FileKey, foff: usize, ra: &FaultRa) -> Result<*mut u8, FaultErr> {
     let exec = ra.exec;
     if let Some(c) = shared_file().get(key) {
         // ほかが実行しないで写したものかもしれない
@@ -1482,7 +1484,7 @@ fn shared_page(ino: &InodeRef, key: &FileKey, foff: usize, ra: &crate::vfs::Faul
         kalloc::get(c.page);
         return Ok(c.page);
     }
-    let (page, hole, own) = match ino.page_frame(foff, false) {
+    let (page, hole, own) = match ino.page_frame(foff, false, ra) {
         Ok(Some(p)) => (p, false, false),
         Ok(None) => (kalloc::alloc().ok_or(FaultErr::NoMem)?, true, false),
         Err(e) if e == -crate::vfs::ENODEV => {
@@ -1856,13 +1858,14 @@ impl Vma {
     }
 
     /// start から始まるこの領域の、file の off から写したところのフォルトの先読みの知らせ
-    fn fault_ra(&self, start: usize, off: usize) -> crate::vfs::FaultRa {
-        crate::vfs::FaultRa {
+    fn fault_ra(&self, start: usize, off: usize) -> FaultRa {
+        FaultRa {
             rand: self.ra == RA_RANDOM,
             seq: self.ra == RA_SEQ,
             exec: self.prot & PROT_EXEC != 0,
             first: (off / PGSIZE) as u64,
             end: ((off + (self.end - start)) / PGSIZE) as u64,
+            want: 0,
         }
     }
 }
@@ -1908,7 +1911,7 @@ pub enum FaultErr {
 #[derive(Default)]
 struct Sleepy {
     /// ほしいもの: ファイルの版だけか (None)、このページも
-    want: Option<(InodeRef, Option<(usize, crate::vfs::FaultRa)>)>,
+    want: Option<(InodeRef, Option<(usize, FaultRa)>)>,
     /// 読んだ版 (更新時刻と大きさ。vfat は、大きさを知るのにもディスクを読むことがある)
     ver: Option<((usize, u64), (u64, u64))>,
     have: Option<SleepyPage>,
@@ -1966,7 +1969,7 @@ impl Sleepy {
     /// 読んであれば渡す。なければ、ほしいと書いて Sleep。fresh (みなで見る写しの表に入れる) なら、読んでいるあいだに
     /// ファイルが変わったものは読みなおす (ほかの人が書いて書き戻したあとに、前の中身を入れない)。どこかのファイルが
     /// いつも変わっているときのために、8 回まで
-    fn take(&mut self, ino: &InodeRef, foff: usize, ra: &crate::vfs::FaultRa, fresh: bool) -> Result<SleepyPage, FaultErr> {
+    fn take(&mut self, ino: &InodeRef, foff: usize, ra: &FaultRa, fresh: bool) -> Result<SleepyPage, FaultErr> {
         if let Some(h) = self.have.take().filter(|h| h.key == (ino.id(), foff)) {
             if !fresh || h.changes == CHANGES.load(Ordering::SeqCst) || self.stale >= 8 {
                 return Ok(h);
@@ -4379,18 +4382,18 @@ impl PageTable {
     // ---- ページフォールト ----
 
     /// va が、まだ写していないファイルのページで、キャッシュにもない (フォルトがディスクから読む) なら、その inode と位置
-    pub fn fault_reads(&mut self, va: usize) -> Option<(InodeRef, usize)> {
+    pub fn fault_reads(&mut self, va: usize) -> Option<(InodeRef, usize, FaultRa)> {
         let page_va = pg_down(va);
         if self.walk(page_va, false).is_some_and(|p| unsafe { *p } != 0) {
             return None;
         }
         let (start, v) = self.find(va)?;
         let Backing::File { ino, off, .. } = &v.back else { return None };
-        let foff = off + (page_va - start);
+        let (foff, ra) = (off + (page_va - start), v.fault_ra(start, *off));
         if !ino.page_cacheable() || foff % PGSIZE != 0 || PRIV.lock().pages.contains_key(&file_key(ino, foff)) {
             return None;
         }
-        match crate::proc::noio(|| ino.page_frame(foff, false)) {
+        match crate::proc::noio(|| ino.page_frame(foff, false, &FaultRa::NONE)) {
             Ok(Some(p)) => {
                 kalloc::put(p);
                 None
@@ -4398,7 +4401,7 @@ impl PageTable {
             Ok(None) => None,
             // ページで持たないもの (ブロックが 1 ページより小さい ext4)
             Err(e) if e == -crate::vfs::ENODEV && shared_file().contains_key(&file_key(ino, foff)) => None,
-            Err(_) => Some((ino.clone(), foff)),
+            Err(_) => Some((ino.clone(), foff, ra)),
         }
     }
 
@@ -4481,7 +4484,7 @@ impl PageTable {
                 }
                 None => {
                     // ファイルのページそのもの (キャッシュにあるときだけ。穴やページで持たないものは、フォルトで)
-                    let Ok(Some(page)) = crate::proc::noio(|| ino.page_frame(foff, false)) else { continue };
+                    let Ok(Some(page)) = crate::proc::noio(|| ino.page_frame(foff, false, &FaultRa::NONE)) else { continue };
                     if exec {
                         sync_icache(page as usize, PGSIZE);
                     }
@@ -4516,7 +4519,7 @@ impl PageTable {
             if va == page_va || unsafe { *p } != 0 {
                 continue;
             }
-            let Ok(Some(page)) = crate::proc::noio(|| ino.page_frame(foff, false)) else { continue };
+            let Ok(Some(page)) = crate::proc::noio(|| ino.page_frame(foff, false, &FaultRa::NONE)) else { continue };
             if prot & PROT_EXEC != 0 {
                 sync_icache(page as usize, PGSIZE);
             }
@@ -4615,7 +4618,7 @@ impl PageTable {
         let (prot, shared, shmem, back) = (v.prot, v.shared, v.shmem, v.back.clone());
         let fault_ra = match &back {
             Backing::File { off, .. } => v.fault_ra(start, *off),
-            _ => crate::vfs::FaultRa::default(),
+            _ => FaultRa::default(),
         };
         let page_va = pg_down(va);
         // 再配置のあるページ (reloc.rs) なら、それ
@@ -4643,7 +4646,7 @@ impl PageTable {
                     return Err(FaultErr::Bus);
                 }
                 const ENOMEM: i64 = 12;
-                match ino.page_frame(foff, true) {
+                match ino.page_frame(foff, true, &FaultRa::NONE) {
                     Ok(Some(p)) => p,
                     Err(e) if e == -ENOMEM => return Err(FaultErr::NoMem),
                     _ => return Err(FaultErr::Bus),
@@ -4689,7 +4692,7 @@ impl PageTable {
                 let (hole, dirty) = shared_file().get(&key).map_or((false, false), |c| (c.hole, c.dirty));
                 if hole {
                     // 穴に書く: ブロックをとる。表の 0 のページがそのままブロックのページになる (adopt_hole)。とれなければ SIGBUS
-                    match ino.page_frame(foff, true) {
+                    match ino.page_frame(foff, true, &FaultRa::NONE) {
                         Ok(Some(p)) => {
                             kalloc::put(p);
                             if p != page {

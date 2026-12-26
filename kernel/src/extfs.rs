@@ -348,7 +348,10 @@ const RUN_GROUPS: u32 = 8;
 const SMALL: u32 = 16;
 /// およそ 2 MiB (Linux の mb_group_prealloc は 512)。2 のべきでないのは、alloc_block_run がべきならそろえたところだけを見るので
 const SMALL_RUN: u32 = 500;
-/// ファイルを読むとき、まとめて読むブロックの数 (128 KiB)
+/// ファイルを読むとき、まとめて読むバイト数 (Linux の read_ahead_kb の既定) と、つづけて読むときのその上限 (ExtFs::window)
+const AROUND: usize = 128 << 10;
+const AHEAD_MAX: usize = 512 << 10;
+/// inode の表を、まとめて読むブロックの数
 const READ_AHEAD: usize = 32;
 /// Cache の order で、先読みしてから 1 度も見ていないブロックの印
 const AHEAD: u64 = 1 << 63;
@@ -2461,20 +2464,49 @@ impl ExtFs {
         }
     }
 
-    /// 先読み: ディスクの b から n ブロックを 1 回で読み、キャッシュにないものを覚える
-    fn read_ahead(&self, b: u64, n: usize) -> Result<(), i64> {
+    /// いまのタスクが、先読みでためてよいブロックの数: 覚えてよい数か、いる入れものの上限の、小さいほうの半分 (それより多くは、
+    /// 読んだものをまた捨てることになる)
+    fn ahead_room(&self) -> usize {
+        let cap = crate::proc::try_current().map_or(u64::MAX, |p| crate::memcg::cap(p.memcg));
+        cap.min(cache_limit(self.bsize) as u64) as usize / 2
+    }
+
+    /// 先読み: ディスクの b から n ブロックを 1 回で読み、キャッシュにないものを覚える。覚えるページをとってから、そこへじかに
+    /// (とれなければ、とれたところまで。空きが min を割っていたら、いるものだけ)。答えは、読んだブロックの数
+    fn read_ahead(&self, b: u64, n: usize) -> Result<usize, i64> {
         if b >= self.blocks || n as u64 > self.blocks - b {
             return Err(-EIO);
         }
-        let spb = (self.bsize / crate::block::SECTOR) as u64;
-        // ディスクから全部読む (0 にしない)
-        let mut buf: Vec<u8> = Vec::with_capacity(n * self.bsize);
-        unsafe { buf.set_len(n * self.bsize) };
+        struct Pages(Vec<*mut u8>);
+        impl Drop for Pages {
+            fn drop(&mut self) {
+                self.0.iter().for_each(|&p| kalloc::free(p));
+            }
+        }
+        let n = n.min(self.ahead_room() / 4).max(1);
+        let mut pages = Pages(Vec::with_capacity(n));
+        {
+            let mut c = self.cache.borrow_mut();
+            while pages.0.len() < n && (pages.0.is_empty() || !kalloc::below_min()) {
+                // 上限をこえていたら 1 つ捨てる (捨てられなくても先読みは続ける: 写されているページで上限をこえているとき)
+                if cache_full(c.map.len() + pages.0.len(), self.bsize) {
+                    c.evict_one();
+                }
+                // (ディスクから全部読むので 0 にしない)
+                let Some(p) = kalloc::alloc_dirty() else { break };
+                pages.0.push(p);
+            }
+        }
+        if pages.0.is_empty() {
+            return Ok(0);
+        }
+        let n = pages.0.len() as u64;
+        let read = |sleep| crate::block::read_pages(b * (self.bsize / crate::block::SECTOR) as u64, &pages.0, self.bsize, sleep);
         // 読むだけの道なら眠って待つ (with_block_sleep と同じ: そのあいだに書かれたら、キャッシュに入れてからやりなおす)
         let g0 = self.wgen.get();
         let mut c = if self.writing.get() == 0 && crate::proc::io_sleep_ok() {
-            let id = self.cache.borrow_mut().read_begin(b, b + n as u64);
-            let r = crate::block::read_wait(b * spb, &mut buf);
+            let id = self.cache.borrow_mut().read_begin(b, b + n);
+            let r = read(true);
             let mut c = self.cache.borrow_mut();
             let fresh = c.read_end(id);
             r?;
@@ -2483,38 +2515,55 @@ impl ExtFs {
             }
             c
         } else {
-            crate::block::read(b * spb, &mut buf)?;
+            read(false)?;
             self.cache.borrow_mut()
         };
-        // 入れるのは、いまないものだけ。先に選んでおく: 下で捨てるのは、この中の、読んでいるあいだに書き出されて、読んだ中身より
-        // 新しいものかもしれない
-        let miss: Vec<usize> = (0..n).filter(|&k| !c.map.contains_key(&(b + k as u64))).collect();
-        for k in miss {
-            let blk = b + k as u64;
-            // 上限をこえていたら 1 つ捨てる (捨てられなくても先読みは続ける: 写されているページで上限をこえているとき)
-            if cache_full(c.map.len(), self.bsize) {
-                c.evict_one();
+        // 入れるのは、いまないものだけ
+        for (blk, p) in (b..b + n).zip(core::mem::take(&mut pages.0)) {
+            if c.map.contains_key(&blk) {
+                kalloc::free(p);
+                continue;
             }
-            let Some(p) = kalloc::alloc_dirty() else { break };
-            unsafe { core::ptr::copy_nonoverlapping(buf[k * self.bsize..].as_ptr(), p, self.bsize) };
             charge_file(p);
             c.map.insert(blk, p);
             c.enlist(blk, p, AHEAD);
             c.readahead += 1;
         }
         drop(c);
-        if self.wgen.get() != g0 { Err(-crate::vfs::ERETRY) } else { Ok(()) }
+        if self.wgen.get() != g0 { Err(-crate::vfs::ERETRY) } else { Ok(n as usize) }
     }
 
-    /// 写したところのフォルトで、ファイルのブロック lb がキャッシュになかった: まわりの READ_AHEAD ブロック (128 KiB。
-    /// lb がまん中) のうちキャッシュにないものを、ディスクの上でつながっているぶんずつ 1 回で読む (Linux の mmap の
-    /// read-around。プログラムの起動はファイルのあちこちを写してさわるので、1 ページずつ読むと、おそいディスクでは
-    /// そのたびに探しにいく)。読めなくてもよい (あとで 1 つずつ)
-    fn read_around(&self, ino: u32, r: &mut Raw, lb: u64) {
+    /// ファイルのブロック lb がキャッシュになかったとき、どこからどこまで読むか (Linux の page_cache_sync_ra と do_sync_mmap_readahead)。
+    /// 開いた口に位置を覚えず、キャッシュを見て決める (Linux の try_context_readahead):
+    ///   すぐ前まで読んである      つづけて読んでいる: その長さの 2 倍を、AHEAD_MAX まで
+    ///   ファイルのはじめから      AROUND
+    ///   ほか                      頼まれた分だけ。写したところのフォルトなら、まわりの AROUND (lb がまん中。プログラムの起動は
+    ///                             ファイルのあちこちにさわるので)
+    /// 前はどれもまわりの AROUND だったので、つづけて読むと 64 KiB ずつの要求になり、とびとびの 4 KiB の read (データベース) は
+    /// 頼んだものの 30 倍を読んだ
+    fn window(&self, ino: u32, r: &mut Raw, lb: u64, ra: &crate::vfs::FaultRa) -> (u64, u64) {
+        let [around, most, want] = [AROUND, AHEAD_MAX, ra.want.saturating_mul(PGSIZE)].map(|n| (n / self.bsize) as u64);
+        let fault = ra.want == 0;
+        let last = r.size().div_ceil(self.bsize as u64);
+        let to = |n: u64| (lb + n.clamp(1, most)).min(last).max(lb + 1);
+        if ra.rand {
+            return (lb, to(want));
+        }
+        let mut before = 0;
+        while before < (most / 2).min(lb) && self.map(ino, r, lb - 1 - before, false).is_ok_and(|b| b != 0 && self.cached(b)) {
+            before += 1;
+        }
+        if fault && !ra.seq && before < around / 2 {
+            return (lb - lb.min(around / 2), to(around / 2));
+        }
+        let ahead = if before > 0 { 2 * before } else if lb == 0 || ra.seq { around } else { 0 };
+        (lb, to(want.max(ahead)))
+    }
+
+    /// ファイルの [fb, end) のうちキャッシュにないものを、ディスクの上でつながっているぶんずつ 1 回で読む。読めなくてもよい
+    /// (あとで 1 つずつ)
+    fn read_around(&self, ino: u32, r: &mut Raw, (mut fb, end): (u64, u64)) {
         let _p = crate::prof::span("extfs:read_around");
-        let last = (r.size() as usize).div_ceil(self.bsize) as u64;
-        let mut fb = lb.saturating_sub(READ_AHEAD as u64 / 2);
-        let end = (fb + READ_AHEAD as u64).min(last);
         while fb < end {
             let Ok(b) = self.map(ino, r, fb, false) else { return };
             if b == 0 || self.cached(b) {
@@ -2525,10 +2574,10 @@ impl ExtFs {
             while fb + k < end && self.map(ino, r, fb + k, false) == Ok(b + k) && !self.cached(b + k) {
                 k += 1;
             }
-            if self.read_ahead(b, k as usize).is_err() {
-                return;
+            match self.read_ahead(b, k as usize) {
+                Ok(n) if n > 0 => fb += n as u64,
+                _ => return,
             }
-            fb += k;
         }
     }
 
@@ -3689,14 +3738,15 @@ impl ExtFs {
             Soon::List | Soon::Read(..) => {
                 let n = r.size().div_ceil(self.bsize as u64);
                 let (mut fb, end) = match what {
-                    Soon::Read(off, len) => ((off / self.bsize) as u64, n.min((off + len).div_ceil(self.bsize) as u64)),
+                    Soon::Read(off, ref ra) => self.window(ino, &mut r, (off / self.bsize) as u64, ra),
                     _ => (0, n),
                 };
+                let most = (AROUND / self.bsize) as u64;
                 while fb < end {
                     let b = self.map(ino, &mut r, fb, false)?;
                     let mut k = 1;
                     if b != 0 && !self.cached(b) {
-                        while k < READ_AHEAD as u64 && fb + k < n && self.map(ino, &mut r, fb + k, false) == Ok(b + k) && !self.cached(b + k) {
+                        while k < most && fb + k < end && self.map(ino, &mut r, fb + k, false) == Ok(b + k) && !self.cached(b + k) {
                             k += 1;
                         }
                         if crate::proc::io_want(b, k) {
@@ -4692,7 +4742,7 @@ impl ExtFs {
         let mut i = 0;
         while i < pages.len() {
             let j = run_end(i, pages.len(), &|k| pages[k].0);
-            let ptrs: Vec<*const u8> = pages[i..j].iter().map(|&(_, p)| p as *const u8).collect();
+            let ptrs: Vec<*mut u8> = pages[i..j].iter().map(|&(_, p)| p).collect();
             crate::blkcg::paid(|| crate::block::write_pages_wait(pages[i].0 * spb, &ptrs, self.bsize))?;
             i = j;
         }
@@ -5807,11 +5857,11 @@ impl ExtFs {
     // ---- 中身の読み書き ----
 
     fn read_data(&self, ino: u32, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
-        self.read_data_raw(ino, self.read_inode(ino)?, off, buf)
+        self.read_data_raw(ino, self.read_inode(ino)?, off, buf, &crate::vfs::FaultRa { want: 1, ..crate::vfs::FaultRa::NONE })
     }
 
     /// 読んである inode (r) で
-    fn read_data_raw(&self, ino: u32, mut r: Raw, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
+    fn read_data_raw(&self, ino: u32, mut r: Raw, off: usize, buf: &mut [u8], ra: &crate::vfs::FaultRa) -> Result<usize, i64> {
         if r.flags() & INLINE_DATA_FL != 0 {
             return Err(-EIO);
         }
@@ -5854,17 +5904,21 @@ impl ExtFs {
                     if crate::proc::noio_on() {
                         return if done > 0 { Ok(done) } else { Err(-NOIO_EAGAIN) };
                     }
-                    // ディスクの上でつながっている後ろのブロックも 1 回で読む (最大 READ_AHEAD)
-                    let last = (size.div_ceil(self.bsize) as u64).saturating_sub(fb);
+                    let want = if ra.want == 0 { 0 } else { ra.want.max((len - done).div_ceil(PGSIZE)) };
+                    let (start, end) = self.window(ino, &mut r, fb, &crate::vfs::FaultRa { want, ..*ra });
+                    if start < fb {
+                        let g0 = self.wgen.get();
+                        self.read_around(ino, &mut r, (start, fb));
+                        if self.wgen.get() != g0 {
+                            return Err(-crate::vfs::ERETRY);
+                        }
+                    }
+                    // ディスクの上でつながっている後ろのブロックも 1 回で読む
                     let mut k = 1;
-                    while (k as u64) < last.min(READ_AHEAD as u64)
-                        && self.map(ino, &mut r, fb + k as u64, false)? == b + k as u64
-                        && !self.cached(b + k as u64)
-                    {
+                    while fb + (k as u64) < end && self.map(ino, &mut r, fb + k as u64, false)? == b + k as u64 && !self.cached(b + k as u64) {
                         k += 1;
                     }
-                    self.read_ahead(b, k)?;
-                    fresh = k as u64;
+                    fresh = self.read_ahead(b, k)? as u64;
                 }
                 self.with_block(b, |d| buf[done..done + n].copy_from_slice(&d[bo..bo + n]))?;
                 // RWF_DONTCACHE: いま読んだブロックはキャッシュに残さない (前からあったものは残る: Linux の dropbehind)
@@ -7828,11 +7882,43 @@ impl Inode for ExtInode {
     }
 
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
+        self.fault_read(off, buf, &crate::vfs::FaultRa { want: 1, ..crate::proc::read_hint() })
+    }
+
+    /// WILLNEED: off から len バイト (0 なら終わりまで) を、眠って読んでおく (Linux の force_page_cache_ra)。ahead_room まで。
+    /// 入れものの memory.max と io.max は、とちゅうでも守る (1 度に頼んで、上限より多く先に読まない)
+    fn fadvise(&self, advice: u64, off: u64, len: u64) {
+        const WILLNEED: u64 = 3;
+        if advice != WILLNEED {
+            return;
+        }
+        let bs = self.fs.bsize as u64;
+        let end = if len == 0 { u64::MAX } else { off.saturating_add(len) }.div_ceil(bs);
+        let (mut fb, step) = (off / bs, AHEAD_MAX as u64 / bs);
+        for _ in 0..(self.fs.ahead_room() as u64).div_ceil(step) {
+            crate::vm::free_room(AHEAD_MAX);
+            let more = crate::proc::io_sleepable(|| {
+                let _e = fs_lock();
+                let mut r = self.raw().ok()?;
+                let to = end.min(r.size().div_ceil(bs)).min(fb + step);
+                (r.mode() & S_IFMT == S_IFREG && r.flags() & INLINE_DATA_FL == 0 && fb < to).then(|| self.fs.read_around(self.ino, &mut r, (fb, to)))
+            });
+            crate::entry::pay();
+            let me = crate::proc::current();
+            if more.is_none() || me.killed || crate::signal::fatal_pending(me) {
+                break;
+            }
+            fb += step;
+            crate::proc::give_way();
+        }
+    }
+
+    fn fault_read(&self, off: usize, buf: &mut [u8], ra: &crate::vfs::FaultRa) -> Result<usize, i64> {
         let _e = fs_lock();
         let _p = crate::prof::span("extfs:read");
         let r = self.raw()?;
         match r.mode() & S_IFMT {
-            S_IFREG => self.fs.read_data_raw(self.ino, r, off, buf),
+            S_IFREG => self.fs.read_data_raw(self.ino, r, off, buf, ra),
             S_IFDIR => Err(-EISDIR),
             _ => Err(crate::why::inval()),
         }
@@ -7944,15 +8030,19 @@ impl Inode for ExtInode {
 
     fn resident(&self, foff: usize) -> Option<bool> {
         let _e = fs_lock();
-        if self.fs.bsize != PGSIZE {
-            return None;
-        }
         let mut r = self.raw().ok()?;
         if r.mode() & S_IFMT != S_IFREG || r.flags() & INLINE_DATA_FL != 0 {
             return None;
         }
-        let b = self.fs.map(self.ino, &mut r, (foff / PGSIZE) as u64, false).ok()?;
-        Some(b != 0 && self.fs.cached(b))
+        let bs = self.fs.bsize;
+        let (lb, last) = ((foff / bs) as u64, r.size().div_ceil(bs as u64));
+        for lb in lb..(lb + (PGSIZE / bs).max(1) as u64).min(last).max(lb + 1) {
+            let b = self.fs.map(self.ino, &mut r, lb, false).ok()?;
+            if b == 0 || !self.fs.cached(b) {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 
     fn cache_bits(&self, w: &mut crate::vfs::CacheBits) -> u64 {
@@ -7989,7 +8079,7 @@ impl Inode for ExtInode {
     /// ファイルの foff のページそのもの: ブロックのキャッシュのページ (ブロックが 1 ページのとき。参照をひとつ足して)。
     /// 穴 (と未初期化のブロック) は None。alloc なら、ブロックをとって (写しの穴のページを引きとって: adopt_hole)
     /// 書き出す印をつけ、更新時刻をいまに (写しに書くとき: Linux の page_mkwrite)。終わりの先 (同じページの中) は 0 に
-    fn page_frame(&self, foff: usize, alloc: bool) -> Result<Option<*mut u8>, i64> {
+    fn page_frame(&self, foff: usize, alloc: bool, ra: &crate::vfs::FaultRa) -> Result<Option<*mut u8>, i64> {
         let _p = crate::prof::span("extfs:page_frame");
         let _e = fs_lock();
         if self.fs.bsize != PGSIZE || foff % PGSIZE != 0 {
@@ -8007,7 +8097,8 @@ impl Inode for ExtInode {
                 return Ok(None);
             }
             if !crate::proc::noio_on() && !self.fs.cached(b) {
-                self.fs.read_around(self.ino, &mut r, lb);
+                let w = self.fs.window(self.ino, &mut r, lb, ra);
+                self.fs.read_around(self.ino, &mut r, w);
             }
             // まわりを読んで眠っているあいだに書かれていたら、b がまだこのファイルのものかわからない
             if self.fs.wgen.get() != g0 {

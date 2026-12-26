@@ -7,6 +7,7 @@
 //   3  そのあいだ、箱の外の人の 4 KiB の write は待たない
 //   4  箱の中で fsync しても、数えるのは 1 度 (wbytes は 1.5 倍より下)
 //   5  おなじところの書きなおし (大きなロックなしの pwrite) も、MAP_SHARED の写しに書いたものも数え、写しに書く人も待たせる
+//   6  memory.max 16 MiB と rbps 32 MiB/s の箱が readahead(2) で 64 MiB を頼んでも、持つのは 16 MiB ほどまで。みな読めば、その速さで
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -161,13 +162,42 @@ int main(int argc, char **argv) {
   ck(w >= 23.9 && w < 32, "24 MiB through a mapping (MiB)", w);
   ck(t >= 2 && t < 20, "24 MiB through a mapping takes (s)", t);
 
+  // 先読みは、上限を見ずに読めた (1 つのシステムコールで、払うのはさいご)
+  snprintf(lim, sizeof lim, "%s wbps=max rbps=%d", disk, 32 * MiB);
+  put(box, "io.max", lim);
+  wr("d", 64, 1, 0);
+  snprintf(p, sizeof p, "%s/d", dir);
+  int fd = open(p, O_RDONLY);
+  posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+  char box2[80];
+  snprintf(box2, sizeof box2, "%s/ahead", cg), mkdir(box2, 0755);
+  put(box2, "memory.max", "16M"), put(box2, "io.max", lim);
+  t = now();
+  if (!(other = fork())) {
+    static char x[MiB];
+    if (put(box2, "cgroup.procs", "0")) _exit(9);
+    if (readahead(fd, 0, 64 * MiB)) _exit(8);
+    while ((r = read(fd, x, sizeof x)) > 0);
+    _exit(r < 0);
+  }
+  waitpid(other, &r, 0), close(fd), t = now() - t;
+  char q[128], v[32] = "";
+  snprintf(q, sizeof q, "%s/memory.peak", box2);
+  fd = open(q, O_RDONLY);
+  if (read(fd, v, sizeof v - 1) < 0) *v = 0;
+  close(fd);
+  w = atof(v) / MiB;
+  ck(!r && w > 1 && w < 18, "readahead(2) of 64 MiB in 16 MiB of memory.max: memory.peak (MiB)", w);
+  ck(t >= 1.5 && t < 20, "  and reading it all at 32 MiB/s takes (s)", t);
+  rmdir(box2);
+
   sync();
   rmdir(box);
   umount(cg), rmdir(cg);
   char cmd[300];
   snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
-  const char *n[] = {"a", "b", "c", "other"};
-  for (int i = 0; i < 4; i++) snprintf(p, sizeof p, "%s/%s", dir, n[i]), unlink(p);
+  const char *n[] = {"a", "b", "c", "other", "d"};
+  for (int i = 0; i < 5; i++) snprintf(p, sizeof p, "%s/%s", dir, n[i]), unlink(p);
   rmdir(dir);
   printf("%d failed\n", bad);
   return bad != 0;

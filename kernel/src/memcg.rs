@@ -710,6 +710,11 @@ pub fn over_limit(s: u16) -> bool {
     chain(s).any(|(_, m)| m.over() > 0)
 }
 
+/// s から根の手前までの、いちばん小さい memory.max か memory.high (ページの数。入れもののないタスクは u64::MAX)
+pub fn cap(s: u16) -> u64 {
+    chain(s).map(|(_, m)| m.max.load(Relaxed).min(m.high.load(Relaxed))).min().unwrap_or(u64::MAX)
+}
+
 /// 入れものごとの、キャッシュのページの列 (Linux の入れものごとの LRU: lruvec)。K はページをさがす鍵 (ext4 のブロック、写しの表の
 /// 鍵)。入れものの中の回収は、その入れものと子孫の列だけを見る: 前は機械ぜんぶのキャッシュを古いものから見ていて、小さな
 /// 入れもの 1 つが上限に当たると、回収のたびに何万ものブロックをめぐり、大きなロックを持ったまま何秒も止まった。
