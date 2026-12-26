@@ -4,10 +4,10 @@
 // あてる。report が来るたびに欄を切り出し、変わったものだけを input.rs へ (Linux の hidinput_hid_event と input の芯の
 // 決まり: キーは変わったときだけ、その前に MSC_SCAN、相対の軸は 0 でないときだけ、絶対の軸は変わったときだけ、ホイールは
 // 120 の細かさのものも)。あてるのは Keyboard (0x07)、Button (0x09)、Consumer (0x0c: 音の大きさなどのキーと、AC Pan の
-// 横のホイール)、Generic Desktop の X、Y、Z、Rx、Ry、Rz、Slider、Dial、Wheel、出力の LED (0x08)。uhid.rs (Bluetooth の
-// 装置) もこれで読む。LED をつける出力の report も作る (Linux の hidinput_led_worker)
+// 横のホイール)、Generic Desktop の X、Y、Z、Rx、Ry、Rz、Slider、Dial、Wheel、Hat switch (十字キー)、Start、Select と
+// System Control (電源、スリープなどのキー)、Simulation (0x02: ハンドルやペダル)、出力の LED (0x08)。uhid.rs (Bluetooth の装置) もこれで読む。LED をつける出力の report も作る (Linux の hidinput_led_worker)
 //
-// まだ: ジョイスティックとゲームパッドの決まり、デジタイザ (ペンとタッチ)、ハットスイッチ
+// まだ: デジタイザ (ペンとタッチ)、D-pad の usage (Linux 7.4 も、はじめの 1 つのほかは捨てる)、軸の resolution
 use alloc::vec::Vec;
 
 pub const EV_SYN: u16 = 0x00;
@@ -23,20 +23,33 @@ const REL_WHEEL: u16 = 0x08;
 const REL_WHEEL_HI_RES: u16 = 0x0b;
 const REL_HWHEEL_HI_RES: u16 = 0x0c;
 const KEY_UNKNOWN: u16 = 240;
+const KEY_SWITCHVIDEOMODE: u16 = 227;
+const KEY_MICMUTE: u16 = 248;
 const BTN_MISC: u16 = 0x100;
 const BTN_MOUSE: u16 = 0x110;
+const BTN_JOYSTICK: u16 = 0x120;
+const BTN_GAMEPAD: u16 = 0x130;
+const BTN_SELECT: u16 = 0x13a;
+const BTN_START: u16 = 0x13b;
+const BTN_TRIGGER_HAPPY: u16 = 0x2c0;
+const ABS_HAT0X: u16 = 0x10;
 /// それぞれの種類のビットの数の上限 (Linux の KEY_MAX、REL_MAX、ABS_MAX)
 const KEY_MAX: u16 = 0x2ff;
 const REL_MAX: u16 = 0x0f;
 const ABS_MAX: u16 = 0x3f;
 
 const PAGE_GD: u32 = 0x01;
+const PAGE_SIMULATION: u32 = 0x02;
 const PAGE_KEYBOARD: u32 = 0x07;
 const PAGE_LED: u32 = 0x08;
 const PAGE_BUTTON: u32 = 0x09;
 const PAGE_CONSUMER: u32 = 0x0c;
 const GD_POINTER: u32 = 0x0001_0001;
 const GD_MOUSE: u32 = 0x0001_0002;
+const GD_JOYSTICK: u32 = 0x0001_0004;
+const GD_GAMEPAD: u32 = 0x0001_0005;
+const GD_HAT: u32 = 0x0001_0039;
+const GD_SYSTEM: u32 = 0x0001_0080;
 
 /// main item の flags
 const MAIN_CONSTANT: u32 = 1 << 0;
@@ -127,8 +140,8 @@ pub struct Report {
     pub len: usize,
     /// 種類ごとのビット (evdev の EVIOCGBIT): 種類 0 はどの種類があるか
     pub bits: crate::input::Bits,
-    /// 絶対の軸 (番号、min、max)
-    pub abs: Vec<(u16, i32, i32)>,
+    /// 絶対の軸 (番号と、min、max、fuzz、flat)
+    pub abs: Vec<(u16, [i32; 4])>,
     /// 縦と横のホイールの 120 にたりないぶん (Linux の wheel_accumulated)
     wheel: [i32; 2],
     /// LED: evdev の番号と、出力の report の中のビットの位置。LED のあるはじめの report のものだけ (Linux の hidinput_get_led_field)
@@ -396,6 +409,9 @@ impl Report {
     }
 }
 
+/// 十字キーの向き (0 は真ん中、1 は上、そこから右まわり) の X と Y (Linux の hid_hat_to_axis)
+const HAT: [(i32, i32); 9] = [(0, 0), (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1)];
+
 /// 1 つの usage を evdev のものにあてる (Linux の hidinput_configure_usage のうちのいくつか)。あてなければ (0, 0)
 fn configure(r: &mut Report, u: u32, flags: u32, app: u32, phys: u32, lmin: i32, lmax: i32) -> (u16, u16) {
     let id = u & 0xffff;
@@ -413,10 +429,32 @@ fn configure(r: &mut Report, u: u32, flags: u32, app: u32, phys: u32, lmin: i32,
         }
         PAGE_BUTTON => {
             let c = (id.wrapping_sub(1) & 0xffff) as u16;
-            let base = if app == GD_MOUSE || app == GD_POINTER || phys == GD_MOUSE || phys == GD_POINTER { BTN_MOUSE } else { BTN_MISC };
+            let base = match (app, phys) {
+                (GD_MOUSE | GD_POINTER, _) => BTN_MOUSE,
+                (GD_JOYSTICK | GD_GAMEPAD, _) if c > 0xf => BTN_TRIGGER_HAPPY - 0x10,
+                (GD_JOYSTICK, _) => BTN_JOYSTICK,
+                (GD_GAMEPAD, _) => BTN_GAMEPAD,
+                (_, GD_MOUSE | GD_POINTER) => BTN_MOUSE,
+                (_, GD_JOYSTICK) => BTN_JOYSTICK,
+                (_, GD_GAMEPAD) => BTN_GAMEPAD,
+                _ => BTN_MISC,
+            };
             (EV_KEY, c.wrapping_add(base), KEY_MAX)
         }
+        PAGE_SIMULATION => match id {
+            0xba => (EV_ABS, 7, ABS_MAX),
+            0xbb => (EV_ABS, 6, ABS_MAX),
+            0xc4 => (EV_ABS, 9, ABS_MAX),
+            0xc5 => (EV_ABS, 10, ABS_MAX),
+            0xc8 => (EV_ABS, 8, ABS_MAX),
+            _ => return (0, 0),
+        },
         PAGE_GD => match id {
+            0x81..=0x8f => (EV_KEY, system(id), KEY_MAX),
+            0xa9 => (EV_KEY, KEY_MICMUTE, KEY_MAX),
+            0xb5 => (EV_KEY, KEY_SWITCHVIDEOMODE, KEY_MAX),
+            // System Control に、255 までの usage をみな並べる装置がある: 軸にしない
+            _ if app == GD_SYSTEM => return (0, 0),
             0x30..=0x37 => {
                 if flags & MAIN_RELATIVE != 0 {
                     (EV_REL, (id & 0xf) as u16, REL_MAX)
@@ -429,6 +467,9 @@ fn configure(r: &mut Report, u: u32, flags: u32, app: u32, phys: u32, lmin: i32,
                 (EV_REL, REL_WHEEL_HI_RES, REL_MAX)
             }
             0x38 => (EV_ABS, 8, ABS_MAX),
+            0x39 => (EV_ABS, ABS_HAT0X, ABS_MAX),
+            0x3d => (EV_KEY, BTN_START, KEY_MAX),
+            0x3e => (EV_KEY, BTN_SELECT, KEY_MAX),
             _ => return (0, 0),
         },
         PAGE_CONSUMER => match id {
@@ -444,18 +485,46 @@ fn configure(r: &mut Report, u: u32, flags: u32, app: u32, phys: u32, lmin: i32,
     };
     // 同じものが前にあった (Linux の HID_STAT_DUP_DETECTED)。キーボードと Consumer のキーは、いくつあってもいい
     // (map_key_clear)
-    if code > max || (set(&mut r.bits[typ as usize], code) && !matches!(u >> 16, PAGE_KEYBOARD | PAGE_CONSUMER)) {
+    let many = matches!(u >> 16, PAGE_KEYBOARD | PAGE_CONSUMER) || u >> 16 == PAGE_GD && typ == EV_KEY;
+    if code > max || (set(&mut r.bits[typ as usize], code) && !many) {
         return (0, 0);
     }
     set(&mut r.bits[0], typ);
-    if typ == EV_ABS {
-        r.abs.push((code, lmin, lmax));
+    if u == GD_HAT && lmin < lmax {
+        // 向きを X と Y に (process)
+        set(&mut r.bits[EV_ABS as usize], ABS_HAT0X + 1);
+        r.abs.extend([(ABS_HAT0X, [-1, 1, 0, 0]), (ABS_HAT0X + 1, [-1, 1, 0, 0])]);
+    } else if typ == EV_ABS {
+        // スティックのゆれと、真ん中のあそび (Linux の input_set_abs_params)
+        let n = if matches!(app, GD_JOYSTICK | GD_GAMEPAD) { lmax.wrapping_sub(lmin) } else { 0 };
+        r.abs.push((code, [lmin, lmax, n >> 8, n >> 4]));
     }
     if typ == EV_KEY {
         set(&mut r.bits[0], EV_MSC);
         set(&mut r.bits[EV_MSC as usize], MSC_SCAN);
     }
     (typ, code)
+}
+
+/// System Control の usage id のキー (Linux の hidinput_configure_usage)
+fn system(id: u32) -> u16 {
+    match id & 0xf {
+        1 => 116,
+        2 => 142,
+        3 => 143,
+        4 => 0x1b6,
+        5 => 139,
+        6 => 148,
+        7 => 138,
+        8 => 174,
+        9 => 0x161,
+        10 => 106,
+        11 => 105,
+        12 => 103,
+        13 => 108,
+        14 => 0x164,
+        _ => 0x198,
+    }
 }
 
 /// report の bits ビット目から n ビット (小さい方から)
@@ -490,6 +559,7 @@ pub fn process(r: &mut Report, data: &[u8], keys: &mut Vec<u8>, absv: &mut [i32;
         (0, data)
     };
     let mut wheel = r.wheel;
+    let abs = &r.abs;
     let mut emit = |typ: u16, code: u16, v: i32, scan: u32, out: &mut Vec<(u16, u16, i32)>| match typ {
         EV_KEY => {
             if code == 0 || test(keys, code) == (v != 0) {
@@ -524,6 +594,7 @@ pub fn process(r: &mut Report, data: &[u8], keys: &mut Vec<u8>, absv: &mut [i32;
         }
         EV_ABS => {
             let a = &mut absv[code as usize & 63];
+            let v = crate::input::defuzz(v, *a, abs.iter().find(|x| x.0 == code).map_or(0, |x| x.1[2]));
             if *a != v {
                 *a = v;
                 out.push((EV_ABS, code, v));
@@ -539,6 +610,18 @@ pub fn process(r: &mut Report, data: &[u8], keys: &mut Vec<u8>, absv: &mut [i32;
         if f.flags & MAIN_VARIABLE != 0 {
             for (k, &v) in vals.iter().enumerate() {
                 let (typ, code) = f.map[k];
+                // 十字キー: 上から右まわりの向き (範囲の外は真ん中) を X と Y に
+                if typ == EV_ABS && f.usages[k] == GD_HAT && f.lmin < f.lmax {
+                    let dir = (v as i64 - f.lmin as i64) * 8 / (f.lmax as i64 - f.lmin as i64 + 1) + 1;
+                    let (x, y) = *HAT.get(dir as usize).unwrap_or(&HAT[0]);
+                    emit(EV_ABS, code, x, 0, out);
+                    emit(EV_ABS, code + 1, y, 0, out);
+                    continue;
+                }
+                // 変わらない軸の値は捨てる (fuzz で寄せたあとの値を、くりかえし寄せない)
+                if typ == EV_ABS && f.old[k] == v {
+                    continue;
+                }
                 // 範囲の外の値: 「値なし」のあるもの (Null State) は捨て、ほかは端に (Linux の hidinput_hid_event)
                 let v = if f.lmin >= f.lmax {
                     v
