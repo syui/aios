@@ -44,7 +44,7 @@ Linux よりよくする候補をまとめる。
   AT_EMPTY_PATH で AT_FDCWD ならいまのディレクトリ (`test/whiteout.c`)
 - open の O_CREAT | O_EXCL | O_DIRECTORY (doc/fs.md の「open の新しいフラグ」。`test/linux75.c`)
 - 小さい直し (`test/linux75.c`): listns の spare2、mremap で伸ばすときのファイルの位置の上限、まだつけていないマウントの
-  statmount、からっぽの namespace をほかから見る statmount と listmount
+  statmount、からっぽの namespace をほかから見る statmount と listmount、sched_setattr の KEEP_PARAMS でほかの決まりにする EINVAL
 - 入っていない送り元を外そうとしてしくじった (EADDRNOTAVAIL) あとも、マルチキャストの組のものは届く (`test/linux75.c`)
 - TCP で終わり (FIN) のあとに来たデータは受けとらない (`test/x86-net.py`。aios の smoltcp は、もとはみな受けとっていた)
 - fs.pipe-max-size の 32 ビットに入らない数は EINVAL (`test/procsys.c`)。ほかのプロセスの PAGEMAP_SCAN の PM_SCAN_WP_MATCHING は
@@ -468,12 +468,13 @@ kernel/src/inet.rs (Linux の net/ipv4/ と同じ考え):
 
 kernel/src/futex.rs (Linux の kernel/futex/ と同じ決まり):
 
-- 待ち合わせの場所 (key) ごとに来た順の行列を持ち、起こす数はそのとおり (0 や負でも 1 つ)、bitset の重なるものだけ。key は
+- 待ち合わせの場所 (key) ごとに行列を持ち (FIFO / RR のスレッドが優先度の順に先、ほかは来た順)、起こす数はそのとおり (0 や負でも 1 つ)、bitset の重なるものだけ。key は
   3 つ: PRIVATE と自分だけの領域はアドレス空間とアドレス (PRIVATE と共有の op は会わない)、MAP_SHARED はページの物理アドレス
 - REQUEUE / CMP_REQUEUE は nr_wake まで起こしてのこりを移す (答えは合計)。WAKE_OP は語を原子的に変えて、前の値をくらべた
   答えで 2 つめの語も起こす
 - PI のロック: 語が 0 なら自分の番号で取り、自分のものなら EDEADLK、ほかのものなら WAITERS を立てて待つ (持ち主がいなければ
-  ESRCH)。UNLOCK_PI はいちばん前にゆずる。futex_waitv はいくつもの語でまとめて待つ
+  ESRCH)。UNLOCK_PI はいちばん優先度の高いもの (同じなら前のもの) にゆずる。待たれている持ち主の優先度は上がる (doc/syscall.md の
+  「実時間」)。futex_waitv はいくつもの語でまとめて待つ
 - スレッドが終わるときの CLONE_CHILD_CLEARTID の起こしは共有の op で、持っていた PI のロックはゆずる。CLOCK_REALTIME の印は
   WAIT_BITSET と LOCK_PI2 だけ
 - シグナルで割り込まれたら、時間のない WAIT は SA_RESTART でやり直し、時間のある WAIT はハンドラが動けば EINTR (動かなければ

@@ -4,6 +4,7 @@
 //   /proc/sys/kernel/ostype, osrelease       読むだけ
 //   /proc/sys/kernel/panic, softlockup_panic 落ちたとき起こしなおすまでの秒数と、止まった CPU で落ちるか (lastwords.rs)
 //   /proc/sys/kernel/sched_timeslice_ms      ほかに順番をゆずるまで走る長さ (tick の倍数に切り上げ)
+//   /proc/sys/kernel/sched_rr_timeslice_ms   SCHED_RR のものが、同じ優先度のものにゆずるまで走る長さ
 //   /proc/sys/kernel/sched_wakeup_preempt    1 なら、起こされたものが CPU を使い続けているものに割りこむ
 //   /proc/sys/kernel/random/entropy_avail    乱数のもとのビット (256 なら ready。rand.rs)。poolsize は 256
 //   /proc/sys/kernel/random/boot_id, uuid    この起動の UUID (はじめて読んだときに決める) と、読むたびに新しい UUID
@@ -36,6 +37,9 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use core::sync::atomic::{AtomicBool, Ordering};
 use crate::spinlock::SpinLock;
+
+/// kernel.sched_rr_timeslice_ms に書かれた値
+static RR_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(100);
 
 // 値そのものは持ち主のところに (Linux の sysctl の表と同じく、ここは名前とその値の置き場を結ぶだけ)
 use crate::aslr::RANDOMIZE;
@@ -412,6 +416,19 @@ pub static TABLE: &[Entry] = &[
             let ms = num(s, 1, 1000)? as u64;
             let tick = 1000 / crate::timer::HZ;
             Ok(SCHED_TIMESLICE_TICKS.store(ms.div_ceil(tick) as usize, Ordering::Relaxed))
+        }),
+    },
+    // SCHED_RR が続けて走れる時間 (ms。0 以下なら既定の 100 に: Linux の sched_rr_handler)
+    Entry {
+        path: "kernel/sched_rr_timeslice_ms",
+        get: || format!("{}", RR_MS.load(Ordering::Relaxed)),
+        set: Some(|s| {
+            let ms = match s.trim().parse::<i32>().map_err(|_| crate::why::inval())? {
+                ..=0 => 100,
+                ms => ms as u64,
+            };
+            RR_MS.store(ms, Ordering::Relaxed);
+            Ok(crate::rt::RR_TICKS.store((ms * crate::timer::HZ).div_ceil(1000) as usize, Ordering::Relaxed))
         }),
     },
     Entry { path: "kernel/sched_wakeup_preempt", get: || format!("{}", SCHED_WAKEUP_PREEMPT.load(Ordering::Relaxed)), set: Some(|s| Ok(SCHED_WAKEUP_PREEMPT.store(num(s, 0, 1)?, Ordering::Relaxed))) },

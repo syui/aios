@@ -456,9 +456,34 @@ fn rlimit_cpu(p: &mut proc::Proc) {
     }
 }
 
-/// tick ごと (timer::every、cpu0): いま走っているプロセスの RLIMIT_CPU と、CPU の時計の itimer (Linux の run_posix_cpu_timers も、
+/// RLIMIT_RTTIME (Linux の task_tick_rt の watchdog と check_thread_timers): FIFO / RR のスレッドが眠らずに走りつづけた時間が
+/// ハードの上限で SIGKILL、ソフトの上限から 1 秒ごとに SIGXCPU。rtkit は、これを決めたものにだけ実時間を許す。ソフトの上限を
+/// 上げないのは RLIMIT_CPU と同じ (rlimit-cpu-raise)
+fn rlimit_rttime(p: &mut proc::Proc) {
+    let us = crate::rt::time_us(p);
+    if us == 0 {
+        return;
+    }
+    let [soft, hard] = proc::rlimit(p, proc::RLIMIT_RTTIME);
+    if soft == proc::RLIM_INFINITY {
+        return;
+    }
+    let info = SigInfo { code: crate::signal::SI_KERNEL, ..SigInfo::ZERO };
+    if hard != proc::RLIM_INFINITY && us >= hard {
+        let _ = send_group(p.tgid, crate::signal::SIGKILL, info);
+        return;
+    }
+    let at = if p.rt.xcpu == 0 { soft } else { p.rt.xcpu };
+    if us >= at {
+        p.rt.xcpu = at.saturating_add(1_000_000);
+        let _ = send_group(p.tgid, crate::signal::SIGXCPU, info);
+    }
+}
+
+/// tick ごと (timer::every、cpu0): いま走っているプロセスの RLIMIT_CPU とスレッドの RLIMIT_RTTIME と、CPU の時計の itimer (Linux の run_posix_cpu_timers も、
 /// tick のときに走っているものだけ)
 pub fn tick() {
+    proc::running().for_each(rlimit_rttime);
     for l in proc::running().filter_map(|p| proc::find_leader(p.tgid)) {
         rlimit_cpu(l);
         cpu_itimers(l);

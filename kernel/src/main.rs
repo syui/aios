@@ -100,6 +100,7 @@ mod posix_timers;
 mod proc;
 mod procvm;
 mod smp;
+mod rt;
 mod sched;
 mod procfs;
 mod ns;

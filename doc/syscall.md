@@ -135,7 +135,8 @@ test/prctl.c は Linux 7.4 と 13 行同じ。
 
 getpriority / setpriority と sched_set* / sched_get* は Linux の set_one_prio と __sched_setscheduler と同じたしかめ
 (RLIMIT_NICE、RLIMIT_RTPRIO、CAP_SYS_NICE、SCHED_RESET_ON_FORK、sched_attr の大きさ)。Proc::nice、policy、slice_ns などは
-スレッドごと。FIFO / RR / DEADLINE は覚えて答えるだけで、回し方は SCHED_OTHER のまま。test/nice.c は Linux と 11 行同じ。
+スレッドごと。test/nice.c は Linux と 11 行同じ。
+SCHED_FLAG_KEEP_PARAMS でほかの決まりにするのは EINVAL (7.5)。
 
 ### だれをつぎに走らせるか (kernel/src/sched.rs)
 
@@ -152,6 +153,25 @@ getpriority / setpriority と sched_set* / sched_get* は Linux の set_one_prio
   `kernel.sched_autogroup_enabled` は Linux と同じ
 - ちがい: Linux (7.x) は、組の重みを、中で同時に走れる数だけ (CPU の数まで) ふやす。aios は、どの組も同じ
 - test/fair.c は Linux と 22 行同じ
+
+### 実時間 (SCHED_FIFO と SCHED_RR)
+
+音 (PipeWire、JACK、ゲーム) のスレッドが「いつもほかより先に」と頼むもの。Linux の rt_sched_class と同じ順で走る (kernel/src/rt.rs):
+
+- 優先度の高いものから。同じなら列の順: 起きたもの、sched_yield、100 ms (kernel.sched_rr_timeslice_ms) を使いきった RR はうしろへ、
+  割りこまれたものは前へ。sched_setscheduler で優先度を上げると列のうしろ、下げると前。FIFO は自分からゆずるまで走る
+- 起きたものは、何もしていない CPU へ、なければ、いちばん低いものを走らせている CPU にすぐ割りこむ (rt::place: push_rt_task)。
+  割りこまれた FIFO / RR も、もっと低いものの CPU があればそこへ。長いシステムコールの途中でも、give_way が 100 us ごとに見る
+- ふつうのものが待っていて、CPU ごとに 950 ms のあいだに 50 ms 走れていなければ、のこりを渡す (Share: Linux の fair server)。
+  まちがって回りつづける FIFO があっても、シェルから止められる
+- cgroup の cpu.max と cpu.weight は、ふつうのものだけ
+- PI の futex: 待つもののいちばん高い優先度まで、持ち主を上げる (futex.rs の adjust: rt_mutex_adjust_prio_chain)。持ち主も
+  ほかの PI の futex を待っていれば、その持ち主も。放さずに exec しても、待つものにゆずる (語に OWNER_DIED)。/proc/PID/stat の
+  priority は上げた値。futex は優先度の高いものから起こす
+- RLIMIT_RTTIME: 眠らずに走りつづけた時間で SIGXCPU と SIGKILL (rtkit がこれを求める)
+- DEADLINE は覚えて答えるだけで、ふつうのもののように回す (doc/todo.json の sched-deadline)
+
+test/rtsched.c は Linux 7.4 と同じ。
 
 ### CPU の割りあて (sched_setaffinity)
 

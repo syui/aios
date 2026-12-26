@@ -372,6 +372,18 @@ pub fn off(i: usize, ns: u64, again: bool, mut gave: bool) {
     });
 }
 
+/// i が FIFO / RR になった (rt.rs): 並びから出る。走っていても
+pub fn leave(i: usize) {
+    want(i, false);
+    let on = proc::sched_ent(i).on;
+    climb(Who::Task(i as u16), |e, _| e.on -= on);
+}
+
+/// 走っている i が、ふつうのものに戻った
+pub fn rejoin(i: usize) {
+    climb(weigh(i), |e, _| e.on += 1);
+}
+
 /// a が b を作った: 同じ組の、平均より前でないところから (作るほど得をしないように)
 pub fn forked(a: usize, b: usize) {
     let a = proc::sched_ent(a);

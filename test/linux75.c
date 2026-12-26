@@ -4,7 +4,8 @@
 //   からっぽのマウントの namespace をほかの namespace から見る statmount と listmount、
 //   ソケットの拡張属性が 128 こか 128 KiB のときの書きかえ (ENOSPC だった)、
 //   open の O_CREAT | O_DIRECTORY | O_EXCL (ディレクトリを作ってそのまま開く: EINVAL だった)、
-//   入っていない送り元の MCAST_LEAVE_SOURCE_GROUP のあとも組のものが届く (何も届かなくなった)
+//   入っていない送り元の MCAST_LEAVE_SOURCE_GROUP のあとも組のものが届く (何も届かなくなった)、
+//   sched_setattr の SCHED_FLAG_KEEP_PARAMS でほかの決まりにするのは EINVAL (変えないで 0 だった)
 // それと、はなれたマウントの中のもののマウントの番号 (statx)、もとの名前へのリンク (EXDEV: これは前からおなじ)。root でだけ
 // test/ldiff.sh --root linux75 で Linux とくらべる。CI (vm-ctests) では、want とちがえば 1
 // gcc -O2 -static -o linux75 test/linux75.c
@@ -235,6 +236,22 @@ static void leave_source(void) {
   close(rx);
 }
 
+// KEEP_PARAMS (決まりはそのまま) で、ほかの決まりに
+static void keep_params(void) {
+  struct {
+    uint32_t size, policy;
+    uint64_t flags;
+    int32_t nice;
+    uint32_t prio;
+    uint64_t runtime, deadline, period;
+  } a = {48, SCHED_BATCH, 0x10, 0, 0, 0, 0, 0};
+  const char *x1 = E(syscall(SYS_sched_setattr, 0, &a, 0));
+  int now = sched_getscheduler(0);
+  a.policy = SCHED_OTHER;
+  const char *x2 = E(syscall(SYS_sched_setattr, 0, &a, 0));
+  T("KEEP_PARAMS and another policy", "EINVAL, now 0, same 0", "0, now 0, same 0", "%s, now %d, same %s", x1, now, x2);
+}
+
 int main(void) {
   if (geteuid()) return puts("skip: not root"), 0;
   setvbuf(stdout, 0, _IOLBF, 0);
@@ -265,6 +282,7 @@ int main(void) {
 
   mkdir_open();
   leave_source();
+  keep_params();
 
   // ソケットの拡張属性: 限りは、書いたあとの数と大きさで
   int so = socket(AF_UNIX, SOCK_STREAM, 0), n = 0;

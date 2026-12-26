@@ -510,16 +510,13 @@ fn call(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> R {
         GETCPU => (if a[0] != 0 { out(a[0] as usize, &(crate::smp::id() as u32).to_le_bytes()) } else { Ok(()) })
             .and_then(|_| if a[1] != 0 { out(a[1] as usize, &0u32.to_le_bytes()) } else { Ok(()) })
             .map(|_| 0),
-        // SCHED_OTHER の時間の幅。Linux の CFS は、ほかに走るもののない列では 0 (get_rr_interval_fair)、そうでなくても
-        // 1 jiffy に満たない slice は 0 になる。aios の線はみな SCHED_OTHER なので 0
+        // 1 度に走る時間の幅: RR は sched_rr_timeslice_ms、FIFO は 0。SCHED_OTHER は、Linux の CFS は、ほかに走るもののない列では
+        // 0 (get_rr_interval_fair)、そうでなくても 1 jiffy に満たない slice は 0 になるので 0
+        SCHED_RR_GET_INTERVAL if (a[0] as i32) < 0 => Err(crate::why::inval()),
         SCHED_RR_GET_INTERVAL => {
-            if (a[0] as i32) < 0 {
-                Err(crate::why::inval())
-            } else if a[0] as i32 != 0 && crate::ns::arg_pid(a[0] as i32 as i64).ok().and_then(|g| proc::find_any(g as u32)).is_none() {
-                Err(-3)
-            } else {
-                out(a[1] as usize, &timespec(0)).map(|_| 0)
-            }
+            let t = sched_target(a[0] as i32)?;
+            let ns = if t.policy == 2 { crate::rt::RR_TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64 * crate::timer::TICK_NS } else { 0 };
+            out(a[1] as usize, &timespec(ns)).map(|_| 0)
         }
         // やりなおすもの (Linux の restart_block) を持たない: do_no_restart_syscall と同じ EINTR。aios は眠りの
         // システムコールを、番号を変えずに同じ引数でやりなおす (signal.rs)
@@ -1512,6 +1509,7 @@ fn sched_set(p: &mut proc::Proc, a: &SchedAttr) -> R {
     const SCHED_FLAG_ALL: u64 = 0x7f;
     const SCHED_FLAG_SUGOV: u64 = 0x1000_0000;
     const SCHED_FLAG_UTIL_CLAMP: u64 = 0x60;
+    const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
     let (policy, reset) = if a.policy < 0 {
         (p.policy as i32, p.reset_on_fork)
     } else {
@@ -1559,6 +1557,15 @@ fn sched_set(p: &mut proc::Proc, a: &SchedAttr) -> R {
     if a.flags & SCHED_FLAG_UTIL_CLAMP != 0 {
         return Err(-EOPNOTSUPP);
     }
+    // KEEP_PARAMS はほかの決まりに変えられない (7.5 の 9e86bd0f47。7.4 までは、変えないで 0 を返した)
+    if a.flags & SCHED_FLAG_KEEP_PARAMS != 0 {
+        if policy != p.policy as i32 {
+            return Err(crate::why::inval());
+        }
+        p.reset_on_fork = reset;
+        return Ok(0);
+    }
+    let old = crate::rt::prio(p);
     p.policy = policy as u8;
     p.reset_on_fork = reset;
     if fair {
@@ -1566,7 +1573,10 @@ fn sched_set(p: &mut proc::Proc, a: &SchedAttr) -> R {
         p.slice_ns = if a.runtime != 0 { a.runtime.clamp(100_000, 100_000_000) } else { 0 };
     }
     p.rt_priority = a.prio as u8;
+    // 走る順番も変わる。PI の futex を待っていれば、その持ち主の優先度も
+    crate::rt::changed(p, old);
     proc::weight_changed(p);
+    crate::futex::prio_changed(p.pid);
     Ok(0)
 }
 
