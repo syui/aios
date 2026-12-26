@@ -101,6 +101,7 @@ mod pidfd;
 mod posix_timers;
 mod proc;
 mod procvm;
+mod psi;
 mod smp;
 mod rt;
 mod sched;

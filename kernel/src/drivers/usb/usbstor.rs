@@ -357,7 +357,7 @@ fn control(b: u8, d: u8, setup: [u8; 8], pages: &[*mut u8], len: usize) -> Resul
             return Err(-ETIMEDOUT);
         }
         if crate::proc::try_current().is_some() {
-            crate::proc::sleep_nointr_until_ns(chan(), end.min(now_ns() + 10_000_000));
+            crate::proc::as_io(|| crate::proc::sleep_nointr_until_ns(chan(), end.min(now_ns() + 10_000_000)));
         } else {
             core::hint::spin_loop();
         }
@@ -662,7 +662,8 @@ fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: boo
     let wait = |until: u64| {
         if sleep {
             let left = until.saturating_sub(now_ns()) / 1_000_000;
-            crate::proc::sleep_nointr_until(chan(), crate::timer::ticks() + (left * crate::timer::HZ).div_ceil(1000).max(1));
+            let end = crate::timer::ticks() + (left * crate::timer::HZ).div_ceil(1000).max(1);
+            crate::proc::as_io(|| crate::proc::sleep_nointr_until(chan(), end));
         } else {
             core::hint::spin_loop();
         }
@@ -710,7 +711,7 @@ fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: boo
         if now >= until {
             break;
         }
-        crate::proc::sleep_nointr_until_ns(chan(), until);
+        crate::proc::as_io(|| crate::proc::sleep_nointr_until_ns(chan(), until));
     }
     let mut out: Option<Result<Done, i64>> = None;
     let s = mine()?;

@@ -50,6 +50,8 @@ Linux よりよくする候補をまとめる。
 - fs.pipe-max-size の 32 ビットに入らない数は EINVAL (`test/procsys.c`)。ほかのプロセスの PAGEMAP_SCAN の PM_SCAN_WP_MATCHING は
   ptrace の ATTACH ができる人だけ (EACCES)
 - OOM killer と vfork の子 (doc/syscall.md の「oom_score_adj」。`test/oomshare.c`)
+- /proc/pressure のしらせは、改行をつけずに書いても、終わりの 1 字を落とさない (7.4 は `some 150000 1000000` を 100000 と読む。
+  doc/kernel.md の「待ちの目もり」。`test/psi.c`)
 - NVMe の物理ブロックの大きさは、2 のべきでなければ、それより小さい 2 のべきに (前の aios は論理ブロックまで下げていた)
 
 7.4 とぶつかるもの (答えが変わる) は 7.5-rc1 を手本にするときに (doc/todo.json の linux-7.5-rc1)。

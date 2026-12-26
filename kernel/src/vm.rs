@@ -2499,6 +2499,7 @@ static FAULTING: Bkl<usize> = Bkl::new(0);
 /// 写しを外して (AF を落とすだけのことが多いので何周か) 捨てる。それでも足りなくて anon (memory.reclaim の swappiness=0
 /// でない) なら、その入れもののページを中のプロセスの表からスワップへ追い出す (memory.swap.max ののこりがあれば)。空けた数
 pub fn reclaim_memcg(s: u16, want: usize, anon: bool) -> usize {
+    let _s = crate::proc::memstall();
     let mut freed = shrink_cache_memcg(s, want);
     freed += shrink_memcg(s, want.saturating_sub(freed));
     if freed >= want {
@@ -2576,6 +2577,7 @@ pub fn reclaim(want: usize, exclude: usize) -> usize {
 
 /// hard なら、写しているファイルのページを、空くまで何周も (reclaim_file)
 fn reclaim_from(want: usize, exclude: usize, hard: bool) -> usize {
+    let _s = crate::proc::memstall();
     // まずだれも写していないものから (読みなおせばよいので、スワップより安い)。表から外しても、ページはまだファイルシステムの
     // キャッシュのもの (ext4) なので、そこからも。前は、そこを見る前に、動いているプログラムのページを捨てていた。
     // 写していないものがすこし (写しているものの 1/4 と 1 MiB まで) なら残す: 先読みしたばかりで、これから使うもの

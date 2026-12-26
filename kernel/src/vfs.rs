@@ -620,6 +620,10 @@ pub trait Inode {
     fn poll_event(&self) -> Option<(u64, usize)> {
         None
     }
+    /// 待ちの目もりのファイルの、開いた口 (psi.rs: 書いたしらせを poll で待つ)
+    fn tap(&self) -> Option<&crate::psi::Tap> {
+        None
+    }
     /// 位置 off から n バイト読んだら、その口の印をいまの数にするか (Linux の kernfs_seq_show が呼ばれたか)
     fn poll_seen(&self, off: usize, _n: usize) -> bool {
         off == 0
@@ -3639,7 +3643,7 @@ impl Drop for Syncing {
 /// ファイルシステム fs の書き出しをしている人が、その根を放すまで待つ (外したあとの片づけ)
 pub fn wait_synced(fs: usize) {
     while SYNCING.get().contains(&fs) {
-        crate::proc::sleep_nointr(&raw const SYNCING as usize);
+        crate::proc::sleep_io(&raw const SYNCING as usize);
     }
 }
 
@@ -3817,7 +3821,7 @@ pub fn balance_dirty() {
             break;
         }
         let ns = b.ns.clamp(MIN, MAX);
-        if crate::proc::sleep_killable_until(if b.full { flush_done_chan() } else { 0 }, crate::timer::ticks_after(ns)).is_err() {
+        if crate::proc::as_io(|| crate::proc::sleep_killable_until(if b.full { flush_done_chan() } else { 0 }, crate::timer::ticks_after(ns))).is_err() {
             break;
         }
         kick_flusher();

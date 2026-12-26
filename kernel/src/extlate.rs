@@ -553,7 +553,7 @@ impl ExtFs {
     /// コミットを待っている人がいれば、State::until でやめてゆずる
     fn data_round(&self, todo: &mut Ranges) -> Result<(), i64> {
         while self.flushing.get() != 0 || self.late.turn.get() == 0 && self.late.waiters.get() > 0 {
-            crate::proc::sleep_nointr(self.flush_chan());
+            crate::proc::sleep_io(self.flush_chan());
         }
         let mut gone = Ranges::default();
         let mut pages: Vec<(u64, *mut u8)> = Vec::new();
@@ -643,7 +643,7 @@ impl ExtFs {
         let mut r = None;
         self.late.waiters.inc();
         while self.flushing.get() != 0 || self.late.turn.get() == 1 && self.late.writers.get() > 0 {
-            crate::proc::sleep_nointr(self.flush_chan());
+            crate::proc::sleep_io(self.flush_chan());
             let (seq, done) = self.flush_done.get();
             let clean = |t: &BTreeSet<u64>| if only == 0 { t.is_empty() } else { !t.contains(&only) };
             if seq >= next && (data || clean(&self.cache.borrow().times)) {

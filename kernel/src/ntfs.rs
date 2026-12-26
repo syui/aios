@@ -255,7 +255,7 @@ impl Disk {
                     break n;
                 }
             }
-            crate::proc::sleep_nointr(self.chan());
+            crate::proc::sleep_io(self.chan());
         };
         // 続きが読めないだけなら、いるところだけ
         let r = self.fetch(c, n).or_else(|e| if n > 1 { self.fetch(c, 1) } else { Err(e) });

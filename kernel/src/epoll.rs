@@ -635,7 +635,7 @@ fn pollable(f: &file::OpenFile) -> bool {
                 return ino.polls();
             }
             // 知らせのあるもの (cgroup のファイル: Linux の kernfs_fop_poll)
-            if ino.poll_event().is_some() {
+            if ino.poll_event().is_some() || ino.tap().is_some() {
                 return true;
             }
             let magic = u64::from_le_bytes(ino.statfs()[0..8].try_into().unwrap());

@@ -4927,7 +4927,7 @@ impl ExtFs {
         for _ in 0..8 {
             // (中身だけの回をつづけている人がいれば、回と回のあいだも: みなが書き残しの一覧を作りはじめない)
             while heavy() && (self.flushing.get() != 0 || self.late_writing()) && !crate::proc::current().killed {
-                crate::proc::sleep_nointr(self.flush_chan());
+                crate::proc::sleep_io(self.flush_chan());
             }
             if !heavy() || crate::proc::current().killed || crate::proc::flush_sleepable(|| self.flush()).is_err() {
                 break;
@@ -5297,7 +5297,7 @@ impl ExtFs {
     pub fn settle(&self, sleep: bool) -> Result<(), i64> {
         let _e = fs_lock();
         while sleep && self.flushing.get() != 0 {
-            crate::proc::sleep_nointr(self.flush_chan());
+            crate::proc::sleep_io(self.flush_chan());
         }
         if self.no_write() || self.flushing.get() != 0 {
             return Ok(());
@@ -5316,7 +5316,7 @@ impl ExtFs {
     fn seal(&self, on: bool) {
         let _e = fs_lock();
         while on && self.flushing.get() != 0 {
-            crate::proc::sleep_nointr(self.flush_chan());
+            crate::proc::sleep_io(self.flush_chan());
         }
         // (書けなくても、止める)
         if on && let Err(e) = self.settle(false) {
