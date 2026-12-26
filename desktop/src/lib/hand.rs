@@ -1,6 +1,9 @@
 // aiwm への頼み: AI (aish-desk) が、窓を見て、動かし、マウスとキーを使う (口は door.rs)
 //   $XDG_RUNTIME_DIR/aiwm。1 行に 1 つ、上からする。読めない行が 1 つでもあれば、何もしない。答えは 1 行の JSON
 //     see                        モニター、ワークスペース、窓 (番号、場所、題、プロセスの番号)、ポインタの下の窓 (over。題の帯も) も答える
+//     read                       見えている字と場所: 窓が ai_words_manager_v1 で伝えたもの、バーのもの。伝えない窓は silent に
+//     since [N]                  番号 N のあとに、どの窓の絵のどこが変わったか、静かになってからのミリ秒 (still_ms)、いまの番号 (turn)。
+//                                N がなければ番号だけ。まだキーやボタンを読んでいない窓は waiting に。さいごの頼みから 10 秒くらべる (feel.rs)
 //     do [窓] 命令                sway の書き方の命令 (config.rs)。窓 (see の id) を言えば、それを作業中にしてから
 //     point X Y                  ポインタをそこへ (場所はどれも、モニターをみな並べた絵の中の画素)
 //     button left|right|middle 1|0   押す、離す
@@ -45,6 +48,8 @@ const FRAME_MS: u32 = 16;
 #[derive(Debug, PartialEq)]
 pub enum Ask {
     See,
+    Read,
+    Since(Option<u32>),
     /// 窓 (クライアント, surface) と、命令 (窓を作業中にするだけなら None)
     Do(Option<(usize, u32)>, Option<Action>),
     Point(i32, i32),
@@ -70,6 +75,9 @@ fn ask(line: &str) -> Result<Ask, String> {
     let bad = || format!("cannot read: {}", line);
     Ok(match (head, words.as_slice()) {
         ("see", []) => Ask::See,
+        ("read", []) => Ask::Read,
+        ("since", []) => Ask::Since(None),
+        ("since", [n]) => Ask::Since(Some(n.parse().map_err(|_| bad())?)),
         ("do", words) => {
             let id = words.first().and_then(|w| win_id(w));
             let cmd = &words[id.is_some() as usize..];
@@ -402,12 +410,15 @@ mod tests {
 
     #[test]
     fn reading() {
-        let all = asks("see\ndo 3.7 focus\ndo workspace 2\ndo 3.7 move to workspace 2\npoint 10 -5\nbutton left 1\nwheel -3\nkey Ctrl+Shift+s\ntext  あ b \nsay  やあ \nsay\nsaid 2 や あ \nmark -5 6 70 8\nmark\n".as_bytes());
+        let all = asks("see\nread\nsince\nsince 9\ndo 3.7 focus\ndo workspace 2\ndo 3.7 move to workspace 2\npoint 10 -5\nbutton left 1\nwheel -3\nkey Ctrl+Shift+s\ntext  あ b \nsay  やあ \nsay\nsaid 2 や あ \nmark -5 6 70 8\nmark\n".as_bytes());
         let id = Some((3, 7));
         assert_eq!(
             all.unwrap(),
             [
                 Ask::See,
+                Ask::Read,
+                Ask::Since(None),
+                Ask::Since(Some(9)),
                 Ask::Do(id, None),
                 Ask::Do(None, Some(Action::Workspace(2))),
                 Ask::Do(id, Some(Action::MoveTo(2))),
@@ -424,7 +435,7 @@ mod tests {
             ]
         );
         assert_eq!(asks(b""), Ok(vec![]));
-        for bad in ["dance", "see me", "do", "do focus", "do dance", "do 3.7", "do exit", "do 3.7 exit", "point 1", "button left", "button up 1", "wheel x", "wheel 1000", "key", "key nokey", "text", "said", "said 3", "said x あ", "mark 1 2 3", "mark 1 2 0 5", "mark a 2 3 4"] {
+        for bad in ["dance", "see me", "read me", "since x", "since 1 2", "do", "do focus", "do dance", "do 3.7", "do exit", "do 3.7 exit", "point 1", "button left", "button up 1", "wheel x", "wheel 1000", "key", "key nokey", "text", "said", "said 3", "said x あ", "mark 1 2 3", "mark 1 2 0 5", "mark a 2 3 4"] {
             assert!(asks(format!("see\n{}\n", bad).as_bytes()).is_err(), "{}", bad);
         }
         assert!(asks(b"say \xff").is_err());

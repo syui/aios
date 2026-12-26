@@ -7,6 +7,7 @@
 #   - ポインタはすべるように動き、光の輪が出て、しばらくすると消える。押す、2 度押す、引く、ホイール
 #   - キーと字は作業中の窓に。日本語は、入力欄のある窓には確定した字で。なければ、そう言う
 #   - 場所や窓、端末の中の字を、光るわくでかこむ
+#   - 窓が伝えた字を絵なしで読み、字で押す。押したあとに変わったところと字がわかる。効かないことも、窓が固まっていることも
 #   - ことばが画面の下に出て、消える。声 (aivoice) といっしょなら、言った字から色がつく
 #   - 撮った絵は、QEMU が見ている画面と同じ。窓だけ、一部だけも。場所は絵の画素で言える。aish --mcp は絵として渡す
 #   - 人がマウスを使うと止まる。押したままのボタンは、頼みがとだえたら離す
@@ -216,6 +217,39 @@ def steps(q):
     check('  over two lines', 'error' not in r and all('pid' not in w for w in r['windows']), r)
     desk(mark=[])
     desk(**{'win': 'aiterm', 'do': ['kill']})
+    desk(**{'win': 'a', 'do': ['focus']})
+
+    # 字で読んで、字で押す
+    sh('(sleep 2; exec wlprobe w 305070 words > /tmp/w.log 2>&1) > /dev/null 2>&1 &')
+    r = desk(until='なまえ')
+    f = r.get('found') or {}
+    check('wait for a word: a window comes and tells its words', f.get('text') == 'なまえ' and f.get('in', '').endswith(' w'), r)
+    v = {w['app']: w for w in desk().get('windows', [])}
+    w, (x, y, _, _) = f.get('in', '?'), v.get('w', {}).get('rect', [0] * 4)
+    r = desk(read=True)
+    words = r.get('words', {})
+    check('  read the screen without a picture', words.get(w) == [[x + 20, y + 40, 60, 20, 'おす'], [x + 20, y + 100, 80, 20, 'なまえ'], [x + 20, y + 140, 80, 20, 'なまえ']] and 'image' not in r, r)
+    check('    the bar too, and which windows tell nothing', [l[4] for l in words.get('bar', [])][:2] == ['ai', 'w'] and sorted(l.split(' ')[1] for l in r['silent']) == ['a', 's'], r)
+    r = desk(find='おす', click=[])
+    at = [x + 20, y + 40, 60, 20]
+    check('  click a word: where it changed, the new words and the old', r.get('pointer') == [x + 50, y + 50] and r.get('changed') == {w: [at]} and r.get('new_words') == {w: [at + ['おした']]} and r.get('gone_words') == ['おす'], r)
+    r = desk(click=[x + 200, y + 200], peek=True)
+    check('  a click that does nothing says so', r.get('changed') == {} and not {'new_words', 'gone_words', 'image', 'not_answering'} & set(r), r)
+    r = desk(find='おした', click=[], peek=True)
+    p = r.get('peek', {})
+    of = p.get('at', [0] * 4)
+    check('  a picture of what changed, only', p.get('size') == [320, 160] and of[0] <= at[0] and of[1] <= at[1] and at[0] + 60 <= of[0] + of[2] and r.get('pic') == 0, r)
+    r = [desk(find='なまえ').get('error', ''), desk(find='ない字').get('error', ''), desk(until='ない字', wait=1).get('found')]
+    check('  a word in two places, or nowhere', '2 places' in r[0] and 'not on the screen' in r[1] and r[2] is False, r)
+    sh('pkill -STOP -f "wlprobe [w]"')
+    r = desk(find='おす', click=[])
+    sh('pkill -CONT -f "wlprobe [w]"')
+    check('  a window that is stuck: not answering', r.get('not_answering') == [w] and r.get('changed') == {}, r)
+    desk(**{'win': 's', 'do': ['move absolute position %d %d' % (x, y + 96)]})
+    r = desk(read=True, win='w').get('words')
+    check('  what is under another window is not read', [l[4] for l in (r or {}).get(w, [])] == ['おした'] and list(r) == [w], r)
+    desk(**{'win': 's', 'do': ['move absolute position 240 160']})
+    desk(**{'win': 'w', 'do': ['kill']})
     desk(**{'win': 'a', 'do': ['focus']})
 
     # 絵
