@@ -350,7 +350,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   2 倍、0.4 秒まで)。読みのあったばかりの 1 秒は、書きの 1 回を 50 ms ほどの大きさにする
 - 書いてよいディスク (block.rs の aios.disks=): `root` なら root のあるディスクだけで、ほかは読むだけにする (BLKROGET は 1、
   書けば EPERM、読み書きのマウントは EACCES: Linux の読むだけのディスクと同じ。BLKROSET で root が書けるようにできる)。
-  NVMe は root=/dev/nvme0n1pN と言われたときだけ起こし、PARTUUID と UUID では探さない (コントローラに触らない)。SATA は
+  NVMe は root=/dev/nvme0n1pN と言われたときだけ起こし、PARTUUID と UUID では探さない (コントローラに触らない)。
+  rd.modules_load=nvme なら、読むだけで起こす (root には選ばない): Windows の C: を mount -t ntfs3 で読むときに。SATA は
   rd.modules_load=ahci と言われたときだけ (/dev/sdX では、USB のものと分けられない)。`all` なら
   Linux と同じくみな使う。x86_64 は `root` が既定 (ほかの OS のはいった PC で起こすので)、aarch64 は `all`。たしかめは
   test/x86-disk.py (ほかの OS のはいった NVMe と USB のストレージ 2 つで、触ってはいけないディスクが 1 バイトも変わらない)

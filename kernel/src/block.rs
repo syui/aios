@@ -772,7 +772,7 @@ fn gd_write(p: &Part, sector: u64, buf: &[u8], sleep: bool) -> Result<(), i64> {
 
 // ---- 書いてよいディスク ----
 // aios.disks=root なら、書くのは root のあるディスクだけ: ほかのディスクは書けないものにし (BLKROGET が 1、書けば EROFS)、
-// NVMe は root= が名前で指さなければ起こしもしない。aios.disks=all なら Linux と同じにみな書ける。言わなければ CPU の
+// NVMe は root= が名前で指すか、rd.modules_load=nvme と言わなければ起こしもしない。aios.disks=all なら Linux と同じにみな書ける。言わなければ CPU の
 // 種類のもの (arch の ONLY_ROOT_DISK): x86_64 の PC には、ほかの OS のディスクがある。動かしてからは BLKROSET
 // (blockdev --setrw) で、ディスクごとに書けるようにできる (CAP_SYS_ADMIN)
 
@@ -1642,27 +1642,29 @@ fn init() -> bool {
     let arg = crate::dtb::arg("root");
     let want = arg.and_then(parse_root);
     let all = write_all();
-    // NVMe は、書いてよいのが root のディスクだけのときは、名前で言われたときだけ起こす (ほかの OS のディスクかもしれない)
+    // 起動の引数 (systemd の rd.modules_load と同じ) で言われたドライバか
+    let early = |m: &str| crate::dtb::arg("rd.modules_load").is_some_and(|a| a.split(',').any(|x| x == m));
+    // NVMe は、書いてよいのが root のディスクだけのときは、名前で言われたときだけ起こす (ほかの OS のディスクかもしれない)。
+    // rd.modules_load=nvme なら、起こすだけで、root には選ばない: 読むだけのまま (ほかの OS のディスクを読むため)
     let named = arg.is_some_and(|r| r.starts_with("/dev/nvme"));
+    let look = !named && !all && early("nvme");
     let dev = if named && nvme::init() {
         Some(Dev::Nvme)
     } else if virtio_blk::init() {
         Some(Dev::Virtio)
-    } else if !named && all && nvme::init() {
+    } else if !named && (all || look) && nvme::init() {
         Some(Dev::Nvme)
     } else if sd::init() {
         Some(Dev::Sd)
     } else {
         None
     };
-    if !named && !all && crate::pci::devs().iter().any(|d| d.class == 0x010802) {
-        println!("block: leaving the NVMe disk alone (aios.disks=all or root=/dev/nvme0n1pN to use it)");
+    if !named && !all && !look && crate::pci::devs().iter().any(|d| d.class == 0x010802) {
+        println!("block: leaving the NVMe disk alone (rd.modules_load=nvme to read it, aios.disks=all or root=/dev/nvme0n1pN to use it)");
     }
-    // SATA も、起動のときに起こすのは、みなに書いてよいときか、起動の引数 (systemd の rd.modules_load と同じ) で言われたときだけ。ほかは
-    // modprobe ahci で
-    let early = crate::dtb::arg("rd.modules_load").is_some_and(|a| a.split(',').any(|m| m == "ahci"));
+    // SATA も、起動のときに起こすのは、みなに書いてよいときか、rd.modules_load=ahci のときだけ。ほかは modprobe ahci で
     if crate::pci::devs().iter().any(|d| d.class == 0x010601) {
-        if all || early {
+        if all || early("ahci") {
             crate::ahci::init();
         } else if want.as_ref().is_some_and(Want::added) {
             println!("block: leaving the SATA disks alone (rd.modules_load=ahci or aios.disks=all to use them)");
@@ -1673,7 +1675,10 @@ fn init() -> bool {
         DEV.set(Some(d));
         RO0.store(!all as u32, Ordering::Relaxed);
         nvme::set_writable(all);
-        root = scan_first(d, want.as_ref());
+        root = scan_first(d, want.as_ref()).filter(|_| !(look && d == Dev::Nvme));
+        if look && d == Dev::Nvme {
+            println!("block: the NVMe disk is read-only");
+        }
     }
     if root.is_none() && want.as_ref().is_some_and(Want::added) {
         root = added_root(want.as_ref().unwrap());

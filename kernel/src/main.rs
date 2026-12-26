@@ -133,6 +133,7 @@ mod sysfile;
 mod timer;
 mod tmpfs;
 mod unix;
+mod ntfs;
 mod vfat;
 mod vfs;
 mod input;
@@ -368,6 +369,9 @@ pub extern "C" fn kmain() -> ! {
     vfs::register_filesystem("fuse", fuse::mount);
     vfs::register_filesystem_dev("fuseblk", fuse::mount_blk);
     vfs::register_filesystem_dev("vfat", vfat::mount_dev);
+    // mount が装置を見てつける名前は ntfs (Linux では、いまは別の口)
+    vfs::register_filesystem_dev("ntfs3", ntfs::mount_dev);
+    vfs::register_filesystem_dev("ntfs", ntfs::mount_dev);
     vfs::register_filesystem("fusectl", fuse::mount_ctl);
     fuse::init();
     loopdev::init();

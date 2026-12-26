@@ -209,9 +209,14 @@ def main():
     check("a root on the NVMe disk by PARTUUID is not looked for", log, ["leaving the NVMe disk alone", "block: PARTUUID=%s not found" % linux], ["nvme", "stick", "other"])
     log = boot(elf, "none", "")
     check("no root=: nothing is written", log, ["leaving the NVMe disk alone"], ["nvme", "stick", "other"])
+    log = boot(elf, "look", "rd.modules_load=nvme root=PARTUUID=%s" % stick)
+    check("rd.modules_load=nvme: the NVMe disk is there, and nothing writes to it", log,
+          ["block: the NVMe disk is read-only", "root: stick on /dev/sda2 ext4", "nvme0n1 nvme0n1p1 nvme0n1p2 nvme0n1p3", "write nvme0n1: Operation not permitted (ro 1, 1)", "count: 3"] + good, ["nvme"])
+    log = boot(elf, "looked", "rd.modules_load=nvme root=PARTUUID=%s" % linux)
+    check("rd.modules_load=nvme: it is not taken as the root", log, ["block: the NVMe disk is read-only", "block: PARTUUID=%s not found" % linux], ["nvme", "stick", "other"])
     log = boot(elf, "all", "aios.disks=all root=PARTUUID=%s" % stick)
     check("aios.disks=all: root on USB, the NVMe disk is there", log,
-          ["root: stick on /dev/sda2 ext4", "nvme0n1 nvme0n1p1 nvme0n1p2 nvme0n1p3", "write nvme0n1: yes (ro 0, 0)", "write sdb: yes (ro 0, 0)", "count: 3"] + good, [])
+          ["root: stick on /dev/sda2 ext4", "nvme0n1 nvme0n1p1 nvme0n1p2 nvme0n1p3", "write nvme0n1: yes (ro 0, 0)", "write sdb: yes (ro 0, 0)", "count: 4"] + good, [])
     log = boot(elf, "nvme", "root=/dev/nvme0n1p3")
     check("root on the NVMe disk by name", log, ["root: nvme on /dev/nvme0n1p3 ext4", "boot: win", "write nvme0n1: yes", "count: 1", "fsync: ok"] + good, ["stick", "other"])
     print("x86-disk: %d failed" % bad)

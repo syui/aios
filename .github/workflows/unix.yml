@@ -165,7 +165,10 @@ jobs:
 
       - name: Broken FAT test
         # こわれた FAT のディスクで落ちないか
-        run: AIOS_ACCEL=kvm python3 test/badfat.py build/x86-boot/target/x86_64-unknown-none/release/aios
+        run: |
+          AIOS_ACCEL=kvm python3 test/badfat.py build/x86-boot/target/x86_64-unknown-none/release/aios
+          AIOS_ACCEL=kvm python3 test/badntfs.py build/x86-boot/target/x86_64-unknown-none/release/aios
+          AIOS_ACCEL=kvm python3 test/badntfs.py build/x86-boot/target/x86_64-unknown-none/release/aios --nvme
 
       - name: Broken ext4 test
         # こわれた ext4 のルートで、落ちないか、止まらないか、区画の外に書かないか。正しいものは、どの作りかたでもこわれていると
