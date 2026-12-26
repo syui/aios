@@ -438,6 +438,8 @@ pub struct Inet {
     ext: Option<SocketHandle>,
     /// 分けた NET の中のものなら、そのための外のポート
     out: Option<OutPort>,
+    /// TIME_WAIT なら、WAITS のところ
+    waiting: Option<Waiting>,
     /// 外との口の知らせ
     wake: Option<Rc<net::Wake>>,
     ext_listen: Option<Vec<SocketHandle>>,
@@ -827,6 +829,7 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         minttl: 0,
         ext: None,
         out: None,
+        waiting: None,
         wake: None,
         ext_listen: None,
         gate: None,
@@ -3153,9 +3156,58 @@ fn rx_fin(u: &InetRef) {
     wake_async(u, crate::fasync::POLL_IN);
 }
 
+/// TIME_WAIT の組: NET、自分のポートと相手のポート、自分の番地と相手の番地 (IPv4 は ::ffff:0:0/96 に)
+type Tuple = (u64, u16, u16, u128, u128);
+
+/// TIME_WAIT のもの。同じ組は 1 つ (Linux では、同じ組に新しい SYN が来たとき、前のものは消える: TCP_TW_SYN)
+static WAITS: Bkl<BTreeMap<Tuple, W>> = Bkl::new(BTreeMap::new());
+
+/// net.ipv4.tcp_max_tw_buckets (0 は、決めていない)
+static WAIT_MAX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// TIME_WAIT の数の上限。既定は Linux と同じく、つながりの表 (RAM の 128 KiB ごとに 1 つ、2 のべき) の半分
+pub fn wait_max() -> usize {
+    match WAIT_MAX.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => (crate::kalloc::npages() * crate::memlayout::PGSIZE >> 17).next_power_of_two() / 2,
+        n => n,
+    }
+}
+
+pub fn set_wait_max(n: usize) {
+    WAIT_MAX.store(n, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// WAITS の自分のところ (手放すと消える)
+struct Waiting(Tuple);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        WAITS.get().remove(&self.0);
+    }
+}
+
+/// TIME_WAIT で残ってよければ、その組の場所を (同じ組の前のものは消す)。いっぱいなら None: 残らずに終わる (Linux の inet_twsk_alloc)
+fn wait_slot(u: &InetRef) -> Option<Waiting> {
+    let t: Tuple = {
+        let s = u.borrow();
+        let v4 = |a: u32| 0xffff_0000_0000 | a as u128;
+        let (a, b) = if s.v6 { (s.rcv6, s.daddr6) } else { (v4(s.rcv_saddr), v4(s.daddr)) };
+        (s.net, s.num, s.dport, a, b)
+    };
+    let old = WAITS.get().get(&t).and_then(|w| w.upgrade());
+    if let Some(o) = old {
+        kill(&o);
+    }
+    (WAITS.get().len() < wait_max()).then(|| Waiting(t))
+}
+
 /// TIME_WAIT に (Linux の tcp_time_wait)。fd のないものはそのまま TIME_WAIT で残り、fd のあるものは CLOSE になって、
 /// 写しが TIME_WAIT で残る (ポートを持つ)
 fn time_wait(u: &InetRef) {
+    let Some(slot) = wait_slot(u) else {
+        tcp_done(u);
+        return;
+    };
     let dead = u.borrow().dead;
     let until = ticks() + FIN_TIMEOUT * HZ;
     if dead {
@@ -3166,6 +3218,8 @@ fn time_wait(u: &InetRef) {
             s.state = St::TimeWait;
             s.expires = until;
             s.peer = None;
+            WAITS.get().insert(slot.0, Rc::downgrade(u));
+            s.waiting = Some(slot);
         }
         keep_orphan(u);
         arm(u);
@@ -3193,6 +3247,8 @@ fn time_wait(u: &InetRef) {
             t.reuseport = s.reuseport;
             t.expires = until;
             t.gone = true;
+            WAITS.get().insert(slot.0, Rc::downgrade(&tw));
+            t.waiting = Some(slot);
         }
         tw
     };
@@ -3246,6 +3302,7 @@ fn destroy(u: &InetRef) {
         s.acceptq.clear();
         s.peer = None;
         s.state = St::Close;
+        s.waiting = None;
         s.fw_clear();
     }
     ext_close(u);

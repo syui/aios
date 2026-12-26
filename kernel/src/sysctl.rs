@@ -428,6 +428,8 @@ pub static TABLE: &[Entry] = &[
     Entry { path: "net/nf_conntrack_max", get: || format!("{}", crate::conntrack::max()), set: Some(|s| { crate::conntrack::KNOBS.get().max = num(s, 1, 1 << 30)?; Ok(()) }) },
     // ping ソケット (SOCK_DGRAM の ICMP と ICMPv6) を作れる group (既定の 1 0 はだれも。aios の IPv4 の ping はだれでも)
     Entry { path: "net/ipv4/ping_group_range", get: || "1\t0".to_string(), set: None },
+    // TIME_WAIT の数の上限 (inet.rs)
+    Entry { path: "net/ipv4/tcp_max_tw_buckets", get: || format!("{}", crate::inet::wait_max()), set: Some(|s| { crate::inet::set_wait_max(num(s, 1, i32::MAX as usize)?); Ok(()) }) },
     // SYN cookies (syncookie.rs): 0 使わない、1 つながりかけがいっぱいのとき、2 いつも
     Entry { path: "net/ipv4/tcp_syncookies", get: || format!("{}", crate::syncookie::mode()), set: Some(|s| { crate::syncookie::set_mode(num(s, 0, 2)? as u32); Ok(()) }) },
     // IPv6 の口ごとの値 (addrconf::CONF: all と default と lo と eth0)。addr_gen_mode、disable_ipv6、forwarding は読むだけ

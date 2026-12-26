@@ -103,6 +103,9 @@ Linux に同じことをする。
 ms でしか測らないので、slow start は落ちるまで)、終わりのほうが落ちたときに時間切れより早く気づくこと (TLP)、むだに送りなおしたと
 わかったら窓を戻すこと (D-SACK)、送らないあいだに窓をちぢめること (tcp_cwnd_application_limited)。
 
+この機械の中どうしの TCP を閉じたあとの TIME_WAIT (60 秒) は、同じ組 (番地とポート) に 1 つ、全部で net.ipv4.tcp_max_tw_buckets まで
+(既定は Linux と同じく RAM 256 KiB に 1 つほど。4 GiB で 16384)。こえた分は、残らずに終わる (inet.rs の WAITS、test/timewait.c)。
+
 ## 分けた NET の口 (gate.rs)
 
 分けた NET (CLONE_NEWNET) には lo だけがあり、外へはとどかない。aibox --image は、外のソケットを使って、頼んだ口だけをあける
