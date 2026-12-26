@@ -434,8 +434,9 @@ io.latency (systemd の IODeviceLatencyTargetSec)、blk-ioprio.c の io.prio.cla
   移っても charge はもとのまま (Linux の v2 と同じ)
 - 回収 (vm.rs の reclaim_memcg: Linux の try_to_free_mem_cgroup_pages のファイルのページ): その入れものと子孫が charge した、
   だれも写していないページをページキャッシュの表と ext4 のキャッシュ (memcg の shrinker) から捨て (入れものごとの列 (memcg.rs の
-  Lists。Linux の lruvec) を古いものから見る: 機械ぜんぶのキャッシュはめぐらない)、足りなければ入れものの中の
-  プロセスの表から、しばらく触れていないファイルのページの写しを外して捨てる。まだディスクにないページは書き出してから。
+  Lists。Linux の lruvec) を古いものから見る: 機械ぜんぶのキャッシュはめぐらない。先読みしたばかりのものは 1 度見のがす)、
+  足りなければ入れものの中のプロセスの表から、しばらく触れていないファイルのページの写しを外して捨てる (穴の 0 のページも。
+  フォルトの中なら、自分の表からも: test/boxmap.c)。まだディスクにないページは書き出してから。
   スワップがあって memory.swap.max に空きがあれば、入れものの中のプロセスの無名のページもスワップへ出す。くりかえすあいまに、
   大きなロックをゆずる (proc::give_way。Linux の cond_resched): 上限に当たりつづける入れものが、ほかを止めない (test/memcgpeer.c)
 - スワップ (Linux の __mem_cgroup_try_charge_swap): 無名のページをスワップへ出すとき、そのページの持ち主の入れもの (と祖先) の
@@ -444,8 +445,10 @@ io.latency (systemd の IODeviceLatencyTargetSec)、blk-ioprio.c の io.prio.cla
   pswpin と pswpout も数える。memory.swap.peak は reset を書いた口ごと
 - memory.max: こえる charge は、まず回収して (16 回やりなおす)、それでもだめなら中のプロセスを OOM で殺す (Linux の
   mem_cgroup_out_of_memory: badness のいちばん大きいもの)。memory.oom.group なら、いちばん上の oom.group の中のみな。
-  ext4 のページは ext4 の中では回収できないので上限を見ずに charge し、ユーザーへ戻る前に同じように回収する。memory.max を
-  下げたときも、回収してから殺す
+  ext4 のページは ext4 の中では回収できないので上限を見ずに charge し、ユーザーへ戻る前に同じように回収する。長い呼び出しは、
+  とちゅうのゆずるところ (proc::give_way) でも払い、大きな read と write は、はじめる前に空けてから、入れものの 1/16 ずつ
+  (memcg::free_room): 1 回で 64 MiB を扱っても、上限をこえて持たない (test/memcgcall.c)。memory.max を下げたときも、回収して
+  から殺す
 - memory.high: こえたら、ユーザーへ戻る前に回収し (Linux の reclaim_high)、それでもこえていれば calculate_high_delay のとおり
   (こえた割合の 2 乗、2 秒まで) 待たせる。memory.high を下げたときも回収する
 - memory.reclaim: のこりの 1/4 ずつ回収し、空かないことが 16 回をこえたら EAGAIN (Linux の user_proactive_reclaim。根は

@@ -240,6 +240,13 @@ test/fchroot.c は root で Linux と 8 行同じ。
   とちゅうまでだったりするので)。そのあいだ、同じパイプのほかの読む人は待つ (splice.rs の Taking: Linux は pipe->mutex を持った
   まま書く)。大きなロックなしの read も、印を見てふつうの道へ。test/splicelock.c は 5 人で取り出して、どのバイトも 1 度だけ
 
+### 場所をとる (fallocate)
+
+ext4 の fallocate は、つづいた空きをまとめて未初期化の extent にするだけで、キャッシュには何も作らない (0 のページは、書くときに。
+前の持ち主の中身は、そこで消える)。1 ms ごとにロックを放してゆずり、大きさは、そこまでとれたところまで (Linux の
+ext4_alloc_file_blocks)。すきまだらけなら、いま見つかる長さのものをつづけてとる。放したばかりのブロックがないと足りないときは、
+先にコミットする。test/bigfalloc.c
+
 ### いっぱいのディスクと上限
 
 しくじった操作が、もうあるデータや名前をなくさない (test/fsfull.c、test/fatfull.c。Linux と同じ答え):
