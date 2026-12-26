@@ -249,7 +249,9 @@ run)
     # 待っているもの) を残す。まれにしか止まらないものも、止まったときのわけが見える
     rm -f "$t.hang" "$t.dog"
     ( sleep 290 & echo $! > "$t.dog"; wait $! && grep "\"name\":\"$t\"" /proc/ai/threads > "$t.hang" 2>/dev/null ) &
-    if timeout 300 $cmd > "$t.out" 2>&1 && { [ -z "$root" ] || timeout 300 $root >> "$t.out" 2>&1; }; then
+    # (sudo のものは、timeout も root で: root になったものは、ほかの人には殺せない)
+    case $cmd in "sudo -n "*) cmd="sudo -n timeout 300 ${cmd#sudo -n }" ;; *) cmd="timeout 300 $cmd" ;; esac
+    if $cmd > "$t.out" 2>&1 && { [ -z "$root" ] || sudo -n timeout 300 ${root#sudo -n } >> "$t.out" 2>&1; }; then
       echo "ok $t"
       # 通っても見せたいもの
       grep '^#! ' "$t.out" | sed 's/^/  /'
