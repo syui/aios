@@ -37,10 +37,15 @@ impl<const K: usize> Row<K> {
         (self.first != 0).then(|| page_at(self.first as usize - 1))
     }
 
-    /// 後ろへ足す (どの列にも入っていないこと)
+    /// 後ろへ足す。もう入っているもの (と、番号が 24 ビットに入らないもの) は、足さない: 2 度足すと、列が輪になる
     // [lockless]
     fn push(&mut self, page: *mut u8, group: u16) {
         let i = page_index(page) as u32 + 1;
+        let e = link(K, i as usize - 1);
+        if e != 0 || self.first == i || i as u64 > MASK {
+            crate::println!("BUG: pagelist: page {:#x} is already in list {} ({:#x})", page as usize, K, e);
+            return;
+        }
         set_link(K, i as usize - 1, self.last as u64 | (group as u64) << 48);
         match self.last {
             0 => self.first = i,
