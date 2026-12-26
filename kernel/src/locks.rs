@@ -55,14 +55,14 @@ impl crate::file::FileLocks for Locks {
 pub const SYSCALLS: &[u64] = &[crate::syscall::nr::FLOCK];
 
 pub fn sys(_n: u64, a: &[u64; 6]) -> Result<i64, i64> {
-    let (fd, op) = (a[0], a[1]);
+    let (f, op) = (crate::sysfile::file_of(a[0]), a[1]);
     // LSM (file_lock。AppArmor): LOCK_SH と LOCK_UN は k、LOCK_EX (F_WRLCK) は w も
     const LOCK_EX: u64 = 2;
     const LOCK_NB: u64 = 4;
     if matches!(op & !LOCK_NB, 1 | 2 | 8) {
-        crate::sysfile::lsm_fd(crate::security::PathOp::Lock { write: op & !LOCK_NB == LOCK_EX }, fd)?;
+        crate::sysfile::lsm_file(crate::security::PathOp::Lock { write: op & !LOCK_NB == LOCK_EX }, f.as_ref().map_err(|e| *e)?)?;
     }
-    flock(fd, op)
+    flock(f, op)
 }
 
 const EBADF: i64 = 9;
@@ -449,7 +449,7 @@ fn no_locks(f: &FileRef) -> Result<(), i64> {
 /// flock(fd, op): LOCK_SH / LOCK_EX / LOCK_UN (| LOCK_NB)。Linux の順: LOCK_MAND は何もしないで 0、op がだめなら EINVAL、
 /// fd がないか O_PATH なら EBADF (fdget は O_PATH をとばす)、読みも書きもできない口 (O_ACCMODE が 3) は EBADF (LOCK_UN はよい)。
 /// LOCK_NB の切りかえで取れなければ、もとのロックはそのまま (flock-convert)
-fn flock(fd: u64, op: u64) -> Result<i64, i64> {
+fn flock(f: Result<crate::file::FileRef, i64>, op: u64) -> Result<i64, i64> {
     const LOCK_SH: u64 = 1;
     const LOCK_EX: u64 = 2;
     const LOCK_NB: u64 = 4;
@@ -464,7 +464,7 @@ fn flock(fd: u64, op: u64) -> Result<i64, i64> {
         LOCK_UN => (false, true),
         _ => return Err(crate::why::inval()),
     };
-    let f = proc::current().files().get(fd).cloned().ok_or(-EBADF)?;
+    let f = f?;
     let (key, me, usable) = {
         let b = f.borrow();
         if b.flags & crate::file::O_PATH != 0 {

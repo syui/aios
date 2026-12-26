@@ -5,7 +5,7 @@
 use crate::file::{self, FileRef, Kind, PageQueue, Pipe, PipeCell, EBADF, EPIPE, FAST_RW, O_PATH};
 use crate::memlayout::PGSIZE;
 use crate::proc;
-use crate::sysfile::{file_of, inode_path, ops_of, out, pipe_of, sigpipe, uninit, verify_pos, CHUNK, EISDIR, MAX_RW_COUNT};
+use crate::sysfile::{file_of, inode_path, ops_of, out, pipe_in, sigpipe, uninit, verify_pos, CHUNK, EISDIR, MAX_RW_COUNT};
 use crate::vfs::notify as inotify;
 use crate::vfs::{self, InodeRef, S_IFMT};
 use alloc::rc::Rc;
@@ -64,7 +64,7 @@ fn splice(fd_in: u64, off_in: usize, fd_out: u64, off_out: usize, len: usize, fl
     if fi.borrow().flags & file::O_PATH != 0 || fo.borrow().flags & file::O_PATH != 0 {
         return Err(-EBADF);
     }
-    let (pin, pout) = (pipe_of(fd_in), pipe_of(fd_out));
+    let (pin, pout) = (pipe_in(&fi), pipe_in(&fo));
     if (pin.is_some() && off_in != 0) || (pout.is_some() && off_out != 0) {
         return Err(-file::ESPIPE);
     }
@@ -595,7 +595,7 @@ fn do_sendfile(out_fd: u64, in_fd: u64, ppos: Option<&mut i64>, count: usize) ->
         return Err(-EBADF);
     }
     // O_APPEND で開いた、ふつうのファイルでもパイプでもないもの (ソケットや装置) へは EINVAL (Linux の do_splice_direct)
-    if fo.borrow().flags & file::O_APPEND != 0 && pipe_of(out_fd).is_none() && fo.borrow().stat().mode & S_IFMT != vfs::S_IFREG {
+    if fo.borrow().flags & file::O_APPEND != 0 && pipe_in(&fo).is_none() && fo.borrow().stat().mode & S_IFMT != vfs::S_IFREG {
         return Err(crate::why::inval());
     }
     // aios がえらんだちがい (copy-append): O_APPEND で開いたファイルへは、write と同じく終わりに足す (書きおわるまで、
@@ -620,7 +620,7 @@ fn do_sendfile(out_fd: u64, in_fd: u64, ppos: Option<&mut i64>, count: usize) ->
         }
         count = (max - pos) as usize;
     }
-    let n = if let Some(p) = pipe_of(out_fd) {
+    let n = if let Some(p) = pipe_in(&fo) {
         let nonblock = fo.borrow().flags & file::O_NONBLOCK != 0;
         let mut at = pos;
         splice_file_to_pipe(&fi, &mut at, &p, count, nonblock)?
@@ -744,7 +744,7 @@ fn tee(fd_in: u64, fd_out: u64, len: usize, flags: u64) -> R {
     if !fi.borrow().readable() || !fo.borrow().writable() {
         return Err(-EBADF);
     }
-    let (Some(a), Some(b)) = (pipe_of(fd_in), pipe_of(fd_out)) else { return Err(crate::why::inval()) };
+    let (Some(a), Some(b)) = (pipe_in(&fi), pipe_in(&fo)) else { return Err(crate::why::inval()) };
     if alloc::rc::Rc::ptr_eq(&a, &b) {
         return Err(crate::why::inval());
     }

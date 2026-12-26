@@ -284,7 +284,7 @@ fn source(pathp: usize) -> Result<(Source, String), i64> {
         return Err(-cred::EPERM);
     }
     let path = crate::sysfile::user_str(pathp)?;
-    let ino = crate::sysfile::at(crate::sysfile::AT_FDCWD, pathp, 0)?;
+    let (_, ino) = crate::sysfile::at_full(crate::sysfile::AT_FDCWD, &path, 0)?;
     match ino.meta().mode & vfs::S_IFMT {
         vfs::S_IFBLK => {
             let (ma, mi) = crate::fs::dev_of(&ino).ok_or_else(|| crate::why::inval())?;
