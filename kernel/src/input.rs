@@ -642,7 +642,7 @@ fn register(mut d: Input) -> Option<usize> {
 
 /// 押されているキーをみな放す (Linux の input_dev_release_keys: 抜いた装置と、止めた装置。画面のコンソールの Ctrl などがのこらない
 /// ように)
-fn release_keys(n: usize) {
+pub fn release_keys(n: usize) {
     let down: Vec<u16> = devs()[n].keys.iter().enumerate().flat_map(|(i, &b)| (0..8).filter(move |k| b >> k & 1 != 0).map(move |k| (i * 8 + k) as u16)).collect();
     if down.is_empty() {
         return;

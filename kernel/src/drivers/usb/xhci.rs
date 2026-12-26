@@ -67,10 +67,12 @@ const ERDP_EHB: u64 = 1 << 3;
 // PORTSC
 const PORT_CCS: u32 = 1 << 0;
 const PORT_PED: u32 = 1 << 1;
+const PORT_OCA: u32 = 1 << 3;
 const PORT_PR: u32 = 1 << 4;
 const PORT_PP: u32 = 1 << 9;
 const PORT_CSC: u32 = 1 << 17;
 const PORT_WRC: u32 = 1 << 19;
+const PORT_OCC: u32 = 1 << 20;
 const PORT_PRC: u32 = 1 << 21;
 const PORT_PLC: u32 = 1 << 22;
 /// リセットの終わりの印 (warm reset なら WRC も。つながりの状態も変わる)
@@ -573,7 +575,7 @@ impl Hc {
     }
 
     fn now(&self, port: u32, v: u32) -> PortNow {
-        PortNow { connected: v & PORT_CCS != 0, enabled: v & PORT_PED != 0, any: v & PORT_CHANGES != 0, changed: v & PORT_CSC != 0, broken: self.broken(port, v) }
+        PortNow { connected: v & PORT_CCS != 0, enabled: v & PORT_PED != 0, any: v & PORT_CHANGES != 0, changed: v & PORT_CSC != 0, broken: self.broken(port, v), over: v & PORT_OCC != 0, hot: v & PORT_OCA != 0 }
     }
 
     /// 装置 d の input の context を渡して Configure Endpoint
@@ -729,6 +731,11 @@ impl Hcd for Hc {
 
     fn port_now(&self, port: u32) -> PortNow {
         self.now(port, r32(self.portsc(port)))
+    }
+
+    fn port_power(&mut self, port: u32) {
+        let sc = self.portsc(port);
+        w32(sc, r32(sc) & PORT_KEEP | PORT_PP);
     }
 
     fn port_reset(&mut self, port: u32, again: bool) -> Option<u32> {

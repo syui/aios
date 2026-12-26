@@ -118,6 +118,10 @@ pub struct Stor {
     bufs: Vec<*mut u8>,
     /// まだキャッシュから出していない書きがあるか
     unflushed: Unflushed,
+    /// ディスクの中のキャッシュに、終わった書きのコマンドがあるか (コマンドは 1 つずつなので、flush が終われば空)、それがなくなった
+    /// か (power_lost: 次の flush はしくじる)
+    cached: bool,
+    lost: bool,
     /// 順番を待っている読みの数と、終わりの読みが終わったとき (uptime_ns)
     readers: u32,
     read_at: u64,
@@ -150,6 +154,9 @@ enum Then {
     Fail(i64),
 }
 
+/// WRITE(10) と SYNCHRONIZE CACHE(10)
+const WRITE: u8 = 0x2a;
+const SYNC_CACHE: u8 = 0x35;
 /// もどすもの: 端点の番地。RESET は Bulk-Only Mass Storage Reset (端点 0 への class の要求)
 const RESET: u8 = 0;
 
@@ -174,6 +181,8 @@ struct Cmd {
     back: Option<*mut u8>,
     /// しくじったコマンドのわけを読んでいる (auto-sense)
     sensing: bool,
+    /// コマンドの種類 (CDB のはじめのバイト)
+    op: u8,
     /// しくじって、装置をもどしはじめた (recover: そのあとは、はじめのしくじりで終える)
     failed: bool,
     /// 出した人のスタックの上: 終わったら答えを入れる
@@ -243,6 +252,18 @@ pub fn remove(b: u8, d: u8) {
             crate::proc::wakeup(chan());
         }
         drop_disk(k);
+    }
+}
+
+/// 装置 (バス b の d 番目) の電気が、いちど切れたかもしれない (つながりが切れて、またつながった: usb.rs の stay)。書きだしの
+/// キャッシュにあった書きは、もうディスクに届かない: 次の flush をしくじらせ、root なら、そのあともずっと (block.rs の
+/// flush_part)。ジャーナルのコミットは flush が終わらなければ終わらないので、ディスクの上は、さいごのコミットのまま。言わなければ、
+/// fsync も、ジャーナルの順も、うそになる
+pub fn power_lost(b: u8, d: u8) {
+    for s in STORS.get().iter_mut().flatten().filter(|s| (s.b, s.d) == (b, d) && !s.gone && s.wce && s.cached) {
+        (s.cached, s.lost) = (false, true);
+        println!("usb-storage: host{}: the power was cut with writes in the disk's cache: they are lost", s.host);
+        block::writes_lost(s.disk);
     }
 }
 
@@ -516,8 +537,11 @@ fn step(k: usize, sleep: bool) {
         (true, _) => Err(-EIO),
         (false, r) => r,
     };
-    if !matches!(r, Ok(Done::Ok(_))) {
-        s.cnt[2] = s.cnt[2].wrapping_add(1);
+    match (r, c.op) {
+        (Ok(Done::Ok(_)), WRITE) => s.cached = true,
+        (Ok(Done::Ok(_)), SYNC_CACHE) => s.cached = false,
+        (Ok(Done::Ok(_)), _) => {}
+        _ => s.cnt[2] = s.cnt[2].wrapping_add(1),
     }
     if let (Some(to), Ok(Done::Ok(n))) = (c.back, r) {
         copy(&s.bufs[2..], to, n, false);
@@ -705,7 +729,7 @@ fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: boo
     let begun = now_ns();
     let end = begun + timeout(s);
     s.cnt[0] = s.cnt[0].wrapping_add(1);
-    s.cmd = Some(Cmd { phase: Phase::Cbw, id: 0, st: None, end, limit: end, fix: ([0; 3], 0), then: Then::Fail(-EIO), tag: 0, input, len, moved: 0, segs, back, sensing: false, failed: false, out: &mut out });
+    s.cmd = Some(Cmd { phase: Phase::Cbw, id: 0, st: None, end, limit: end, fix: ([0; 3], 0), then: Then::Fail(-EIO), tag: 0, input, len, moved: 0, segs, back, sensing: false, op: cdb[0], failed: false, out: &mut out });
     if let Err(e) = send_cbw(s, cdb) {
         s.cmd = None;
         return Err(e);
@@ -807,7 +831,7 @@ fn rw(k: usize, sector: u64, data: &[(*mut u8, usize)], write: bool, sleep: bool
     if n == 0 || sector + n as u64 > u32::MAX as u64 {
         return if n == 0 { Ok(()) } else { Err(-EIO) };
     }
-    let op = if write { 0x2a } else { 0x28 };
+    let op = if write { WRITE } else { 0x28 };
     let l = (sector as u32).to_be_bytes();
     let c = (n as u16).to_be_bytes();
     let cdb = [op, 0, l[0], l[1], l[2], l[3], 0, c[0], c[1], 0];
@@ -893,8 +917,10 @@ fn flush(key: usize, sleep: bool) -> Result<(), i64> {
     if !disk_mut(key)?.wce {
         return Ok(());
     }
-    let issue = || match retry(key, 0, || scsi(key, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, &mut [], sleep)) {
+    let issue = || match retry(key, 0, || scsi(key, &[SYNC_CACHE, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, &mut [], sleep)) {
         // ILLEGAL REQUEST: このコマンドを知らない装置 (Linux も、しくじりにしない)
+        // その前に、キャッシュごと電気が切れていた: 終わったと言った書きが、ディスクにない
+        Ok(Ok(_)) | Ok(Err((5, 0x20, _))) if core::mem::take(&mut disk_mut(key)?.lost) => Err(-EIO),
         Ok(Ok(_)) | Ok(Err((5, 0x20, _))) => Ok(()),
         r => Err(r.err().unwrap_or(-EIO)),
     };
@@ -976,6 +1002,8 @@ fn attach(b: u8, d: u8) {
         cmd: None,
         bufs,
         unflushed: Unflushed::new(),
+        cached: false,
+        lost: false,
         readers: 0,
         read_at: 0,
         write_cost: 0,
@@ -1137,6 +1165,7 @@ fn probe(k: usize) -> Result<(), i64> {
         seq: 0,
         uuids: Vec::new(),
         dead: false,
+        lost: false,
         opens: 0,
         release,
     };

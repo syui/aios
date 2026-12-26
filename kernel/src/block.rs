@@ -280,6 +280,8 @@ pub struct Gendisk {
     /// 0)。開いている数 (BlockFile とマウントの DiskRef) が 0 になったら放し、ドライバの release (key) を呼ぶ (Linux
     /// の sd_free_disk: sd とホストの番号はそこまで空かない)
     pub dead: bool,
+    /// ディスクの中のキャッシュにあった書きが、電気といっしょに消えた (writes_lost)
+    pub lost: bool,
     pub opens: usize,
     pub release: fn(usize),
 }
@@ -308,6 +310,15 @@ pub fn del_disk(disk: u8) {
     if g.opens == 0 {
         free_disk(disk);
     }
+}
+
+/// ディスクの中のキャッシュにあった書きが消えた (つながりが切れて、もどったとき: usbstor.rs の power_lost)
+pub fn writes_lost(disk: u8) {
+    let Some(g) = gendisk(disk) else { return };
+    if disk == root().disk && !g.lost {
+        println!("block: {}: the root file system stays as its last commit from now on (fsync says EIO): please reboot", g.name);
+    }
+    g.lost = true;
 }
 
 fn free_disk(disk: u8) {
@@ -1053,7 +1064,9 @@ pub fn flush_part(p: &Part, sleep: bool) -> Result<(), i64> {
     let t0 = crate::timer::uptime_ns();
     let issued = if let Some(g) = gendisk(p.disk) {
         let _p = crate::prof::span("block:flush");
-        if g.dead {
+        // 書きの消えた root は、起こしなおすまで flush できない: 1 度だけしくじると、次のコミットが、消えた書きのあるままジャーナルの
+        // 頭を進めてしまう
+        if g.dead || g.lost && p.disk == root().disk {
             return Err(-5);
         }
         (g.flush)(g.key, sleep).inspect_err(|&e| failed(p, 2, 0, e))?;
