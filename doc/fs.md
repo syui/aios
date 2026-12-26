@@ -340,11 +340,12 @@ test/mkntfs.ps1) を、Windows から見た大きさ、sha256、日時の表 (te
   いちばん長い待ちは 0.25 秒 (たくさん書くとき)、ふつうは数 ms (test/datadisk.py の silent)
 - キャッシュ (読んだブロック) は ext4 ごとに持ち、空きが少なくなれば、みなから放す。書き残しの上限は、空きメモリの割合なので、台数が
   増えても増えない
-- 大きなロックなしの作る・消す・開く (fastdir.rs) は、ルートだけ。stat と、キャッシュにあるものを読むのは、どれも速い道
+- 大きなロックなしの作る・消す・開く・stat (fastdir.rs) は、どのディスクのものも。umount と remount,ro は、使っている人を数えてから外す (止める)
+  まで、新しく開かせない (file::Quiet): 数えたあとに開かれると、umount は 0 なのに、ディスクは使われたままになる
 
-まだのもの: loop の上のファイルを swapon (EINVAL)。
+しないもの: loop の上のファイルを swapon (EINVAL)。メモリを空けるために書くのに、loop のもとのファイルを書くメモリが要る。
 
-たしかめは test/extmount.c (root。loop。Linux でも同じ答え)、test/datadisk.py (USB: 使う、黙る、引きぬいてさし直す、電源切れ。
+たしかめは test/extmount.c (root。loop。同じ番号の inode のある 2 つを重ねる、使っている人のいるあいだに外す、も。Linux でも同じ答え)、test/datadisk.py (USB: 使う、黙る、引きぬいてさし直す、電源切れ。
 `--bus=nvme` と `--bus=virtio` で 2 台めの NVMe と virtio-blk も)、
 test/badext.py の `--data`、test/ext4disk.c (Linux でも同じ答え) と test/ext4disk.py (x86_64 の USB と SATA: e2fsck、電源を切る、抜く)、
 `AIOS_SECOND=1` の test/goodext.py と test/badext.py (いろいろな形の像と、こわれた像を 2 つめのディスクにして)、test/twodisks.py。

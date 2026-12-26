@@ -1,7 +1,7 @@
 // ルートのほかの ext4 (mount -t ext4 DEV DIR。Linux の ext4_fs_type、ext3、ext2 の get_tree_bdev)
 //
 // ルートのもの (ExtFs::mount) と同じ ExtFs を、べつの区画に。ロックもほかの ext4 と同じもの 1 つで、大きなロックなしの作る・消す・開く・
-// stat (fastdir.rs) の相手はルートだけなので、ここのものはいつもふつうの道を通る。
+// stat (fastdir.rs) も、ルートと同じに。
 // 使う人がいなくなったら (ExtInode::unmounted)、みな書いて、きれいに止めた印をつけ、区画のひとりじめを外す (reap)。ExtFs の数を持つものは、
 // そのときまで OTHERS にもう 1 つあるので、最後の 1 つを手放すのは、いつも reap (ext4 のロックをひとりで持って、大きなロックの中)
 use super::*;
@@ -13,9 +13,9 @@ pub(super) const WRITE_ERROR: &str = "write error";
 pub(super) const BAD_ROOT: &str = "corrupt root inode, run e2fsck";
 pub(super) const NO_ACCESS: &str = "write access unavailable, cannot proceed (try mounting with noload)";
 
-/// ルートのほかの ext4。Rc の数と同じく、さわるのは ext4 のロックをひとりで持って (others)
+/// ルートのほかの ext4。Rc の数と同じく、変えるのは ext4 のロックをひとりで持って (others)、見るのはいっしょに持っても (by_id)
 struct Others(core::cell::UnsafeCell<Vec<Rc<ExtFs>>>);
-// SAFETY: さわるのは others から (ext4 のロックをひとりで持つものだけ)
+// SAFETY: さわるのは others (ext4 のロックをひとりで持つものだけ) と by_id (持つもの) から
 unsafe impl Sync for Others {}
 static OTHERS: Others = Others(core::cell::UnsafeCell::new(Vec::new()));
 
@@ -25,6 +25,13 @@ pub(super) fn others(_: &crate::smp::FsGuard) -> &mut Vec<Rc<ExtFs>> {
     debug_assert!(crate::smp::fs_owned_here());
     // SAFETY: ext4 のロックをひとりで持っているあいだだけ
     unsafe { &mut *OTHERS.0.get() }
+}
+
+/// マウントしている、番号 fs の ext4
+// [lockless]
+pub(super) fn by_id(_: &crate::smp::FsGuard, fs: usize) -> Option<&Rc<ExtFs>> {
+    // SAFETY: ext4 のロックを持っているあいだは、だれも変えない
+    ROOT_FS.get().filter(|r| r.fs == fs).or_else(|| unsafe { &*OTHERS.0.get() }.iter().find(|f| f.fs == fs))
 }
 
 /// 使う人のいなくなったもの (ExtFs::dead) で、途中で持っていた人も手放したものを捨てる

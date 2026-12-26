@@ -102,6 +102,9 @@ fn words_stat(w: &[u64]) -> Stat {
     Stat { dev: udev(w[3] & 0xffff_ffff), ino: w[0], mode: w[1] as u32, nlink: (w[1] >> 32) as u32, uid: w[2] as u32, gid: (w[2] >> 32) as u32, rdev: udev(w[3] >> 32), size: w[4], blocks: w[5], mtime: w[6], ctime: w[7], atime: w[8], btime: w[9].checked_sub(1), blksize: 4096 }
 }
 
+/// inode の id (vfs の Inode::id: ファイルシステムの番号と、inode の番号)
+pub type Id = (usize, u64);
+
 #[repr(align(64))]
 struct Slot([AtomicU64; 64]);
 
@@ -569,7 +572,7 @@ fn learn_under(tag: u64, parent: &[u8], name: &str, follow: bool, dir: (usize, u
 /// ないなら「ない」、あればその stat。リンクをたどるもの、マウント先 (かぶせたものの根がほんとうの答え)、
 /// 引けないもの (名前が長すぎる、読むブロックがキャッシュにない、許しがない ...) は None (ふつうの道へ)
 // [lockless]
-fn learn_lookup(p: &Proc, key: &[u8], follow: bool, base: Option<(usize, u64)>) -> Option<Answer> {
+fn learn_lookup(p: &Proc, key: &[u8], follow: bool, base: Option<(usize, Id)>) -> Option<Answer> {
     if key.is_empty() {
         return None;
     }
@@ -587,11 +590,11 @@ fn up(key: &[u8]) -> usize {
 }
 
 /// 表にないディレクトリ key (畳んだパス) を、表にあるいちばん近い先祖から 1 段ずつ引いて、みな表に書く (Linux の
-/// link_path_walk。途中の dentry も残る)。着いたところの inode の番号。前は、答えを覚えるのはたずねたパスだけで、途中の
+/// link_path_walk。途中の dentry も残る)。着いたところの id。前は、答えを覚えるのはたずねたパスだけで、途中の
 /// ディレクトリは残らなかった: 表に入りきらない木 (UE の 25 万のファイル) では、stat も open もみな大きなロックの中で頭から
 /// たどっていた。リンクやマウント先を通るもの、呼んだ人が通れないところは None (ふつうの道へ)
 // [lockless]
-fn learn_dirs(p: &Proc, key: &[u8], epoch: u64) -> Option<u64> {
+fn learn_dirs(p: &Proc, key: &[u8], epoch: u64) -> Option<Id> {
     let mut at = key.len();
     while at != 0 {
         at = up(&key[..at]);
@@ -601,7 +604,7 @@ fn learn_dirs(p: &Proc, key: &[u8], epoch: u64) -> Option<u64> {
                 let from = at + (at != 0) as usize;
                 at = key[from..].iter().position(|&b| b == b'/').map_or(key.len(), |n| from + n);
                 match learn_name(p, &key[..at], true, dir, epoch)? {
-                    Answer::Found(st, ..) if st.mode & 0o170000 == 0o040000 => dir = st.ino,
+                    Answer::Found(st, ..) => dir = dir_id(&st)?,
                     _ => return None,
                 }
             }
@@ -613,24 +616,23 @@ fn learn_dirs(p: &Proc, key: &[u8], epoch: u64) -> Option<u64> {
 
 /// learn_lookup の 1 段: key の親は、いま確かめたディレクトリ dir。epoch は、それを確かめる前の全体の版
 // [lockless]
-fn learn_name(p: &Proc, key: &[u8], follow: bool, dir: u64, epoch: u64) -> Option<Answer> {
+fn learn_name(p: &Proc, key: &[u8], follow: bool, dir: Id, epoch: u64) -> Option<Answer> {
     let c = up(key);
     let (parent, name) = (&key[..c], &key[c + (c != 0) as usize..]);
     let name = core::str::from_utf8(name).ok().filter(|n| !n.is_empty() && n.len() <= 255)?;
     // (dir, name) の箱の版も、引く前に読む
-    let (fs, tag) = (crate::fastdir::root_fs_id()?, crate::vfs::mnt_tag(p));
-    let did = (fs, dir);
-    let before = NAMES[name_box(did, crate::vfs::name_hash(name))].load(Acquire);
+    let (fs, tag) = (dir.0, crate::vfs::mnt_tag(p));
+    let before = NAMES[name_box(dir, crate::vfs::name_hash(name))].load(Acquire);
     match crate::fastdir::lookup_name(p, dir, name)? {
         None => {
-            learn_under(tag, parent, name, follow, did, before, epoch, None);
+            learn_under(tag, parent, name, follow, dir, before, epoch, None);
             Some(Answer::Missing(true))
         }
         Some((ino, st, ver)) => {
             if (follow && st.mode & 0o170000 == 0o120000) || crate::vfs::is_mount_at(p, (fs, ino)) {
                 return None;
             }
-            let (plain, mnt) = learn_under(tag, parent, name, follow, did, before, epoch, Some(((fs, ino), st, ver))).unwrap_or((false, 0));
+            let (plain, mnt) = learn_under(tag, parent, name, follow, dir, before, epoch, Some(((fs, ino), st, ver))).unwrap_or((false, 0));
             Some(Answer::Found(st, true, plain && st.mode & 0o170000 != 0o120000, true, mnt))
         }
     }
@@ -746,7 +748,7 @@ pub fn lookup_statx(p: &Proc, dirfd: i64, pathp: usize, flags: u64, mask: u32, b
 
 /// 大きなロックなしの open (file::fast_open) の、表の stat が古いもの (open_lookup の答え: リンクはたどったもの) を、
 /// いまの inode のものに書きなおして (now_stat)。だめなら None
-pub fn open_now(p: &Proc, key: &[u8], st: Stat, base: Option<(usize, u64)>) -> Option<Stat> {
+pub fn open_now(p: &Proc, key: &[u8], st: Stat, base: Option<(usize, Id)>) -> Option<Stat> {
     now_stat(p, key, true, st, false, base)
 }
 
@@ -758,13 +760,11 @@ pub fn open_now(p: &Proc, key: &[u8], st: Stat, base: Option<(usize, u64)>) -> O
 /// (読む前に取った inode の版で: そのあとに書かれれば、次はまた古い)。base は開いているディレクトリから引いたときの
 /// (そのパスの長さ, inode の番号: dir_base)。読めなければ None (ふつうの道へ)
 // [lockless]
-fn now_stat(p: &Proc, key: &[u8], follow: bool, st: Stat, fresh: bool, base: Option<(usize, u64)>) -> Option<Stat> {
+fn now_stat(p: &Proc, key: &[u8], follow: bool, st: Stat, fresh: bool, base: Option<(usize, Id)>) -> Option<Stat> {
     if fresh {
         return Some(st);
     }
-    if !crate::fastdir::on_root(&st) {
-        return None;
-    }
+    let id = (crate::vfs::dev_fs(st.dev)?, st.ino);
     let tag = crate::vfs::mnt_tag(p);
     let s = slot_of(tag, key, follow)?;
     let seq = s[SEQ].load(Acquire);
@@ -773,7 +773,7 @@ fn now_stat(p: &Proc, key: &[u8], follow: bool, st: Stat, fresh: bool, base: Opt
     }
     let ib = s[INO_BOX].load(Relaxed) as usize % BOXES;
     let ver = INOS[ib].load(Acquire);
-    if let Some(now) = crate::fastdir::cached_stat(st.ino)
+    if let Some(now) = crate::fastdir::cached_stat(id)
         && trail_ok(s, seq)
     {
         refresh(tag, key, follow, ib, ver, &now);
@@ -784,7 +784,7 @@ fn now_stat(p: &Proc, key: &[u8], follow: bool, st: Stat, fresh: bool, base: Opt
         None => (&key[..0], key),
     };
     let dir = parent_dir(p, parent, base)?;
-    let now = crate::fastdir::fresh_stat(dir, core::str::from_utf8(name).ok().filter(|n| !n.is_empty())?, st.ino)?;
+    let now = crate::fastdir::fresh_stat(dir, core::str::from_utf8(name).ok().filter(|n| !n.is_empty())?, id)?;
     refresh(tag, key, follow, ib, ver, &now);
     Some(now)
 }
@@ -823,12 +823,12 @@ fn refresh(tag: u64, key: &[u8], follow: bool, ib: usize, ver: u64, st: &Stat) {
     s[SEQ].store((seq | 1) + 1, Release);
 }
 
-/// 表で引いたものの親 (畳んだパス parent) のディレクトリの inode の番号: 開いているディレクトリから引いたもので、その
-/// ディレクトリが親なら、もう確かめた番号 (base)。ほかは表で (dir_of)
+/// 表で引いたものの親 (畳んだパス parent) のディレクトリの id: 開いているディレクトリから引いたもので、その
+/// ディレクトリが親なら、もう確かめた id (base)。ほかは表で (dir_of)
 // [lockless]
-pub fn parent_dir(p: &Proc, parent: &[u8], base: Option<(usize, u64)>) -> Option<u64> {
+pub fn parent_dir(p: &Proc, parent: &[u8], base: Option<(usize, Id)>) -> Option<Id> {
     match base {
-        Some((len, ino)) if len == parent.len() => Some(ino),
+        Some((len, dir)) if len == parent.len() => Some(dir),
         _ => dir_of(p, parent),
     }
 }
@@ -837,7 +837,7 @@ pub fn parent_dir(p: &Proc, parent: &[u8], base: Option<(usize, u64)>) -> Option
 /// いまの inode のものか (書いたあとは inode の版が進んで古い。名前と inode の番号は正しい)、開いているディレクトリから
 /// 引いたならそのディレクトリ (dir_base)、マウントの語 (vfs::mount_word) か、ない
 pub enum Open {
-    Found(Stat, bool, bool, Option<(usize, u64)>, u64),
+    Found(Stat, bool, bool, Option<(usize, Id)>, u64),
     /// 「ない」(いまディレクトリで引いたものなら true)
     Missing(bool),
 }
@@ -892,7 +892,7 @@ fn count(r: Option<i64>) -> Option<i64> {
 /// 最後のリンクをたどったか (name/ と . はたどる))。表にないか、古いか、通れないかもしれなければ None。ino なら inode の
 /// 中身の版も (でなければ、古いかは答えの fresh に)
 // [lockless]
-fn find(p: &Proc, dirfd: i64, pathp: usize, follow: bool, ino: bool, norm: &mut [u8; PATH]) -> Option<(Answer, usize, Option<(usize, u64)>, bool)> {
+fn find(p: &Proc, dirfd: i64, pathp: usize, follow: bool, ino: bool, norm: &mut [u8; PATH]) -> Option<(Answer, usize, Option<(usize, Id)>, bool)> {
     // しくじらせる決まり (fail.rs) があれば、それを通すためにふつうの道へ
     if crate::debug::FAIL_ON.load(Relaxed) {
         return None;
@@ -939,12 +939,12 @@ fn find(p: &Proc, dirfd: i64, pathp: usize, follow: bool, ino: bool, norm: &mut 
     Some((a, len, base, follow))
 }
 
-/// 開いているディレクトリ dirfd (fstatat や openat の) の、畳んだパスを out に (その長さと inode の番号): ext4 の
+/// 開いているディレクトリ dirfd (fstatat や openat の) の、畳んだパスを out に (その長さと id): ext4 の
 /// ディレクトリで、そのパスがいまも表でその inode をさすときだけ (開いたあとで名前を変えたり、上にかぶせたりしていれば、ふつうの道が inode からたどる)。
 /// fd の表は usable の門の中で読む (自分だけのものか、ほかのスレッドが変えられない): 見ているあいだにだれも変えない。
 /// OpenFile の kind は作ったときのまま
 // [lockless]
-fn dir_base(p: &Proc, dirfd: i64, out: &mut [u8; PATH]) -> Option<(usize, u64)> {
+fn dir_base(p: &Proc, dirfd: i64, out: &mut [u8; PATH]) -> Option<(usize, Id)> {
     let t = p.files.as_ref()?.get();
     let fd = t.fds.get(usize::try_from(dirfd).ok()?)?.as_ref()?;
     // 借りずに (ほかのプロセスと分けている OpenFile かもしれない: 位置などを書きかえていても、kind は読める)
@@ -955,19 +955,18 @@ fn dir_base(p: &Proc, dirfd: i64, out: &mut [u8; PATH]) -> Option<(usize, u64)> 
     if !ino.fast_stat() || key.len() > PATH || !path.clear(crate::vfs::mnt_tag(p), crate::vfs::mounts_ver()) {
         return None;
     }
-    match check(p, key, true, false)? {
-        Answer::Found(st, ..) if is_dir(&st) && st.ino == ino.id().1 => {}
-        _ => return None,
+    if dir_of(p, key)? != ino.id() {
+        return None;
     }
     out[..key.len()].copy_from_slice(key);
-    Some((key.len(), ino.id().1))
+    Some((key.len(), ino.id()))
 }
 
 /// 大きなロックなしの作る・消す (fastdir.rs): ディレクトリ dpath (dirfd からの、リンクをたどる。空なら cwd) が表にあって、
-/// 通ったところがいまも同じで、呼んだ人が途中を通れれば、その inode の番号と、norm に畳んだパスの長さと、マウントの語。ディレクトリの
+/// 通ったところがいまも同じで、呼んだ人が途中を通れれば、その id と、norm に畳んだパスの長さと、マウントの語。ディレクトリの
 /// inode の中身の版は見ない (そのディレクトリに作るたびに進む): 許しや、いまもディレクトリかは、呼ぶ側が ext4 のロックの
 /// 中で inode から読む
-pub fn dir_lookup(p: &Proc, dirfd: i64, dpath: &[u8], norm: &mut [u8; PATH]) -> Option<(u64, usize, u64)> {
+pub fn dir_lookup(p: &Proc, dirfd: i64, dpath: &[u8], norm: &mut [u8; PATH]) -> Option<(Id, usize, u64)> {
     if crate::debug::FAIL_ON.load(Relaxed) || (dirfd != AT_FDCWD && dpath.first() != Some(&b'/')) {
         return None;
     }
@@ -984,26 +983,26 @@ pub fn dir_lookup(p: &Proc, dirfd: i64, dpath: &[u8], norm: &mut [u8; PATH]) -> 
         return None;
     }
     match a {
-        Answer::Found(st, _, _, _, mnt) if is_dir(&st) => Some((st.ino, len, mnt)),
+        Answer::Found(st, _, _, _, mnt) => Some((dir_id(&st)?, len, mnt)),
         _ => None,
     }
 }
 
 /// 大きなロックなしの open (fastdir::fast_open): 表で引いたファイルの親 (畳んだパス key) のディレクトリが、表にあって
-/// いまも正しく、呼んだ人が途中を通れれば、その inode の番号 (許しや、いまもディレクトリかは、呼ぶ側が ext4 のロックの
+/// いまも正しく、呼んだ人が途中を通れれば、その id (許しや、いまもディレクトリかは、呼ぶ側が ext4 のロックの
 /// 中で inode から読む)
 // [lockless]
-pub fn dir_of(p: &Proc, key: &[u8]) -> Option<u64> {
+pub fn dir_of(p: &Proc, key: &[u8]) -> Option<Id> {
     match check(p, key, true, false)? {
-        Answer::Found(st, ..) if is_dir(&st) => Some(st.ino),
+        Answer::Found(st, ..) => dir_id(&st),
         _ => None,
     }
 }
 
-/// ルートの ext4 のディレクトリか: inode の番号だけで引く速い道 (fastdir.rs) の相手はルートだけなので、ほかの ext4 のものは渡さない
+/// ディレクトリの答えなら、その id
 // [lockless]
-fn is_dir(st: &Stat) -> bool {
-    st.mode & 0o170000 == 0o040000 && crate::fastdir::on_root(st)
+fn dir_id(st: &Stat) -> Option<Id> {
+    (st.mode & 0o170000 == 0o040000).then_some((crate::vfs::dev_fs(st.dev)?, st.ino))
 }
 
 /// key (畳んだパス) の答えが表にあって、いまも正しく、呼んだ人が途中を通れれば、その答え。ino なら inode の中身の版も見る
