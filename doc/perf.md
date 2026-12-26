@@ -60,6 +60,8 @@ ctl に `prof on` から `prof off` まで、区間 (`part:what`。part は kern
 - 長く持ったシステムコール。1 つめの引数が fd のもの (syscall::FD_SYS) は、開いたものの種類 (file::CLASSES: file、
   pipe、unix、inet、tty …) ごとに `read pipe` のように分ける。`(kernel thread)` は書き出しのスレッドが 1 回まわるあい
   だ持っていた時間
+- 放さずに持ちつづけた、いちばん長い時間 (原因ごとに、長いものから 8 つ、0.5 ms から)。ほかの人の待ちの上限はこれで決まる。くじで
+  えらんだ回だけを見るので、1 度も逃さないなら `echo all > /proc/bkl` (ctl の `bkl all`) でみな測る
 - 大きなロックなしの道ごとの、答えた数と、ふつうの道へ行ったわけごとの数 (stat、open / close、作る・消す、pwrite、書き
   たし、getdents64、read、パイプと AF_UNIX)
 - `unlocked FILE:LINE`: 大きなロックのものに、持たずにさわったところ (doc/kernel.md の「だれが守るか

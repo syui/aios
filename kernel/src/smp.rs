@@ -216,7 +216,8 @@ pub fn lock() -> u64 {
     let me = id() + 1;
     debug_assert!(BKL.load(Ordering::Relaxed) != me, "BKL: cpu{} locks twice", me - 1);
     let c = &STATS.cpu[me - 1];
-    let timed = draw(c);
+    let w = weigh(c);
+    let timed = w != 0;
     let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
     let t0 = if SERVING.load(Ordering::Acquire) == ticket {
         None
@@ -241,15 +242,10 @@ pub fn lock() -> u64 {
     // くじにあたったものだけ、待った時間と持っていた時間を測って SAMPLE 倍。待ったものをいつも測ると、TCG では
     // 取ったあとに時計を読むのが重く (いくつもの CPU が同時に読むと 1 回 1 µs ほど: timer の粗い時計)、ロックを持つ
     // 時間が測るために伸びていた
-    let (now, w) = match t0 {
-        _ if !timed => (0, 0),
-        Some(t0) => {
-            let now = crate::timer::uptime_ns();
-            add(&c.wait, (now - t0) * SAMPLE);
-            (now, SAMPLE)
-        }
-        None => (crate::timer::uptime_ns(), SAMPLE),
-    };
+    let now = if timed { crate::timer::uptime_ns() } else { 0 };
+    if let (true, Some(t0)) = (timed, t0) {
+        add(&c.wait, (now - t0) * w);
+    }
     c.since.store(now, Ordering::Relaxed);
     c.weight.store(w, Ordering::Relaxed);
     crate::heap::quar_check("lock");
@@ -269,7 +265,7 @@ fn try_lock() -> bool {
     BKL.store(me, Ordering::Relaxed);
     let c = &STATS.cpu[me - 1];
     add(&c.locks, 1);
-    let w = if draw(c) { SAMPLE } else { 0 };
+    let w = weigh(c);
     c.since.store(if w != 0 { crate::timer::uptime_ns() } else { 0 }, Ordering::Relaxed);
     c.weight.store(w, Ordering::Relaxed);
     own_user_pt();
@@ -283,6 +279,11 @@ fn release(now: u64) {
     let w = c.weight.load(Ordering::Relaxed);
     if w != 0 {
         add(&c.hold, now.saturating_sub(c.since.load(Ordering::Relaxed)) * w);
+        // 例外のとちゅうで放す (give_way、unlocked)
+        let s = &SEG[id()];
+        if s.2.load(Ordering::Relaxed) != 0 {
+            longest(s.1.load(Ordering::Relaxed), s.0.load(Ordering::Relaxed), now);
+        }
     }
     BKL_PT.store(0, Ordering::SeqCst);
     BKL_FILES.store(0, Ordering::SeqCst);
@@ -657,6 +658,20 @@ pub fn draw_here() -> bool {
     draw(&STATS.cpu[id()])
 }
 
+/// ロックを取るたびに、みな測る (/proc/bkl に all と書く: LONGEST を取りこぼさない)。でなければ、くじにあたった回だけ
+pub static WEIGH_ALL: AtomicBool = AtomicBool::new(false);
+
+/// いま取るロックを測る重み (0 なら測らない)
+fn weigh(c: &CpuStat) -> u64 {
+    if WEIGH_ALL.load(Ordering::Relaxed) {
+        1
+    } else if draw(c) {
+        SAMPLE
+    } else {
+        0
+    }
+}
+
 fn draw(c: &CpuStat) -> bool {
     let mut x = c.dice.load(Ordering::Relaxed);
     x ^= x << 13;
@@ -736,7 +751,40 @@ impl Cause {
     }
 }
 
-fn slot_of(idx: u64) -> Option<&'static (AtomicU64, AtomicU64)> {
+/// 原因の番号 (index_of) の数
+pub const NCAUSE: usize = NSYS + 3 + NFD * NCLASS;
+
+/// 原因ごとの、放さずに (ゆずらずに) 持ちつづけた時間のいちばん長いもの (ns)。測るのは、くじにあたった回だけ
+pub static LONGEST: [AtomicU64; NCAUSE] = [const { AtomicU64::new(0) }; NCAUSE];
+
+/// 区間 (from から now まで) の終わり: そのあいだにロックを取りなおしていれば、そこから
+fn longest(idx: u64, from: u64, now: u64) {
+    let since = STATS.cpu[id()].since.load(Ordering::Relaxed);
+    if since != 0
+        && now != 0
+        && let Some(l) = LONGEST.get(idx as usize)
+    {
+        let ns = now.saturating_sub(from.max(since));
+        if ns > l.load(Ordering::Relaxed) {
+            l.store(ns, Ordering::Relaxed);
+        }
+    }
+}
+
+/// 原因 idx の名前。fd のシステムコールは「read pipe」のように種類ごと
+pub fn cause_name(idx: usize) -> alloc::string::String {
+    use alloc::format;
+    let sys = |i: u64| crate::syscall::name(i).map_or(format!("sys{}", i), |x| x.to_ascii_lowercase());
+    match idx {
+        n if n < NSYS => sys(n as u64),
+        n if n == NSYS => "(page fault)".into(),
+        n if n == NSYS + 1 => "(irq)".into(),
+        n if n == NCAUSE - 1 => "(kernel thread)".into(),
+        n => format!("{} {}", sys(crate::syscall::FD_SYS[(n - NSYS - 2) / NCLASS]), crate::file::CLASSES[(n - NSYS - 2) % NCLASS]),
+    }
+}
+
+pub fn slot_of(idx: u64) -> Option<&'static (AtomicU64, AtomicU64)> {
     match idx as usize {
         n if n < NSYS => Some(&STATS.sys[n]),
         n if n == NSYS => Some(&STATS.fault),
@@ -779,7 +827,9 @@ pub fn seg_pause() -> (u64, u64) {
     if w != 0
         && let Some(slot) = slot_of(idx)
     {
-        add(&slot.1, crate::timer::uptime_ns().saturating_sub(s.0.load(Ordering::Relaxed)) * w);
+        let (from, now) = (s.0.load(Ordering::Relaxed), crate::timer::uptime_ns());
+        longest(idx, from, now);
+        add(&slot.1, now.saturating_sub(from) * w);
     }
     (idx, w)
 }
@@ -798,8 +848,12 @@ pub fn account(cause: Cause, ns: u64, slept: bool, now: u64) {
     let s = &SEG[id()];
     let w = s.2.swap(0, Ordering::Relaxed);
     s.1.store(u64::MAX, Ordering::Relaxed);
-    let Some(slot) = slot_of(index_of(&cause)) else { return };
+    let idx = index_of(&cause);
+    let Some(slot) = slot_of(idx) else { return };
     add(&slot.0, 1);
+    if w != 0 {
+        longest(idx, s.0.load(Ordering::Relaxed), now);
+    }
     if slept {
         // 眠るまでの分は seg_pause が足した。起きてからの分を
         add(&STATS.slept, 1);
