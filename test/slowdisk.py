@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # おそいディスクに、たくさんの人が書きつづけても、ほかの人は止まらず、機械も落ちないか (test/slowdisk.c)。x86_64 のカーネルを
 # QEMU で、書きこみをしぼったディスクに。
-#   python3 test/slowdisk.py [SECS (既定 50)] [人 (既定 128)]     先に python3 test/x86-vm.py build (busybox)
+#   python3 test/slowdisk.py [SECS (既定 50)] [人 (既定 128)] [mke2fs に足すひきすう...]     先に python3 test/x86-vm.py build (busybox)
 #     そのあと、大きなファイルを書きつづける 4 人 (wide) で、SECS の半分
+#     ジャーナルのないディスク: python3 test/slowdisk.py 25 128 -O ^has_journal
 #     AIOS_KERNEL に ELF があればそれを。AIOS_SLOWDISK に QEMU の -drive へ足すもの (既定 10 MB/s、1 秒に 150 回)。
 #     しくじった数を終了コードで
 # 前は、書く人が書き出しを待つのを 1 秒であきらめ、3 倍までたまると大きなロックを持ったまま自分でぜんぶ書いた: 26 秒で
-# 「CPU が 20 秒止まった」と見張り (lastwords.rs) が機械を落とした
+# 「CPU が 20 秒止まった」と見張り (lastwords.rs) が機械を落とした。ジャーナルのないディスクでは、書き出しのスレッドも持ったまま書いた
+# (ほかの人が 15 秒待った)
 import importlib.util
 import os
 import re
@@ -35,7 +37,7 @@ poweroff -f
 
 def main():
     os.makedirs(lc.out, exist_ok=True)
-    kernel, img = lc.vm.kernel(), lc.build("slowdisk", junk=0)
+    kernel, img = lc.vm.kernel(), lc.build("slowdisk", junk=0, mkfs=sys.argv[3:])
     slow = os.environ.get("AIOS_SLOWDISK", "throttling.bps-write=10000000,throttling.iops-write=150")
     drive = lambda d: ["-drive", "if=none,id=d,format=raw,file=%s,%s" % (d, slow), "-device", "virtio-blk-pci,drive=d"]
     text = lc.boot(kernel, img, drive, lambda b: b"slowdisk: end" in b or b"end Kernel panic" in b, secs + secs // 2 + 300)

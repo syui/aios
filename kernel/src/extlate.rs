@@ -10,6 +10,8 @@
 // - 先に中身を書くもの (Cache::must と State::replaced): fsync を頼まれたファイル、extent でないファイル、シンボリックリンク、
 //   切りつめと穴あけで 0 にしたはし、先にあった名前に rename で置いたファイルと、0 に切りつめて書きなおして閉じたファイル
 //   (Linux の auto_da_alloc: fsync をしないで書きかえる人の中身がなくならないように)
+// - ジャーナルがなければ、直した写しを、そのまま本当の場所へ書く (flush_sleeping)。書いているとちゅうで落ちれば e2fsck の要る
+//   ものだが、コミットのあいだに落ちたときに見えるものは同じ
 // - 書き残しが少なければ (FEW_BLOCKS と FEW_RUNS)、みな先に書く
 // - たくさん書くとき (sync、書き出しのスレッド、大きいファイルの fsync) は、中身だけの回 (data_round) に分けて書き、あいだに
 //   ほかの人のコミットを通す (順番は State::turn)
@@ -27,8 +29,6 @@ const TURN_MIN: u64 = 20_000_000;
 const TURN_MAX: u64 = 200_000_000;
 
 pub(super) struct State {
-    /// ジャーナルがある (なければ、中身もメタデータもみな書く前の道)
-    pub on: ACell,
     /// 次のコミットより先に中身を書く inode
     replaced: Shared<BTreeSet<u32>>,
     /// 0 に切りつめて、まだ閉じていない inode と、その数 (閉じるたびに BOOK を取らないように)
@@ -53,7 +53,6 @@ pub(super) struct State {
 impl State {
     pub fn new() -> State {
         State {
-            on: ACell::new(0),
             replaced: Shared::new(BTreeSet::new()),
             rewrites: Shared::new(BTreeSet::new()),
             rewriting: AtomicUsize::new(0),
@@ -274,7 +273,7 @@ impl ExtFs {
     /// 途中まで書いた extent ののこり (128 MiB まで) を先に書くことになる (256 MiB の書き足しの後ろの fsync が、ときどき 1.7 秒)。
     /// ブロックがとれなければ、そのまま (先に書く)
     pub(super) fn late_deepen(&self) {
-        if self.late.on.get() == 0 || self.cache.borrow().data.len() <= FEW_BLOCKS {
+        if self.cache.borrow().data.len() <= FEW_BLOCKS {
             return;
         }
         let grown: Vec<u32> = self.late.shown.borrow().keys().copied().collect();
@@ -490,9 +489,6 @@ impl ExtFs {
     /// コミットの前に: いまの書き残し (who があれば、そのファイルのだけ) を、中身だけの回に分けて書く。少なければ、コミットと
     /// いっしょに書くように覚えておくだけ (Cache::must)
     pub(super) fn write_ahead(&self, who: Option<u32>) -> Result<(), i64> {
-        if self.late.on.get() == 0 {
-            return Ok(());
-        }
         // そのファイルの木は、先に眠って読む (下でたどるときは眠れない)
         if let Some(ino) = who {
             let mut left = FLUSH_READS;
