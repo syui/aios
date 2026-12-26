@@ -5,9 +5,12 @@
 #       KERNEL は aarch64 の Image か x86_64 の ELF。e2fsprogs がいる
 #       IMAGE LIST: 像と、Windows から見た中身の表。なければ test/ntfs.img.xz と test/ntfs.tsv (作りかたは test/mkntfs.ps1)
 #       --usb: 像を、そのまま USB のメモリとしてつなぐ (根は virtio)。--secs 0: こわさない (大きい像の読みだけ)
+#       --nvme: 像を NVMe に、根を USB に: ほかの OS のはいった PC で、rd.modules_load=nvme でそのディスクを読む形。1 バイトも
+#               変わっていないことも見る (--secs は 0)
 #   python3 test/badntfs.py --pack OUT.vhd test/ntfs.img.xz     作った像を、作った機械の番号 (SID) を消して固める
 # しくじれば 1 で終わる
 import glob
+import hashlib
 import lzma
 import os
 import shutil
@@ -51,15 +54,19 @@ def main():
         return pack(*sys.argv[2:4])
     args, opt = [], {"--secs": "15", "--seed": "1"}
     a = iter(sys.argv[1:])
-    usb = False
+    usb = nvme = False
     for x in a:
         if x == "--usb":
             usb = True
+        elif x == "--nvme":
+            nvme = True
         elif x in opt:
             opt[x] = next(a)
         else:
             args.append(x)
     kernel = args[0]
+    if nvme:
+        opt["--secs"] = "0"
     head = open(kernel, "rb").read(64)
     arm = head[:4] != b"\x7fELF" or head[18] == 183
     out = os.path.join(fragin.top, "build", "badntfs-%d" % os.getpid())
@@ -75,7 +82,7 @@ def main():
         num, at, n = ntfs_part(f)
     # /init は引数をもらえないので、ファイルで
     with open(os.path.join(root, "args"), "w") as f:
-        f.write("%s /list %s %s\n" % ("/dev/sda%s" % num if usb else "/dev/vda2", opt["--secs"], opt["--seed"]))
+        f.write("%s /list %s %s\n" % ("/dev/sda%s" % num if usb else "/dev/nvme0n1p%s" % num if nvme else "/dev/vda2", opt["--secs"], opt["--seed"]))
     img, part, stick = (os.path.join(out, n) for n in ("disk", "part", "stick"))
     env = dict(os.environ, PATH=os.environ["PATH"] + ":/opt/homebrew/opt/e2fsprogs/sbin:/usr/sbin:/sbin")
     subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-E", "root_owner=0:0", "-d", root, part, "24M"], check=True, env=env, stderr=subprocess.DEVNULL)
@@ -95,11 +102,13 @@ def main():
         o.seek(25 * MB)
         f.seek(at)
         copy(f, o, n)
-        if usb:
+        if usb or nvme:
             f.seek(0)
             with open(stick, "wb") as o:
                 copy(f, o, 1 << 62)
     os.remove(part)
+    digest = lambda: hashlib.file_digest(open(stick, "rb"), "sha256").hexdigest() if nvme else ""
+    was = digest()
     log = os.path.join(out, "log")
     open(log, "w").close()
     hvf = sys.platform == "darwin"
@@ -110,8 +119,10 @@ def main():
         q = ["qemu-system-x86_64", "-M", "q35", "-accel", kvm, "-cpu", "host" if kvm == "kvm" else "max"]
     blk = "virtio-blk-" + ("device" if arm else "pci")
     q += ["-smp", "2", "-m", "1G", "-device", "virtio-rng-" + ("device" if arm else "pci"), "-display", "none", "-serial", "file:" + log, "-no-reboot", "-kernel", kernel,
-          "-append", "root=/dev/vda1 rw init=/init panic=1 aios.disks=all console=" + ("ttyAMA0" if arm else "ttyS0"),
-          "-drive", "file=%s,if=none,format=raw,id=r" % img, "-device", blk + ",drive=r"]
+          "-append", ("root=/dev/sda1 aios.disks=root rd.modules_load=nvme" if nvme else "root=/dev/vda1 aios.disks=all") + " rw init=/init panic=1 console=" + ("ttyAMA0" if arm else "ttyS0"),
+          "-drive", "file=%s,if=none,format=raw,id=r" % img, *(["-device", "qemu-xhci", "-device", "usb-storage,drive=r"] if nvme else ["-device", blk + ",drive=r"])]
+    if nvme:
+        q += ["-drive", "file=%s,if=none,format=raw,id=n" % stick, "-device", "nvme,drive=n,serial=win"]
     if usb:
         q += ["-drive", "file=%s,if=none,format=raw,id=n" % stick, "-device", "qemu-xhci", "-device", "usb-storage,drive=n"]
     p = subprocess.Popen(q, stdin=subprocess.DEVNULL)
@@ -124,7 +135,10 @@ def main():
     p.kill()
     p.wait()
     lines = [l for l in text().split("\n") if l.startswith(("ok ", "FAIL", "at ", "badntfs:", "panic", "backtrace"))]
-    good = "badntfs: 0 failed" in lines
+    moved = digest() != was
+    if moved:
+        lines.append("FAIL something was written to the NVMe disk")
+    good = "badntfs: 0 failed" in lines and not moved
     show = [l for l in lines if not l.startswith("at ")] if good else lines
     print("\n".join(show[-400:] if not good else show))
     if good:

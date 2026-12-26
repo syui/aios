@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
+#include <linux/fs.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -342,6 +343,21 @@ int main(int argc, char **argv) {
         CHECK(!e, "mount again: %s", strerror(e));
         good(argv[2]);
         CHECK(!umount(at), "umount: %s", strerror(errno));
+    }
+    if (strstr(disk, "nvme")) {
+        // rd.modules_load=nvme で起こしたディスク: 区画にも、ぜんたいにも書けない (変わっていないかは badntfs.py が見る)
+        static u8 b[4096];
+        for (int k = 0; k < 2; k++) {
+            const char *d = k ? "/dev/nvme0n1" : disk;
+            int f = open(d, O_RDONLY), w = open(d, O_WRONLY), on = -1;
+            CHECK(f >= 0 && pread(f, b, sizeof b, 0) == sizeof b && !ioctl(f, BLKROGET, &on) && on == 1, "%s: read-only %d", d, on);
+            CHECK(w < 0 || (pwrite(w, b, sizeof b, 0) < 0 && (errno == EPERM || errno == EROFS)), "%s can be written: %s", d, strerror(errno));
+            uint64_t r[2] = {0, 1 << 20};
+            CHECK(w < 0 || ioctl(w, BLKDISCARD, r) < 0, "%s can be discarded", d);
+            close(f), close(w);
+        }
+        CHECK(mount(disk, at, "ext4", 0, 0) && mount(disk, at, "vfat", 0, 0), "it is not ext4 or vfat");
+        if (!bad) printf("ok   the disk itself cannot be written\n");
     }
     if (secs && !bad) {
         static u8 b[4096], c[4096];
