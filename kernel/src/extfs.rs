@@ -4134,6 +4134,16 @@ impl ExtFs {
         }
     }
 
+    /// 写しで、きれいなページにはじめて書いた (フォルトの中: ここでは書かない): たまっていれば書き出しを頼み、書いた人をユーザーへ戻る
+    /// 前に待たせる (Linux の fault_dirty_shared_page の balance_dirty_pages_ratelimited)。前は待たせなかったので、写しに書くだけで
+    /// メモリの分だけたまり、少し書くだけのほかの人が、それがディスクに着くまで待った (make_room)
+    fn mapped_write(&self) {
+        let (_, data, limit) = self.backlog(&self.journal.borrow(), &self.cache.borrow(), 0);
+        if data >= limit && crate::vfs::kick_flusher() && data > no_wait(limit) {
+            crate::vfs::throttle_me(self.fs, 1);
+        }
+    }
+
     /// まだ書いていないブロックの数
     fn unwritten(&self) -> usize {
         let c = self.cache.borrow();
@@ -8065,6 +8075,7 @@ impl Inode for ExtInode {
         if touch {
             r.touch();
             self.fs.put_inode(self.ino, &r, true)?;
+            self.fs.mapped_write();
         }
         Ok(())
     }

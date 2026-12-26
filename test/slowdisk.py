@@ -4,11 +4,13 @@
 #   python3 test/slowdisk.py [SECS (既定 50)] [人 (既定 128)] [mke2fs に足すひきすう...]     先に python3 test/x86-vm.py build (busybox)
 #     そのあと、大きなファイルを書きつづける 4 人 (wide) で、SECS の半分
 #     ジャーナルのないディスク: python3 test/slowdisk.py 25 128 -O ^has_journal
-#     AIOS_KERNEL に ELF があればそれを。AIOS_SLOWDISK に QEMU の -drive へ足すもの (既定 10 MB/s、1 秒に 150 回)。
+#   python3 test/slowdisk.py map [SECS (既定 25)]     大きなファイルの写し (MAP_SHARED) に書きつづける人がいるあいだ、ほかの人が小さなファイルを
+#     作って名前を変えられるか。RAM は 1 GiB
+#     AIOS_KERNEL に ELF があればそれを。AIOS_SLOWDISK に QEMU の -drive へ足すもの (既定 10 MB/s (map は 3 MB/s)、1 秒に 150 回)。
 #     しくじった数を終了コードで
 # 前は、書く人が書き出しを待つのを 1 秒であきらめ、3 倍までたまると大きなロックを持ったまま自分でぜんぶ書いた: 26 秒で
 # 「CPU が 20 秒止まった」と見張り (lastwords.rs) が機械を落とした。ジャーナルのないディスクでは、書き出しのスレッドも持ったまま書いた
-# (ほかの人が 15 秒待った)
+# (ほかの人が 15 秒待った)。写しに書く人だけは待たせなかったので、書いたものが RAM の分だけたまり、ファイルを作る人が 17 秒待った
 import importlib.util
 import os
 import re
@@ -20,32 +22,32 @@ spec = importlib.util.spec_from_file_location("latecut", os.path.join(here, "lat
 lc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lc)
 lc.out = os.path.join(lc.vm.top, "build", "slowdisk")
-secs, who = (int(sys.argv[i]) if len(sys.argv) > i else n for i, n in ((1, 50), (2, 128)))
+mapped = sys.argv[1:2] == ["map"] and bool(sys.argv.pop(1))
+secs, who = (int(sys.argv[i]) if len(sys.argv) > i else n for i, n in ((1, 25 if mapped else 50), (2, 128)))
 # (エミュレーションでは、人の数だけ CPU の番を待つのが長い)
 kvm = os.environ.get("AIOS_ACCEL", "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg") == "kvm"
 lc.INIT = """#!/bin/sh
 export PATH=/bin
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t tmpfs tmpfs /tmp
 mkdir -p /w
-/t/slowdisk /w %d %d %d
-rm -r /w/*
-/t/slowdisk /w %d 4 %d wide
+%s
 echo "slowdisk: end"
 poweroff -f
-""" % (secs, who, 1000 if kvm else 5000, secs // 2, 1000 if kvm else 2000)
+""" % ("cat /junk > /dev/null\n/t/slowdisk /w %d 1 %d map /junk" % (secs, 1000 if kvm else 2000) if mapped else
+       "/t/slowdisk /w %d %d %d\nrm -r /w/*\n/t/slowdisk /w %d 4 %d wide" % (secs, who, 1000 if kvm else 5000, secs // 2, 1000 if kvm else 2000))
 
 
 def main():
     os.makedirs(lc.out, exist_ok=True)
-    kernel, img = lc.vm.kernel(), lc.build("slowdisk", junk=0, mkfs=sys.argv[3:])
-    slow = os.environ.get("AIOS_SLOWDISK", "throttling.bps-write=10000000,throttling.iops-write=150")
-    drive = lambda d: ["-drive", "if=none,id=d,format=raw,file=%s,%s" % (d, slow), "-device", "virtio-blk-pci,drive=d"]
+    kernel, img = lc.vm.kernel(), lc.build("slowdisk", junk=400 if mapped else 0, mkfs=sys.argv[3:])
+    slow = os.environ.get("AIOS_SLOWDISK", "throttling.bps-write=%d,throttling.iops-write=150" % (3000000 if mapped else 10000000))
+    drive = lambda d: ["-drive", "if=none,id=d,format=raw,file=%s,%s" % (d, slow), "-device", "virtio-blk-pci,drive=d", *(["-m", "1G"] if mapped else [])]
     text = lc.boot(kernel, img, drive, lambda b: b"slowdisk: end" in b or b"end Kernel panic" in b, secs + secs // 2 + 300)
     open(os.path.join(lc.out, "run.log"), "w").write(text)
     os.remove(img)
     print("\n".join(re.findall(r"^(?:ok|FAIL|  +\d+ s:|slowdisk:|panic|watchdog).*", text, re.M)))
     m = re.findall(r"^slowdisk: (\d+) failed", text, re.M)
-    if len(m) != 2:
+    if len(m) != (1 if mapped else 2):
         print("FAIL the machine stopped: " + lc.last_words(text))
         print("slowdisk: 1 failed")
         return 1

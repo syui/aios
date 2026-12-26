@@ -1,6 +1,8 @@
 // おそいディスクに、たくさんの人が書きつづけても、ほかの人は止まらないか (test/slowdisk.py が、書きこみをしぼった QEMU の中で動かす)
 //   slowdisk DIR SECS [N [MS]]   SECS 秒、N 人 (既定 64、待ってよいのは MS ミリ秒まで: 既定 1000): 書く人たち (飛び飛びの 4 KiB、小さなファイルを作って消す、大きな write) と、時計の人
 //   slowdisk DIR SECS N MS wide  書く人は、大きなファイル (256 MiB) を上から書きつづける人と、小さなファイルを作って消す人だけ
+//   slowdisk DIR SECS 1 MS map FILE   書く人は、できているファイル FILE の写し (MAP_SHARED) に書きつづける人だけ。ログの人は、1 行ごとに
+//                                新しいファイルに書いて、名前を変える
 // 時計の人は、大きなロックの要る小さなシステムコール (ディスクはさわらない) を 1 ms ごとにして、いちばん長くかかった時間を言う
 // (Linux: 書く人だけが balance_dirty_pages で待つ)。ログの人は、同じディスクに 0.1 秒ごとに 1 行だけ足す: たくさん書く人のせいで
 // 長く待たないこと (Linux は書いた量に合わせて待たせる。wide ではいちばん長い待ち、ほかでは平均)。書いたものは、さいごに読んで
@@ -23,6 +25,7 @@ enum { B = 4096, MB = 1 << 20, SPAN = 40000, MAXW = 256 };
 // ログの人の待ち。since は、いま待っていれば、その始まり
 static struct { double worst, sum, since; unsigned long n; } *line;
 static int wide;
+static const char *map;
 static double now(void) {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
@@ -78,11 +81,28 @@ static void big(int me) {
     if (pwrite(fd, b, n, wide ? ops[me] % 16 * n : 0) != (ssize_t)n) die("big");
 }
 
+// ブロックのあるところへ写しから書くのは、フォルトだけ (場所をとらない)。FILE は、先に読んでキャッシュに入れておく (ディスクから
+// 読みながらでは、たまるほど速く書けない)
+static void mapped(int me) {
+  int fd = open(map, O_RDWR);
+  struct stat st;
+  if (fd < 0 || fstat(fd, &st)) die(map);
+  char *m = mmap(0, st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (m == MAP_FAILED) die("mmap");
+  for (unsigned long i = 1;; i++)
+    for (off_t at = 0; at < st.st_size; at += B) {
+      *(volatile unsigned long *)(m + at) = i;
+      if (at % (16 * MB) == 0) ops[me]++;
+    }
+}
+
 static void lines(void) {
   line->since = now();
   int fd = open("log", O_WRONLY | O_CREAT | O_APPEND, 0644);
   for (;; usleep(100000), line->since = now()) {
+    if (map && (close(fd), fd = open("log.new", O_WRONLY | O_CREAT | O_TRUNC, 0644)) < 0) die("log.new");
     if (dprintf(fd, "one line of a log\n") < 0) die("log");
+    if (map && rename("log.new", "log")) die("rename");
     double d = now() - line->since;
     line->since = 0;
     if (d > line->worst) line->worst = d;
@@ -99,8 +119,10 @@ int main(int argc, char **argv) {
   line = mmap(0, B, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   static void (*const mix[])(int) = {scatter, scatter, scatter, churn, churn, churn, big, scatter};
   static void (*const large[])(int) = {big, big, big, churn, big, big, big, churn};
-  wide = argc > 5 && !strcmp(argv[5], "wide");
-  void (*const *f)(int) = wide ? large : mix;
+  static void (*const maps[])(int) = {mapped, mapped, mapped, mapped, mapped, mapped, mapped, mapped};
+  if (argc > 6 && !strcmp(argv[5], "map")) map = argv[6];
+  wide = map || (argc > 5 && !strcmp(argv[5], "wide"));
+  void (*const *f)(int) = map ? maps : wide ? large : mix;
   pid_t p[MAXW];
   for (int i = 0; i < W; i++)
     if (!(p[i] = fork())) f[i % 8](i);

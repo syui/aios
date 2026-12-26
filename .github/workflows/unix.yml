@@ -106,6 +106,7 @@ jobs:
           # おそいディスクにたくさんの人が書いても、ほかの人は止まらず、機械も落ちないか
           AIOS_ACCEL=kvm python3 test/slowdisk.py
           AIOS_ACCEL=kvm python3 test/slowdisk.py 25 128 -O ^has_journal
+          AIOS_ACCEL=kvm python3 test/slowdisk.py map
 
       - name: SATA test
         # AHCI のディスク: 起こすまで触らない、起きて読み書き、捨てる、INTx、読めないセクタ
