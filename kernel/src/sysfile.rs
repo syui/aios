@@ -72,7 +72,7 @@ const O_NONBLOCK: u32 = 0o4000;
 const FIONBIO: u64 = 0x5421;
 
 /// いまのプロセスの umask (作るファイルの mode から外すもの)
-fn umask() -> u32 {
+pub fn umask() -> u32 {
     proc::current().files().umask
 }
 

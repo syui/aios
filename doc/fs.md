@@ -293,6 +293,25 @@ vfat (vfat.rs) は FAT12、FAT16、FAT32 (どれかは、Linux と同じに、FA
 loop (mount -o loop)。fsync と sync は、ディスクの書きこみのキャッシュも (loop なら、もとのファイルも) 出す。test/fatfull.c は loop で、test/badfat.py は
 それを区画で動かし、そのあとこわれた FAT を test/badfat.c でためす。
 
+### NTFS (読むだけ)
+
+ntfs.rs は、Windows のディスクや USB のメモリの NTFS を読むだけで見せる: mount -t ntfs3 DEV DIR (ntfs でも)。名前、日時、大きさ、
+印 (uid、gid、umask、fmask、dmask、nohidden、showmeta、nocase、iocharset=utf8)、リンクの行き先、inode の番号 (MFT の番号) は Linux の
+ntfs3 と同じ。書くときの印 (discard、prealloc など) は、受けるだけ。
+
+- **書く道がない。** 装置に書く関数を持たず、変える操作はみな EROFS。rw と言われても読むだけでマウントし、remount,rw でもそのまま
+  (Linux の squashfs と同じ。Linux の ntfs3 は書ける)。きれいに外していないディスクは、記録 ($LogFile) をやりなおさずに読み、
+  そう知らせる (さいごの変更は、ないことがある)
+- 読めるもの: 圧縮 (LZNT1)、すきま、書いていないところ (valid より先は 0)、分かれた属性 (属性の一覧)、512 バイトから 2 MiB の
+  クラスタ、1 KiB と 4 KiB のレコード、日本語や絵文字の名前。短い名前 (8.3) は、引けるが、ならべたときには出ない
+- リンク: シンボリックリンクは、見せる名前の \ を / に。ジャンクションは、マウントしたところからのパスに (ドライブの字は捨てる)
+- 読めないもの (EOPNOTSUPP): 暗号 (EFS)、compact /exe のもの (WOF)、重複除去。名前つきの中身 (ADS) と ACL は見せない
+- 近ごろ読んだ 64 KiB ずつを RAM の 64 分の 1 まで覚え、続けて読まれていれば 512 KiB まで先に読む。写したもの (mmap) は、プロセスの
+  あいだで分けあわない
+
+ディスクの中身は信じない (長さ、番号、場所、輪)。test/badntfs.py は、Windows が作った像 (test/ntfs.img.xz。作りかたは
+test/mkntfs.ps1) を、Windows から見た大きさ、sha256、日時の表 (test/ntfs.tsv) とくらべ、そのあと像をこわしながらためす。
+
 ### fstrim (FITRIM)
 
 ext4 の FITRIM (Linux の ext4_trim_fs): ファイルシステムのどのファイルの口からでも、struct fstrim_range の
