@@ -244,10 +244,12 @@ static void key(const char *what, int fd, const char *key, int code) {
     printf("deadusb: %s: %s\n", what, e ? strerror(e) : !seen ? "nothing came" : up ? "ok" : "stuck");
 }
 
-/// ポートがおかしくなる (qemu-inactive.patch の usb-hub の glitch と、xHCI の +0x400): ハブの 1 にキーボード、2 にディスク (sda)、
-/// ルートのポート 2 に sdb
+/// ポートがおかしくなる (qemu-inactive.patch の usb-hub の glitch と、xHCI の +0x400): ハブの 1 にキーボード、2 にディスク (a)、
+/// ルートのポート 2 にもう 1 つ (b)。sda と sdb のどちらになるかは、見つかった順
 static void ports(void) {
+    char at[300] = "";
     int k = keyboard(5), a = open("/dev/sda", O_RDWR | O_DIRECT), b = until("/dev/sdb", 1, 5) ? open("/dev/sdb", O_RDWR | O_DIRECT) : -1;
+    if (readlink("/sys/block/sda", at, sizeof at - 1) > 0 && !strstr(at, "-1.2:")) { int x = a; a = b, b = x; }
     if (k < 0 || a < 0 || b < 0) return (void)printf("deadusb: keyboard %d, disks %d %d\n", k, a, b);
     key("a key", k, "a", KEY_A);
     // 雑音で止まったポート: 同じキーボードのまま、また使える
