@@ -34,6 +34,8 @@ const MAX_PAGES: usize = crate::memlayout::MAX_RAM / PGSIZE;
 /// ページごとの、使っている人の数 (init が RAM のおしまいの表に置く)。大きなロックなしのページフォルト (vm.rs fast_fault)
 /// からも触るので atomic
 static REFS: crate::cell::Early<&'static [AtomicU32]> = crate::cell::Early::new(&[]);
+/// ページごとに、持つ人が書いておく数 (set_tag)
+static TAGS: crate::cell::Early<&'static [AtomicU32]> = crate::cell::Early::new(&[]);
 
 // [lockless]
 fn ref_slot(page: *mut u8) -> &'static AtomicU32 {
@@ -55,6 +57,18 @@ fn page_of(i: usize) -> *mut u8 {
 // [lockless]
 pub fn page_index(page: *mut u8) -> usize {
     idx_of(page)
+}
+
+/// ページが何のものか、持つ人が書いておく数 (Linux の struct page の index。ext4 のキャッシュはブロックの番号: 捨てるときに、列を
+/// さがさないで)。返しても消えないので、読む人が、いまもそうかを自分の表で見る
+// [lockless]
+pub fn set_tag(page: *mut u8, tag: u32) {
+    TAGS.get()[idx_of(page)].store(tag, Ordering::Relaxed);
+}
+
+// [lockless]
+pub fn tag(page: *mut u8) -> u32 {
+    TAGS.get()[idx_of(page)].load(Ordering::Relaxed)
 }
 
 /// RAM のページの数 (番号はこれより小さい)
@@ -317,10 +331,10 @@ pub fn init(early: usize) -> Option<*mut u8> {
         resv[j] = (a, b);
         nr += 1;
     }
-    // 表は RAM のおしまいに (ページの番号 0..hi で引く: 頭のしるしに 1 ビット、次と前と大きさに 8 バイト、参照の数に 4 バイト)。
+    // 表は RAM のおしまいに (ページの番号 0..hi で引く: 頭のしるしに 1 ビット、次と前と大きさに 8 バイト、参照の数と、持つ人の書く数に 4 バイトずつ)。
     // よける領域にかかれば、その下へ (上に残るすきまは使わない)
     let words = hi.div_ceil(64);
-    let tpages = (words * 8 + hi * 8 + hi * 4).div_ceil(PGSIZE);
+    let tpages = (words * 8 + hi * 8 + hi * 4 * 2).div_ceil(PGSIZE);
     let mut top = hi - tpages;
     while let Some(r) = resv[..nr].iter().rev().find(|r| r.0 < top + tpages && r.1 > top) {
         if r.0 < tpages {
@@ -334,8 +348,9 @@ pub fn init(early: usize) -> Option<*mut u8> {
     k.meta = unsafe { base.add(words * 8) } as *mut u64;
     unsafe {
         let refs = base.add(words * 8 + hi * 8);
-        ptr::write_bytes(refs, 0, hi * 4);
+        ptr::write_bytes(refs, 0, hi * 4 * 2);
         REFS.set(core::slice::from_raw_parts(refs as *const AtomicU32, hi));
+        TAGS.set(core::slice::from_raw_parts(refs.add(hi * 4) as *const AtomicU32, hi));
     }
     let n = pg_round_up(early) / PGSIZE;
     // early は、よける領域にかからないはじめのところに

@@ -1,6 +1,6 @@
 // cachestat (Linux 6.5 から): ファイルの範囲のページのうち、メモリにあるもの、まだ書いていないもの、いま書いているものの数。
 // 広い穴のあるファイルでもすぐに答える。書けるように開いたか、持ち主か、書いてよい人だけ (ほかの人が何を読んだかが
-// わかるので、EPERM)。捨てたもの (nr_evicted) は、aios は覚えていないので 0
+// わかるので、EPERM)。捨てたもの (nr_evicted) は test/workingset.c
 //   aios の中で: ./cachestat [DIR]  (DIR は ext4。なければ、いまいるところ)
 //   Linux とくらべる: test/ldiff.sh cachestat @home
 #define _GNU_SOURCE

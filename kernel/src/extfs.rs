@@ -906,13 +906,11 @@ impl Cache {
                 continue;
             }
             let x = o & !AHEAD;
-            // 写されているものは、表を引かずに後ろへ: 大きなファイルを写していると、何十万もつづく
-            let p = if kalloc::refs(p) > 1 {
-                p
-            } else {
-                let Some(&p) = self.map.get(&x) else { continue };
-                p
-            };
+            // 外したあとに残った印: ページはもう、ほかのもの。前は、読みなおしたばかりのブロックを、前の印の古さで捨てた。写されて
+            // いるものは表を引かずに (ページの札だけ見て) 後ろへ: 大きなファイルを写していると、何十万もつづく
+            if u32::try_from(x).is_ok_and(|t| kalloc::tag(p) != t) || kalloc::refs(p) <= 1 && self.map.get(&x) != Some(&p) {
+                continue;
+            }
             if spare && o != x {
                 self.order.push_back((x, p));
                 *left = left.saturating_sub(1);
@@ -962,22 +960,22 @@ impl Cache {
     }
 
     /// 入れもの s (memcg.rs の番号) と子孫が charge したブロックで、書いていなくて、だれも写していないものを、古いものから
-    /// n こまで捨てる (Linux の入れものの LRU の回収: groups)。先読みしたものは 1 度だけ見のがす (evict_within と同じ: これから
-    /// 使う。見のがさないと、写しているページは捨てられないので、読んだばかりのものから捨てては、また読んだ)。捨てた数。order に
-    /// 残ったものは、あとでまとめて片づける
-    fn evict_memcg(&mut self, s: u16, n: usize) -> usize {
+    /// n こまで捨てる (列は look こまで見る。Linux の入れものの LRU の回収: groups)。みな見るとき (look が MAX) は、先読みしたものを
+    /// 1 度だけ見のがす (evict_within と同じ: これから使う)。すこしずつ見るときは、列の順がそのまま古さなので、見のがさない (後ろへ
+    /// 回すと、もっと新しいものから捨てることになる)。捨てた数。order に残ったものは、あとでまとめて片づける
+    fn evict_memcg(&mut self, s: u16, n: usize, look: usize) -> usize {
         use crate::memcg::Next;
         let mut groups = core::mem::replace(&mut self.groups, crate::memcg::Lists::new());
         let mut freed = 0;
-        groups.walk(s, |c, o| {
+        groups.walk(s, look, |c, (o, page)| {
             if freed >= n {
                 return Next::Stop;
             }
             let x = o & !AHEAD;
-            // 外したあとにほかの入れものが読みなおしたものは、そちらの列にある
-            let Some(&p) = self.map.get(&x).filter(|p| crate::memcg::owner(**p) == c) else { return Next::Drop };
-            if o != x || kalloc::refs(p) > 1 || self.busy(x) {
-                return Next::Again(x);
+            // 外したあとに読みなおしたものは、後ろに (ほかの入れものなら、そちらの列に) もう 1 つある
+            let Some(&p) = self.map.get(&x).filter(|p| **p as usize == page && crate::memcg::owner(**p) == c) else { return Next::Drop };
+            if (o != x && look == usize::MAX) || kalloc::refs(p) > 1 || self.busy(x) {
+                return Next::Again((x, page));
             }
             self.map.remove(&x);
             self.unread(x, x + 1);
@@ -992,19 +990,37 @@ impl Cache {
         freed
     }
 
+    /// ps のうち、もうこの表だけが持っていて、書いていないものを捨てる (写しを外したばかりのもの: vm.rs の drop_unmapped_pages)。
+    /// 列には古い番号が残る (map にないのでとばす)。捨てた数
+    fn drop_pages(&mut self, ps: &[*mut u8]) -> usize {
+        let mut freed = 0;
+        for &p in ps {
+            let b = kalloc::tag(p) as u64;
+            if self.map.get(&b) != Some(&p) || kalloc::refs(p) > 1 || self.busy(b) {
+                continue;
+            }
+            self.map.remove(&b);
+            self.unread(b, b + 1);
+            kalloc::put(p);
+            crate::workingset::evicted(self.fs, b);
+            self.evictions += 1;
+            freed += 1;
+        }
+        self.tidy_order(freed);
+        freed
+    }
+
     /// 表に足したブロック b (ページは p) を、捨てる順の列 (order と、入れものに charge したものはその列) に。mark は AHEAD か 0
     // [lockless]
     fn enlist(&mut self, b: u64, p: *mut u8, mark: u64) {
         self.order.push_back((b | mark, p));
-        self.enlist_group(b | mark, p);
-    }
-
-    // [lockless]
-    fn enlist_group(&mut self, b: u64, p: *mut u8) {
-        self.groups.add(p, b);
+        let b = b | mark;
+        // drop_pages がページから引く (32 ビットに入らない番号は 0: 列をさがして捨てる)
+        kalloc::set_tag(p, u32::try_from(b & !AHEAD).unwrap_or(0));
+        self.groups.add(p, (b, p as usize));
         if self.groups.crowded(self.map.len()) {
             let map = &self.map;
-            self.groups.tidy(|b| map.get(&(b & !AHEAD)).copied());
+            self.groups.tidy(|&(b, page)| map.get(&(b & !AHEAD)).copied().filter(|p| *p as usize == page));
         }
     }
 
@@ -1118,18 +1134,18 @@ impl Cache {
             self.tidying = Some(BTreeSet::new());
         }
         for _ in 0..8 * n {
-            let x = match self.order.pop_front() {
-                Some((x, _)) if x != FENCE => x,
+            let (x, page) = match self.order.pop_front() {
+                Some(o) if o.0 != FENCE => o,
                 _ => {
                     self.tidying = None;
                     return;
                 }
             };
-            // 外したあとにまた入ったものは 2 度ある: 古いほうを残す
-            if let Some(&p) = self.map.get(&(x & !AHEAD))
+            // 外したあとにまた入ったものは 2 度ある: いまのページのほう (たまたま同じページなら、はじめの 1 つ) を残す
+            if self.map.get(&(x & !AHEAD)) == Some(&page)
                 && self.tidying.as_mut().is_some_and(|s| s.insert(x & !AHEAD))
             {
-                self.order.push_back((x, p));
+                self.order.push_back((x, page));
             }
         }
     }
@@ -1174,13 +1190,13 @@ struct Cache {
     /// cgroup の io に数えるディスク (block::io_disk)
     disk: u8,
     map: BTreeMap<u64, *mut u8>,
-    /// 入った順 (evict_one) に、(ブロック、入ったときのページ)。先読みで入ったものには AHEAD。ページは、表を引かずに参照の数を見る
-    /// ためだけ (外したあとは、もうほかのもののページかもしれない)
+    /// 入った順 (evict_one) に、(ブロック、入ったときのページ)。先読みで入ったものには AHEAD。外したあとも残るので、いまの表の
+    /// ページとちがえば古い印 (読みなおしたものは、あとにもう 1 つある)
     order: VecDeque<(u64, *mut u8)>,
     /// order の片づけのとちゅうなら、もう見たもの (tidy_order)
     tidying: Option<BTreeSet<u64>>,
-    /// memory の入れものごとの列 (evict_memcg)
-    groups: crate::memcg::Lists<u64>,
+    /// memory の入れものごとの列 (evict_memcg): order と同じ (ブロック、入ったときのページ)
+    groups: crate::memcg::Lists<(u64, usize)>,
     /// 眠ってディスクから読んでいるところ (read_begin)
     reading: Vec<InFlight>,
     /// まだディスクに書いていないメタデータのブロック (ジャーナルを通す)
@@ -2166,7 +2182,18 @@ impl ExtFs {
             shrink_each(n, |fs, n| fs.shrink(n, keep, look));
         });
         // memory の入れものの中の回収 (memory.max、memory.high、memory.reclaim) で、その入れもののブロックを捨てる
-        crate::vm::register_memcg_shrinker(|s, n| shrink_each(n, |fs, n| fs.shrink_memcg(s, n)));
+        crate::vm::register_memcg_shrinker(|s, n, look| shrink_each(n, |fs, n| fs.shrink_memcg(s, n, look)));
+        // 写しを外したばかりのページは、列をさがさずに捨てる
+        crate::vm::register_dropper(|id, ps| {
+            if crate::smp::fs_shared_here() && !crate::smp::fs_owned_here() {
+                return;
+            }
+            let e = fs_lock();
+            let fs = ROOT_FS.get().into_iter().chain(others(&e).iter()).find(|fs| fs.fs == id);
+            if let Some(mut c) = fs.and_then(|fs| fs.cache.try_borrow_mut()) {
+                c.drop_pages(ps);
+            }
+        });
         ExtInode::make(self, ROOT_INO)
     }
 
@@ -2202,9 +2229,9 @@ impl ExtFs {
 
     /// memory の入れもの s とその子孫が charge した、写していない書いたあとのブロックを n こまで捨てる (vm::reclaim_memcg の
     /// shrinker)。shrink と同じく、ext4 のロックをいっしょに持っているときと、キャッシュをさわっている途中なら何もしない
-    fn shrink_memcg(&self, s: u16, n: usize) -> usize {
+    fn shrink_memcg(&self, s: u16, n: usize, look: usize) -> usize {
         let Some(mut c) = self.cache.try_borrow_mut() else { return 0 };
-        c.evict_memcg(s, n)
+        c.evict_memcg(s, n, look)
     }
 
     /// まだディスクに書いていないブロック (メタデータと中身) と、いま書いているブロックのバイト数 (/proc/meminfo の
@@ -2481,7 +2508,8 @@ impl ExtFs {
                 match have {
                     Some(old) => {
                         c.release_page(b, old);
-                        c.enlist_group(b, p);
+                        c.enlist(b, p, 0);
+                        c.tidy_order(1);
                     }
                     None => c.enlist(b, p, 0),
                 }
@@ -3584,7 +3612,8 @@ impl ExtFs {
             match *o {
                 Some(o) => {
                     c.release_page(x, o);
-                    c.enlist_group(x, pages[i]);
+                    c.enlist(x, pages[i], 0);
+                    c.tidy_order(1);
                 }
                 None => c.enlist(x, pages[i], 0),
             }

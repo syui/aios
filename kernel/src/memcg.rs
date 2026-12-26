@@ -782,10 +782,10 @@ impl<K: Copy + Ord> Lists<K> {
         self.n = self.by.values().map(|q| q.len()).sum();
     }
 
-    /// 入れもの s とその子孫の列を、古いものから 1 周まで見る。f に (列の入れもの, 鍵)
-    pub fn walk(&mut self, s: u16, mut f: impl FnMut(u16, K) -> Next<K>) {
+    /// 入れもの s とその子孫の列を、古いものから、それぞれ look こまで (多くて 1 周) 見る。f に (列の入れもの, 鍵)
+    pub fn walk(&mut self, s: u16, look: usize, mut f: impl FnMut(u16, K) -> Next<K>) {
         for (&c, q) in self.by.iter_mut().filter(|(c, _)| descends(**c, s)) {
-            for _ in 0..q.len() {
+            for _ in 0..q.len().min(look) {
                 let Some(k) = q.pop_front() else { break };
                 match f(c, k) {
                     Next::Keep => q.push_back(k),
