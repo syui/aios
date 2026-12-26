@@ -1765,6 +1765,25 @@ fn port_range(s: &Inet) -> (u32, u32, bool) {
     (lo as u32, hi as u32 - lo as u32 + 1, s.port_range != 0)
 }
 
+/// connect が見はじめるところを、相手ごと (hash の下の 16 ビット) に進めたもの (Linux の table_perturb、RFC 6056 の 3.3.4)
+static PERTURB: [core::sync::atomic::AtomicU32; 1 << 16] = [const { core::sync::atomic::AtomicU32::new(0) }; 1 << 16];
+
+/// connect がどこから見るか: PERTURB の番号と、そこに足すもの (Linux の inet_sk_port_offset: 番地と相手のポートの、ひみつの鍵つきの
+/// hash)。同じ相手へは、つぎつぎに先のポートを使う: でたらめに選ぶと、閉じたばかりのポートをまた引き、相手の TIME_WAIT と同じ組で
+/// つなぐことがあった (300 回で 3 つほど)
+fn port_offset(s: &Inet) -> (usize, u32) {
+    static KEY: Bkl<Option<(u64, u64)>> = Bkl::new(None);
+    let key = *KEY.get().get_or_insert_with(|| (crate::rand::u64(), crate::rand::u64()));
+    let (a, b) = if s.v6 { (s.rcv6, s.daddr6) } else { (s.saddr as u128, s.daddr as u128) };
+    let mut m = [0u8; 42];
+    m[..16].copy_from_slice(&a.to_le_bytes());
+    m[16..32].copy_from_slice(&b.to_le_bytes());
+    m[32..34].copy_from_slice(&s.dport.to_le_bytes());
+    m[34..].copy_from_slice(&s.net.to_le_bytes());
+    let h = crate::rand::siphash(key, &m);
+    (h as usize % PERTURB.len(), (h >> 32) as u32)
+}
+
 /// 空いているポートを選ぶ。Linux と同じく TCP は bind (と listen) が奇数を先に (inet_csk_find_open_port)、connect が
 /// 偶数を先に (__inet_hash_connect: ip_local_port_range の下の端 32768 と同じ偶奇) 見る。でないと、bind(0) で取って閉じた
 /// ばかりのポートへの connect が、たまたま同じポートを自分に選んで自分につながる (self-connect: CI の test/inetsock.c の
@@ -1783,22 +1802,32 @@ fn get_port_for(u: &InetRef, snum: u16, connect: Option<u16>) -> Result<(), i64>
         return Ok(());
     }
     let (lo, range, own) = port_range(&u.borrow());
-    let mut r = [0u8; 4];
-    crate::rand::fill(&mut r);
-    let start = u32::from_le_bytes(r) % range;
+    let next = connect.map(|_| port_offset(&u.borrow()));
+    let start = next.map_or_else(crate::rand::u32, |(k, h)| h.wrapping_add(PERTURB[k].load(core::sync::atomic::Ordering::Relaxed))) % range;
     let found = if me.tcp {
         // はじめの偶奇 (connect は下の端と同じ、bind はちがうほう) の半分、それからもう一方。数が奇数でも、どれも見る (7.5 の
         // c7d11f97e8。7.4 までは、さいごの 1 つが空いていても EADDRINUSE になった)。IP_LOCAL_PORT_RANGE を決めたものの
         // connect は、偶奇を見ないで順に
         // (外とのつながりを閉じたのこりが、同じ相手のポートへ使っているものも選ばない)
         let free = |p: u16| Some(p) != connect && port_free(me.net, true, p) && !(me.net == 0 && net::closing(p, None, connect));
+        // connect は、つぎに同じ相手へつなぐときは、選んだところの先から (少しだけでたらめに飛ばす)
+        let went = |i: u32, step: u32| {
+            if let Some((k, _)) = next {
+                PERTURB[k].fetch_add((i.max(crate::rand::u32() % 8) + 1) * step, core::sync::atomic::Ordering::Relaxed);
+            }
+        };
         if own && connect.is_some() {
-            (0..range).map(|i| (lo + (start + i) % range) as u16).find(|&p| free(p))
+            (0..range).map(|i| (i, (lo + (start + i) % range) as u16)).find(|&(_, p)| free(p)).map(|(i, p)| {
+                went(i, 1);
+                p
+            })
         } else {
             let first = if connect.is_some() { 0 } else { 1 };
             [first, first ^ 1].into_iter().find_map(|par| {
                 let half = (range - par).div_ceil(2);
-                (0..half).map(|i| (lo + ((start / 2 + i) % half) * 2 + par) as u16).find(|&p| free(p))
+                let (i, p) = (0..half).map(|i| (i, (lo + ((start / 2 + i) % half) * 2 + par) as u16)).find(|&(_, p)| free(p))?;
+                went(i, 2);
+                Some(p)
             })
         }
     } else {
