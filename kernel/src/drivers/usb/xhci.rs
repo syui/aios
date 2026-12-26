@@ -709,10 +709,11 @@ impl Hcd for Hc {
         RootHub { product: "xHCI Host Controller", driver: "xhci-hcd", tt: true, ltm: self.ltc }
     }
 
+    /// USB 2 は 31、USB 3 は 15 まで: ハブの記述子に入るだけ (Linux の xhci_setup_port_arrays)
     fn ports(&self, ss: bool) -> Vec<u32> {
-        let major = if ss { 3 } else { 2 };
+        let (major, most) = if ss { (3, 15) } else { (2, 31) };
         let mine = |p: u32| self.protos.iter().any(|&(m, first, n)| m == major && p >= first && p < first + n) || (self.protos.is_empty() && !ss);
-        (1..=self.ports).filter(|&p| mine(p)).collect()
+        (1..=self.ports).filter(|&p| mine(p)).take(most).collect()
     }
 
     fn start(&mut self) {
@@ -859,6 +860,10 @@ impl Hcd for Hc {
     fn add(&mut self, at: &At) -> Result<u32, &'static str> {
         let e = self.command_rest([0, 0, 0, TRB_ENABLE_SLOT << 10], true).map_err(|_| "Enable Slot failed")?;
         let slot = e[3] >> 24;
+        // 0 の番地の表には、コントローラの使うページが入っている
+        if slot == 0 {
+            return Err("Enable Slot gave no slot");
+        }
         let pages = (crate::kalloc::alloc(), crate::kalloc::alloc(), Ring::new());
         let (Some(out), Some(in_ctx), Some(ep0)) = pages else {
             for p in [pages.0, pages.1].into_iter().flatten() {
@@ -1192,7 +1197,11 @@ impl Hcd for Hc {
                 },
             };
             if typ(&e) == EV_PORT_STATUS {
-                out.push(Event::Port(e[0] >> 24));
+                // ないポートの知らせはすてる (Linux の handle_port_status)
+                match e[0] >> 24 {
+                    port if (1..=self.ports).contains(&port) => out.push(Event::Port(port)),
+                    port => println!("xhci: port change event with invalid port {}", port),
+                }
                 continue;
             }
             if let Some((at, end)) = &mut self.slow
