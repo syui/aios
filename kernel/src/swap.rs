@@ -153,6 +153,12 @@ pub fn on(src: Source, name: String) -> Result<(), i64> {
         return Err(-EBUSY);
     }
     let i = areas().iter().position(|a| a.is_none()).ok_or(-EPERM)?;
+    // マウントしているものなどは、だめ (Linux の claim_swapfile)
+    if let Source::Part(p) = &src
+        && block::claimed(p)
+    {
+        return Err(-EBUSY);
+    }
     let k = key(&src);
     let (part, map, file, max) = match src {
         Source::Part(p) => (p, Vec::new(), None, p.len as usize * SECTOR / PGSIZE),
@@ -742,7 +748,7 @@ pub fn totals() -> (usize, usize) {
 
 /// 区画 p をスワップに使っているか (block.rs: 使っている区画は捨てない)
 pub fn uses_part(p: &crate::block::Part) -> bool {
-    areas().iter().flatten().any(|a| a.file.is_none() && a.part == *p)
+    areas().iter().flatten().any(|a| a.file.is_none() && (a.part.disk, a.part.num) == (p.disk, p.num))
 }
 
 /// /proc/swaps

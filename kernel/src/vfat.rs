@@ -1,4 +1,4 @@
-// FAT16 / FAT32 (vfat)。ESP やラズパイの boot の区画を /boot に入れて、aipkg で
+// FAT12 / FAT16 / FAT32 (vfat)。ESP やラズパイの boot の区画を /boot に入れて、aipkg で
 // カーネル (/boot/Image) を入れかえられるようにする
 //
 // 長い名前 (LFN) を読み書きする。8.3 に収まる名前は短い名前だけにし、小文字は
@@ -90,14 +90,15 @@ pub struct FatFs {
     dev: Dev,
     /// ディスクに書いて、まだ書きこみのキャッシュを出していない (sync で出す)
     cached: Cell<bool>,
-    fat32: bool,
+    /// FAT の 1 つの大きさ (12、16、32 ビット)
+    bits: u8,
     /// クラスタの大きさ (バイト)
     csize: usize,
     /// セクタの番号 (区画の中)
     fat_start: u64,
     fat_sectors: u64,
     nfats: u64,
-    /// FAT16 のルートディレクトリ (決まった場所) と、そのエントリ数
+    /// FAT12 と FAT16 のルートディレクトリ (決まった場所) と、そのエントリ数
     root_start: u64,
     root_entries: usize,
     data_start: u64,
@@ -167,7 +168,7 @@ impl Drop for FatFs {
     }
 }
 
-/// ディレクトリの中のエントリの場所: (ディレクトリの最初のクラスタ (0 は FAT16 のルート), 何番目か)
+/// ディレクトリの中のエントリの場所: (ディレクトリの最初のクラスタ (0 は FAT12 と FAT16 のルート), 何番目か)
 #[derive(Clone, Copy, PartialEq)]
 struct Loc {
     dir: u32,
@@ -242,7 +243,7 @@ pub fn mount_dev(source: Option<&str>, _data: &str, ro: bool) -> Result<InodeRef
     let (dev, dev_ro) = match block::part_of_dev(bd.0, bd.1) {
         Some(p) => {
             let ro = block::read_only(&p);
-            (Dev::Part(p, block::DiskRef::new(p.disk)), ro)
+            (Dev::Part(p, block::DiskRef::new(&p, true)?), ro)
         }
         None => {
             let Kind::Ops(o) = crate::file::open_blkdev(bd.0, bd.1, if ro { crate::file::O_RDONLY } else { crate::file::O_RDWR })? else { return Err(-6) };
@@ -265,9 +266,11 @@ pub fn mount_dev(source: Option<&str>, _data: &str, ro: bool) -> Result<InodeRef
 }
 
 impl FatFs {
-    /// 区画 p の FAT を開く
+    /// 起動のときに、区画 p の FAT を開く (あとから同じ装置をマウントする人とは、同じものを使う)
     pub fn mount(p: Part) -> Result<Rc<FatFs>, &'static str> {
-        Self::open(Dev::Part(p, block::DiskRef::new(p.disk)))
+        let fs = Self::open(Dev::Part(p, block::DiskRef::new(&p, true).map_err(|_| "busy")?))?;
+        MOUNTED.get().push((block::dev_of_part(&p), Rc::downgrade(&fs)));
+        Ok(fs)
     }
 
     fn open(dev: Dev) -> Result<Rc<FatFs>, &'static str> {
@@ -284,10 +287,9 @@ impl FatFs {
             0 => u32_at(&bs, 32) as u64,
             n => n as u64,
         };
-        let fat_sectors = match u16_at(&bs, 22) {
-            0 => u32_at(&bs, 36) as u64,
-            n => n as u64,
-        };
+        // FAT32 かは、クラスタの数でなく、FAT16 の大きさのところが 0 かで (Linux の fat_fill_super。小さな ESP の FAT32 もある)
+        let fat32 = u16_at(&bs, 22) == 0;
+        let fat_sectors = if fat32 { u32_at(&bs, 36) } else { u16_at(&bs, 22) as u32 } as u64;
         // Linux の fat_read_bpb と同じ見かた
         if !spc.is_power_of_two() || nfats == 0 || fat_sectors == 0 || reserved == 0 || root_entries % (SECTOR / 32) != 0 {
             return Err("not FAT");
@@ -300,19 +302,23 @@ impl FatFs {
             return Err("the FAT does not fit in the disk");
         }
         let clusters = (total - data_start) / spc as u64;
-        if clusters < 4085 {
-            return Err("FAT12 is not supported");
-        }
-        let fat32 = clusters >= 65525;
+        let (bits, most) = match clusters {
+            _ if fat32 => (32, 0x0fff_fff6),
+            ..=0xff4 => (12, 0xff4),
+            _ => (16, 0xfff4),
+        };
         // FAT にのるだけ (Linux の fat_fill_super の fat_clusters)
-        let each = if fat32 { 4 } else { 2 };
-        let clusters = clusters.min((fat_sectors * SECTOR as u64 / each).saturating_sub(2)).min(if fat32 { 0x0fff_fff5 } else { 0xfff4 }) as u32;
+        let clusters = clusters.min((fat_sectors * SECTOR as u64 * 8 / bits).saturating_sub(2));
+        if clusters == 0 || clusters > most {
+            return Err("too many clusters");
+        }
+        let clusters = clusters as u32;
         let root_cluster = if fat32 { u32_at(&bs, 44) } else { 0 };
         if fat32 && !(2..clusters as u64 + 2).contains(&(root_cluster as u64)) {
             return Err("bad root cluster");
         }
         // 覚えるのは、クラスタのある分だけ (大きさは FAT の言うままなので、とれなければマウントをことわる)
-        let mut fat = crate::heap::try_vec(((clusters as usize + 2) * each as usize).next_multiple_of(SECTOR), true).map_err(|_| "out of memory")?;
+        let mut fat = crate::heap::try_vec(((clusters as usize + 2) * bits as usize).div_ceil(8).next_multiple_of(SECTOR), true).map_err(|_| "out of memory")?;
         for (i, chunk) in fat.chunks_mut(IO_MAX).enumerate() {
             dev.read(fat_start + (i * IO_MAX / SECTOR) as u64, chunk).map_err(|_| UNREADABLE)?;
         }
@@ -330,7 +336,7 @@ impl FatFs {
             id,
             dev,
             cached: Cell::new(false),
-            fat32,
+            bits: bits as u8,
             csize: spc * SECTOR,
             fat_start,
             fat_sectors,
@@ -358,7 +364,11 @@ impl FatFs {
     }
 
     pub fn kind(&self) -> &'static str {
-        if self.fat32 { "FAT32" } else { "FAT16" }
+        match self.bits {
+            12 => "FAT12",
+            16 => "FAT16",
+            _ => "FAT32",
+        }
     }
 
     pub fn root(self: &Rc<Self>) -> InodeRef {
@@ -454,7 +464,11 @@ impl FatFs {
     }
 
     fn eoc(&self) -> u32 {
-        if self.fat32 { 0x0fff_ffff } else { 0xffff }
+        match self.bits {
+            12 => 0xfff,
+            16 => 0xffff,
+            _ => 0x0fff_ffff,
+        }
     }
 
     /// 鎖の終わりか。このディスクにないクラスタ (こわれた FAT) も、そこで切れているとする
@@ -464,10 +478,12 @@ impl FatFs {
 
     fn next(&self, c: u32) -> u32 {
         let f = self.fat.borrow();
-        if self.fat32 {
-            u32_at(&f, c as usize * 4) & 0x0fff_ffff
-        } else {
-            u16_at(&f, c as usize * 2) as u32
+        let c = c as usize;
+        match self.bits {
+            // 3 バイトに 2 つ
+            12 => (u16_at(&f, c * 3 / 2) as u32 >> (c % 2 * 4)) & 0xfff,
+            16 => u16_at(&f, c * 2) as u32,
+            _ => u32_at(&f, c * 4) & 0x0fff_ffff,
         }
     }
 
@@ -485,20 +501,29 @@ impl FatFs {
                 ch.clear();
             }
         }
-        let off = {
+        let (off, n) = {
             let mut f = self.fat.borrow_mut();
-            if self.fat32 {
-                let o = c as usize * 4;
-                let old = u32_at(&f, o) & 0xf000_0000;
-                f[o..o + 4].copy_from_slice(&(old | (v & 0x0fff_ffff)).to_le_bytes());
-                o
-            } else {
-                let o = c as usize * 2;
-                f[o..o + 2].copy_from_slice(&(v as u16).to_le_bytes());
-                o
+            let c = c as usize;
+            match self.bits {
+                12 => {
+                    // となりの 4 ビットはそのまま。セクタをまたぐことがある
+                    let (o, sh) = (c * 3 / 2, c % 2 * 4);
+                    let new = u16_at(&f, o) & !(0xfff << sh) | (v as u16 & 0xfff) << sh;
+                    f[o..o + 2].copy_from_slice(&new.to_le_bytes());
+                    (o, 2)
+                }
+                16 => {
+                    f[c * 2..c * 2 + 2].copy_from_slice(&(v as u16).to_le_bytes());
+                    (c * 2, 2)
+                }
+                _ => {
+                    let old = u32_at(&f, c * 4) & 0xf000_0000;
+                    f[c * 4..c * 4 + 4].copy_from_slice(&(old | (v & 0x0fff_ffff)).to_le_bytes());
+                    (c * 4, 4)
+                }
             }
         };
-        self.dirty.borrow_mut().insert((off / SECTOR) as u64);
+        self.dirty.borrow_mut().extend([(off / SECTOR) as u64, ((off + n - 1) / SECTOR) as u64]);
         self.touched();
         Ok(())
     }
@@ -741,11 +766,11 @@ impl FatFs {
 
     // ---- ディレクトリのエントリ ----
 
-    /// ディレクトリ (dir は最初のクラスタ、0 は FAT16 のルート) の idx 番目のエントリの (セクタ, その中の位置)。
+    /// ディレクトリ (dir は最初のクラスタ、0 は FAT12 と FAT16 のルート) の idx 番目のエントリの (セクタ, その中の位置)。
     /// 足りなければ extend のときクラスタを足す
     fn entry_pos(&self, dir: u32, idx: usize, extend: bool) -> Result<Option<(u64, usize)>, i64> {
         let byte = idx * 32;
-        if dir == 0 && !self.fat32 {
+        if dir == 0 && self.bits != 32 {
             if idx >= self.root_entries {
                 return if extend { Err(-ENOSPC) } else { Ok(None) };
             }

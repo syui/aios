@@ -1,5 +1,5 @@
-// vfat で、しくじった操作や名前を変えることがデータをなくさないか (Linux と同じ答え)。16 MiB の FAT16 の像を作ってマウントする
-// (root で)。引数はブロック装置 (中身は消える。test/badfat.py が区画で動かす) か、像を置くディレクトリ (loop で):
+// vfat で、しくじった操作や名前を変えることがデータをなくさないか (Linux と同じ答え)。16 MiB までの FAT の像 (FAT12、FAT16 と、
+// クラスタの少ない FAT32) を作ってマウントする (root で)。引数はブロック装置 (中身は消える。test/badfat.py が区画で動かす) か、像を置くディレクトリ (loop で):
 //   - 開いたまま消したファイルは読み書きでき、ほかのファイルを作っても混ざらない。閉じればクラスタが返る
 //   - 名前を変えても、開いた口と inode の番号はそのまま。もうあるものへの rename は置きかえ。自分の中へは EINVAL
 //   - 大文字と小文字だけがちがう名前への rename
@@ -19,33 +19,45 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int bad;
 #define CHECK(x, ...) do { if (!(x)) { bad++; printf("FAIL %d: ", __LINE__); printf(__VA_ARGS__); printf(" (errno %d)\n", errno); fflush(stdout); } } while (0)
 
-#define SECS 32768
 #define SPC 4
 #define CL (SPC * 512)
 
+static int bits;
+static int secs(void) { return bits == 12 ? 16000 : 32768; }
+
 static void image(int fd) {
   uint8_t s[512] = { 0xeb, 0x3c, 0x90, 'a', 'i', 'o', 's', ' ', ' ', ' ', ' ' };
-  int fat = 32;
+  int fat = bits == 12 ? 12 : bits == 16 ? 32 : 64, res = bits == 32 ? 32 : 1;
   s[11] = 0; s[12] = 2;        // 512
   s[13] = SPC;
-  s[14] = 1;                   // reserved
+  s[14] = res;                 // reserved
   s[16] = 2;                   // FAT の数
-  s[17] = 0; s[18] = 2;        // 根のエントリ 512
-  s[19] = SECS & 255; s[20] = SECS >> 8;
+  s[18] = bits == 32 ? 0 : 2;  // 根のエントリ 512
+  s[19] = secs() & 255; s[20] = secs() >> 8;
   s[21] = 0xf8;
-  s[22] = fat;
+  s[22] = bits == 32 ? 0 : fat;
   s[24] = 32; s[26] = 64;
-  s[36] = 0x80; s[38] = 0x29; s[39] = 1;
-  memcpy(s + 43, "FATFULL    FAT16   ", 19);
+  int at = bits == 32 ? 64 : 36;
+  s[at] = 0x80; s[at + 2] = 0x29; s[at + 3] = 1;
+  if (bits == 32) s[36] = fat, s[44] = 2, s[48] = 1; // FAT の長さ、根のクラスタ、空きの数のセクタ
+  sprintf((char *)s + at + 7, "FATFULL    FAT%d   ", bits);
   s[510] = 0x55; s[511] = 0xaa;
   CHECK(pwrite(fd, s, 512, 0) == 512, "pwrite");
-  uint8_t f[4] = { 0xf8, 0xff, 0xff, 0xff };
-  CHECK(pwrite(fd, f, 4, 512) == 4 && pwrite(fd, f, 4, 512 * (1 + fat)) == 4, "pwrite");
+  if (bits == 32) {
+    uint8_t i[512] = "RRaA";
+    memcpy(i + 484, "rrAa", 4), memset(i + 488, 0xff, 8);
+    i[510] = 0x55; i[511] = 0xaa;
+    CHECK(pwrite(fd, i, 512, 512) == 512, "pwrite");
+  }
+  uint8_t f[12] = { 0xf8, 0xff, 0xff, bits == 32 ? 0x0f : bits == 16 ? 0xff : 0 }, last[] = { 0xff, 0xff, 0xff, 0x0f, 0xff, 0xff, 0xff, 0x0f };
+  if (bits == 32) memcpy(f + 4, last, 8);
+  CHECK(pwrite(fd, f, 12, 512 * res) == 12 && pwrite(fd, f, 12, 512 * (res + fat)) == 12, "pwrite");
 }
 
 static char at[64], dev[32];
@@ -100,8 +112,7 @@ static ino_t ino(const char *p) {
   return st.st_ino;
 }
 
-int main(int c, char **v) {
-  if (c < 2) return printf("usage: fatfull DEV | DIR\n"), 2;
+static int run(char **v) {
   char img[300], b[8192];
   struct stat st;
   int fd, l = -1;
@@ -118,7 +129,7 @@ int main(int c, char **v) {
   } else {
     snprintf(img, sizeof img, "%s/fatfull.img", v[1]);
     fd = open(img, O_RDWR | O_CREAT | O_TRUNC, 0600);
-    CHECK(fd >= 0 && !ftruncate(fd, SECS * 512), "open");
+    CHECK(fd >= 0 && !ftruncate(fd, secs() * 512), "open");
     image(fd);
     int ctl = open("/dev/loop-control", O_RDWR), n = ctl < 0 ? -1 : ioctl(ctl, LOOP_CTL_GET_FREE);
     snprintf(dev, sizeof dev, "/dev/loop%d", n);
@@ -278,6 +289,21 @@ int main(int c, char **v) {
   CHECK(!chdir("/") && !umount(at), "umount");
   rmdir(at);
   close(l);
-  printf("%s\n", bad ? "FAIL" : "ok");
+  printf("%s FAT%d\n", bad ? "FAIL" : "ok", bits);
   return bad != 0;
+}
+
+int main(int c, char **v) {
+  if (c < 2) return printf("usage: fatfull DEV | DIR\n"), 2;
+  int st = 0, r;
+  for (int i = 0; i < 3 && !st; i++) {
+    bits = (int[]){ 16, 12, 32 }[i];
+    fflush(stdout);
+    pid_t p = fork();
+    if (!p) exit(run(v));
+    if (waitpid(p, &r, 0) != p) return 2;
+    st = WIFEXITED(r) ? WEXITSTATUS(r) : 2;
+  }
+  printf("%s\n", st ? "FAIL" : "ok");
+  return st;
 }

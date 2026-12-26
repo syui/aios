@@ -1015,7 +1015,7 @@ pub fn init() -> bool {
     crate::timer::every(1, poll);
     crate::syscall::at_reboot(shutdown);
     crate::file::register_blkdev(block::SD_MAJOR, |mi, fl| {
-        block::part_of_dev(block::SD_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(block::BlockFile::new(p, fl)))))
+        block::open_dev(block::SD_MAJOR, mi, fl)
     });
     for k in 0..PORTS.get().len() {
         attach(k);
@@ -1247,8 +1247,7 @@ fn attach(k: usize) {
         io: Vec::new(),
         hw,
         seq: 0,
-        uuids: Vec::new(),
-        kinds: Vec::new(),
+        info: Vec::new(),
         dead: false,
         lost: false,
         opens: 0,
