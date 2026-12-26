@@ -445,6 +445,11 @@ pub fn console_loglevel() -> u8 {
     SYSLOG.lock().console
 }
 
+/// 同じく、変える (SysRq の 0-9)
+pub fn set_console_loglevel(n: u8) {
+    SYSLOG.lock().console = n;
+}
+
 /// ためてあるもの (古いものが消えて途中から始まるなら、最初の行の残りは捨てる)
 pub fn text() -> String {
     let r = RING.lock();

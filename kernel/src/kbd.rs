@@ -1,6 +1,6 @@
 // 画面のコンソールのキーボード (Linux の drivers/tty/vt/keyboard.c と defkeymap.map の、US の並び): コンソールが画面にあるあいだ
 // (fbcon.rs。シリアルの口のない PC)、キーを字にしてコンソールの端末の入力に。GPU のドライバが画面を持つか、だれかが EVIOCGRAB
-// したら渡さない。まだ: ほかの並び、CapsLock の明かり、SysRq
+// したら渡さない。まだ: ほかの並び、CapsLock の明かり
 use crate::tty;
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 

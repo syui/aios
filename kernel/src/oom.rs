@@ -288,6 +288,15 @@ pub fn kill_member(tgid: u32) {
     MEMCG_KILLS.fetch_add(1, Relaxed);
 }
 
+/// 頼まれて (SysRq の f: Linux の moom_callback)、いちばんメモリを持っているものを、足りていても 1 つ終わらせる。いなければ false
+pub fn manual() -> bool {
+    let best = biggest();
+    if let Some(b) = best {
+        kill(b, format_args!("SysRq"));
+    }
+    best.is_some()
+}
+
 fn kill((tgid, rss, comm): (u32, usize, [u8; 16]), why: core::fmt::Arguments) {
     let name = core::str::from_utf8(&comm).unwrap_or("?").trim_end_matches('\0');
     crate::println!("oom: killed pid {} ({}) holding {} pages, to free memory: {}", tgid, name, rss, why);

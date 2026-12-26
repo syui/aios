@@ -1580,6 +1580,22 @@ fn sched_set(p: &mut proc::Proc, a: &SchedAttr) -> R {
     Ok(0)
 }
 
+/// 実時間のものをみな、ふつうのものに。負の nice も 0 に (SysRq の n: Linux の normalize_rt_tasks)
+pub fn normalize_rt_tasks() {
+    for p in proc::live().filter(|p| p.state != proc::State::Unused && p.state != proc::State::Zombie && !p.kthread) {
+        if matches!(p.policy, 1 | 2) {
+            let old = crate::rt::prio(p);
+            (p.policy, p.rt_priority) = (0, 0);
+            crate::rt::changed(p, old);
+        } else if p.nice >= 0 {
+            continue;
+        }
+        p.nice = 0;
+        proc::weight_changed(p);
+        crate::futex::prio_changed(p.pid);
+    }
+}
+
 /// sched_setscheduler と sched_setparam (Linux の do_sched_setscheduler と _sched_setscheduler: param がないか pid が
 /// 負なら EINVAL、読めなければ EFAULT、いなければ ESRCH。nice と slice はそのまま。policy の SCHED_RESET_ON_FORK の印)
 fn do_sched_setscheduler(pid: i32, policy: i32, param: usize) -> R {
@@ -3335,6 +3351,11 @@ fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
     let _ = crate::vfs::sync_all_wait();
     crate::vfs::sync_all();
     crate::vfs::settle_all();
+    stop_machine(off)
+}
+
+/// 装置に知らせて、電源を切る (off) か、起こしなおす。書き出しは、呼ぶ人が先に
+pub fn stop_machine(off: bool) -> ! {
     println!("aios: {}", if off { "power off" } else { "restart" });
     for h in &AT_REBOOT {
         let f = h.load(Ordering::Acquire);

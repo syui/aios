@@ -1283,6 +1283,8 @@ pub struct ExtFs {
     dir_nlink: bool,
     /// 書けない (未対応の機能、回復の要るジャーナル)
     ro: bool,
+    /// 使っている人がいるまま、読むだけにした (Inode::seal)
+    sealed: core::sync::atomic::AtomicBool,
     /// ちぎれずに書ける大きさ (Linux の s_awu_min と s_awu_max: ext4_atomic_write_init)。できなければ (0, 0)
     awu: (u32, u32),
     /// sparse_super2 の写しのあるグループ
@@ -1883,6 +1885,7 @@ impl ExtFs {
                 if ro_compat & RO_HUGE_FILE != 0 { res } else { res.min(((u32::MAX as u64) >> (bits - 9)) << bits) }
             },
             ro,
+            sealed: core::sync::atomic::AtomicBool::new(false),
             awu: atomic_units(bsize, incompat & INCOMPAT_EXTENTS != 0),
             sparse_super: ro_compat & RO_SPARSE_SUPER != 0 && u32_at(&sb, 92) & COMPAT_SPARSE_SUPER2 == 0,
             backups,
@@ -2204,7 +2207,12 @@ impl ExtFs {
     }
 
     fn check_rw(&self) -> Result<(), i64> {
-        if self.ro { Err(-EROFS) } else { Ok(()) }
+        if self.no_write() { Err(-EROFS) } else { Ok(()) }
+    }
+
+    // [lockless]
+    fn no_write(&self) -> bool {
+        self.ro || self.sealed.load(Ordering::Relaxed)
     }
 
     // ---- ブロック ----
@@ -4173,7 +4181,7 @@ impl ExtFs {
     /// トランザクションが空くのを待つ jbd2 の start_this_handle)。書き出しのスレッドだけを待つと、そのスレッドが FUSE の
     /// デーモンを待ち、デーモンがここで待つことがある
     fn make_room(&self, most: usize) {
-        if self.ro || !crate::proc::may_throttle() {
+        if self.no_write() || !crate::proc::may_throttle() {
             return;
         }
         let _e = fs_lock();
@@ -4270,6 +4278,9 @@ impl ExtFs {
     /// data なら fdatasync: inode の時刻だけのためにはコミットしない (Linux の i_datasync_tid)。who があれば、そのファイルの
     /// fsync: ほかのファイルの中身は待たない (extlate.rs)
     fn flush_for(&self, data: bool, who: Option<u32>) -> Result<(), i64> {
+        if self.sealed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         // 眠って書いてよいところ (proc::flush_sleepable: fsync、sync) か。その印はここで取る: 中で呼ぶ書き出し
         // (MAP_SHARED のページを書くときの maybe_flush など) は眠らせない
         let saved = crate::proc::flush_sleep_take();
@@ -4526,11 +4537,24 @@ impl ExtFs {
     /// みな書いて、ジャーナルを空にし、回復の印を消す (きれいに止める: jbd2 の journal_settle)。書けないものがのこれば、印はのこす
     pub fn settle(&self) -> Result<(), i64> {
         let _e = fs_lock();
-        if self.ro || self.flushing.get() != 0 {
+        if self.no_write() || self.flushing.get() != 0 {
             return Ok(());
         }
         self.flush_inner(false, false, &Times::all())?;
         self.journal_settle()
+    }
+
+    /// Inode::seal
+    fn seal(&self, on: bool) {
+        let _e = fs_lock();
+        while on && self.flushing.get() != 0 {
+            crate::proc::sleep_nointr(self.flush_chan());
+        }
+        // (書けなくても、止める)
+        if on && let Err(e) = self.settle() {
+            println!("extfs: cannot mark the file system clean: error {}", e);
+        }
+        self.sealed.store(on, Ordering::Relaxed);
     }
 
     fn flush_chan(&self) -> usize {
@@ -6451,7 +6475,7 @@ impl ExtFs {
             crate::file::FAST_WRITE[i].fetch_add(1, Ordering::Relaxed);
             None
         };
-        if self.ro || buf.is_empty() || buf.len() > FAST_APPEND_MAX || self.bsize != PGSIZE || !self.extents {
+        if self.no_write() || buf.is_empty() || buf.len() > FAST_APPEND_MAX || self.bsize != PGSIZE || !self.extents {
             return refuse(4);
         }
         // io.max をこえて書いた人は、ふつうの道で待つ (blkcg::wait)
@@ -6736,7 +6760,7 @@ impl ExtFs {
     /// 書けないあいだに) 取る: statc::learn_new が、ext4 のロックをひとりで取って meta を引かずにすむように
     // [lockless]
     pub fn fast_create(self: &Rc<Self>, dir: u32, name: &str, mode: u32, c: &crate::cred::Cred) -> Option<(InodeRef, crate::file::Stat, u64)> {
-        if self.ro || name.len() > 255 || name.is_empty() || name == "." || name == ".." || self.fast_room().is_none() {
+        if self.no_write() || name.len() > 255 || name.is_empty() || name == "." || name == ".." || self.fast_room().is_none() {
             return None;
         }
         // ディレクトリをなめてから書きかえるまで、ほかの作る・消すを入れない (いっしょに持つものどうし: Linux の i_rwsem)
@@ -6798,7 +6822,7 @@ impl ExtFs {
     /// ふつうの道が、パスの覚えを捨ててから (forget_path) 消す
     // [lockless]
     pub fn fast_unlink(&self, dir: u32, name: &str, c: &crate::cred::Cred) -> FastUnlink {
-        if self.ro || name.is_empty() || name == "." || name == ".." || self.fast_room().is_none() {
+        if self.no_write() || name.is_empty() || name == "." || name == ".." || self.fast_room().is_none() {
             return FastUnlink::No;
         }
         let alone = !shared_here();
@@ -6960,7 +6984,7 @@ impl ExtFs {
     // [lockless]
     pub fn fast_open(self: &Rc<Self>, dir: u32, name: &str, ino: u32, perm: u32, want_dir: bool, c: &crate::cred::Cred) -> Option<InodeRef> {
         let write = perm & crate::cred::W != 0;
-        if (write && self.ro) || (write && want_dir) {
+        if (write && self.no_write()) || (write && want_dir) {
             return None;
         }
         let _d = dir_lock(dir);
@@ -8703,6 +8727,11 @@ impl Inode for ExtInode {
         if let Err(e) = self.fs.settle() {
             println!("extfs: cannot mark the file system clean: error {}", e);
         }
+    }
+
+    fn seal(&self, on: bool) -> bool {
+        self.fs.seal(on);
+        true
     }
 
     fn max_bytes(&self) -> u64 {

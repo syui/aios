@@ -3,6 +3,7 @@
 //   /proc/sys/kernel/hostname                uname の nodename (sethostname と同じ)
 //   /proc/sys/kernel/ostype, osrelease       読むだけ
 //   /proc/sys/kernel/panic, softlockup_panic 落ちたとき起こしなおすまでの秒数と、止まった CPU で落ちるか (lastwords.rs)
+//   /proc/sys/kernel/sysrq                   キーボードの SysRq のどれを許すか (0、1、印の組: sysrq.rs)
 //   /proc/sys/kernel/sched_timeslice_ms      ほかに順番をゆずるまで走る長さ (tick の倍数に切り上げ)
 //   /proc/sys/kernel/sched_rr_timeslice_ms   SCHED_RR のものが、同じ優先度のものにゆずるまで走る長さ
 //   /proc/sys/kernel/sched_wakeup_preempt    1 なら、起こされたものが CPU を使い続けているものに割りこむ
@@ -336,6 +337,11 @@ pub static TABLE: &[Entry] = &[
         set: Some(|s| crate::kmsg::set_user_mode(s.trim())),
     },
     Entry { path: "kernel/osrelease", get: crate::ns::release, set: None },
+    Entry {
+        path: "kernel/sysrq",
+        get: || format!("{}", crate::sysrq::enabled()),
+        set: Some(|s| Ok(crate::sysrq::set_enabled(s.trim().parse().map_err(|_| crate::why::inval())?))),
+    },
     // 落ちたとき (lastwords.rs): 起こしなおすまでの秒数と、大きなロックをはなさない CPU があれば落ちたことにするか
     Entry {
         path: "kernel/panic",

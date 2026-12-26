@@ -144,6 +144,8 @@ pub struct Input {
     /// 外した (USB の装置を抜いた)
     gone: bool,
     ff: Option<Ff>,
+    /// SysRq のとちゅうのようす (キーボードだけ使う)
+    sysrq: crate::sysrq::Keys,
 }
 
 /// 開いた fd ごとのイベントの輪 (Linux の evdev_client)。大きさは 2 の冪で、head == tail になったら (あふれ) 読まれて
@@ -315,9 +317,26 @@ impl Client {
     }
 }
 
+/// まとまったイベントを、キーボードのものなら SysRq に先に見せて (自分のものを抜く)、読む人へ (Linux の input_handle_events_filter。
+/// EVIOCGRAB した人がいれば、見せない)
+fn deliver(d: &mut Input, vals: &[(u16, u16, i32)]) {
+    if d.grab.is_some() || !bit(&d.cbits[0], 1) || !bit(&d.cbits[1], crate::sysrq::LEFT_ALT) {
+        return pass(d, vals);
+    }
+    let (rest, again) = d.sysrq.filter(vals);
+    pass(d, rest.as_deref().unwrap_or(vals));
+    if let Some(alt) = again {
+        // Alt + SysRq だけを押して放した: それを待っている人 (画面を写す) に (Linux の sysrq_reinject_alt_sysrq)
+        for v in [1, 0] {
+            let keys = if v == 1 { [alt, 99] } else { [99, alt] };
+            pass(d, &[(1, keys[0], v), (1, keys[1], v), (0, 0, 1)]);
+        }
+    }
+}
+
 /// まとまったイベントを開いた fd の輪へ (Linux の evdev_events と evdev_pass_values: EVIOCGRAB した fd があれば
 /// それだけ、なければみなへ。EVIOCREVOKE したものは飛ばす。その fd に何も入っていない SYN_REPORT は入れない)
-fn deliver(d: &mut Input, vals: &[(u16, u16, i32)]) {
+fn pass(d: &mut Input, vals: &[(u16, u16, i32)]) {
     let (real, mono) = (crate::timer::epoch_ns(), crate::timer::uptime_ns());
     // キーのくり返し (Linux の input_pass_values: 押したら REP_DELAY のあとから、どれかを放したら止める)
     if bit(&d.cbits[0], 0x14) && bit(&d.cbits[0], 1) {
@@ -693,6 +712,7 @@ fn new(src: Src, name: String) -> Input {
         ev: 0,
         gone: false,
         ff: None,
+        sysrq: Default::default(),
     };
     d.cbits = (0..0x20).map(|t| probe_bits(&d, t)).collect();
     d.abs = match &d.src {

@@ -627,6 +627,11 @@ impl FatFs {
         Ok(())
     }
 
+    /// 開いているものがあるまま、読むだけにした (Inode::seal) あとの書き
+    fn check_rw(&self) -> Result<(), i64> {
+        if crate::vfs::sb_ro(self.id) { Err(-30) } else { Ok(()) }
+    }
+
     /// 書いていないものをみな書く (中身、FAT、ディレクトリの順に)
     fn commit(&self) -> Result<(), i64> {
         self.reap();
@@ -1179,6 +1184,18 @@ impl Inode for FatNode {
         self.fs.commit()
     }
 
+    fn seal(&self, on: bool) -> bool {
+        if on {
+            // 先に止めてから: 書き出しは眠る
+            let _l = self.fs.lock();
+            crate::vfs::set_sb_ro(self.fs.id, true);
+            if let Err(e) = self.fs.commit().and_then(|_| self.fs.dev.flush()) {
+                println!("vfat: cannot write everything back: error {}", e);
+            }
+        }
+        true
+    }
+
     fn sync(&self) -> Result<(), i64> {
         // 書き出しのスレッド (暇なら 1 秒ごと) からは、書いてから 5 秒たったものだけ。ディスクのキャッシュは、頼まれたときに出す
         let (fs, since) = (&self.fs, self.fs.since.get());
@@ -1212,6 +1229,7 @@ impl Inode for FatNode {
 
     fn write_at(&self, off: usize, buf: &[u8]) -> Result<usize, i64> {
         let _l = self.fs.lock();
+        self.fs.check_rw()?;
         // 中身が変わる: ページキャッシュ (vm.rs) にある分を、前と後に捨てる
         crate::vm::file_changed(self.id());
         let r = (|| -> Result<usize, i64> {
@@ -1303,6 +1321,7 @@ impl Inode for FatNode {
 
     fn truncate(&self, len: usize) -> Result<(), i64> {
         let _l = self.fs.lock();
+        self.fs.check_rw()?;
         self.fs.commit()?;
         // 中身が変わる: ページキャッシュ (vm.rs) にある分を、前と後に捨てる
         crate::vm::file_changed(self.id());

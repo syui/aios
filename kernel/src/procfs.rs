@@ -84,6 +84,8 @@ enum Node {
     Meminfo,
     Swaps,
     Threads,
+    /// /proc/sysrq-trigger (sysrq.rs)
+    SysrqTrigger,
     Strace,
     Bkl,
     Kmsg,
@@ -689,6 +691,7 @@ impl ProcInode {
             Node::Version => 15,
             Node::Swaps => 10,
             Node::Threads => 31,
+            Node::SysrqTrigger => 67,
             Node::Strace => 32,
             Node::Bkl => 34,
             Node::Kmsg => 35,
@@ -875,7 +878,7 @@ impl ProcInode {
             Node::Swaps => crate::swap::proc_swaps(),
             // 眠っているところ (カーネルの番地) と、ほかの人のシステムコールの引数が見える: /proc/ai/threads と同じ人だけ
             Node::Threads if !crate::aiproc::allowed() => return Err(-EACCES),
-            Node::Threads => crate::sysrq::threads_text(),
+            Node::Threads => crate::sysrq::threads_text(|_| true),
             Node::AiThreads | Node::AiBkl | Node::AiHeap | Node::AiProf | Node::AiCtl | Node::AiMem | Node::AiFs | Node::AiTrace | Node::AiFail | Node::AiFw | Node::AiFd(_) | Node::AiStack(_) | Node::AiCrashLast | Node::AiCrashKernel if !crate::aiproc::allowed() => return Err(-EACCES),
             Node::AiStack(t) => crate::aiproc::ai_stack(t).ok_or(-ENOENT)?,
             Node::AiCrashLast => format!("{}\n", crate::crash::event().0),
@@ -1106,6 +1109,7 @@ impl ProcInode {
             // 時間の namespace はない: init のもの (ずれ 0)
             Node::TimensOffsets(_) => format!("{:<10} {:>10} {:>9}\n{:<10} {:>10} {:>9}\n", "monotonic", 0, 0, "boottime", 0, 0),
             Node::ClearRefs(_) => return Err(crate::why::inval()),
+            Node::SysrqTrigger => return Err(-EIO),
             // 改行なし (Linux の proc_loginuid_read と proc_sessionid_read)
             Node::LoginUid(pid) => format!("{}", crate::ns::show_uid_raw(leader_any(pid)?.cred.loginuid)),
             Node::SessionId(pid) => format!("{}", leader_any(pid)?.cred.sessionid),
@@ -1874,7 +1878,7 @@ impl Inode for ProcInode {
                 let (r, w) = rw.unwrap_or((false, false));
                 S_IFLNK | if r { 0o400 } else { 0 } | if w { 0o200 } else { 0 }
             }
-            Node::ClearRefs(_) => S_IFREG | 0o200,
+            Node::ClearRefs(_) | Node::SysrqTrigger => S_IFREG | 0o200,
             Node::Sched(_) | Node::Autogroup(_) | Node::TimensOffsets(_) => S_IFREG | 0o644,
             // 開いた口しだい: 読めれば r-x、書ければ -wx (Linux の tid_fd_update_inode)
             Node::Fd(pid, n) => {
@@ -2233,6 +2237,10 @@ impl Inode for ProcInode {
             crate::trace::strace_set(b);
             return Ok(b.len());
         }
+        if self.node == Node::SysrqTrigger {
+            crate::sysrq::trigger(b);
+            return Ok(b.len());
+        }
         // /proc/ai/ctl: 調べもののスイッチ (root。aiproc::ctl)
         if self.node == Node::AiCtl && crate::aiproc::allowed() {
             crate::aiproc::ctl(b)?;
@@ -2261,7 +2269,7 @@ impl Inode for ProcInode {
             return Ok(());
         }
         // uid_map や attr/current など (書けるかは書くときに決める)
-        if matches!(self.node, Node::IdMap(..) | Node::Attr(..) | Node::LoginUid(_) | Node::Comm(_) | Node::TaskFile(_, _, 2) | Node::OomAdj(_) | Node::OomScoreAdj(_) | Node::TimerSlack(_) | Node::ClearRefs(_) | Node::Sched(_) | Node::Autogroup(_) | Node::TaskFile(_, _, 4) | Node::TimensOffsets(_) | Node::CoredumpFilter(_)) {
+        if matches!(self.node, Node::IdMap(..) | Node::Attr(..) | Node::LoginUid(_) | Node::Comm(_) | Node::TaskFile(_, _, 2) | Node::OomAdj(_) | Node::OomScoreAdj(_) | Node::TimerSlack(_) | Node::ClearRefs(_) | Node::Sched(_) | Node::Autogroup(_) | Node::TaskFile(_, _, 4) | Node::TimensOffsets(_) | Node::CoredumpFilter(_) | Node::SysrqTrigger) {
             return Ok(());
         }
         Err(-EACCES)
@@ -2351,6 +2359,7 @@ impl Inode for ProcInode {
             (Node::Root, "meminfo") => Node::Meminfo,
             (Node::Root, "swaps") => Node::Swaps,
             (Node::Root, "threads") => Node::Threads,
+            (Node::Root, "sysrq-trigger") => Node::SysrqTrigger,
             (Node::Root, "strace") => Node::Strace,
             (Node::Root, "bkl") => Node::Bkl,
             (Node::Root, "kmsg") => Node::Kmsg,
@@ -2549,6 +2558,7 @@ impl Inode for ProcInode {
                 add("meminfo".into(), Node::Meminfo);
                 add("swaps".into(), Node::Swaps);
                 add("threads".into(), Node::Threads);
+                add("sysrq-trigger".into(), Node::SysrqTrigger);
                 add("strace".into(), Node::Strace);
                 add("bkl".into(), Node::Bkl);
                 add("kmsg".into(), Node::Kmsg);
