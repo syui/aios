@@ -3,6 +3,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/input.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -129,8 +131,9 @@ static void raw(void) {
 
 /// ときどき答えない (deadusb.py) ディスクの ext4 に、4 人で書いて fsync し、読みなおす。中身は deadusb.py も見る。aios では、その
 /// ディスクが root (/w に)。そのあいだ、ディスクに触らない人が、いちばん長くて何 ms 動けなかったかも
-/// long_ なら 8 秒くりかえす (つながりを何度も切られながら)
-static void files(int root, int long_) {
+/// long_ なら 8 秒くりかえす (つながりを何度も切られながら)。power なら、電気ごと切られて fsync がしくじるまで、新しいファイルを
+/// 書いては fsync し、いくつ fsync できたかを言う
+static void files(int root, int long_, int power) {
     const char *d = root ? "/w" : "/m";
     mkdir(d, 0755);
     if (!root && mount("/dev/sda", d, "ext4", 0, 0)) return (void)printf("deadusb: mount: %s\n", strerror(errno));
@@ -146,6 +149,15 @@ static void files(int root, int long_) {
         char n[40];
         int fails = 0;
         char *back = aligned_alloc(4096, 64 << 10);
+        for (int i = 0; power; i++) {
+            snprintf(n, sizeof n, "%s/f%d-%d", d, p, i);
+            memset(buf, 'a' + (p * 40 + i) % 26, 64 << 10);
+            int fd = open(n, O_RDWR | O_CREAT, 0644), len = (i % 8 + 1) << 10;
+            if (now() < t + 12 && fd >= 0 && write(fd, buf, len) == len && !fsync(fd) && !close(fd)) continue;
+            usleep(p * 100000);
+            printf("deadusb: kept %d %d: %s\n", p, i, now() < t + 12 ? strerror(errno) : "to the end");
+            _exit(0);
+        }
         for (int i = 0; i < 40 || (long_ && now() < t + 8 && (i = 0, 1)); i++) {
             snprintf(n, sizeof n, "%s/f%d-%d", d, p, i);
             if (i % 5 == 2) put("/proc/sys/vm/drop_caches", "3\n");  // メタデータも、ディスクから読みなおす
@@ -204,6 +216,79 @@ static void cable(void) {
     printf("deadusb: a new disk: %s\n", until("/sys/block/sda", 1, 10) || until("/sys/block/sdc", 1, 1) ? "yes" : "NO");
 }
 
+/// つながっている USB のキーボードを開く (secs 秒まで待つ)
+static int keyboard(double secs) {
+    for (double end = now() + secs; now() < end; usleep(20000)) for (int i = 0; i < 32; i++) {
+        char p[40], n[100] = "";
+        snprintf(p, sizeof p, "/dev/input/event%d", i);
+        int fd = open(p, O_RDONLY | O_NONBLOCK);
+        if (fd >= 0 && ioctl(fd, EVIOCGNAME(sizeof n), n) > 0 && strstr(n, "USB Keyboard")) return fd;
+        if (fd >= 0) close(fd);
+    }
+    return -1;
+}
+
+/// deadusb.py が key を押す (押しなおす) ので、それが fd に来るか
+static void key(const char *what, int fd, const char *key, int code) {
+    double t = now();
+    int seen = 0, up = 0, e = 0;
+    printf("deadusb: do: key %s\n", key);
+    while (now() < t + 3 && !(seen && up) && !e) {
+        struct pollfd f = {fd, POLLIN, 0};
+        struct input_event ev;
+        poll(&f, 1, 100);
+        long r;
+        while ((r = read(fd, &ev, sizeof ev)) == sizeof ev) if (ev.type == EV_KEY && ev.code == code) *(ev.value ? &seen : &up) = 1;
+        if (r < 0 && errno != EAGAIN) e = errno;
+    }
+    printf("deadusb: %s: %s\n", what, e ? strerror(e) : !seen ? "nothing came" : up ? "ok" : "stuck");
+}
+
+/// ポートがおかしくなる (qemu-inactive.patch の usb-hub の glitch と、xHCI の +0x400): ハブの 1 にキーボード、2 にディスク (sda)、
+/// ルートのポート 2 に sdb
+static void ports(void) {
+    int k = keyboard(5), a = open("/dev/sda", O_RDWR | O_DIRECT), b = until("/dev/sdb", 1, 5) ? open("/dev/sdb", O_RDWR | O_DIRECT) : -1;
+    if (k < 0 || a < 0 || b < 0) return (void)printf("deadusb: keyboard %d, disks %d %d\n", k, a, b);
+    key("a key", k, "a", KEY_A);
+    // 雑音で止まったポート: 同じキーボードのまま、また使える
+    printf("deadusb: do: hub 0x101\n"), usleep(1200000);
+    key("a key after the port was disabled", k, "b", KEY_B);
+    // 何も言わずに、しくじりつづける: 1 秒でリセットする。押したままのキーは、離したことになる
+    printf("deadusb: do: hub 0x401\n"), usleep(100000);
+    printf("deadusb: do: key c\n"), usleep(2500000);
+    while (read(k, buf, 4096) > 0);
+    key("a key after errors for a second", k, "d", KEY_D);
+    // 電気を流しすぎて切れたポート: 入れなおして、数えなおす
+    printf("deadusb: do: hub 0x201\n"), usleep(300000);
+    key("the old keyboard, after its power was cut", k, "e", KEY_E);
+    close(k), k = keyboard(5);
+    key("the new keyboard", k, "f", KEY_F);
+    // ディスクのポート
+    io("read", a, 0, 0);
+    printf("deadusb: do: hub 0x102\n"), usleep(500000);
+    io("read after the port was disabled", a, 1, 0);
+    // つなぎなおした (電気も切れた): キャッシュが空なら、そのまま。書いただけのものがあれば、次の fsync が言う
+    for (int i = 0; i < 2; i++) {
+        io("write", a, 2 + i, 1);
+        double t = now();
+        if (!i) say("fsync", fsync(a), errno, t, "");
+        printf("deadusb: do: hub 0x802\n"), usleep(1500000);
+        io(i ? "read, plugged again with writes in its cache" : "read, plugged again", a, 4 + i, 0);
+        t = now(), errno = 0;
+        long r = fsync(a);
+        say(i ? "fsync, the writes are lost" : "fsync, nothing was lost", r, errno, t, "");
+    }
+    io("write it again", a, 3, 1);
+    double t = now();
+    long r = fsync(a);
+    say("fsync of that", r, errno, t, "");
+    // ルートのポート
+    io("read the other disk", b, 0, 0);
+    printf("deadusb: do: root 0x402\n"), usleep(1500000);
+    io("read the other disk, after its power was cut", b, 1, 0);
+    printf("deadusb: still the same disks: %s\n", !access("/sys/block/sda", F_OK) && !access("/sys/block/sdb", F_OK) && access("/sys/block/sdc", F_OK) ? "yes" : "NO");
+}
+
 int main(void) {
     mount("devtmpfs", "/dev", "devtmpfs", 0, 0);
     if (fcntl(1, F_GETFD) < 0) for (int i = open("/dev/console", O_RDWR); i >= 0 && i < 2;) i = dup(i);
@@ -218,7 +303,7 @@ int main(void) {
     usleep(300000);
     int many = strstr(c, "deadusb.files") != 0, r = put("/sys/block/sda/device/timeout", many ? "3\n" : "1\n");
     printf("deadusb: timeout %s s%s%s\n", get("/sys/block/sda/device/timeout"), r ? ": " : "", r ? strerror(-r) : "");
-    many ? files(strstr(c, "root=/dev/sda") != 0, strstr(c, "deadusb.files=long") != 0) : strstr(c, "deadusb.cable") ? cable() : raw();
+    many ? files(strstr(c, "root=/dev/sda") != 0, strstr(c, "deadusb.files=long") != 0, strstr(c, "deadusb.files=power") != 0) : strstr(c, "deadusb.cable") ? cable() : strstr(c, "deadusb.ports") ? ports() : raw();
     printf("deadusb: done\n");
     sync();
     reboot(RB_POWER_OFF);

@@ -54,6 +54,7 @@ pub const ETIMEDOUT: i64 = 110;
 // ハブのポート (USB 2.0 の 11.24.2.7: wPortStatus と wPortChange のビット、SET_FEATURE と CLEAR_FEATURE の番号)
 const PS_CONNECTION: u16 = 1 << 0;
 const PS_ENABLE: u16 = 1 << 1;
+const PS_OVER_CURRENT: u16 = 1 << 3;
 const PS_RESET: u16 = 1 << 4;
 const PS_LOW_SPEED: u16 = 1 << 9;
 const PS_HIGH_SPEED: u16 = 1 << 10;
@@ -62,6 +63,9 @@ const HF_PORT_RESET: u16 = 4;
 const HF_PORT_POWER: u16 = 8;
 const HF_C_PORT_CONNECTION: u16 = 16;
 const HF_C_PORT_RESET: u16 = 20;
+/// ハブそのものの変わった印 (C_HUB_LOCAL_POWER と C_HUB_OVER_CURRENT) と、その状態の過電流
+const HF_C_HUB: [u16; 2] = [0, 1];
+const HS_OVER_CURRENT: u16 = 1 << 1;
 
 // 速さの番号 (xHCI の PORTSC の Port Speed と同じ: 1 full、2 low、3 high、4 super、5 super plus)
 pub const SPEED_FULL: u32 = 1;
@@ -82,6 +86,12 @@ const DETECT_TRIES: u8 = 5;
 const DETECT_MS: u64 = 20;
 /// しくじった割り込みの転送を出しなおすまで (tick。Linux の hid_io_error: 13 ms から倍々に 104 ms まで)
 const RETRY: (u64, u64) = (2, 10);
+/// しくじりつづけたら、装置をリセットする (tick。Linux の stop_retry: 1 秒)
+const GIVE_UP: u64 = crate::timer::HZ;
+/// 電気の流しすぎで切れたポートに、電気を入れなおすまで (Linux の port_event と hub_event の Cool down) と、入れてから落ちつくまで
+const COOL_MS: u64 = 100;
+const COOL_HUB_MS: u64 = 500;
+const POWER_GOOD_MS: u64 = 100;
 
 /// 装置のある場所 (ルートのポート、速さ、TT と、ハブのポートの道)
 #[derive(Clone)]
@@ -131,6 +141,9 @@ pub struct PortNow {
     pub changed: bool,
     /// USB 3 の、つながりの切れたポート: warm reset でしかもどらない (Linux の hub_port_warm_reset_required)
     pub broken: bool,
+    /// 電気の流しすぎの印が変わった (C_PORT_OVER_CURRENT)。いまも流しすぎているか
+    pub over: bool,
+    pub hot: bool,
 }
 
 /// コントローラ (Linux の struct hc_driver と usb_hcd)。装置は add が返す番号で
@@ -153,6 +166,8 @@ pub trait Hcd {
     fn port_reset(&mut self, port: u32, again: bool) -> Option<u32>;
     /// 数えそこねた装置のポートを閉じる (番地 0 にいすわって、次に数えるもののじゃまをしないように: Linux の hub_port_disable)
     fn port_disable(&mut self, port: u32);
+    /// ルートのポートに電気を入れる (流しすぎると、コントローラが切る)
+    fn port_power(&mut self, port: u32);
 
     /// つないだままの装置のポートのリセットを、待たずに 1 歩 (k は 0 から。進めるのはここで)。おわれば速さ
     fn port_reset_step(&mut self, port: u32, k: &mut u8) -> Step<u32>;
@@ -213,12 +228,31 @@ struct Hid {
 struct Retry {
     at: u64,
     wait: u64,
+    /// つづけてしくじりはじめたとき (tick) と、そのために装置をリセットした数
+    since: u64,
+    resets: u8,
 }
 
 impl Retry {
-    fn failed(&mut self) {
+    /// しくじった。GIVE_UP のあいだしくじりつづけていて、装置をリセットするときなら true (もどらない装置は、だんだん間をあけて)
+    fn failed(&mut self) -> bool {
+        let now = crate::timer::ticks();
+        if self.wait == 0 {
+            self.since = now;
+        }
         self.wait = (self.wait * 2).clamp(RETRY.0, RETRY.1);
-        self.at = crate::timer::ticks() + self.wait;
+        self.at = now + self.wait;
+        now - self.since >= GIVE_UP << self.resets.min(6)
+    }
+
+    /// 届いた
+    fn good(&mut self) {
+        (self.wait, self.resets) = (0, 0);
+    }
+
+    /// 装置をリセットする: 出しなおさない (もどしたときに出す)
+    fn reset(&mut self) {
+        *self = Retry { resets: self.resets.saturating_add(1), ..Retry::default() };
     }
 
     /// 出しなおすときが来たか
@@ -264,6 +298,10 @@ struct Host {
     halted: Vec<(u32, u8)>,
     /// リセットしてももどらなかった装置 (/sys の番号): ハブの thread が、外してから数えなおす
     lost: Vec<(u8, u8)>,
+    /// しくじりつづけている HID の装置 (/sys の番号): ハブの thread がリセットする
+    sick: Vec<(u8, u8)>,
+    /// 電気の流しすぎの数 (言うのは、はじめの 10 回と、2 の累乗の数だけ)
+    overs: u32,
 }
 
 static HOSTS: Bkl<Vec<Host>> = Bkl::new(Vec::new());
@@ -392,6 +430,26 @@ impl Host {
         Some((u16::from_le_bytes([b[0], b[1]]), u16::from_le_bytes([b[2], b[3]])))
     }
 
+    /// 電気の流しすぎのことを言う (ショートしたポートは、入れなおすたびに切れる)
+    fn over(&mut self, what: core::fmt::Arguments) {
+        self.overs = self.overs.saturating_add(1);
+        if self.overs <= 10 || self.overs.is_power_of_two() {
+            println!("{}: {}", self.hc.name(), what);
+        }
+    }
+
+    /// ハブのポートの状態を読んで、変わった印 (C_PORT_CONNECTION、C_PORT_ENABLE、C_PORT_SUSPEND、C_PORT_OVER_CURRENT、C_PORT_RESET)
+    /// を消す
+    fn port_clear(&mut self, d: usize, q: u8) -> Option<(u16, u16)> {
+        let (st, ch) = self.port_status(d, q)?;
+        for f in 0..5 {
+            if ch & 1 << f != 0 {
+                let _ = self.control(d, 0x23, 1, HF_C_PORT_CONNECTION + f, q as u16, 0);
+            }
+        }
+        Some((st, ch))
+    }
+
     fn give(&mut self, d: usize, ep: u8) {
         self.devs[d].urbs.fetch_add(1, Ordering::Relaxed);
         self.hc.give(self.devs[d].id, ep);
@@ -461,7 +519,7 @@ fn bring_up() {
             let Some(hc) = (if class == 0x0c0320 { crate::ehci::probe(i, base) } else { crate::xhci::probe(i, base) }) else { continue };
             let mut changed: Vec<u32> = [hc.ports(false), hc.ports(true)].concat();
             changed.sort();
-            let mut host = Host { hc, devs: Vec::new(), found: Vec::new(), hubq: Vec::new(), busy: false, wanted: false, first: changed.clone(), changed, hubchg: Vec::new(), halted: Vec::new(), lost: Vec::new() };
+            let mut host = Host { hc, devs: Vec::new(), found: Vec::new(), hubq: Vec::new(), busy: false, wanted: false, first: changed.clone(), changed, hubchg: Vec::new(), halted: Vec::new(), lost: Vec::new(), sick: Vec::new(), overs: 0 };
             add_buses(&mut buses, &host, i, hosts().len());
             // 割り込みを入れる (つながっていなくても動かしておく: あとでつないだものを数える)
             host.hc.start();
@@ -784,13 +842,18 @@ fn service(h: usize) {
         if let Some((_, again)) = dev.status.as_mut().filter(|s| s.0 == ep) {
             match len {
                 Ok(_) => {
-                    again.wait = 0;
+                    again.good();
                     if !host.hubchg.contains(&id) {
                         host.hubchg.push(id);
                     }
                     wake = true;
                 }
-                Err(_) if retry => again.failed(),
+                // 答えないハブは、下の装置ごと数えなおす (Linux の hub_irq の nerrors と、hub_event の「resetting for error」)
+                Err(_) if retry && again.failed() => {
+                    again.reset();
+                    host.lost.extend(dev.sys);
+                    wake = true;
+                }
                 Err(_) => {}
             }
             continue;
@@ -798,7 +861,7 @@ fn service(h: usize) {
         let Some(x) = dev.hids.iter_mut().find(|x| x.ep == ep) else { continue };
         match len {
             Ok(n) => {
-                x.retry.wait = 0;
+                x.retry.good();
                 let data = unsafe { core::slice::from_raw_parts(data, n.min(PAGE)) };
                 if let Some((keys, absv)) = crate::input::state(x.input) {
                     let mut out = Vec::new();
@@ -811,13 +874,25 @@ fn service(h: usize) {
                 host.halted.push((id, ep));
                 wake = true;
             }
-            Err(_) if retry => x.retry.failed(),
+            Err(_) if retry => wake |= ill(dev, ep, &mut host.sick),
             Err(e) => println!("{}: device {} endpoint {:#x}: error {}", host.hc.name(), id, ep, -e),
         }
     }
     if wake {
         crate::proc::wakeup(&HUB_CHAN as *const u8 as usize);
     }
+}
+
+/// HID の装置 dev の端点 ep がしくじった。1 秒しくじりつづけていれば、装置ごとリセットする (Linux の hid_io_error と hid_reset): ハブの
+/// thread を起こすなら true
+fn ill(dev: &mut Dev, ep: u8, sick: &mut Vec<(u8, u8)>) -> bool {
+    if !dev.hids.iter_mut().find(|x| x.ep == ep).is_some_and(|x| x.retry.failed()) {
+        return false;
+    }
+    let Some(sys) = dev.sys.filter(|s| !sick.contains(s)) else { return false };
+    dev.hids.iter_mut().for_each(|x| x.retry.reset());
+    sick.push(sys);
+    true
 }
 
 /// しくじった割り込みの転送のうち、出しなおすときが来たもの
@@ -867,7 +942,7 @@ pub fn hub_work() -> bool {
     let mut work = false;
     for h in 0..hosts().len() {
         let host = &hosts()[h];
-        if host.changed.is_empty() && host.hubchg.is_empty() && host.halted.is_empty() && host.lost.is_empty() {
+        if host.changed.is_empty() && host.hubchg.is_empty() && host.halted.is_empty() && host.lost.is_empty() && host.sick.is_empty() {
             continue;
         }
         work = true;
@@ -894,6 +969,15 @@ pub fn hub_work() -> bool {
             let id = hosts()[h].hubchg.remove(0);
             hub_change(h, id);
         }
+        // ポートの変化を見てもまだ答えない HID は、リセットする (もどらなければ lost に)
+        while !hosts()[h].sick.is_empty() {
+            let (b, k) = hosts()[h].sick.remove(0);
+            if !reset_here(h, b, k)
+                && let Some(d) = hosts()[h].devs.iter_mut().find(|x| x.sys == Some((b, k)))
+            {
+                d.hids.iter_mut().for_each(|x| _ = x.retry.failed());
+            }
+        }
         hosts()[h].busy = false;
         // 待つあいだにためた知らせ (report と、ポートの変化)
         service(h);
@@ -915,8 +999,8 @@ fn unhalt(host: &mut Host, id: u32, ep: u8) {
     host.hc.reset_intr(id, ep);
     if ok {
         host.give(d, ep);
-    } else if let Some(x) = host.devs[d].hids.iter_mut().find(|x| x.ep == ep) {
-        x.retry.failed();
+    } else {
+        ill(&mut host.devs[d], ep, &mut host.sick);
     }
 }
 
@@ -929,6 +1013,18 @@ fn port_change(h: usize, port: u32) {
         hosts()[h].first.remove(k);
         (p.any, p.changed) = (true, true);
     }
+    if p.over {
+        // 電気の流しすぎで切れた: 冷ましてから入れなおす。前は、そのポートは、電源を切るまで死んだままだった
+        hosts()[h].over(format_args!("port {}: over-current", port));
+        delay_ms(COOL_MS);
+        hosts()[h].hc.port_power(port);
+        delay_ms(POWER_GOOD_MS);
+        let q = hosts()[h].hc.port_clear(port);
+        if q.hot {
+            hosts()[h].over(format_args!("port {}: still over-current", port));
+        }
+        p = PortNow { any: true, changed: p.changed || q.changed, ..q };
+    }
     let at = |bu: &Bus| bu.hports.iter().position(|&q| q == port).filter(|_| bu.hc == h);
     let Some((b, k)) = BUSES.get().iter().enumerate().find_map(|(b, bu)| Some((b, at(bu)? as u8 + 1))) else { return };
     if let Some(i) = BUSES.get()[b].devs.iter().position(|u| u.as_ref().is_some_and(|u| u.port == k && u.hub.is_empty())) {
@@ -939,7 +1035,7 @@ fn port_change(h: usize, port: u32) {
         }
         // 抜けていないのに使えなくなった (つながりの切れた USB 3 のポートか、雑音で止まった USB 2 のポート): つないだまま
         // もどす。ディスクなら、開いているファイルも root も、そのまま使える
-        if (p.connected || p.broken) && stays(b, i, p.changed) && reset_here(h, b as u8, i as u8) {
+        if (p.connected || p.broken) && stay(h, b, i, p.changed) {
             return;
         }
         disconnect(h, b, i);
@@ -979,6 +1075,18 @@ fn stays(b: usize, i: usize, changed: bool) -> bool {
     let Some(u) = &BUSES.get()[b].devs[i] else { return false };
     let any = |f: fn(u8, u8, u8) -> bool| (0..32).any(|k| f(b as u8, i as u8, k));
     u.nports == 0 && !any(crate::ax88772::claimed) && (!changed || u.serial.is_some() && any(crate::usbstor::claimed))
+}
+
+/// 使えなくなった装置を、外さずにもどす。もどした (か、もどらないので lost に入れた) なら true。つながりが 1 度切れていれば、電気も
+/// 切れていたかもしれない: ディスクの中のキャッシュは消えている (usbstor.rs の power_lost)
+fn stay(h: usize, b: usize, i: usize, changed: bool) -> bool {
+    if !stays(b, i, changed) {
+        return false;
+    }
+    if changed {
+        crate::usbstor::power_lost(b as u8, i as u8);
+    }
+    reset_here(h, b as u8, i as u8)
 }
 
 /// ハブの thread で、装置をつないだままもどす (Linux の port_event の「do warm reset, full device」)。もどったか、もどらないので
@@ -1040,25 +1148,46 @@ fn hub_change(h: usize, id: u32) {
     let Some(d) = at(id) else { return };
     let (Some(n), Some((b, i))) = (hosts()[h].devs[d].hub, hosts()[h].devs[d].sys) else { return };
     let Some(path) = BUSES.get()[b as usize].devs[i as usize].as_ref().map(|u| u.ports()) else { return };
+    hub_self(&mut hosts()[h], d, n);
     for q in 1..=n {
         let host = &mut hosts()[h];
         let Some(d) = at(id) else { return };
-        let Some((st, ch)) = host.port_status(d, q) else { continue };
-        // C_PORT_CONNECTION、C_PORT_ENABLE、C_PORT_SUSPEND、C_PORT_OVER_CURRENT、C_PORT_RESET
-        for f in 0..5 {
-            if ch & 1 << f != 0 {
-                let _ = host.control(d, 0x23, 1, HF_C_PORT_CONNECTION + f, q as u16, 0);
+        let Some((mut st, mut ch)) = host.port_clear(d, q) else { continue };
+        let root = host.devs[d].at.root;
+        if ch & PS_OVER_CURRENT != 0 {
+            // 電気の流しすぎで切れた: 冷ましてから入れなおす
+            host.over(format_args!("hub port {}.{}: over-current", root, q));
+            delay_ms(COOL_MS);
+            let _ = hosts()[h].control(d, 0x23, 3, HF_PORT_POWER, q as u16, 0);
+            delay_ms(POWER_GOOD_MS);
+            let host = &mut hosts()[h];
+            let Some(d) = at(id) else { return };
+            let Some((now, more)) = host.port_clear(d, q) else { continue };
+            (st, ch) = (now, ch | more);
+            if st & PS_OVER_CURRENT != 0 {
+                host.over(format_args!("hub port {}.{}: still over-current", root, q));
             }
-        }
-        if ch & PS_CONNECTION == 0 {
-            continue;
         }
         let mut want = path.clone();
         want.push(q);
+        let mut changed = ch & PS_CONNECTION != 0;
         if let Some(k) = BUSES.get()[b as usize].devs.iter().position(|u| u.as_ref().is_some_and(|u| u.ports() == want)) {
+            // つながったままで使える: そのまま。雑音で止まったポートと、つながりが 1 度切れたディスクは、つないだままもどす
+            // (Linux の port_event の「disabled by hub (EMI?), re-enabling...」は、外して数えなおす)
+            let dead = st & PS_ENABLE == 0;
+            if !changed && !(dead && ch & PS_ENABLE != 0) || st & PS_CONNECTION != 0 && !dead && answers(h, b as usize, k) {
+                continue;
+            }
+            if !changed {
+                println!("{}: hub port {}.{}: disabled by hub (EMI?), re-enabling...", hosts()[h].hc.name(), root, q);
+            }
+            if st & PS_CONNECTION != 0 && stay(h, b as usize, k, changed) {
+                continue;
+            }
             disconnect(h, b as usize, k);
+            changed = true;
         }
-        if st & PS_CONNECTION == 0 {
+        if !changed || st & PS_CONNECTION == 0 {
             continue;
         }
         delay_ms(100);
@@ -1076,6 +1205,38 @@ fn hub_change(h: usize, id: u32) {
         if let Some((ep, _)) = host.devs[d].status {
             host.give(d, ep);
         }
+    }
+}
+
+/// ハブ d そのものの状態 (Linux の hub_event のおしまい): 変わった印を消し、ハブぜんたいで電気を流しすぎて切れていたら、入れなおす
+fn hub_self(host: &mut Host, d: usize, n: u8) {
+    let id = host.devs[d].id;
+    let status = |host: &mut Host, d: usize| {
+        host.control(d, 0xa0, 0, 0, 0, 4).ok()?;
+        let b = unsafe { core::slice::from_raw_parts(host.hc.buf(), 4) };
+        Some((u16::from_le_bytes([b[0], b[1]]), u16::from_le_bytes([b[2], b[3]])))
+    };
+    let Some((_, ch)) = status(host, d) else { return };
+    for f in HF_C_HUB {
+        if ch >> f & 1 != 0 {
+            let _ = host.control(d, 0x20, 1, f, 0, 0);
+        }
+    }
+    if ch & HS_OVER_CURRENT == 0 {
+        return;
+    }
+    let root = host.devs[d].at.root;
+    host.over(format_args!("hub at port {}: over-current", root));
+    delay_ms(COOL_HUB_MS);
+    for q in 1..=n {
+        let Some(d) = host.devs.iter().position(|x| x.id == id) else { return };
+        let _ = host.control(d, 0x23, 3, HF_PORT_POWER, q as u16, 0);
+    }
+    delay_ms(POWER_GOOD_MS);
+    if let Some(d) = host.devs.iter().position(|x| x.id == id)
+        && status(host, d).is_some_and(|(st, _)| st & HS_OVER_CURRENT != 0)
+    {
+        host.over(format_args!("hub at port {}: still over-current", root));
     }
 }
 
@@ -1122,6 +1283,8 @@ fn disconnect(h: usize, b: usize, i: usize) {
         crate::usbfs::remove(b as u8, k as u8, bu, &u);
         crate::usbstor::remove(b as u8, k as u8);
         let host = &mut hosts()[h];
+        host.sick.retain(|&x| x != (b as u8, k as u8));
+        host.lost.retain(|&x| x != (b as u8, k as u8));
         if let Some(d) = host.devs.iter().position(|x| x.sys == Some((b as u8, k as u8))) {
             host.teardown(d);
         }
@@ -1190,7 +1353,8 @@ fn resetting(h: usize) -> bool {
 /// (番地 0 を使っている) false。ハブの thread がこの装置をもどしているところなら、いっしょに待つ。始めたら、答えが出るまで
 /// reset_poll を (次に見るときまでか、chan が起こされるまで眠ってよい)
 pub fn reset_start(b: u8, d: u8, chan: usize) -> bool {
-    let Some((host, _)) = locate(b, d) else { return false };
+    let Some((host, x)) = locate(b, d) else { return false };
+    let root = host.devs[x].at.root;
     if let Some(r) = RESETS.get().iter_mut().find(|r| (r.b, r.d) == (b, d)) {
         if r.res.is_none() {
             (r.refs, r.chan) = (r.refs + 1, chan);
@@ -1198,7 +1362,14 @@ pub fn reset_start(b: u8, d: u8, chan: usize) -> bool {
         return r.res.is_none();
     }
     host.wanted |= host.busy;
-    !host.busy && reset_begin(b, d, Stage::Port, chan)
+    if host.busy || !reset_begin(b, d, Stage::Port, chan) {
+        return false;
+    }
+    // ハブの thread がまだ見ていないだけで、つながりが 1 度切れていた
+    if host.hc.port_now(root).changed {
+        crate::usbstor::power_lost(b, d);
+    }
+    true
 }
 
 fn reset_begin(b: u8, d: u8, stage: Stage, chan: usize) -> bool {
@@ -1304,7 +1475,7 @@ fn reset_step(host: &mut Host, x: usize, r: &mut Reset) -> Step<()> {
     let (id, at) = (host.devs[x].id, host.devs[x].at.clone());
     let bad = r.st.take().is_some_and(|(st, _)| st < 0);
     // (言語の一覧を答えない装置もある: 数えるときと同じく、英語で)
-    if bad && (r.stage, r.k) != (Stage::Verify, 3) {
+    if bad && (r.stage, r.k) != (Stage::Verify, 3) && !(r.stage == Stage::Config && r.k >= 2) {
         return Step::Fail;
     }
     let data = unsafe { core::slice::from_raw_parts(r.buf, 255) };
@@ -1340,7 +1511,13 @@ fn reset_step(host: &mut Host, x: usize, r: &mut Reset) -> Step<()> {
                 0 => reset_ctrl(host, up, r, [0x23, 3, HF_PORT_RESET as u8, 0, q, 0, 0, 0]),
                 2 => reset_ctrl(host, up, r, [0xa3, 0, 0, 0, q, 0, 4, 0]),
                 3 if data[0] as u16 & PS_CONNECTION == 0 => Step::Fail,
-                3 if data[0] as u16 & (PS_RESET | PS_ENABLE) == PS_ENABLE => reset_ctrl(host, up, r, [0x23, 1, HF_C_PORT_RESET as u8, 0, q, 0, 0, 0]),
+                // (つながりが 1 度切れていたのを、ハブの thread がまだ見ていない)
+                3 if data[0] as u16 & (PS_RESET | PS_ENABLE) == PS_ENABLE => {
+                    if data[2] as u16 & PS_CONNECTION != 0 {
+                        crate::usbstor::power_lost(r.b, r.d);
+                    }
+                    reset_ctrl(host, up, r, [0x23, 1, HF_C_PORT_RESET as u8, 0, q, 0, 0, 0])
+                }
                 1 | 3 => {
                     r.k = 2;
                     Step::Wait(10)
@@ -1379,8 +1556,18 @@ fn reset_step(host: &mut Host, x: usize, r: &mut Reset) -> Step<()> {
             let n = BUSES.get()[r.b as usize].devs[r.d as usize].as_ref().and_then(|u| u.cds.first()).map_or(1, |cd| cd[5]);
             reset_ctrl(host, id, r, [0, 9, n, 0, 0, 0, 0, 0])
         }
+        // HID の口に SET_IDLE (0) (数えたときと同じ。Linux の hid_post_reset。しくじってもよい)
+        (Stage::Config, k) if known.is_some_and(|u| (k as usize) <= u.hids.len()) => {
+            let iface = known.map_or(0, |u| u.hids[k as usize - 1].iface);
+            reset_ctrl(host, id, r, [0x21, 0x0a, 0, 0, iface, 0, 0, 0])
+        }
         (Stage::Config, _) => {
-            // 閉じた割り込みの端点 (いっしょの口の HID) を開きなおす。bulk の端点は、次の転送が開く
+            // 閉じた割り込みの端点 (いっしょの口の HID) を開きなおす。bulk の端点は、次の転送が開く。装置は、押していたキーを忘れて
+            // いるので、離したことにする (まだ押していれば、装置がまた言う)
+            for x in &mut host.devs[x].hids {
+                x.retry.at = 0;
+                crate::input::release_keys(x.input);
+            }
             let cd = BUSES.get()[r.b as usize].devs[r.d as usize].as_ref().and_then(|u| u.cds.first());
             for (ep, len) in host.devs[x].hids.iter().map(|h| (h.ep, h.report.len)).collect::<Vec<_>>() {
                 if let Some((.., mps, interval)) = cd.and_then(|cd| endpoints(cd).find(|e| e.1 == ep))

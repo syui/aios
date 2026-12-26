@@ -1250,6 +1250,7 @@ fn attach(k: usize) {
         uuids: Vec::new(),
         kinds: Vec::new(),
         dead: false,
+        lost: false,
         opens: 0,
         release: |_| {},
     };
