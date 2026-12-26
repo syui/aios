@@ -971,7 +971,13 @@ pub fn main(cmd: &str, args: &[String]) -> R<()> {
             let mut it = args.iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
-                    "-b" => o.binds.push(crate::bind_of(it.next().ok_or(USAGE)?)?),
+                    "-b" => {
+                        let b = crate::bind_of(it.next().ok_or(USAGE)?)?;
+                        if b.size.is_some() {
+                            return Err("-b size: only for --image".into());
+                        }
+                        o.binds.push((b.host, b.path, b.ro));
+                    }
                     "--image" => o.image = Some(it.next().ok_or(USAGE)?.clone()),
                     "--no-net" => o.no_net = true,
                     "--uname" => match it.next().map(String::as_str) {

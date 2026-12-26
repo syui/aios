@@ -60,7 +60,7 @@ static unsigned char *buf; // うしろの 1 ページは、さわれない
 static int fds[64], nfd;
 
 // 引数の種類
-enum { NO, FD, PTR, LEN, INT, FLAG, PATH, OFF, MEM, SIG, PIDT, ID, DIRFD, SMALL, CMD };
+enum { NO, FD, PTR, LEN, INT, FLAG, PATH, OFF, MEM, SIG, PIDT, ID, DIRFD, SMALL, QUOTA, CMD };
 
 static const char *paths[] = {
     ".", "..", "/", "a", "b", "d", "d/e", "a/x", "l", "fifo", "sock", "/proc/self/maps", "/proc/self/mem", "/proc/self/fd", "/proc/self/ns/net",
@@ -129,6 +129,7 @@ static uint64_t arg(int t) {
     case LEN: return R(3) ? R(R(2) ? 256 : 70000) : odd();
     case INT: return R(3) ? R(64) : odd();
     case SMALL: return R(8);
+    case QUOTA: return (0x800007u + R(3)) << 8 | R(4);
     case FLAG: { uint64_t f = 0; for (int i = R(4); i; i--) f |= 1ull << R(R(4) ? 24 : 64); return f; }
     case PATH: { char *p = (char *)ptr(); if (p < (char *)buf || p > (char *)buf + BUF - 64) return (uint64_t)p; strcpy(p, paths[R(N(paths))]); return (uint64_t)p; }
     case OFF: return R(2) ? R(200000) : odd();
@@ -145,6 +146,9 @@ static uint64_t arg(int t) {
 static const struct call { short nr; unsigned char a[6]; } calls[] = {
 #ifndef SYS_memfd_secret // musl の aarch64 のヘッダーにはない
 #define SYS_memfd_secret 447
+#endif
+#ifndef SYS_quotactl_fd
+#define SYS_quotactl_fd 443
 #endif
 #define C(n, ...) { SYS_##n, { __VA_ARGS__ } }
     C(read, FD, PTR, LEN), C(write, FD, PTR, LEN), C(readv, FD, PTR, SMALL), C(writev, FD, PTR, SMALL), C(pread64, FD, PTR, LEN, OFF), C(pwrite64, FD, PTR, LEN, OFF),
@@ -178,7 +182,7 @@ static const struct call { short nr; unsigned char a[6]; } calls[] = {
     C(mq_open, PATH, FLAG, INT, PTR), C(mq_timedsend, FD, PTR, LEN, INT, PTR), C(mq_timedreceive, FD, PTR, LEN, PTR, PTR), C(mq_notify, FD, PTR), C(mq_unlink, PATH),
     C(io_setup, INT, PTR), C(io_submit, PTR, SMALL, PTR), C(io_getevents, PTR, SMALL, SMALL, PTR, PTR), C(io_destroy, PTR), C(io_uring_setup, SMALL, PTR), C(io_uring_enter, FD, INT, INT, FLAG, PTR, LEN), C(io_uring_register, FD, INT, PTR, INT),
     C(perf_event_open, PTR, PIDT, SMALL, FD, FLAG), C(bpf, INT, PTR, LEN), C(userfaultfd, FLAG), C(add_key, PATH, PATH, PTR, LEN, INT), C(request_key, PATH, PATH, PATH, INT), C(keyctl, INT, INT, INT, INT, INT), C(keyctl, INT, INT, PTR, LEN, INT),
-    C(seccomp, SMALL, FLAG, PTR), C(landlock_create_ruleset, PTR, LEN, SMALL), C(landlock_add_rule, FD, SMALL, PTR, SMALL), C(landlock_restrict_self, FD, SMALL), C(name_to_handle_at, DIRFD, PATH, PTR, PTR, FLAG), C(open_by_handle_at, FD, PTR, FLAG), C(cachestat, FD, PTR, PTR, SMALL), C(quotactl, INT, PATH, ID, PTR), C(acct, PATH), C(swapon, PATH, FLAG), C(reboot, INT, INT, INT, PTR), C(kexec_load, PTR, SMALL, PTR, FLAG), C(init_module, PTR, LEN, PTR),
+    C(quotactl_fd, FD, QUOTA, SMALL, PTR), C(seccomp, SMALL, FLAG, PTR), C(landlock_create_ruleset, PTR, LEN, SMALL), C(landlock_add_rule, FD, SMALL, PTR, SMALL), C(landlock_restrict_self, FD, SMALL), C(name_to_handle_at, DIRFD, PATH, PTR, PTR, FLAG), C(open_by_handle_at, FD, PTR, FLAG), C(cachestat, FD, PTR, PTR, SMALL), C(quotactl, INT, PATH, ID, PTR), C(acct, PATH), C(swapon, PATH, FLAG), C(reboot, INT, INT, INT, PTR), C(kexec_load, PTR, SMALL, PTR, FLAG), C(init_module, PTR, LEN, PTR),
 };
 
 static void add(int f) { if (f >= 0 && nfd < 64) fds[nfd++] = f; }

@@ -11,7 +11,7 @@
 pub const DEFAULT_DENY: &[&str] = &[
     "ptrace", "process_vm_readv", "process_vm_writev", "perf_event_open", "bpf", "userfaultfd", "kexec_load", "kexec_file_load", "init_module", "finit_module",
     "delete_module", "reboot", "mount", "umount2", "pivot_root", "swapon", "swapoff", "acct", "keyctl", "add_key", "request_key", "settimeofday", "clock_settime",
-    "adjtimex", "clock_adjtime", "open_by_handle_at", "name_to_handle_at", "quotactl", "iopl", "ioperm", "open_tree", "move_mount", "fsopen", "fsconfig", "fsmount",
+    "adjtimex", "clock_adjtime", "open_by_handle_at", "name_to_handle_at", "quotactl", "quotactl_fd", "iopl", "ioperm", "open_tree", "move_mount", "fsopen", "fsconfig", "fsmount",
     "fspick", "mount_setattr", "open_tree_attr",
 ];
 
@@ -53,7 +53,7 @@ const NEW: &[(&str, u32)] = &[
     ("SYS_open_tree", 428), ("SYS_move_mount", 429), ("SYS_fsopen", 430), ("SYS_fsconfig", 431), ("SYS_fsmount", 432), ("SYS_fspick", 433), ("SYS_mount_setattr", 442),
     ("SYS_open_tree_attr", 467), ("SYS_pidfd_getfd", 438), ("SYS_process_madvise", 440), ("SYS_futex_wake2", 454), ("SYS_futex_wait2", 455), ("SYS_futex_requeue2", 456),
     ("SYS_lsm_get_self_attr", 459), ("SYS_lsm_set_self_attr", 460), ("SYS_lsm_list_modules", 461), ("SYS_file_getattr", 468), ("SYS_file_setattr", 469),
-    ("SYS_listns", 470), ("SYS_fchroot", 472),
+    ("SYS_quotactl_fd", 443), ("SYS_listns", 470), ("SYS_fchroot", 472),
 ];
 
 /// 名前 (か数) からシステムコールの番号

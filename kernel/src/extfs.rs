@@ -481,8 +481,10 @@ const LINK_MAX: u16 = 65000;
 const EMLINK: i64 = 31;
 const RO_EXTRA_ISIZE: u32 = 0x40;
 const RO_METADATA_CSUM: u32 = 0x400;
+/// inode の i_projid (Linux で作ったもの。aios は、この印がなくても番号を使う: Raw::projid)
+const RO_PROJECT: u32 = 0x2000;
 const INCOMPAT_READ: u32 = INCOMPAT_FILETYPE | INCOMPAT_RECOVER | INCOMPAT_EXTENTS | INCOMPAT_64BIT | INCOMPAT_FLEX_BG | INCOMPAT_CSUM_SEED | INCOMPAT_LARGEDIR;
-const RO_WRITE: u32 = RO_SPARSE_SUPER | RO_LARGE_FILE | RO_HUGE_FILE | RO_DIR_NLINK | RO_EXTRA_ISIZE | RO_METADATA_CSUM;
+const RO_WRITE: u32 = RO_SPARSE_SUPER | RO_LARGE_FILE | RO_HUGE_FILE | RO_DIR_NLINK | RO_EXTRA_ISIZE | RO_METADATA_CSUM | RO_PROJECT;
 
 // inode の印
 const INDEX_FL: u32 = 0x1000;
@@ -1383,6 +1385,8 @@ pub struct ExtFs {
     cutting: Shared<BTreeSet<u32>>,
     /// O_TMPFILE で O_EXCL なしに作った、まだ名前のない inode (link で一度だけ名前をつけられる)
     linkable: Shared<BTreeSet<u32>>,
+    /// project ごとの割りあて (quota.rs)
+    quotas: crate::quota::Table,
     /// スワップに使っているファイル (書きかえさせない)
     swapfiles: Shared<BTreeSet<u32>>,
     /// 名前のキャッシュ: (ディレクトリ, 名前) → inode (あったものだけ)。消した名前と指す inode が変わった名前はそれだけ
@@ -1619,6 +1623,21 @@ impl Raw {
     // [lockless]
     fn flags(&self) -> u32 {
         u32_at(&self.0, 32)
+    }
+    /// project の番号 (i_projid。大きな inode だけ: なければ 0)。aios がえらんだちがい (project-no-feature): ファイルシステムに project の
+    /// 機能の印がなくても使い、印も立てない (立てると、知らないカーネルが、書けないファイルシステムとして開く)。Linux と e2fsck には見えない
+    // [lockless]
+    fn projid(&self) -> u32 {
+        if self.has_projid() { u32_at(&self.0, 0x9c) } else { 0 }
+    }
+    // [lockless]
+    fn has_projid(&self) -> bool {
+        self.0.len() >= 0xa0 && u16_at(&self.0, 0x80) >= 32
+    }
+    /// 中に作るもの、入れるものが持つはずの project の番号 (PROJINHERIT のディレクトリだけ)
+    // [lockless]
+    fn heir(&self) -> Option<u32> {
+        (self.flags() & PROJINHERIT_FL != 0).then(|| self.projid())
     }
     // [lockless]
     fn set_flags(&mut self, f: u32) {
@@ -2251,6 +2270,7 @@ impl ExtFs {
             orphans: Shared::new(BTreeSet::new()),
             cutting: Shared::new(BTreeSet::new()),
             linkable: Shared::new(BTreeSet::new()),
+            quotas: crate::quota::Table::new(),
             swapfiles: Shared::new(BTreeSet::new()),
             names: Shared::with(Names { dirs: BTreeMap::new(), len: 0 }, &NAME_BOOK),
             wgen: ACell::new(0),
@@ -3389,10 +3409,46 @@ impl ExtFs {
         self.first_data_block + supers * head + self.groups as u64 * (itb + 2) + self.journal.borrow().as_ref().map_or(0, |j| j.total())
     }
 
-    /// root のためにとってあるブロックの数 (mkfs の -m。既定は 5%) と、Linux が自分のためにとっておくぶん
-    /// (ext4_calculate_resv_clusters: 2% か 4096 の小さいほう)。statfs の f_bavail は、空きからこれを引いたもの
-    fn set_aside(&self) -> u64 {
-        self.sb_u64(8, 0x154) + if self.extents { (self.blocks_count() / 50).min(4096) } else { 0 }
+    /// root のためにとってあるブロックの数 (mkfs の -m。既定は 5%)
+    // [lockless]
+    fn root_blocks(&self) -> u64 {
+        self.sb_u64(8, 0x154)
+    }
+
+    /// Linux が自分のためにとっておくぶん (ext4_calculate_resv_clusters: 2% か 4096 の小さいほう)。未初期化の extent に書くときの木の
+    /// ノードは、ここからもとる (ext_spares は spare を見ない): fallocate したところへの書きこみは、いっぱいでもしくじらない
+    // [lockless]
+    fn own_blocks(&self) -> u64 {
+        if self.extents { (self.blocks_count() / 50).min(4096) } else { 0 }
+    }
+
+    /// いまの人が残しておくブロックの数 (Linux の ext4_has_free_clusters)。root のぶんを使えるのは、s_def_resuid の人、s_def_resgid の組の人、
+    /// CAP_SYS_RESOURCE の人。aios がえらんだちがい (box-disk-reserve): はじめのでないユーザーの namespace の人 (箱) は、中の root でも
+    /// 使えず、外の人のために、もう同じだけ残す (どの箱も、いくつあっても、本体のディスクを使いきれない)。df なら、f_bavail は、だれでも
+    /// 一般の人の分 (Linux の ext4_statfs)
+    // [lockless]
+    fn keep(&self, df: bool) -> u64 {
+        let c = crate::cred::current();
+        let (root, own) = (self.root_blocks(), self.own_blocks());
+        let chief = || {
+            let sb = self.sb.borrow();
+            let (uid, gid) = (u16_at(&sb, 0x50) as u32, u16_at(&sb, 0x52) as u32);
+            c.fsuid == uid || gid != 0 && c.in_group(gid)
+        };
+        match () {
+            _ if c.ns.user.is_some() => root * 2 + own,
+            _ if !df && (chief() || c.capable(crate::cred::CAP_SYS_RESOURCE)) => own,
+            _ => root + own,
+        }
+    }
+
+    /// いまの人が、あと取ってよいブロックの数。0 なら ENOSPC (同時に取る人のぶんだけ、少しこえることがある)
+    // [lockless]
+    fn spare(&self) -> u64 {
+        const PLENTY: u64 = 1 << 16;
+        let (free, most) = (self.sb_u64(12, 0x158), self.root_blocks() * 2 + self.own_blocks());
+        // たくさんあれば、だれかは見ない
+        if free >= most + PLENTY { free - most } else { free.saturating_sub(self.keep(false)) }
     }
 
     /// 未初期化 (BLOCK_UNINIT) のグループのブロックビットマップの中身 (書かない。Linux の ext4_init_block_bitmap)
@@ -3560,6 +3616,17 @@ impl ExtFs {
             Err(e) if e == -ENOSPC && !shared_here() && self.unreserve_all() => self.alloc_block_run_once(goal, want),
             r => r,
         }
+    }
+
+    /// alloc_block_run を、いまの人がまだ取ってよければ (中身と、表のブロック。extent の木のノードは ext_spares)
+    // [lockless]
+    fn alloc_data(&self, goal: u64, want: u32) -> Result<u64, i64> {
+        // 先取りしてあるものも、空きに数えていない
+        // lockless-ok: unreserve_all はひとりで持っているとき (!shared_here) だけ
+        if self.spare() == 0 && (shared_here() || !self.unreserve_all() || self.spare() == 0) {
+            return Err(-ENOSPC);
+        }
+        self.alloc_block_run(goal, want)
     }
 
     /// goal のそばで、つづいて空いている want ブロック (なければ、いちばん長いつづき): (グループ, ビット, 長さ)。goal が空いていれば
@@ -4615,7 +4682,7 @@ impl ExtFs {
             self.free_block(b)?;
         }
         Self::xa_set_block_of(r, 0);
-        r.add_blocks512(-((self.bsize / 512) as i64), self.bsize);
+        self.add_blocks(r, -((self.bsize / 512) as i64));
         Ok(())
     }
 
@@ -4695,7 +4762,7 @@ impl ExtFs {
                 Some((b, 1)) => self.modify_block(b, |d| self.xa_fill_block(b, d, 1, &bl))?,
                 Some((b, _)) => {
                     // 共有のブロック: 写してから (もとのものは数えを減らす)
-                    let nb = self.alloc_block(self.group_start(self.group_of(ino)))?;
+                    let nb = self.alloc_data(self.group_start(self.group_of(ino)), 1)?;
                     self.modify_block(b, |d| {
                         put32(d, 4, u32_at(d, 4) - 1);
                         self.xa_csum(b, d);
@@ -4704,10 +4771,11 @@ impl ExtFs {
                     Self::xa_set_block_of(&mut r, nb);
                 }
                 None => {
-                    let nb = self.alloc_block(self.group_start(self.group_of(ino)))?;
+                    self.quota_room(&r)?;
+                    let nb = self.alloc_data(self.group_start(self.group_of(ino)), 1)?;
                     self.modify_block(nb, |d| self.xa_fill_block(nb, d, 1, &bl))?;
                     Self::xa_set_block_of(&mut r, nb);
-                    r.add_blocks512(per, self.bsize);
+                    self.add_blocks(&mut r, per);
                 }
             }
         }
@@ -5612,6 +5680,7 @@ impl ExtFs {
             if p != 0 || !alloc {
                 return Ok(p);
             }
+            self.quota_room(r)?;
             // ひとつ前のブロックの隣を狙うとつながりやすい。そこが使われていたら、ファイルのここまでの大きさ (2 のべき)
             // くらいつづいた空きをさがす (書き足していくファイルは、extent が 2 倍ずつ長いものになる)
             let goal = match lb.checked_sub(1).map(|l| self.ext_find(r, l)) {
@@ -5624,7 +5693,7 @@ impl ExtFs {
             // lockless-ok: resv_take はひとりで持っているとき (!shared_here) だけ
             let b = match (!shared_here()).then(|| self.resv_take(ino, goal)).flatten() {
                 Some(b) => b,
-                None => self.alloc_block_run(goal, if first { SMALL_RUN } else { run_want(lb) })?,
+                None => self.alloc_data(goal, if first { SMALL_RUN } else { run_want(lb) })?,
             };
             if first {
                 self.small_at().store(b + 1, Ordering::Relaxed);
@@ -5632,10 +5701,10 @@ impl ExtFs {
                 self.small_passed(b, b + 1);
             }
             let per = (self.bsize / 512) as i64;
-            r.add_blocks512(per, self.bsize);
+            self.add_blocks(r, per);
             if let Err(e) = self.ext_insert(ino, r, lb as u32, b) {
                 self.free_block(b)?;
-                r.add_blocks512(-per, self.bsize);
+                self.add_blocks(r, -per);
                 return Err(e);
             }
             if r.mode() & S_IFMT == S_IFLNK {
@@ -5714,9 +5783,10 @@ impl ExtFs {
         // はじめ (Linux の ext4_find_near。前はいつもグループのはじめからで、大きく書くと 1 ブロックごとに使っているところを
         // みな見なおした)
         let fresh = |r: &mut Raw, before: u32, near: u32| -> Result<u32, i64> {
+            self.quota_room(r)?;
             let at = [before, near].into_iter().find(|&b| self.valid(b as u64, 1));
-            let b = self.alloc_block(at.map_or(self.group_start(self.group_of(ino)), |b| b as u64 + 1))?;
-            r.add_blocks512((bsize / 512) as i64, bsize);
+            let b = self.alloc_data(at.map_or(self.group_start(self.group_of(ino)), |b| b as u64 + 1), 1)?;
+            self.add_blocks(r, (bsize / 512) as i64);
             Ok(b as u32)
         };
         // (i_block の位置, 間接の段数, その中での番号)
@@ -5779,7 +5849,7 @@ impl ExtFs {
             if b != 0 && (from..to).contains(&(i as u64)) {
                 self.free_block(b as u64)?;
                 r.set_block(i, 0);
-                r.add_blocks512(-per, self.bsize);
+                self.add_blocks(r, -per);
             }
         }
         let mut first = 12u64;
@@ -5819,7 +5889,7 @@ impl ExtFs {
         }
         if first >= cut.0 && end <= cut.1 {
             self.free_block(blk as u64)?;
-            r.add_blocks512(-((self.bsize / 512) as i64), self.bsize);
+            self.add_blocks(r, -((self.bsize / 512) as i64));
             return Ok(true);
         }
         Ok(false)
@@ -6080,7 +6150,7 @@ impl ExtFs {
             Some(b) => b,
             None => self.alloc_block(self.group_start(self.group_of(ino)))?,
         };
-        r.add_blocks512((self.bsize / 512) as i64, self.bsize);
+        self.add_blocks(r, (self.bsize / 512) as i64);
         let mut d = vec![0u8; self.bsize];
         put16(&mut d, 0, EXT_MAGIC);
         put16(&mut d, 4, ((self.bsize - 12) / 12 - if self.csum { 1 } else { 0 }) as u16);
@@ -6286,7 +6356,7 @@ impl ExtFs {
             let new_len = keep.saturating_sub(u32_at(node, e) as u64).min(len as u64) as u32;
             if new_len < len {
                 self.free_blocks(start + new_len as u64, (len - new_len) as u64)?;
-                r.add_blocks512(-per * (len - new_len) as i64, self.bsize);
+                self.add_blocks(r, -per * (len - new_len) as i64);
                 put16(node, e + 4, (if uninit { new_len + EXT_INIT_MAX_LEN } else { new_len }) as u16);
             }
             return Ok(new_len > 0);
@@ -6299,7 +6369,7 @@ impl ExtFs {
         let mut cnode = self.ext_child(node, i)?;
         let empty = self.ext_trunc_node(ino, generation, r, &mut cnode, keep).and_then(|empty| if empty { self.free_block(child).map(|_| true) } else { Ok(false) });
         if empty == Ok(true) {
-            r.add_blocks512(-per, self.bsize);
+            self.add_blocks(r, -per);
             return Ok(false);
         }
         self.write_node(ino, generation, child, &cnode)?;
@@ -6343,7 +6413,7 @@ impl ExtFs {
                         out.push(e);
                         continue;
                     }
-                    r.add_blocks512(-per * (ce - cs) as i64, self.bsize);
+                    self.add_blocks(r, -per * (ce - cs) as i64);
                 }
                 let piece = |lb: u64, len: u64| {
                     let raw = len as u32 + if uninit { EXT_INIT_MAX_LEN } else { 0 };
@@ -6372,7 +6442,7 @@ impl ExtFs {
                     }
                 };
                 match self.ext_remove_node(ino, generation, r, &mut cnode, from, to, free, again).and_then(|empty| if empty { self.free_block(child).map(|_| true) } else { Ok(false) }) {
-                    Ok(true) => r.add_blocks512(-per, self.bsize),
+                    Ok(true) => self.add_blocks(r, -per),
                     x => {
                         done = x.map(|_| ()).and(self.write_node(ino, generation, child, &cnode));
                         let mut e = e;
@@ -6467,14 +6537,16 @@ impl ExtFs {
     /// だれも中身を見ない。書くときに ext_convert が 0 のページを作る)。前は 1 つごとに 0 のページを作って書き出す印をつけたので、
     /// メモリより大きい fallocate 1 回で機械が落ちた
     fn alloc_unwritten(&self, goal: u64, want: u32, most: u32) -> Result<(u64, u32), i64> {
-        let (b, k) = match self.find_run(goal, want.min(most), most)? {
+        // (spare が 0 なら、alloc_data が ENOSPC にする)
+        let most = most.min(self.spare().clamp(1, u32::MAX as u64) as u32);
+        let (b, k) = match self.find_run(goal, want.min(most), most)?.filter(|_| self.spare() > 0) {
             Some((g, bit, len)) => {
                 // (free_run は want まで数える)
                 let k = if len < want { len } else { self.free_after(g, bit, most) }.clamp(1, most);
                 (self.take_bits(g, bit, k)?, k)
             }
             // つづいた空きがない (ほとんどいっぱい): 1 つずつ
-            None => (self.alloc_block(goal)?, 1),
+            None => (self.alloc_data(goal, 1)?, 1),
         };
         let mut c = self.cache.borrow_mut();
         // (前の持ち主の中身と、alloc_block の 0 のページ)
@@ -6497,7 +6569,7 @@ impl ExtFs {
                     if done.is_err() {
                         // 木に入れられなかった分は返す
                         self.free_blocks(b, k as u64)?;
-                        r.add_blocks512(-per * k as i64, self.bsize);
+                        self.add_blocks(r, -per * k as i64);
                     }
                     done
                 }
@@ -6522,7 +6594,11 @@ impl ExtFs {
                 },
             };
             let hole = self.ext_hole(r, lb)?;
-            let most = (to - lb).min(hole).min(RUN_MAX) as u32;
+            let most = (to - lb).min(hole).min(RUN_MAX).min(self.quota_left(r)) as u32;
+            if most == 0 {
+                flush(r, &mut run)?;
+                return Err(-crate::quota::EDQUOT);
+            }
             let (b, k) = match self.alloc_unwritten(goal, want, most) {
                 Ok(b) => b,
                 Err(e) => {
@@ -6534,7 +6610,7 @@ impl ExtFs {
             if k < want.min(most) {
                 want = k;
             }
-            r.add_blocks512(per * k as i64, self.bsize);
+            self.add_blocks(r, per * k as i64);
             match &mut run {
                 Some((_, rb, n)) if *rb + *n as u64 == b && *n + k < EXT_INIT_MAX_LEN => *n += k,
                 _ => {
@@ -7117,6 +7193,12 @@ impl ExtFs {
         Ok(r)
     }
 
+    /// inode r を、ディレクトリ dir に入れてよいか (Linux の ext4_rename と ext4_link: PROJINHERIT のディレクトリには、同じ project のものだけ)
+    fn same_project(&self, dir: u32, r: &Raw) -> Result<(), i64> {
+        const EXDEV: i64 = 18;
+        if self.read_inode(dir)?.heir().is_some_and(|p| p != r.projid()) { Err(-EXDEV) } else { Ok(()) }
+    }
+
     /// ディレクトリ (inode r) に、もうディレクトリを作れないか (Linux の EXT4_DIR_LINK_MAX: dir_nlink の印があって索引つきなら、
     /// いくつでも)
     fn dir_full(&self, r: &Raw) -> bool {
@@ -7145,10 +7227,45 @@ impl ExtFs {
         put32(&mut r.0, 20, now_secs()); // dtime
         r.set_size(0);
         self.write_inode(ino, r)?;
+        self.quotas.add(r.projid(), 0, -1);
         self.free_inode(ino, dir)
     }
 
-    /// 作るものの inode の中身 (create_node と fast_create): mode (種類のビットこみ)、持ち主 (pr は親)、時刻、generation
+    /// inode r のブロックが delta (512 バイト単位) 増えた (減った): i_blocks と、その project の割りあてに
+    // [lockless]
+    fn add_blocks(&self, r: &mut Raw, delta: i64) {
+        r.add_blocks512(delta, self.bsize);
+        if self.quotas.on() {
+            self.quotas.add(r.projid(), delta * 512, 0);
+        }
+    }
+
+    /// inode r の project が、あと使ってよいブロックの数。0 なら EDQUOT (同時に書く人のぶんだけ、少しこえることがある)
+    // [lockless]
+    fn quota_left(&self, r: &Raw) -> u64 {
+        if self.quotas.on() { self.quotas.left(r.projid()).0 / self.bsize as u64 } else { u64::MAX }
+    }
+
+    // [lockless]
+    fn quota_room(&self, r: &Raw) -> Result<(), i64> {
+        if self.quota_left(r) == 0 { Err(-crate::quota::EDQUOT) } else { Ok(()) }
+    }
+
+    /// ディレクトリ pr の中に、もう 1 つ作ってよいか: project の inode の数 (EDQUOT) と、箱の人 (はじめのでないユーザーの namespace) が
+    /// 外の人に残す分 (全部の 1/20。ENOSPC。aios がえらんだちがい: box-disk-reserve。空のファイルでも、本体が何も作れなくなる)
+    // [lockless]
+    fn inode_room(&self, pr: &Raw) -> Result<(), i64> {
+        if self.quotas.on() && pr.heir().is_some_and(|p| self.quotas.left(p).1 == 0) {
+            return Err(-crate::quota::EDQUOT);
+        }
+        let (all, free) = {
+            let sb = self.sb.borrow();
+            (u32_at(&sb, 0), u32_at(&sb, 16))
+        };
+        if free < all / 20 && crate::cred::current().ns.user.is_some() { Err(-ENOSPC) } else { Ok(()) }
+    }
+
+    /// 作るものの inode の中身 (create_node と fast_create。project の割りあての inode の数にも足す: 返すのは release): mode (種類のビットこみ)、持ち主 (pr は親)、時刻、generation
     // [lockless]
     fn new_raw(&self, mode: u32, pr: &Raw) -> Raw {
         let mut r = Raw(vec![0; self.inode_size]);
@@ -7161,6 +7278,10 @@ impl ExtFs {
         }
         r.set_born(now_ns());
         put32(&mut r.0, 0x64, crate::rand::u32()); // i_generation
+        if let Some(p) = pr.heir().filter(|_| r.has_projid()) {
+            put32(&mut r.0, 0x9c, p);
+            self.quotas.add(p, 0, 1);
+        }
         r
     }
 
@@ -7253,6 +7374,9 @@ impl ExtFs {
             // スワップの印 (swapfiles) と切りつめの印 (cutting) を変えるのはひとりで持つときだけなので、帳簿のロックなしで見る
             return refuse(1);
         }
+        if self.quota_left(&r) <= (buf.len() / self.bsize) as u64 {
+            return refuse(4);
+        }
         // ふつうの道の write_at と同じく、書く前に: 大きなロックなしの pwrite (vm::write_fast) の許しを落とし、ページ
         // キャッシュに書きかわることを知らせる
         crate::vm::file_writing(id);
@@ -7286,6 +7410,9 @@ impl ExtFs {
                 let rv = slot.get();
                 k > 0 && !first && rv.ino == ino && rv.start == self.group_start(g) + gbit as u64 && rv.end - rv.start >= k as u64
             });
+            // 残しておく分 (spare) に入るなら、ふつうの道へ
+            let spare = if mine { u64::MAX } else { self.spare() };
+            let plan = plan.filter(|f| f.2 == 0 || spare >= f.2 as u64);
             let a = plan.filter(|f| f.2 > 0 && !mine).map(|_| ALLOC.take());
             // 空のファイルのはじめのブロックは、小さければ前の小さいファイルのあとに (small_free)、でなければ goal からつづいて
             // 空いたところをさがす (first_free)。ほかは goal がみな空いていること
@@ -7324,7 +7451,7 @@ impl ExtFs {
                     // 先取りを大きくするのと同じ。決まった大きさだと、それより大きい write は先取りが goal をふさいで
                     // ふつうの道に落ちた)
                     let want_extra = (k * 32).clamp(RESV_BLOCKS, RESV_MAX);
-                    let extra = if first && k < RESV_BLOCKS { 0 } else { self.free_after(g, gbit + k, want_extra.min(self.gd_cnt(g, 0xc, 0x2c).saturating_sub(k))) };
+                    let extra = if first && k < RESV_BLOCKS { 0 } else { self.free_after(g, gbit + k, want_extra.min(self.gd_cnt(g, 0xc, 0x2c).saturating_sub(k)).min((spare - k as u64).min(u32::MAX as u64) as u32)) };
                     let b = self.take_bits(g, gbit, k + extra);
                     if let Ok(b) = b {
                         if first && k < SMALL {
@@ -7344,7 +7471,7 @@ impl ExtFs {
                 let took = match took {
                     Ok(b) if k > 0 => {
                         self.adopt_fresh(b, pages);
-                        r.add_blocks512((self.bsize / 512) as i64 * k as i64, self.bsize);
+                        self.add_blocks(&mut r, (self.bsize / 512) as i64 * k as i64);
                         self.ext_insert_run(ino, &mut r, nb as u32, b, k)
                     }
                     Ok(_) => Ok(()),
@@ -7529,7 +7656,7 @@ impl ExtFs {
         let ino = crate::proc::noio(|| {
             let pr = self.read_inode(dir).ok()?;
             // 索引つきのディレクトリも、ハッシュの入る葉にすき間があれば (葉を分けるのはふつうの道で)
-            if pr.mode() & S_IFMT != S_IFDIR || pr.links() == 0 || pr.flags() & (IMMUTABLE_FL | APPEND_FL) != 0 || !c.may(&pr.perm_meta(), crate::cred::W | crate::cred::X, false) {
+            if pr.mode() & S_IFMT != S_IFDIR || pr.links() == 0 || pr.flags() & (IMMUTABLE_FL | APPEND_FL) != 0 || !c.may(&pr.perm_meta(), crate::cred::W | crate::cred::X, false) || self.inode_room(&pr).is_err() {
                 return None;
             }
             let slot = self.new_slot(dir, &pr, name).ok()??;
@@ -8268,6 +8395,7 @@ impl ExtInode {
         if is_dir && fs.dir_full(&pr) {
             return Err(-EMLINK);
         }
+        fs.inode_room(&pr)?;
         let ino = fs.alloc_inode(fs.group_of(self.ino), is_dir)?;
         let mut r = fs.new_raw(mode, &pr);
         r.set_links(if is_dir { 2 } else { 1 });
@@ -8336,16 +8464,9 @@ impl ExtInode {
         if pr.flags() & IMMUTABLE_FL != 0 {
             return Err(-EPERM);
         }
+        fs.inode_room(&pr)?;
         let ino = fs.alloc_inode(fs.group_of(self.ino), false)?;
-        let mut r = Raw(vec![0; fs.inode_size]);
-        put16(&mut r.0, 0, (S_IFREG | (mode & 0o7777)) as u16);
-        r.init_owner(&pr);
-        r.set_flags(mask_flags(S_IFREG, pr.flags() & FL_INHERITED));
-        if fs.inode_size > 128 {
-            put16(&mut r.0, 0x80, 32); // i_extra_isize
-        }
-        r.set_born(now_ns());
-        put32(&mut r.0, 0x64, crate::rand::u32()); // i_generation
+        let mut r = fs.new_raw(S_IFREG | (mode & 0o7777), &pr);
         r.set_links(0);
         if fs.extents {
             ExtFs::ext_init_root(&mut r);
@@ -8449,6 +8570,8 @@ impl ExtInode {
         if (fs.inode_flags(self.ino) | r.flags()) & (IMMUTABLE_FL | APPEND_FL) != 0 || fs.inode_flags(nd) & IMMUTABLE_FL != 0 {
             return Err(-EPERM);
         }
+        // ほかの project のディレクトリへは動かせない (mv は写しなおす: 割りあてをすりぬけない)
+        fs.same_project(nd, &r)?;
         // 先にあるものは、その項目をその場で動かすものに向けかえ (Linux の ext4_rename の ext4_setent: 名前もハッシュも
         // 変わらない)、元の項目を消してから、上書きされたもののリンクを減らす。前は先の名前を消して足しなおしていた
         // (すき間をさがして、ディレクトリのブロックを 3 度書く)
@@ -8473,8 +8596,10 @@ impl ExtInode {
         // 印は先に作る: inode がなければ (ENOSPC)、名前も変えない
         let mut mark = None;
         if white {
+            let dr = fs.read_inode(self.ino)?;
+            fs.inode_room(&dr)?;
             let ino = fs.alloc_inode(fs.group_of(self.ino), false)?;
-            let mut w = fs.new_raw(S_IFCHR, &fs.read_inode(self.ino)?);
+            let mut w = fs.new_raw(S_IFCHR, &dr);
             w.set_links(1);
             fs.write_inode(ino, &w)?;
             mark = Some((ino, w));
@@ -8529,6 +8654,8 @@ impl ExtInode {
         if (fs.inode_flags(self.ino) | fs.inode_flags(nd) | ar.flags() | br.flags()) & (IMMUTABLE_FL | APPEND_FL) != 0 {
             return Err(-EPERM);
         }
+        fs.same_project(nd, &ar)?;
+        fs.same_project(self.ino, &br)?;
         fs.set_entry(self.ino, old, b, bm)?;
         fs.set_entry(nd, new, a, am)?;
         if self.ino != nd {
@@ -9448,6 +9575,7 @@ impl Inode for ExtInode {
             if r.links() >= LINK_MAX {
                 return Err(-EMLINK);
             }
+            self.fs.same_project(self.ino, &r)?;
             self.fs.add_entry(self.ino, name, t, r.mode())?;
             self.fs.add_links(t, 1)?;
             // 名前がついた: もう orphan ではない (リストから外し、i_dtime のつなぎも消す)
@@ -9561,8 +9689,8 @@ impl Inode for ExtInode {
 
     /// Linux の ext4_fileattr_set と ext4_ioctl_setflags の順: 見えない印は EOPNOTSUPP、変えられない印は落とし、種類に
     /// 合わない印は EOPNOTSUPP、+i のあいだにほかの印を変えるのは EPERM、JOURNAL_DATA を変えるのは CAP_SYS_RESOURCE (なければ
-    /// EPERM)、DAX と合わない印は EOPNOTSUPP。それから変えられる印を入れて ctime をいまに。projid は project の機能が
-    /// ないので 0 だけ (ほかは、印を変えたあとで EOPNOTSUPP: Linux の ext4_ioctl_setproject)。
+    /// EPERM)、DAX と合わない印は EOPNOTSUPP。それから変えられる印を入れて ctime をいまに。projid (fsx) を変えると、使っている
+    /// ブロックと inode は新しい番号のものに (入らなければ EDQUOT: Linux の ext4_ioctl_setproject と dquot_transfer)。
     /// aios にないもの: ファイルごとのデータのジャーナル (JOURNAL_DATA を変える) と、extent とブロックの表の入れかえ
     /// (EXTENTS を変える: Linux の ext4_ext_migrate) は EOPNOTSUPP、大文字と小文字を分けないディレクトリ (casefold の機能
     /// がない: Linux も EOPNOTSUPP)
@@ -9604,16 +9732,39 @@ impl Inode for ExtInode {
             crate::vfs::dir_changed(self.id());
         }
         let set = FL_USER_MODIFIABLE & !(JOURNAL_DATA_FL | EXTENTS_FL);
+        let (space, from, to) = (r.blocks512(self.fs.bsize) * 512, r.projid(), fsx.unwrap_or(r.projid()));
+        if to != from {
+            if !r.has_projid() {
+                return Err(-EOPNOTSUPP);
+            }
+            let left = self.fs.quotas.left(to);
+            if left.0 < space || left.1 == 0 {
+                return Err(-crate::quota::EDQUOT);
+            }
+        }
         self.write_op(|| {
             self.update(|r| {
                 r.set_flags((r.flags() & !set) | (flags & set));
+                if to != from {
+                    put32(&mut r.0, 0x9c, to);
+                }
                 r.set_time(CTIME, now_ns());
             })
         })?;
-        if fsx.is_some_and(|p| p != 0) {
-            return Err(-EOPNOTSUPP);
+        if to != from {
+            self.fs.quotas.add(from, -(space as i64), -1);
+            self.fs.quotas.add(to, space as i64, 1);
         }
         Ok(())
+    }
+
+    fn projid(&self) -> u32 {
+        let _e = fs_lock();
+        self.raw().map_or(0, |r| r.projid())
+    }
+
+    fn project_quota(&self, id: u32, next: bool, set: Option<&dyn Fn(&mut crate::vfs::Quota)>) -> Option<(u32, crate::vfs::Quota)> {
+        self.fs.quotas.ask(id, next, set)
     }
 
     fn set_mode(&self, mode: u32) -> Result<(), i64> {
@@ -9795,7 +9946,7 @@ impl Inode for ExtInode {
         let _e = fs_lock();
         // Linux の ext4_statfs と同じ: 全部の数から使えないぶんを引き、一般のユーザーの空き (f_bavail) から root のぶんを引く
         let (blocks, free) = (self.fs.blocks_count().saturating_sub(self.fs.overhead()), self.fs.sb_u64(12, 0x158));
-        let avail = free.saturating_sub(self.fs.set_aside());
+        let avail = free.saturating_sub(self.fs.keep(true));
         let sb = self.fs.sb.borrow();
         let mut b = statfs_bytes(MAGIC as u64, self.fs.bsize as u64, blocks, free, u32_at(&sb, 0) as u64, u32_at(&sb, 16) as u64);
         b[32..40].copy_from_slice(&avail.to_le_bytes());
@@ -9803,5 +9954,32 @@ impl Inode for ExtInode {
         let half = |o: usize| u64::from_le_bytes(sb[o..o + 8].try_into().unwrap());
         b[56..64].copy_from_slice(&(half(0x68) ^ half(0x70)).to_le_bytes());
         b
+    }
+
+    /// 割りあてのあるディレクトリでは、その上限と残り (Linux の ext4_statfs_project)。inode を読むので statfs ではしない: open も種類を見るのに
+    /// 呼ぶので、大きなロックを持ったままディスクを待った
+    fn try_statfs(&self) -> Result<[u8; 120], i64> {
+        let mut b = self.statfs();
+        if !self.fs.quotas.on() {
+            return Ok(b);
+        }
+        self.ready(Soon::Attr);
+        let _e = fs_lock();
+        if let Some(q) = self.raw().ok().and_then(|r| r.heir()).and_then(|p| self.fs.quotas.get(p)) {
+            let mut least = |i: usize, v: u64| {
+                let now = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+                b[i..i + 8].copy_from_slice(&now.min(v).to_le_bytes());
+            };
+            let lim = |soft: u64, hard: u64| if soft == 0 || hard != 0 && hard < soft { hard } else { soft };
+            let (bl, il, bs) = (lim(q.bsoft, q.bhard), lim(q.isoft, q.ihard), self.fs.bsize as u64);
+            if bl != 0 {
+                let rest = bl.saturating_sub(q.space) / bs;
+                [(16, bl / bs), (24, rest), (32, rest)].into_iter().for_each(|(i, v)| least(i, v));
+            }
+            if il != 0 {
+                [(40, il), (48, il.saturating_sub(q.inodes))].into_iter().for_each(|(i, v)| least(i, v));
+            }
+        }
+        Ok(b)
     }
 }

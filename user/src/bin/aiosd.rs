@@ -16,6 +16,8 @@
 //                         新しいカーネルを /boot/Image.new に置き、試す entry (aios-new+1.conf) を作る
 //     {"op":"box","memory":268435456,"pids":128,"cpus":1.5}   頼んだプロセスを、上限のついた入れもの (cgroup) に。だれでも。
 //                          この口が閉じると、中のものをみな止めて片づける (../lib/cage.rs。aibox --image が使う)
+//     {"op":"volume","fd":5,"size":10737418240}   頼んだプロセスの fd 5 のディレクトリ (その人のもの) が使えるディスクを、10 GiB まで
+//                          に (../lib/volume.rs。aibox -b DIR:PATH:size=10g が使う)
 //     {"op":"kernel","action":"revert"}   試すのをやめる (試していなければ /boot/Image と /boot/Image.prev を入れかえる)
 // 起動したとき: 新しいカーネルを試していたら (systemd-boot と同じ boot counting。doc/tools.md の「改造」)、
 //   それで起動していれば (aios.new=1) /boot/Image にし (systemd-bless-boot の役)、起動しなくてほかので起きていれば試すのを
@@ -43,6 +45,8 @@ mod state;
 mod trial;
 #[path = "../lib/unit.rs"]
 mod unit;
+#[path = "../lib/volume.rs"]
+mod volume;
 
 use state::crash;
 use serde_json::{Value, json};
@@ -150,7 +154,15 @@ fn serve(c: UnixStream, pid: i32, uid: u32, seat: Seat) {
             continue;
         }
         let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-        let reply = if req["op"] == "box" { enter_box(&req, uid, pid, &mut held) } else { handle(&req, uid, pid) };
+        let reply = match req["op"].as_str() {
+            Some("box") => enter_box(&req, uid, pid, &mut held),
+            Some("volume") => {
+                let r = volume::limit(&req, uid, &w);
+                record(uid, pid, &req, r.is_err() as i32);
+                r.map_or_else(fail, |_| json!({ "ok": true, "status": 0 }))
+            }
+            _ => handle(&req, uid, pid),
+        };
         // 入れものの口は、中のものが動いているあいだ開いたまま。頼みごとのつながりには数えない
         if held.is_some() {
             drop(seat.take());

@@ -226,7 +226,11 @@ static void published(void) {
         sendto(s, "!", 1, 0, (void *)&to, sizeof to);
         close(s);
     }
-    check("udp after 600 others", hears(INADDR_LOOPBACK, a, "172.17.0.1"), 0);
+    // (600 通が受ける人の箱をいっぱいにしていれば、この 1 通も捨てられる: UDP なので、聞きなおす)
+    long r = hears(INADDR_LOOPBACK, a, "172.17.0.1");
+    for (int i = 0; i < 3 && r == EAGAIN; i++)
+        r = hears(INADDR_LOOPBACK, a, "172.17.0.1");
+    check("udp after 600 others", r, 0);
     int st;
     kill(k, SIGKILL);
     waitpid(k, &st, 0);

@@ -21,7 +21,7 @@
 //
 //   aibox new | shell | clone | ls | stop | rm NAME、aibox use NAME: 残る砂場 (部屋。machinectl のようなもの)。lib/room.rs
 //
-//   aibox [-b HOST:PATH[:ro]]... [-e K[=V]]... [-u USER] [--entrypoint CMD] [--uname aios|linux] [-p [IP:]HOST:PORT]...
+//   aibox [-b HOST:PATH[:ro][,size=N]]... [-e K[=V]]... [-u USER] [--entrypoint CMD] [--uname aios|linux] [-p [IP:]HOST:PORT]...
 //         [--link [IP:]HOST:PORT]... [--allow IP[/N][:PORT]]... [--net out|host|none] [-n PORT]... [--tmpfs PATH[:size=SIZE,mode=MODE,exec]]... [-m SIZE] [--pids-limit N] [--cpus N] [--device-read-bps|--device-write-bps|--device-read-iops|--device-write-iops PATH:RATE]... [--ulimit NAME=SOFT[:HARD]]... [--init] [-v] --image IMAGE [ARG]...
 //   container image (OCI) をそのまま動かす (docker run のかわり。root も docker もいらない)。IMAGE は
 //   ap image -o X.tar で作ったもの (OCI のアーカイブ。置き場に入れる)、OCI layout のディレクトリ (パスは / ./ ../ で
@@ -30,7 +30,7 @@
 //   ユーザーの namespace で自分を image の User (の uid と gid) に見せ、マウントの namespace で image の根を読むだけにして
 //   chroot する。/tmp と /dev は空の tmpfs (/dev は null zero full random urandom tty だけ)、/proc はこの中のもの、
 //   /etc/hosts と /etc/resolv.conf は外のもの、家 (/etc/passwd の) が空のディレクトリなら tmpfs。-b で外のパスを中へ
-//   (:ro で読むだけ)。書けるのは /tmp、/dev、家、-b のところだけ (landlock)。PID と UTS (ホスト名は image の名前) と IPC も分け、
+//   (:ro で読むだけ。:size=10g なら、そこが使えるディスクはそこまで: volume.rs)。書けるのは /tmp、/dev、家、-b のところだけ (landlock)。PID と UTS (ホスト名は image の名前) と IPC も分け、
 //   システムコールも同じようにしぼる。IMAGE のあとはみな ARG (docker run と同じ): image の Cmd のかわり (Entrypoint のあとに)。
 //   中の uname は linux の形 (sysname Linux、release 7.4.0-aios-...: /proc/sys/kernel/uname。image は Linux のための
 //   もので、glibc を静的につないだものは release の版を見る)。--uname aios で aios の形のまま
@@ -46,6 +46,8 @@
 //   --init なら中の 1 番は小さな親になる (ゾンビを片づけ、TERM などを渡す: docker run --init)
 #[path = "../lib/cage.rs"]
 mod cage;
+#[path = "../lib/volume.rs"]
+mod volume;
 #[path = "../lib/compose.rs"]
 mod compose;
 #[path = "../lib/composeup.rs"]
@@ -107,7 +109,7 @@ fn lo_up() {
 fn usage() -> ! {
     eprintln!("usage: aibox [-w PATH]... [-W PATH]... [-n PORT]... [--no-net] [--tmp] [--root] [--deny SYSCALL,...] [--kill SYSCALL,...] [-v] [--] CMD [ARG]...");
     eprintln!("       aibox new | shell | clone | ls | stop | rm | use | toggle ...   (rooms; a command with such a name: aibox -- ls)");
-    eprintln!("       aibox [-b HOST:PATH[:ro]]... [-e K[=V]]... [-u USER] [--entrypoint CMD] [--uname aios|linux] [-p [IP:]HOST:PORT]... [--link [IP:]HOST:PORT]... [--allow IP[/N][:PORT]]... [--net out|host|none] [-n PORT]... [--tmpfs PATH[:size=SIZE,mode=MODE,exec]]... [-m SIZE] [--pids-limit N] [--cpus N] [--device-read-bps|--device-write-bps|--device-read-iops|--device-write-iops PATH:RATE]... [--ulimit NAME=SOFT[:HARD]]... [--workdir DIR] [--hostname NAME] [--stop-signal SIG] [--init] [-v] --image IMAGE [ARG]...");
+    eprintln!("       aibox [-b HOST:PATH[:ro][,size=N]]... [-e K[=V]]... [-u USER] [--entrypoint CMD] [--uname aios|linux] [-p [IP:]HOST:PORT]... [--link [IP:]HOST:PORT]... [--allow IP[/N][:PORT]]... [--net out|host|none] [-n PORT]... [--tmpfs PATH[:size=SIZE,mode=MODE,exec]]... [-m SIZE] [--pids-limit N] [--cpus N] [--device-read-bps|--device-write-bps|--device-read-iops|--device-write-iops PATH:RATE]... [--ulimit NAME=SOFT[:HARD]]... [--workdir DIR] [--hostname NAME] [--stop-signal SIG] [--init] [-v] --image IMAGE [ARG]...");
     eprintln!("       aibox compose [-f FILE]... up | down | restart | ps | logs | exec | config   (compose.yml)");
     std::process::exit(2);
 }
@@ -625,15 +627,37 @@ fn init(child: libc::pid_t, stop: i32, probe: Option<i32>, env: &[(String, Strin
     }
 }
 
-/// -b HOST:PATH[:ro] を (外のパス, 中のパス, 読むだけ) に
-fn bind_of(v: &str) -> Result<(String, String, bool), String> {
+/// -b で見せるところ
+struct Bind {
+    host: String,
+    path: String,
+    ro: bool,
+    /// そこが使ってよいディスク (バイト。0 は、前の上限をなくす)
+    size: Option<u64>,
+}
+
+/// -b HOST:PATH[:ro][,size=N]
+fn bind_of(v: &str) -> Result<Bind, String> {
     let mut f = v.splitn(3, ':');
     let (h, c, m) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""));
-    if h.is_empty() || !c.starts_with('/') || !matches!(m, "" | "ro" | "rw") {
-        return Err(format!("-b {}: HOST:PATH[:ro] (PATH is absolute)", v));
+    let mut b = Bind { host: String::new(), path: c.to_string(), ro: false, size: None };
+    let mut ok = !h.is_empty() && c.starts_with('/');
+    for o in m.split(',') {
+        match o.split_once('=') {
+            None if o == "ro" => b.ro = true,
+            None if matches!(o, "" | "rw") => {}
+            Some(("size", n)) => {
+                b.size = cage::bytes(n).filter(|&n| n == 0 || n >= volume::LEAST);
+                ok &= b.size.is_some();
+            }
+            _ => ok = false,
+        }
     }
-    let h = std::fs::canonicalize(h).map_err(|e| format!("-b {}: {}", h, e))?;
-    Ok((h.display().to_string(), c.to_string(), m == "ro"))
+    if !ok {
+        return Err(format!("-b {}: HOST:PATH[:ro][,size=N], like ~/db:/data:size=10g (PATH is absolute, N is 1m or more)", v));
+    }
+    b.host = std::fs::canonicalize(h).map_err(|e| format!("-b {}: {}", h, e))?.display().to_string();
+    Ok(b)
 }
 
 /// 子 (CMD) を待ち、同じ終わりかたで終わる。TERM と HUP (ここだけに来たもの) は子に渡す。端末の Ctrl-C などは子にも届くので、
@@ -684,7 +708,7 @@ fn end_as(st: libc::c_int) -> ! {
 struct Image {
     image: Option<String>,
     /// (外のパス, 中のパス, 読むだけ)
-    binds: Vec<(String, String, bool)>,
+    binds: Vec<Bind>,
     env: Vec<String>,
     user: Option<String>,
     entrypoint: Option<Vec<String>>,
@@ -1002,6 +1026,13 @@ fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], ki
         }
     };
 
+    // volume のディスクの上限も aiosd に。つかなければ動かさない
+    for b in &o.binds {
+        if let Some(n) = b.size {
+            volume::ask(cage::SOCK, std::path::Path::new(&b.host), n).unwrap_or_else(|e| fail(format!("-b size: {}", e)));
+        }
+    }
+
     if o.net.mode == netgate::Mode::Host && !(o.net.publish.is_empty() && o.net.link.is_empty() && o.net.allow.is_empty()) {
         fail("-p, --link and --allow are not for --net host");
     }
@@ -1027,7 +1058,7 @@ fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], ki
 
     // -b の中のパス (なければ作る: Docker と同じ。根はまだ書ける)
     let mut binds = vec![];
-    for (h, p, ro) in &o.binds {
+    for Bind { host: h, path: p, ro, .. } in &o.binds {
         let t = ocistore::path_in(&root, p).unwrap_or_else(|| fail(format!("-b {}: bad path", p)));
         if !t.exists() {
             let made = if std::path::Path::new(h).is_dir() {

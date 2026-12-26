@@ -346,6 +346,9 @@ static const struct {
     {"mount-total", "特権のない人のマウントは、どの namespace のものも合わせて、カーネルのヒープの 4 KiB に 1 つまで (ENOSPC)。Linux の上限は 1 つの namespace ごと (fs.mount-max) だけで、合わせた数は cgroup の memory.max に任せる (test/chosen.c がたしかめる)"},
     {"pipe-hard", "fs.pipe-user-pages-hard は、はじめから RAM の 1/8 のページ (特権のない人がこえると pipe は ENFILE)。Linux のはじめは 0 (限りなし)。ロボットはそんなに作らない (test/chosen.c がたしかめる)"},
     {"sysrq-grab", "キーボードを EVIOCGRAB でつかんだプログラムがいても、Alt + SysRq + 字は効く。Linux では、つかまれているあいだ SysRq は効かない。ロボットはつかまない (test/chosen.c がたしかめる)"},
+    {"project-no-feature", "ext4 の project の番号 (i_projid) と割りあては、ファイルシステムに project / quota の機能の印がなくても使えて、印も立てない。Linux は EOPNOTSUPP (番号) と ESRCH (割りあて)。ロボットは project を変えない (test/quota.c がたしかめる)"},
+    {"box-disk-reserve", "ext4 で、はじめのでないユーザーの namespace の人 (箱) は、中の root でも、root のためにとってあるブロック (mkfs の -m) を使えず、もう同じだけ残して ENOSPC になる。Linux は、ふつうの人と同じだけ残す。ロボットはディスクを埋めない (test/diskreserve.c がたしかめる)"},
+    {"quota-in-memory", "project の割りあての量と上限は、カーネルのメモリの中だけ (マウントしなおすと空)。Linux はかくれた inode にものこす。ロボットは quotactl_fd を root で使わない (test/quota.c がたしかめる)"},
 };
 
 // 手本の Linux のまちがい (直るまで、Linux の側でただして答えにする。見つけた版と、どう直るべきかも)

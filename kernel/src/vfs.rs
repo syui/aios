@@ -232,6 +232,17 @@ impl CacheBits {
     }
 }
 
+/// 割りあて 1 つ (quota.rs): 使った量 (バイト) と inode の数、それぞれのかたい上限とやわらかい上限 (0 はなし。やわらかいものは覚えて見せるだけ)
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Quota {
+    pub space: u64,
+    pub inodes: u64,
+    pub bhard: u64,
+    pub bsoft: u64,
+    pub ihard: u64,
+    pub isoft: u64,
+}
+
 pub trait Inode {
     /// (ファイルシステムの番号, inode 番号)
     fn id(&self) -> (usize, u64);
@@ -646,6 +657,15 @@ pub trait Inode {
     /// fsx は印で表せないもの (xflags の共通でない印、extsize、projid、cowextsize) がわたされたときの projid
     fn set_fs_flags(&self, _flags: u32, _fsx: Option<u32>) -> Result<(), i64> {
         Err(-25)
+    }
+    /// project の番号 (Linux の i_projid: quota.rs)。持たないものは 0
+    fn projid(&self) -> u32 {
+        0
+    }
+    /// このファイルシステムの、project の番号 id の割りあて (set があれば変えてから)。next なら id か、つぎに大きい番号のもの。割りあてを
+    /// 持たないファイルシステムと、つぎがなければ None
+    fn project_quota(&self, _id: u32, _next: bool, _set: Option<&dyn Fn(&mut Quota)>) -> Option<(u32, Quota)> {
+        None
     }
     /// 読んだ時刻を変える (relatime: vfs::file_accessed)。持たないものは何もしない。ctime は変えない
     fn set_atime(&self, _ns: u64) -> Result<(), i64> {

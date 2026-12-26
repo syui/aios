@@ -77,6 +77,7 @@ nrs! {
     FSMOUNT = 432,
     FSPICK = 433,
     MOUNT_SETATTR = 442,
+    QUOTACTL_FD = 443,
     OPEN_BY_HANDLE_AT = 265,
     FCHMOD = 52,
     FCHMODAT = 53,

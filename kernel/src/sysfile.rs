@@ -4129,8 +4129,12 @@ fn fileattr_set(ino: &InodeRef, mut fa: FileAttr) -> Result<(), i64> {
     if c.fsuid != m.uid && !c.capable(cred::CAP_FOWNER) {
         return Err(-vfs::EPERM);
     }
-    // いまのもの (aios の ext4 と efivarfs は、印で表せない xflags と extsize、projid を持たない: みな 0)
+    // いまのもの (aios の ext4 と efivarfs は、印で表せない xflags と extsize を持たない: みな 0)
     let old_x = flags_to_xflags(old);
+    let old_proj = ino.projid();
+    if fa.flags.is_some() {
+        fa.projid = old_proj;
+    }
     let flags = match fa.flags {
         Some(f) => {
             fa.xflags = flags_to_xflags(f);
@@ -4142,7 +4146,7 @@ fn fileattr_set(ino: &InodeRef, mut fa: FileAttr) -> Result<(), i64> {
         return Err(-vfs::EPERM);
     }
     if c.ns.user.is_some() {
-        if fa.projid != 0 || (old_x ^ fa.xflags) & XFLAG_PROJINHERIT != 0 {
+        if fa.projid != old_proj || (old_x ^ fa.xflags) & XFLAG_PROJINHERIT != 0 {
             return Err(crate::why::inval());
         }
     } else if fa.projid == u32::MAX {
@@ -4161,8 +4165,8 @@ fn fileattr_set(ino: &InodeRef, mut fa: FileAttr) -> Result<(), i64> {
     if fa.cowextsize == 0 {
         fa.xflags &= !XFLAG_COWEXTSIZE;
     }
-    // 印で表せないもの (Linux の fileattr_has_fsx)
-    let fsx = fa.flags.is_none() && (fa.xflags & !XFLAG_COMMON != 0 || fa.extsize != 0 || fa.projid != 0 || fa.cowextsize != 0);
+    // 印で表せないもの (Linux の fileattr_has_fsx。projid を 0 にもどすのも)
+    let fsx = fa.flags.is_none() && (fa.xflags & !XFLAG_COMMON != 0 || fa.extsize != 0 || fa.projid != old_proj || fa.cowextsize != 0);
     ino.set_fs_flags(flags, fsx.then_some(fa.projid))?;
     inotify::self_event(ino, inotify::IN_ATTRIB);
     Ok(())
@@ -4207,13 +4211,14 @@ fn file_attr_checks(usize_: usize, at_flags: u64) -> Result<(), i64> {
 /// cowextsize。24 バイト。大きい入れものの残りは 0) に。印を持たないものは EOPNOTSUPP
 pub fn file_getattr(dfd: i64, pathp: usize, ufattr: usize, usize_: usize, at_flags: u64) -> R {
     file_attr_checks(usize_, at_flags)?;
-    let flags = match file_attr_target(dfd, pathp, at_flags)?.map(|(_, i)| i.fs_flags()) {
+    let (flags, projid) = match file_attr_target(dfd, pathp, at_flags)?.map(|(_, i)| i.fs_flags().map(|f| (f, i.projid()))) {
         Some(Ok(f)) => f,
         Some(Err(e)) if e != -ENOTTY => return Err(e),
         _ => return Err(-vfs::EOPNOTSUPP),
     };
     let mut b = vec![0u8; usize_];
     b[..8].copy_from_slice(&((flags_to_xflags(flags) & XFLAGS_MASK) as u64).to_le_bytes());
+    b[16..20].copy_from_slice(&projid.to_le_bytes());
     out(ufattr, &b)?;
     Ok(0)
 }
@@ -4377,6 +4382,7 @@ pub fn ioctl(fd: u64, req: u64, arg: usize) -> R {
                 let x = flags_to_xflags(ino.fs_flags()?) & XFLAGS_MASK;
                 let mut b = [0u8; 28];
                 b[..4].copy_from_slice(&x.to_le_bytes());
+                b[12..16].copy_from_slice(&ino.projid().to_le_bytes());
                 return out(arg, &b).map(|_| 0);
             }
             FS_IOC_SETFLAGS => {

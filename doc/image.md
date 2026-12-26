@@ -185,7 +185,7 @@ ap image pull NAME... / ap image ls / ap image rm NAME...                       
   `--uname aios` で aios の形のまま
 - 動かしかた: ユーザーの namespace で外の自分を image の User に、マウントの namespace で根を読むだけに bind して chroot。
   /tmp は空の tmpfs、/dev は空の tmpfs に null zero full random urandom tty、/etc/hosts と /etc/resolv.conf は外のもの、
-  家が空なら tmpfs、`-b HOST:PATH[:ro]`。PID、UTS (ホスト名は image の名前)、IPC、NET も分ける (下の「ネットワーク」)。
+  家が空なら tmpfs、`-b HOST:PATH[:ro][,size=N]`。PID、UTS (ホスト名は image の名前)、IPC、NET も分ける (下の「ネットワーク」)。
   書けるのは /tmp、/dev、家、`-b` だけ (landlock。根は EROFS)。seccomp はいつもの DEFAULT_DENY に
   Docker の既定が止めるものも (下の「守り」)。環境は image の Env と PATH・HOME・HOSTNAME・TERM、`-e K[=V]`。
   `-u USER[:GROUP]`、`--entrypoint CMD` (docker と同じで、image の Cmd も消す)、`--workdir`、`--hostname`、`--stop-signal`。
@@ -260,7 +260,8 @@ aibox compose down
   サービスはいつも小さな 1 番 (`--init` と同じもの) の下で動き、healthcheck と `exec` のコマンドは、その 1 番が、サービスと同じ守り
   (cap なし、seccomp、landlock、上限) の中で動かす。`init: false` と書けば、コマンドが 1 番になる (exec はできない)
 - 出力は `~/.local/share/ai.syui.os/compose/PROJECT/NAME.log` (`logging` の max-size と max-file で回す。言わなければ 10 MB を 2 つ)。
-  名前のついた `volumes` も、そこの volumes/ に (作るときに、image のそのパスの中身を写す。`nocopy` なら写さない)
+  名前のついた `volumes` も、そこの volumes/ に (作るときに、image のそのパスの中身を写す。`nocopy` なら写さない)。
+  `driver_opts: {size: 10g}` で、ディスクの上限も
 - `environment` と `env_file` (docker compose と同じ読みかた) は、memfd で渡す: コマンドの引数は、だれにでも見えるので
 - できないことは、だまって飛ばさずに断る: `privileged`、`devices`、`cap_add`、`network_mode: service:X`、知らないキー。
   image は作らない (`build` のあるものは、置き場になければ断る。registry の同じ名前のものを、まちがえて動かさないように)
@@ -285,6 +286,7 @@ docker/compose.yml に書いてある守りが、`aibox --image` では何も言
 | `pids_limit` | `--pids-limit 128` | 2048 |
 | `cpus` | `--cpus 1.0` | 限りなし |
 | `blkio_config` の `device_write_bps`、`device_read_bps`、`device_write_iops`、`device_read_iops` | `--device-write-bps PATH:10m` など | 限りなし。PATH はディスク (`/dev/sda`) か、そのディスクにあるファイルやディレクトリ (`/` でもよい)。ふつうの write も数える (書き出すのがカーネルでも、書いた箱のもの) |
+| `volumes: {data: {driver_opts: {size: 10g}}}` | `-b HOST:PATH:size=10g` | 本体のディスクのさいごの分は、どの箱も使えない (下の「volume のディスクの上限」) |
 | `ulimits` | `--ulimit nofile=1024[:HARD]` | core だけ 0 |
 | `init: true` | `--init` | なし (CMD が中の 1 番: 中からは KILL でも止められない。TERM や Ctrl-C を受けると言っていない CMD は、aibox がかわりにすぐ止める。docker は 10 秒待つ) |
 | `ports` | `-p [IP:]HOST:PORT` | 外からは入れない |
@@ -300,3 +302,16 @@ docker/compose.yml に書いてある守りが、`aibox --image` では何も言
   マウントごとに数える。test/tmpfssize.c が Linux と同じかを見る)
 - たしかめ: `test/image-guard.sh` (aios の中で。上の表を 1 つずつ。CI の VM test でも) と `test/image-seccomp.py` (止める
   システムコールが Docker の既定より広くないか。カーネルに新しいものを足したら、どちらにするか決めるまで落ちる)
+
+### volume のディスクの上限
+
+`-b ~/db:/var/lib/db:size=10g` (compose なら、Docker の local の volume と同じ `driver_opts: {size: 10g}`) で、そのディレクトリの中
+ぜんぶで使えるディスクを決める。こえる書きこみは EDQUOT (`Quota exceeded`)、中の `df` は上限と残りを見せる。空のファイルで本体の
+inode を使いきれないように、ファイルの数も size / 4 KiB (少なくとも 1024) まで。
+
+- aiosd がつける (user/src/lib/volume.rs、カーネルは kernel/src/quota.rs: doc/fs.md の「ディレクトリの木ごとの上限」)。頼めるのは、
+  そのディレクトリの持ち主だけ。つけられなければ (ext4 でないなど) 動かさない
+- 前からあった中身も数える。起動のあとのはじめてのときに、1 度だけ木をたどる (3000 こで 0.02 秒ほど)
+- 2 度めに違う size を言えば、変わる (もう使っている量より小さくてもよい: 消すまで書けない)。`size=0` で、なくなる
+- 言わなくても、どの箱も、本体のディスクのさいごの分は使えない (doc/fs.md の「さいごの空き」): 上限のない箱が暴れても、本体の人は
+  書ける。箱と箱のあいだは守らないので、大事な箱があるなら、ほかの箱に size を書く
