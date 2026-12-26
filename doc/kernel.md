@@ -267,11 +267,11 @@ membarrier でも、順番のテストはまず落ちないので)。
    (使っている量と割れぐあいを出す)
 
 だれが持っているかは **札** で分かる: ブロックのヘッダの 2 語目 (前は空いていた) に、取ったときに走っていたものの箱 (memcg の番号)、uid、
-プロセスの番号を書いておく (`heap::run_as`)。ふだんは書くだけで数えず、足りなくなったときにヒープを 2 度歩いてさがす (`heap::hoard`。
-100 万ブロックで 10 ms ほど)。ソケットのメッセージやメモリの領域のように、カーネルの中にだけたまるものは rss に出ないので、rss で選ぶと、
+プロセスの番号を書いておく (`heap::run_as`)。箱の中のものだけ、取るときと返すときに箱へ数える (memory.max。下の「memory」)。ほかは書く
+だけで、足りなくなったときにヒープを 2 度歩いてさがす (`heap::hoard`。100 万ブロックで 10 ms ほど)。ソケットのメッセージやメモリの領域のように、カーネルの中にだけたまるものは rss に出ないので、rss で選ぶと、
 ためたものより先に、ふつうに使っているものが殺された。そのプロセスがもういないか、同じ uid のみなで少しずつためていれば、その (箱, uid) の
 組でいちばん大きいものを。inotify のできごとは、起こした人でなく、読まずにいる人の札で取る (`heap::as_tag`)。割り込みの中とカーネルの
-スレッドは札なし。
+スレッド、みなで使う覚え (パスの覚え、ext4 の表: `heap::common`。大きさの上限はそれぞれが持つ) は札なし。
 
 予備 (2 MiB) に入らない大きなかたまりは、しくじれる形でだけ取る (`heap::room_in`、`heap::may`): ソケットの列は ENOBUFS、fork で写す領域と
 fd の表は ENOMEM、レコードロックは ENOLCK。
@@ -423,7 +423,13 @@ io.latency (systemd の IODeviceLatencyTargetSec)、blk-ioprio.c の io.prio.cla
 - 数える (memcg.rs): ページ (kalloc の番号) ごとに持ち主の入れものと種類を持ち (Linux の folio の memcg_data)、kalloc::free が
   外す。数えるのは無名のページ、ユーザーのページ表、tmpfs、ext4 のキャッシュのページ (ディスクから読んだか、書くために作った
   タスクの入れものに: Linux の filemap_add_folio。プロセスが終わっても残る)、カーネルのスタック (16 KiB: 新しいタスクが入る
-  入れものでなく、作ったタスクの入れものに。終わると外す: Linux の memcg_charge_kernel_stack)。slab は数えない (ちがい)。
+  入れものでなく、作ったタスクの入れものに。終わると外す: Linux の memcg_charge_kernel_stack)、パイプの中身のページ、カーネルの
+  ヒープ (memory.stat の slab。Linux の kmem: ソケットとそのメッセージ、inotify と epoll の登録、メモリの領域、fd の表、tmpfs の
+  名前など)。ヒープは箱の札のブロックのバイトを足し引きし、4 KiB をまたぐごとに 1 ページ (Linux の obj_cgroup)。取っている途中では
+  やめられないので上限を見ずに足し、high か max をこえたら、ユーザーへ戻る前に回収し、だめなら箱の中で OOM。1/8 より多くがヒープなら、
+  それをためているものを選ぶ。64 KiB より大きいひとかたまりと、終わってものこるもの (tmpfs の名前、SysV のメッセージ) は、先に見て
+  エラーに (`memcg::full`)。箱を消してものこったブロック (番号の表は 1024 こまで) は、まとめて親のものにする (`heap::adopt`)。
+  test/kmembox.c。
   charge は 1 ページずつ (aios がえらんだちがい (memcg-exact-charge): Linux は CPU ごとに 64 ページまとめて先にとっておく)。
   移っても charge はもとのまま (Linux の v2 と同じ)
 - 回収 (vm.rs の reclaim_memcg: Linux の try_to_free_mem_cgroup_pages のファイルのページ): その入れものと子孫が charge した、

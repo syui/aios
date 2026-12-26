@@ -249,6 +249,8 @@ struct SharedRef<'a, T> {
 struct SharedMut<'a, T> {
     r: crate::cell::RefMut<'a, T>,
     _b: BookGuard,
+    /// 表が取るものは、書いた人のものでない
+    _c: crate::heap::Common,
 }
 
 impl<T> Shared<T> {
@@ -269,14 +271,14 @@ impl<T> Shared<T> {
 
     fn borrow_mut(&self) -> SharedMut<'_, T> {
         let b = self.1.take();
-        SharedMut { r: self.0.borrow_mut(), _b: b }
+        SharedMut { r: self.0.borrow_mut(), _b: b, _c: crate::heap::common() }
     }
 
     /// borrow_mut と同じだが、だれかが借りている途中なら None (ExtFs::shrink: メモリを空けるところは、ext4 の中から
     /// 来ているかもしれない)
     fn try_borrow_mut(&self) -> Option<SharedMut<'_, T>> {
         let b = self.1.take();
-        Some(SharedMut { r: self.0.try_borrow_mut().ok()?, _b: b })
+        Some(SharedMut { r: self.0.try_borrow_mut().ok()?, _b: b, _c: crate::heap::common() })
     }
 }
 

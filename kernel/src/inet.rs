@@ -502,12 +502,13 @@ static PSEQ: Bkl<u64> = Bkl::new(0);
 static LISTENERS: Bkl<BTreeMap<(u64, u16), BTreeMap<u64, W>>> = Bkl::new(BTreeMap::new());
 /// fd がなくなっても残っているもの (FIN_WAIT2、TIME_WAIT、LAST_ACK)
 static ORPHANS: Bkl<BTreeMap<usize, InetRef>> = Bkl::new(BTreeMap::new());
-/// すべて (/proc/net/tcp と udp)。消えたものは new_sock で掃く (数が SWEEP をこえたときだけ: 均せば 1 つに O(1))
+/// すべて (/proc/net/tcp と udp)
 static ALL: Bkl<Vec<W>> = Bkl::new(Vec::new());
+/// 前に掃いてから、消えたものの数 (sweep)
+static GONE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 /// deliver_now が、受けた相手のためていたもの (MSG_MORE) を送っているところ (その送りで届いたものからは、
 /// さらに送らない)
 static PEER_PUSH: Bkl<bool> = Bkl::new(false);
-static SWEEP: Bkl<usize> = Bkl::new(64);
 /// 時刻でやることがあるもの: (その時刻, key) の順 (SYN のやりなおし、FIN_WAIT2 / TIME_WAIT の終わり)。tick は
 /// 時刻の来たものだけを見る
 static TIMED: Bkl<BTreeMap<(u64, usize), W>> = Bkl::new(BTreeMap::new());
@@ -530,6 +531,16 @@ fn orphans() -> &'static mut BTreeMap<usize, InetRef> {
 #[track_caller]
 fn all() -> &'static mut Vec<W> {
     ALL.get()
+}
+
+impl Drop for Inet {
+    fn drop(&mut self) {
+        GONE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn sweep() {
+    crate::heap::sweep(all(), &GONE, |w| w.strong_count() > 0);
 }
 
 #[track_caller]
@@ -623,13 +634,8 @@ fn wait(chan: usize, timeo: u64, until: u64, end: &mut Option<u64>) -> Result<()
 /// 新しいソケット (持ち主と NET を決めて: タイマから作るもの (受ける口、TIME_WAIT) は、いまのプロセスのものでない)
 fn new_sock_as(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef {
     let u = new_inet(tcp, protocol, uid, gid, netns);
-    let a = all();
-    let sweep = SWEEP.get();
-    if a.len() >= *sweep {
-        a.retain(|w| w.strong_count() > 0);
-        *sweep = (a.len() * 2).max(64);
-    }
-    a.push(Rc::downgrade(&u));
+    sweep();
+    all().push(Rc::downgrade(&u));
     u
 }
 
@@ -8044,6 +8050,7 @@ fn ip_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
 
 /// 最後の fd が閉じた (Linux の inet_release)
 pub fn release(u: &InetRef) {
+    sweep();
     {
         let mut s = u.borrow_mut();
         s.has_file = false;

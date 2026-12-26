@@ -384,9 +384,20 @@ static CYCLIC: Bkl<bool> = Bkl::new(false);
 static GC_AFTER: Bkl<u64> = Bkl::new(0);
 /// ソケットの fd が閉じた・ソケットを閉じた (システムコールの終わりに gc を見る)
 static GC_WANTED: Bkl<bool> = Bkl::new(false);
-/// すべてのソケット (gc がメッセージの中の fd をたどる)。消えたものは gc と new_sock で掃く
+/// すべてのソケット (gc がメッセージの中の fd をたどる)
 static ALL: Bkl<Vec<Weak<UnixCell>>> = Bkl::new(Vec::new());
-static ALL_LIVE: Bkl<usize> = Bkl::new(0);
+/// 前に掃いてから、消えたものの数 (sweep。大きなロックの外で消えるものもある)
+static GONE: AtomicUsize = AtomicUsize::new(0);
+
+impl Drop for UnixCell {
+    fn drop(&mut self) {
+        GONE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn sweep() {
+    crate::heap::sweep(ALL.get(), &GONE, |w| w.strong_count() > 0);
+}
 
 /// いま生きている AF_UNIX のソケットの数 (/proc/net/sockstat の sockets: used)
 pub fn live() -> usize {
@@ -544,12 +555,8 @@ fn new_sock(typ: u8) -> UnixRef {
         protocol: 0,
         fs_path: None,
     }));
-    let all = ALL.get();
-    if all.len() >= 64 && all.len() >= 2 * *ALL_LIVE.get() {
-        all.retain(|w| w.strong_count() > 0);
-        *ALL_LIVE.get() = all.len();
-    }
-    all.push(Arc::downgrade(&u));
+    sweep();
+    ALL.get().push(Arc::downgrade(&u));
     u
 }
 
@@ -2201,6 +2208,7 @@ pub fn shutdown(u: &UnixRef, how: u64) -> R {
 
 /// 最後の fd が閉じた: Linux の unix_release_sock
 pub fn release(u: &UnixRef) {
+    sweep();
     release_sock(u, false);
     *GC_WANTED.get() = true;
 }
@@ -2337,8 +2345,6 @@ fn cyclic() -> bool {
 /// 候補でないソケットの行列からも、そこからたどれる候補の行列からも持たれていないものの行列を捨てる。見たソケットの数を返す
 fn gc() -> usize {
     let all = ALL.get();
-    all.retain(|w| w.strong_count() > 0);
-    *ALL_LIVE.get() = all.len();
     let socks: Vec<UnixRef> = all.iter().filter_map(|w| w.upgrade()).collect();
     // fd (OpenFile の場所) ごとの、メッセージの中の数と、ぜんぶの参照の数
     let mut refs: BTreeMap<usize, (usize, usize, UnixRef)> = BTreeMap::new();

@@ -2806,7 +2806,12 @@ impl PageQueue {
     /// 新しい箱のページ (書いたところしか読まないので、0 にしなくてよい)
     // [lockless]
     pub fn page(&mut self) -> Option<*mut u8> {
-        self.spare.take().or_else(crate::kalloc::alloc_dirty)
+        self.spare.take().or_else(|| {
+            let p = crate::kalloc::alloc_dirty()?;
+            // 書いた人の箱のもの (Linux の __GFP_ACCOUNT)
+            crate::memcg::charge(p, crate::memcg::KPAGE, crate::memcg::Limit::None);
+            Some(p)
+        })
     }
 
     /// 読みきった箱のページを返す

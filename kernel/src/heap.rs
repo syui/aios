@@ -376,28 +376,134 @@ pub fn group(slot: u16, uid: u32) -> u32 {
     ((slot & 0x3ff) as u32) << UID_BITS | uid & ((1 << UID_BITS) - 1)
 }
 
-/// この CPU で、これから取るものの札を p のものに (スケジューラの切りかえ)。None はカーネル
-pub fn run_as(p: Option<&crate::proc::Proc>) {
-    PCPU.get().tag = p.filter(|p| !p.kthread).map_or(0, |p| (group(p.memcg, p.cred.uid) as usize) << 32 | p.tgid as usize);
+/// 札 word の箱の番号 (0 は、数えないもの: 根のもの、カーネルのもの、heap trace の番号)
+#[inline]
+fn slot(word: usize) -> u16 {
+    if word & SITE_BIT != 0 { 0 } else { (word >> (32 + UID_BITS)) as u16 }
 }
 
-/// いまの札 (あとで、ためておくものを取るときの: as_tag)
-pub fn tag() -> usize {
-    PCPU.get().tag
+/// 使っているブロック b の札
+#[inline]
+unsafe fn word_of(b: *mut u8) -> &'static AtomicUsize {
+    unsafe { AtomicUsize::from_ptr((b as *mut usize).add(1)) }
+}
+
+/// 取ったブロック (札はもうついている) を、その箱に数える
+#[inline]
+unsafe fn count(b: *mut u8, word: usize) {
+    if slot(word) != 0 {
+        crate::memcg::heap_add(slot(word), unsafe { tlsf::size_unlocked(b) });
+    }
+}
+
+/// 返すブロックの札を外し、箱から引く。外した札 (heap trace の番号は、つけたまま)
+#[inline]
+unsafe fn unmark(b: *mut u8) -> usize {
+    let at = unsafe { word_of(b) };
+    let mut word = at.load(Relaxed);
+    if slot(word) != 0 {
+        // (箱が消えて、いま、親のものになるところかもしれない: adopt)
+        word = at.swap(0, Relaxed);
+        crate::memcg::heap_sub(slot(word), unsafe { tlsf::size_unlocked(b) });
+    } else if word & SITE_BIT == 0 {
+        at.store(0, Relaxed);
+    }
+    word
+}
+
+/// 使いまわすメモリ p (alloc で取ったところ) を、いま走っているもののに (used)、またはだれのものでもなく
+pub unsafe fn hand(p: *mut u8, used: bool) {
+    let b = unsafe { p.sub(HDR) };
+    if unsafe { unmark(b) } & SITE_BIT == 0 && used {
+        let word = PCPU.get().tag;
+        unsafe {
+            word_of(b).store(word, Relaxed);
+            count(b, word);
+        }
+    }
+}
+
+/// 箱の番号 s の札のブロックをみな、to[s] のものに (memcg.rs の reparent)。ブロックの数だけかかる
+pub fn adopt(to: &[u16]) {
+    let (heap, spare) = (HEAP.lock(), RESERVE.lock());
+    let mut f = |size: usize, at: &AtomicUsize| {
+        let word = at.load(Relaxed);
+        let (s, p) = (slot(word), to[slot(word) as usize]);
+        if s != p && at.compare_exchange(word, word & !(0x3ff << (32 + UID_BITS)) | (p as usize) << (32 + UID_BITS), Relaxed, Relaxed).is_ok() {
+            crate::memcg::heap_add(p, size);
+            crate::memcg::heap_sub(s, size);
+        }
+    };
+    unsafe {
+        heap.each_used(&mut f);
+        spare.each_used(&mut f);
+    }
+}
+
+/// この CPU で、これから取るものの札を p のものに (スケジューラの切りかえ)。None はカーネル。common は、みなの覚えを作っている途中か
+/// (眠るまえの commons)。切りかえる前の commons を返す
+pub fn run_as(p: Option<&crate::proc::Proc>, common: u32) -> u32 {
+    let pc = PCPU.get();
+    pc.own = p.filter(|p| !p.kthread).map_or(0, |p| (group(p.memcg, p.cred.uid) as usize) << 32 | p.tgid as usize);
+    pc.tag = if common == 0 { pc.own } else { 0 };
+    core::mem::replace(&mut pc.common, common)
+}
+
+/// この CPU の、いまの重なり (run_as に渡す)
+pub fn commons() -> u32 {
+    PCPU.get().common
+}
+
+/// みなで使う覚え (パスの覚え、ext4 の表) を作る区間: 中で取るものは、だれのものでもない (持つ量の上限は、その覚えがそれぞれ持つ)
+pub struct Common(());
+
+pub fn common() -> Common {
+    let pc = PCPU.get();
+    pc.common += 1;
+    pc.tag = 0;
+    Common(())
+}
+
+impl Drop for Common {
+    // [lockless]
+    fn drop(&mut self) {
+        let pc = PCPU.get();
+        pc.common -= 1;
+        if pc.common == 0 {
+            pc.tag = pc.own;
+        }
+    }
+}
+
+/// 作った人の札 (あとで、その人のものとして取るときの: as_tag)。ヒープのブロックに持つので、箱が消えれば親のものになる
+pub struct Stamp(alloc::boxed::Box<u8>);
+
+impl Stamp {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Stamp {
+        Stamp(alloc::boxed::Box::new(0))
+    }
+
+    pub fn tag(&self) -> usize {
+        let word = unsafe { word_of((&raw const *self.0 as *mut u8).sub(HDR)) }.load(Relaxed);
+        if word & SITE_BIT != 0 { 0 } else { word }
+    }
 }
 
 /// ほかのもののとして取る区間
-pub struct AsTag(usize);
+pub struct AsTag(usize, usize);
 
 /// これから取るものの札を tag に。0 はカーネル (割り込みの中: 割りこまれたもののせいではない)。ほかの人の口にためるもの (inotify のできごと)
 /// は、その口を作った人の札で
 pub fn as_tag(tag: usize) -> AsTag {
-    AsTag(core::mem::replace(&mut PCPU.get().tag, tag))
+    let pc = PCPU.get();
+    AsTag(core::mem::replace(&mut pc.own, tag), core::mem::replace(&mut pc.tag, tag))
 }
 
 impl Drop for AsTag {
     fn drop(&mut self) {
-        PCPU.get().tag = self.0;
+        let pc = PCPU.get();
+        (pc.own, pc.tag) = (self.0, self.1);
     }
 }
 
@@ -417,8 +523,8 @@ static SUMS: SpinLock<([[usize; 256]; 2], [u64; 64])> = SpinLock::new(([[0; 256]
 
 /// ヒープを 2 度歩いて、いちばん多く持っている (生きている) プロセスと組を。1 度めは札のハッシュごとに足し、2 度めは、いちばん多かったところで
 /// いちばん重いもの (Boyer–Moore の多数決) を選ぶ。バイトは、同じハッシュのものもふくむ (大きく持つものをさがすだけなので足りる)。
-/// ブロックの数だけかかる (100 万で 10 ms ほど) ので、殺すものを選ぶときと、/proc/ai/heap だけ
-pub fn hoard() -> Hoard {
+/// inside は、見る箱の番号。ブロックの数だけかかる (100 万で 10 ms ほど) ので、殺すものを選ぶときと、/proc/ai/heap だけ
+pub fn hoard(inside: impl Fn(u16) -> bool) -> Hoard {
     let hash = |k: usize| k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56;
     let bit = |k: usize| (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48 & 63, 1u64 << (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54 & 63));
     let mut g = SUMS.lock();
@@ -432,11 +538,12 @@ pub fn hoard() -> Hoard {
     // (終わったプロセスのものは、組にだけ足す。プロセスの番号 0 は、だれのでもない)
     let keys = |w: usize| {
         let (pid, (i, b)) = (w & 0xffff_ffff, bit(w & 0xffff_ffff));
-        if w == 0 || w & SITE_BIT != 0 { None } else { Some([if alive[i] & b != 0 { pid } else { 0 }, w >> 32]) }
+        if w == 0 || w & SITE_BIT != 0 || !inside(slot(w)) { None } else { Some([if alive[i] & b != 0 { pid } else { 0 }, w >> 32]) }
     };
     let heap = HEAP.lock();
     unsafe {
         heap.each_used(|size, w| {
+            let w = w.load(Relaxed);
             for (s, k) in sums.iter_mut().zip(keys(w).into_iter().flatten()) {
                 s[hash(k)] += size;
             }
@@ -447,6 +554,7 @@ pub fn hoard() -> Hoard {
     let mut top = [(0usize, 0usize); 2];
     unsafe {
         heap.each_used(|size, w| {
+            let w = w.load(Relaxed);
             for ((t, &m), k) in top.iter_mut().zip(&most).zip(keys(w).into_iter().flatten()) {
                 if hash(k) != m {
                 } else if t.0 == k {
@@ -476,13 +584,17 @@ const PCPU_CLASSES: usize = PCPU_MAX / ALIGN + 1;
 const PCPU_DEPTH: usize = 16;
 
 struct Pcpu {
-    /// いま取るものの札 (run_as)
+    /// いま取るものの札 (common の中では 0)
     tag: usize,
+    /// いま走っているものの札 (run_as)
+    own: usize,
+    /// common の重なり
+    common: u32,
     n: [u8; PCPU_CLASSES],
     blocks: [[*mut u8; PCPU_DEPTH]; PCPU_CLASSES],
 }
 
-static PCPU: PerCpu<Pcpu> = PerCpu::new([const { Pcpu { tag: 0, n: [0; PCPU_CLASSES], blocks: [[ptr::null_mut(); PCPU_DEPTH]; PCPU_CLASSES] } }; crate::smp::MAXCPU]);
+static PCPU: PerCpu<Pcpu> = PerCpu::new([const { Pcpu { tag: 0, own: 0, common: 0, n: [0; PCPU_CLASSES], blocks: [[ptr::null_mut(); PCPU_DEPTH]; PCPU_CLASSES] } }; crate::smp::MAXCPU]);
 /// CPU ごとの置き場が持っているバイト (ヘッダこみの need の合計。/proc/ai/heap の cached。ほかの CPU からも読むので
 /// Pcpu の外に、atomic で。CPU ごとにキャッシュの行を分ける: 同じ行だと、取るたびに CPU のあいだで行を取りあう)
 #[repr(align(64))]
@@ -508,8 +620,12 @@ fn pcpu_take(need: usize) -> Option<*mut u8> {
     }
     pc.n[c] = (n - 1) as u8;
     bytes.store(bytes.load(Relaxed) - need, Relaxed);
-    let p = unsafe { pc.blocks[c][n - 1].add(HDR) };
-    unsafe { *(p.sub(8) as *mut usize) = pc.tag };
+    let (b, tag) = (pc.blocks[c][n - 1], pc.tag);
+    let p = unsafe { b.add(HDR) };
+    unsafe {
+        word_of(b).store(tag, Relaxed);
+        count(b, tag);
+    }
     if POISON.load(Relaxed) {
         poison_check(p, need - HDR);
     }
@@ -570,7 +686,10 @@ unsafe fn take(need: usize) -> *mut u8 {
             PEAK.store(used, Relaxed);
         }
         // ヘッダの 2 語目: だれが取ったか (heap trace のあいだは、どこで取ったか)
-        *(b as *mut usize).add(1) = if TRACE.load(Relaxed) { site_add(size) | SITE_BIT } else { PCPU.get().tag };
+        let word = if TRACE.load(Relaxed) { site_add(size) | SITE_BIT } else { PCPU.get().tag };
+        word_of(b).store(word, Relaxed);
+        drop(h);
+        count(b, word);
         b.add(HDR)
     }
 }
@@ -591,7 +710,9 @@ unsafe fn take_reserve(need: usize) -> *mut u8 {
             PEAK.store(used, Relaxed);
         }
         RESERVE_USED.store(RESERVE_USED.load(Relaxed) + size, Relaxed);
-        *(b as *mut usize).add(1) = PCPU.get().tag;
+        let word = PCPU.get().tag;
+        word_of(b).store(word, Relaxed);
+        count(b, word);
         b.add(HDR)
     }
 }
@@ -742,20 +863,20 @@ impl Drop for Fallible {
 }
 
 /// これから小さなものをたくさん、合わせて bytes 取ってよいか (取るところの 1 つ 1 つはしくじれないので、先に見る。大きなメモリの写しなど)。
-/// 取ったあと、ヒープの上限と、空いているか空けられるページのどちらも 1/16 のこらなければ ENOMEM
+/// 取ったあと、ヒープの上限と、空いているか空けられるページのどちらも 1/16 のこらなければ (か、箱の memory.max をこえるなら) ENOMEM
 pub fn may(bytes: usize) -> Result<(), i64> {
     let page = crate::memlayout::PGSIZE;
     let left = max_total().saturating_sub(used()).min(size() - used() + (crate::kalloc::nfree() + crate::vm::cached_pages()) * page);
-    if bytes > 1 << 16 && bytes + max_total() / 16 > left {
+    if bytes > 1 << 16 && (bytes + max_total() / 16 > left || crate::memcg::full(slot(PCPU.get().tag), bytes)) {
         return Err(-12);
     }
     Ok(())
 }
 
 /// プロセスが終わってものこるもの (tmpfs の名前、SysV の IPC) を bytes ふやしてよいか。ヒープの上限の 3/4 まで、こえれば ENOMEM: のこりは、
-/// 持ち主を終わらせれば返るものだけにしておく (でないと、足りないときに殺しても空かない)
+/// 持ち主を終わらせれば返るものだけにしておく (でないと、足りないときに殺しても空かない)。箱の memory.max をこえるときも
 pub fn keep(bytes: usize) -> Result<(), i64> {
-    if used() + bytes > max_total() / 4 * 3 { Err(-12) } else { Ok(()) }
+    if used() + bytes > max_total() / 4 * 3 || crate::memcg::full(slot(PCPU.get().tag), bytes) { Err(-12) } else { Ok(()) }
 }
 
 /// v に、あと n こ入れる所を取る。取れなければ ENOMEM (ひとかたまりが大きくなるもの: fd の表、ソケットの列)
@@ -766,6 +887,18 @@ pub fn room_in<T>(v: &mut alloc::vec::Vec<T>, n: usize) -> Result<(), i64> {
     }
     let _f = fallible();
     v.try_reserve(n).map_err(|_| -12)
+}
+
+/// 弱い参照の一覧 all を掃く。弱い参照がのこると、終わったものの入れものも返らないので、前に掃いてから終わったものの数 (gone: その
+/// Drop が足す) が、のこりより多くなったら (均せば 1 つに O(1))。一覧をたどっているあいだに呼ばないこと
+pub fn sweep<W>(all: &mut alloc::vec::Vec<W>, gone: &AtomicUsize, live: impl Fn(&W) -> bool) {
+    if gone.load(Relaxed) >= (all.len() / 2).max(64) {
+        gone.store(0, Relaxed);
+        all.retain(live);
+        if all.len() < all.capacity() / 4 {
+            all.shrink_to(all.len() * 2);
+        }
+    }
 }
 
 /// 好きなだけ長くなりうる、その場かぎりの並び。Vec は長さぶんのひとかたまりがいるので、領域や fd の数だけ並べると何 MB にもなって、取れないと
@@ -947,6 +1080,8 @@ unsafe impl GlobalAlloc for Kernel {
 
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
         unsafe {
+            let b = p.sub(HDR);
+            let word = unmark(b);
             if POISON.load(Relaxed) {
                 // 置き場の大きさ (round) まで埋め、+16 に返した人の呼び出しを書く (poison_check が見る)
                 let n = round(layout.size().max(1));
@@ -963,16 +1098,14 @@ unsafe impl GlobalAlloc for Kernel {
                     *(p.add(n - 8) as *mut u64) = POISON_MAGIC;
                 }
             }
-            let b = p.sub(HDR);
             // 小さいものは CPU ごとの置き場へ (予備のもの、取ったところの番号のあるもの (heap trace) はロックの道で)
-            if !TRACE.load(Relaxed) && !in_reserve(b) && *(b as *const usize).add(1) & SITE_BIT == 0 && pcpu_put(b, round(layout.size().max(1)) + HDR) {
+            if !TRACE.load(Relaxed) && !in_reserve(b) && word & SITE_BIT == 0 && pcpu_put(b, round(layout.size().max(1)) + HDR) {
                 return;
             }
             // 大きさはロックの中で読む (ヘッダの PREV_FREE は、前のブロックを取ったり返したりするほかの CPU が変える)
             let mut h = HEAP.lock();
             let size = tlsf::block_size(b);
             USED.store(USED.load(Relaxed) - size, Relaxed);
-            let word = *(b as *mut usize).add(1);
             if word & SITE_BIT != 0 {
                 site_sub(word & !SITE_BIT, size);
             }

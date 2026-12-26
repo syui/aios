@@ -12,6 +12,7 @@
 //   となりあう空きはない (返すときにつなげる)。空きの前のブロックは、いつも使っているもの
 // 区画 (add_region) の終わりの 16 バイトは、大きさ 0 の使っている印 (番兵)。うしろへはそこで止まる
 use core::ptr;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 // 大きさからクラスを決める所は、ai/lang の kernel/tlsf が正本で、証明がある (class_for から上の空きは、みな need 以上。
 // 2^40 より小さければ class_of は表の中)。path は、test/heap.py がこのファイルだけをビルドするときも見つかるように
@@ -68,6 +69,12 @@ unsafe fn prev(b: *mut u8) -> *mut u8 {
 #[inline]
 unsafe fn set_prev(b: *mut u8, v: *mut u8) {
     unsafe { *(b.add(16) as *mut *mut u8) = v }
+}
+
+/// 使っているブロック b の大きさを、ロックなしで (ほかの CPU がロックの中で変えるのは、下の印だけ)
+#[inline]
+pub unsafe fn size_unlocked(b: *mut u8) -> usize {
+    unsafe { AtomicUsize::from_ptr(b as *mut usize) }.load(Relaxed) & !FLAGS
 }
 
 /// ブロック b の大きさ (ヘッダこみ)
@@ -237,8 +244,8 @@ impl Tlsf {
         (n, big, bytes)
     }
 
-    /// 使っているブロックをみな (アドレスの順に、区画ごとに): (大きさ, 2 語目)
-    pub unsafe fn each_used(&self, mut f: impl FnMut(usize, usize)) {
+    /// 使っているブロックをみな (アドレスの順に、区画ごとに): (大きさ, 2 語目。ほかの CPU が、いま書きかえるかもしれない)
+    pub unsafe fn each_used(&self, mut f: impl FnMut(usize, &AtomicUsize)) {
         for &(start, _) in &self.regions[..self.nregions] {
             let mut b = start as *mut u8;
             loop {
@@ -247,7 +254,7 @@ impl Tlsf {
                     break;
                 }
                 if h & FREE == 0 {
-                    f(s, unsafe { *(b.add(8) as *const usize) });
+                    f(s, unsafe { AtomicUsize::from_ptr(b.add(8) as *mut usize) });
                 }
                 b = unsafe { b.add(s) };
             }

@@ -54,8 +54,8 @@ pub struct Inotify {
     /// 作った人の、inotify と見張りの数 (fs.inotify.max_user_instances と max_user_watches)
     _one: Count,
     marks: Count,
-    /// 作った人の札 (heap::tag): できごとをためるのは、起こした人でなく、読まずにいる人のもの
-    tag: usize,
+    /// 作った人の札: できごとをためるのは、起こした人でなく、読まずにいる人のもの
+    stamp: crate::heap::Stamp,
 }
 
 impl Inotify {
@@ -136,7 +136,7 @@ pub fn init1(flags: u64) -> Result<i64, i64> {
     let c = crate::cred::current();
     let mut one = Count::of(c, crate::ns::INOTIFY);
     one.resize(1).map_err(|_| -EMFILE)?;
-    let n = Rc::new(RefCell::new(Inotify { watches: Vec::new(), queue: VecDeque::new(), next_wd: 1, generation: 0, _one: one, marks: Count::of(c, crate::ns::WATCHES), tag: crate::heap::tag() }));
+    let n = Rc::new(RefCell::new(Inotify { watches: Vec::new(), queue: VecDeque::new(), next_wd: 1, generation: 0, _one: one, marks: Count::of(c, crate::ns::WATCHES), stamp: crate::heap::Stamp::new() }));
     let l = list();
     l.retain(|w| w.strong_count() > 0);
     l.push(Rc::downgrade(&n));
@@ -250,7 +250,7 @@ pub fn rm_watch(fd: u64, wd: i32) -> Result<i64, i64> {
 
 /// できごとを 1 つためる (直前と同じなら、まとめる)
 fn push(n: &InotifyRef, wd: i32, mask: u32, cookie: u32, name: Option<&str>) {
-    let _tag = crate::heap::as_tag(n.borrow().tag);
+    let _tag = crate::heap::as_tag(n.borrow().stamp.tag());
     let mut ev = Vec::with_capacity(16);
     ev.extend_from_slice(&wd.to_le_bytes());
     ev.extend_from_slice(&mask.to_le_bytes());

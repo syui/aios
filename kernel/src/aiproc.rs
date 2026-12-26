@@ -514,7 +514,7 @@ pub fn raw_dump(tid: u32) {
 pub fn heap_json() -> alloc::string::String {
     let (size, used, peak, n, big, _, fails) = heap::stats();
     let (grown, reclaims, reserve_used, emergencies) = heap::stats_more();
-    let top = heap::hoard();
+    let top = heap::hoard(|_| true);
     let mut s = alloc::format!(
         "{{\"size\":{},\"used\":{},\"peak\":{},\"free_blocks\":{},\"largest_free\":{},\"fails\":{},\"grown\":{},\"reclaims\":{},\"reserve_used\":{},\"emergencies\":{},\"oom_kills\":{},\"memcg_oom_kills\":{},\"cached\":{},\"most\":{{\"pid\":{},\"bytes\":{}}}}}\n",
         size,

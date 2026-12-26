@@ -3637,6 +3637,7 @@ fn lookup_by_root<T>(cwd: &str, path: &str, follow: bool, f: &impl Fn(&str, &Ino
         Some((false, _)) => true,
         None => false,
     };
+    let common = crate::heap::common();
     let key = PathKey::new(mnt, norm.clone(), follow);
     if stale {
         cache.remove(&key);
@@ -3690,6 +3691,7 @@ fn lookup_by_root<T>(cwd: &str, path: &str, follow: bool, f: &impl Fn(&str, &Ino
         e.abs = t.abs;
         cache.insert(key, e);
     }
+    drop(common);
     r.map(|(w, i)| f(&w, &i))
 }
 

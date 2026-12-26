@@ -67,7 +67,7 @@ fn hoarder() -> Option<(u32, usize, [u8; 16])> {
     if used < crate::heap::max_total() / 2 {
         return None;
     }
-    let (h, total) = (crate::heap::hoard(), total_pages());
+    let (h, total) = (crate::heap::hoard(|_| true), total_pages());
     if h.bytes >= (used / 16).max(h.group_bytes / 4)
         && let Some(p) = crate::proc::find_leader(h.tgid)
         && let Some((_, rss)) = badness(p, total)
@@ -79,7 +79,7 @@ fn hoarder() -> Option<(u32, usize, [u8; 16])> {
         return None;
     }
     crate::println!("oom: uid {} (memcg {}) holds {} bytes of the heap", h.group & 0x1f_ffff, h.group >> 21, h.group_bytes);
-    pick(|p| crate::heap::group(p.memcg, p.cred.uid) == h.group, total)
+    pick(|p| crate::heap::group(p.memcg, p.cred.uid) == h.group, total, crate::heap::Hoard::default())
 }
 
 /// ページフォルトでページが取れなかった (回収してもだめだった) とき: Linux の pagefault_out_of_memory と同じく、
@@ -209,33 +209,37 @@ pub fn score(p: &crate::proc::Proc) -> i64 {
     badness(p, total).map_or(0, |(b, _)| ((1000 + b * 1000 / total) * 2 / 3).max(0))
 }
 
-/// いちばん badness の大きいもの (init とカーネルのスレッドと oom_score_adj -1000 のほか): (tgid, rss, comm)。ヒープをいちばん多く
-/// 持っているものには、そのぶんも足す
+/// いちばん badness の大きいもの (init とカーネルのスレッドと oom_score_adj -1000 のほか): (tgid, rss, comm)
 fn biggest() -> Option<(u32, usize, [u8; 16])> {
-    let (h, total) = (crate::heap::hoard(), total_pages());
-    let mut best: Option<(u32, usize, [u8; 16], i64)> = None;
-    crate::proc::each_leader(|p| {
-        let Some((mut b, rss)) = badness(p, total) else { return };
-        if p.tgid == h.tgid {
-            b += (h.bytes / crate::memlayout::PGSIZE) as i64;
-        }
-        if best.is_none_or(|x| b > x.3) {
-            best = Some((p.tgid, rss, p.comm, b));
-        }
-    });
-    best.map(|(t, r, c, _)| (t, r, c))
+    pick(|_| true, total_pages(), crate::heap::hoard(|_| true))
 }
 
-/// cgroup の memory の OOM で殺すもの (Linux の select_bad_process の memcg の道: mem_cgroup_scan_tasks で
-/// oom_evaluate_task)。inside が true のプロセスで badness のいちばん大きいもの (同じならあとのもの)。total はその
-/// 入れものの全部のページ (memory.max とスワップ)
-pub fn pick(inside: impl Fn(&crate::proc::Proc) -> bool, total: i64) -> Option<(u32, usize, [u8; 16])> {
+/// 箱 (memcg over と子孫) の中で殺すもの (Linux の select_bad_process の memcg の道: mem_cgroup_scan_tasks で oom_evaluate_task)。
+/// total はその箱の全部のページ (memory.max とスワップ)。カーネルのヒープが 1/8 より多ければ、いちばんためているものに、そのぶんも足す
+/// (Linux は rss だけで選ぶので、カーネルにためこんだものより先に、ほかのものから殺される)
+pub fn pick_in(over: u16, total: i64) -> Option<(u32, usize, [u8; 16])> {
+    use crate::memcg;
+    let m = memcg::get(over)?;
+    let mut h = crate::heap::Hoard::default();
+    if m.stat[memcg::S_SLAB].load(Relaxed).max(0) as u64 > m.usage.load(Relaxed) / 8 {
+        let mut inside = [0u64; memcg::NSLOT / 64];
+        memcg::subtree(over).for_each(|s| inside[s as usize / 64] |= 1 << (s % 64));
+        h = crate::heap::hoard(|s| inside[s as usize / 64] >> (s % 64) & 1 != 0);
+    }
+    pick(|p| memcg::descends(p.memcg, over), total, h)
+}
+
+/// inside が true のプロセスで、badness (h がそのものなら、ためているヒープのぶんも足して) のいちばん大きいもの (同じならあとのもの)
+fn pick(inside: impl Fn(&crate::proc::Proc) -> bool, total: i64, h: crate::heap::Hoard) -> Option<(u32, usize, [u8; 16])> {
     let mut best: Option<(u32, usize, [u8; 16], i64)> = None;
     crate::proc::each_leader(|p| {
         if !inside(p) {
             return;
         }
-        let Some((b, rss)) = badness(p, total) else { return };
+        let Some((mut b, rss)) = badness(p, total) else { return };
+        if p.tgid == h.tgid {
+            b += (h.bytes / crate::memlayout::PGSIZE) as i64;
+        }
         if best.is_none_or(|x| b >= x.3) {
             best = Some((p.tgid, rss, p.comm, b));
         }

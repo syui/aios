@@ -847,8 +847,9 @@ pub fn io_counts(p: &Proc, thread: bool) -> [u64; 7] {
 }
 
 pub struct Proc {
-    /// 表の番号 (slot_mem が入れて、変わらない)
+    /// 表の番号と、取ったメモリの頭からのずれ (slot_mem が入れて、変わらない)
     idx: u16,
+    off: u8,
     pub state: State,
     /// 走っている (最後に走った) CPU
     pub cpu: usize,
@@ -983,6 +984,8 @@ pub struct Proc {
     pub min_flt: u64,
     pub maj_flt: u64,
     pub nr_migrations: u64,
+    /// 切りかえたとき、みなの覚えを作っている途中だった (heap.rs の common の重なり)
+    heap_common: u32,
     /// ソケットで送ったメッセージと受けたメッセージ (send、sendto、sendmsg、sendmmsg の 1 つずつと、ソケットへの write。
     /// 受けるほうは 1 バイト以上受けたもの) と、ハンドラに渡したシグナルの数 (BSD の ru_msgsnd、ru_msgrcv、ru_nsignals。
     /// aios がえらんだちがい (getrusage-fields): Linux はいつも 0)
@@ -1218,8 +1221,14 @@ pub struct Proc {
 }
 
 impl Proc {
+    /// このスロットのメモリを、いま fork しているもののに (か、だれのものでもなく: ヒープの札)
+    fn hand(&mut self, used: bool) {
+        unsafe { crate::heap::hand((self as *mut Proc as *mut u8).sub(self.off as usize), used) }
+    }
+
     const UNUSED: Self = Self {
         idx: 0,
+        off: 0,
         state: State::Unused,
         cpu: 0,
         pid: 0,
@@ -1284,6 +1293,7 @@ impl Proc {
         min_flt: 0,
         maj_flt: 0,
         nr_migrations: 0,
+        heap_common: 0,
         msgsnd: 0,
         msgrcv: 0,
         nsignals: 0,
@@ -1596,6 +1606,7 @@ fn slot_mem(i: usize) -> bool {
     unsafe {
         p.write(Proc::UNUSED);
         (*p).idx = i as u16;
+        (*p).off = (p as usize - raw as usize) as u8;
     }
     PROCS[i].store(p, core::sync::atomic::Ordering::Release);
     true
@@ -1956,8 +1967,10 @@ fn free_slot(p: &mut Proc) {
     while l.top > 0 && l.bits[l.top - 1] == 0 {
         l.top -= 1;
     }
+    let off = p.off;
     *p = Proc::UNUSED;
-    p.idx = i as u16;
+    (p.idx, p.off) = (i as u16, off);
+    p.hand(false);
     kstack::trim(&l.bits, l.n);
 }
 
@@ -2557,6 +2570,7 @@ fn alloc_proc() -> Result<&'static mut Proc, i64> {
         return Err(-ENOMEM);
     }
     let p = &mut procs()[i];
+    p.hand(true);
     crate::debug::prof_thread_start(i);
     l.bits[i / 64] |= 1u64 << (i % 64);
     l.n += 1;
@@ -2803,7 +2817,7 @@ pub fn scheduler() -> ! {
             }
             p.cpu = crate::smp::id();
             crate::rseq::switch_in(p);
-            crate::heap::run_as(Some(p));
+            crate::heap::run_as(Some(p), p.heap_common);
             unsafe {
                 set_cur(Some(i));
                 ON_CPU[crate::smp::id()].store(i + 1, Relaxed);
@@ -2840,7 +2854,7 @@ pub fn scheduler() -> ! {
                 p.pcount += 1;
                 let sys0 = p.sys_ns;
                 swtch(sched_ctx(), &p.context);
-                crate::heap::run_as(None);
+                p.heap_common = crate::heap::run_as(None, 0);
                 crate::rseq::switch_out(p);
                 // 止まった: PMU のカウンタを読む (Linux の perf_event_task_sched_out)
                 if hw && let Some(h) = perf() {

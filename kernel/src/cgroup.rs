@@ -490,6 +490,8 @@ fn subtree(id: u64) -> Vec<u64> {
 /// 消した cgroup で、もうだれも指していないものを片づける (時間は親へ)。使わなくなった memory の入れものは、ページが
 /// なくなっていれば空ける (rmdir した cgroup はそれまで残す: Linux の css の参照)
 fn sweep() {
+    // (ヒープのブロックだけが残っているものは、たまったら、まとめて親のものに)
+    crate::memcg::reparent(16);
     for g in tree().values_mut() {
         g.mem_dying.retain(|&s| !crate::memcg::release(s));
     }
@@ -1753,6 +1755,8 @@ fn task_refresh() {
         p.memcg = eff_mem(at(p, C_MEMORY));
         p.iocg = eff_io(at(p, C_IO));
     }
+    // これから取るものは、移った先のもの (ほかの CPU のものは、つぎにそこへ切りかわったときから)
+    crate::heap::run_as(proc::try_current().as_deref(), crate::heap::commons());
 }
 
 /// memcg.rs の of_cgroup (clone3 の CLONE_INTO_CGROUP: 子の入れもの。memory を v1 の木へ移していれば、子は親の v1 の
@@ -1769,6 +1773,14 @@ fn memcg_of(id: u64) -> Result<&'static crate::memcg::Memcg, i64> {
     get(id).filter(|g| !g.dead).and_then(|g| crate::memcg::get(g.mem)).ok_or(-ENODEV)
 }
 
+/// 入れものの番号を 1 つ。空きがなければ、消えかけのものを片づけてから
+fn mem_slot(up: u16, id: u64) -> Option<u16> {
+    crate::memcg::create(up, id).or_else(|| {
+        crate::memcg::reparent(1).then(sweep)?;
+        crate::memcg::create(up, id)
+    })
+}
+
 /// id に memory の入れものを作る (親が +memory した・+memory したところに mkdir した)。親の入れものの下に。ファイルの
 /// 持ち主は作った人
 fn mem_create(id: u64) {
@@ -1778,7 +1790,7 @@ fn mem_create(id: u64) {
     }
     let parent = g.parent;
     let up = get(parent).map_or(0, |p| p.mem);
-    let Some(s) = crate::memcg::create(up, id) else {
+    let Some(s) = mem_slot(up, id) else {
         crate::println!("cgroup: no room for another memory cgroup ({})", path_from(id, ROOT));
         return;
     };
@@ -1841,7 +1853,7 @@ fn mem_kill(over: u16) -> Oom {
         .min(m.swap_max.load(Ordering::Relaxed))
         .min(m.memsw_max.load(Ordering::Relaxed).saturating_sub(m.max.load(Ordering::Relaxed)));
     let total = m.max.load(Ordering::Relaxed).saturating_add(swap).clamp(1, i64::MAX as u64 / 1000) as i64;
-    let Some((tgid, rss, comm)) = crate::oom::pick(|p| memcg::descends(p.memcg, over), total) else {
+    let Some((tgid, rss, comm)) = crate::oom::pick_in(over, total) else {
         crate::println!("Out of memory and no killable processes...");
         return Oom::Nobody;
     };
@@ -2305,7 +2317,7 @@ fn mem_events_text(ev: &[core::sync::atomic::AtomicU64]) -> String {
 }
 
 /// memory.stat (Linux の memcg_stat_format の順)。根はシステムぜんたい (Linux の根の memcg は charge しないページも
-/// 数える)。aios が数えないもの (slab など) は 0。無名と shmem はみな inactive_anon に
+/// 数える)。aios が数えないもの (sock など) は 0。無名と shmem はみな inactive_anon に
 const MEM_STAT_ZERO_EVENTS: [&str; 11] = [
     "workingset_refault_anon",
     "workingset_refault_file",
@@ -2321,7 +2333,7 @@ const MEM_STAT_ZERO_EVENTS: [&str; 11] = [
 ];
 
 /// 根の入れもの (数えない) のページ (Linux の根の memcg の数はシステムぜんたい): RAM から空きとキャッシュとページ表を
-/// のぞいたもの (anon)、キャッシュと shmem (file)、ページ表とカーネルのスタック (kernel)、スタック、ページ表、shmem
+/// のぞいたもの (anon)、キャッシュと shmem (file)、ページ表とカーネルのスタックとヒープ (kernel)、スタック、ページ表、shmem、ヒープ
 struct RootPages {
     anon: u64,
     file: u64,
@@ -2329,32 +2341,35 @@ struct RootPages {
     stack: u64,
     tables: u64,
     shmem: u64,
+    slab: u64,
 }
 
 fn root_pages() -> RootPages {
     let total = crate::memlayout::ram_size() / crate::memlayout::PGSIZE;
     let (free, cached, tables, shm) = (crate::kalloc::nfree(), crate::vm::cached_pages(), crate::vm::table_pages(), crate::tmpfs::shmem_pages());
     let stack = (proc::kstack_used() / crate::memlayout::PGSIZE) as u64;
+    let slab = crate::heap::size() / crate::memlayout::PGSIZE;
     RootPages {
-        anon: total.saturating_sub(free + cached + shm + tables) as u64,
+        anon: total.saturating_sub(free + cached + shm + tables + slab) as u64,
         file: (cached + shm) as u64,
-        kernel: tables as u64 + stack,
+        kernel: tables as u64 + stack + slab as u64,
         stack,
         tables: tables as u64,
         shmem: shm as u64,
+        slab: slab as u64,
     }
 }
 
 fn mem_stat_text(id: u64) -> Result<String, i64> {
     use crate::memcg::*;
-    let (anon, file, kernel, stack, tables, shmem, vm) = if id == ROOT {
+    let (anon, file, kernel, stack, tables, shmem, slab, vm) = if id == ROOT {
         let r = root_pages();
-        (r.anon, r.file, r.kernel, r.stack, r.tables, r.shmem, [0u64; NVM])
+        (r.anon, r.file, r.kernel, r.stack, r.tables, r.shmem, r.slab, [0u64; NVM])
     } else {
         let m = memcg_of(id)?;
         let st = |i: usize| m.stat[i].load(Ordering::Relaxed).max(0) as u64;
         let vm = core::array::from_fn(|i| m.vm[i].load(Ordering::Relaxed));
-        (st(S_ANON), st(S_FILE), st(S_KERNEL), st(S_KSTACK), st(S_PGTABLE), st(S_SHMEM), vm)
+        (st(S_ANON), st(S_FILE), st(S_KERNEL), st(S_KSTACK), st(S_PGTABLE), st(S_SHMEM), st(S_SLAB), vm)
     };
     let pg = crate::memlayout::PGSIZE as u64;
     let mut t = String::new();
@@ -2379,8 +2394,8 @@ fn mem_stat_text(id: u64) -> Result<String, i64> {
         ("active_file", 0),
         ("unevictable", 0),
         ("slab_reclaimable", 0),
-        ("slab_unreclaimable", 0),
-        ("slab", 0),
+        ("slab_unreclaimable", slab),
+        ("slab", slab),
     ];
     for (k, v) in bytes {
         t += &format!("{} {}\n", k, v * pg);
@@ -2994,7 +3009,7 @@ static V1_MEM_DYING: Bkl<Vec<u16>> = Bkl::new(Vec::new());
 /// v1 の cgroup id に memory の入れものを作る (mkdir: 親の入れものの下に。根の影は持たない)
 fn mem_v1_create(id: u64) {
     let up = get(id).and_then(|g| get(g.parent)).map_or(0, |p| p.mem);
-    let Some(s) = crate::memcg::create(up, id) else {
+    let Some(s) = mem_slot(up, id) else {
         crate::println!("cgroup: no room for another memory cgroup");
         return;
     };
