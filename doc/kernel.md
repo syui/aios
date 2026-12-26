@@ -453,12 +453,18 @@ io.latency (systemd の IODeviceLatencyTargetSec)、blk-ioprio.c の io.prio.cla
   数えないものは 0
 - io.stat (blkcg.rs): 読み書きしたタスクの入れもの (Proc の iocg) と祖先に、ディスクの rbytes、wbytes、rios、wios を足す
   (block.rs の count: バイトは bio ごと、回数は分けたあとの要求ごと)。読み書きしたか io.max を書いたディスクだけ行を出す
-  (Linux の blkg)。書き出しのスレッドのものは根に (Linux は +memory もあればページを汚した cgroup に: ext4 の書き出しは
-  fsync したタスクの中なので、そのときは同じ)。aios は O_DIRECT もページキャッシュを通る
+  (Linux の blkg)。+memory もある入れもののタスクがファイルに書いたものは、書き出すときでなく、きれいなブロックを汚したときに、
+  書いた人の入れものに (blkcg::dirtied。Linux の cgroup writeback と同じく、書き出すのがだれでも)。write、書きなおし、
+  MAP_SHARED の写し (はじめて書くフォルト) のどれも 1 度だけで、書き出し (blkcg::paid) では数えない。+memory がなければ
+  書き出した人のもので、書き出しのスレッドのものは根に (Linux も同じ)。test/iowb.c。aios は O_DIRECT もページキャッシュを通る
 - io.max: "MAJ:MIN rbps= wbps= riops= wiops=" (Linux の tg_set_limit の書きかたとエラー: 0 は ERANGE、ない・分けた
   ディスクは ENODEV)。読み書きするたびに上限ごとの「次に出せる時刻」を進め (使わなかったぶんは 100 ms まで: Linux の
   DFL_THROTL_SLICE)、いちばん遅いものまで、ユーザーへ戻るときにタスクを眠らせる (SIGKILL だけで起きる)。親の上限は
-  子孫にもかかる。ちがい: Linux は bio をためておいて出す (同期の読み書きなら、どちらもそのぶんシステムコールが長い)
+  子孫にもかかる。write の前にも、入れものがもう 100 ms より多く先まで使っていれば待つ (blkcg::pace: 1 度の大きな write が
+  たくさん汚さない)。待つのは何も持っていないところなので、ほかの人は待たない。ちがい: Linux は bio をためておいて出す
+  (同期の読み書きなら、どちらもそのぶんシステムコールが長い)。ふつうの write は、Linux では書き出しが遅くなり、汚れたものが
+  たまってから書く人が待つ。aios では書く人がすぐ待つので、上限のある箱の書きのこしがたまらない (書き出す前に消したファイルも
+  数に入る)
 - io.weight (子だけ): "default N" (はじめは 100)。":" のないものは既定 (sscanf "default %u" か "%u": 1..10000)、
   "MAJ:MIN N" はディスクの重み ("MAJ:MIN default" で消す)。ディスクのものは、そのディスクの iocost ができる (io.cost.qos か
   io.cost.model に書く) までは EOPNOTSUPP (Linux の blkg_conf_prep)。io.latency (子だけ): "MAJ:MIN target=µs" (max と 0 で

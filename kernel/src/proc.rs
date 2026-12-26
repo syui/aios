@@ -965,6 +965,9 @@ pub struct Proc {
     pub iocg: u16,
     /// io.max の上限をこえて読み書きした: ユーザーへ戻るときに、この時刻 (起動からの ns) まで待つ (blkcg::wait)
     pub io_until: u64,
+    /// さいごに汚した ext4 のブロック (blkcg::dirtied: つづきか) と、いま書いているのは汚したときに数えたものか (blkcg::paid)
+    pub io_dirtied: u64,
+    pub io_paid: bool,
     /// cgroup.freeze で凍らせるように言われた (cgroup.rs が set_freezing で立てる: Linux の JOBCTL_TRAP_FREEZE) と、
     /// 凍って眠っている (freeze_while_frozen の中: Linux の cgroup_task_frozen)。シグナルの道で、とけるか SIGKILL まで眠る
     pub freezing: bool,
@@ -1282,6 +1285,8 @@ impl Proc {
         kstack_memcg: 0,
         iocg: 0,
         io_until: 0,
+        io_dirtied: 0,
+        io_paid: false,
         freezing: false,
         frozen: false,
         nice: 0,
@@ -4268,7 +4273,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     child.memcg = if cgroup.is_some() { crate::memcg::of_cgroup(child.cgroup) } else { parent.memcg };
     child.memcg_high = 0;
     child.iocg = if cgroup.is_some() { crate::blkcg::of_cgroup(child.cgroup) } else { parent.iocg };
-    child.io_until = 0;
+    (child.io_until, child.io_paid) = (0, false);
     // rlimit と oom_score_adj はプロセスが受けつぐ (Linux の copy_signal)。スレッドは代表のものを使う
     if !thread {
         let l = if parent.thread { find_leader_any(parent.tgid) } else { None };

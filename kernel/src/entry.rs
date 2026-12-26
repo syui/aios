@@ -222,6 +222,17 @@ fn system_call(tf: &mut TrapFrame) {
     } else if p.pt_syscall {
         signal::ptrace_syscall(tf, false);
     }
+    pay();
+    // 起こしたものにゆずる (自分で起こしたとき)
+    if proc::take_resched() {
+        proc::yield_now();
+    }
+    proc::check_killed();
+    signal::deliver(tf, intr);
+}
+
+/// ユーザーへ戻る前に、使いすぎた人を待たせる (システムコールからも、フォルトからも: 写したところに書くだけのプログラムにも効く)
+fn pay() {
     // 書き出しが追いつかないほど書いた: 書き出しのスレッドを待つ
     if proc::current().dirtied {
         crate::vfs::balance_dirty();
@@ -234,12 +245,6 @@ fn system_call(tf: &mut TrapFrame) {
     if proc::current().io_until != 0 {
         crate::blkcg::wait();
     }
-    // 起こしたものにゆずる (自分で起こしたとき)
-    if proc::take_resched() {
-        proc::yield_now();
-    }
-    proc::check_killed();
-    signal::deliver(tf, intr);
 }
 
 /// フォルトがディスクから読むなら、先に、眠って待って読んでおく (大きなロックを放して。Linux の filemap_fault が mmap_lock を
@@ -291,9 +296,7 @@ fn fault(tf: &mut TrapFrame, addr: u64, write: bool, exec: bool) -> Option<(i32,
     match r {
         Ok(()) => {
             proc::current().min_flt += 1;
-            if proc::current().memcg_high != 0 {
-                crate::memcg::handle_high();
-            }
+            pay();
             proc::cpu_sw(1);
             if sampling && let Some(h) = proc::perf() {
                 h.sw_event(5, tf, addr);

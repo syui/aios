@@ -136,7 +136,7 @@ impl WriteJob {
     /// 書く前に、書くのに要るブロックを眠って読む (page_written のものは、書いたときにもう取ってある)
     fn ready(&self) {
         if self.own {
-            self.ino.ready(crate::vfs::Soon::Write(Some(self.key.2 * PGSIZE), PGSIZE));
+            crate::blkcg::paid(|| self.ino.ready(crate::vfs::Soon::Write(Some(self.key.2 * PGSIZE), PGSIZE)));
         }
     }
 
@@ -148,7 +148,7 @@ impl WriteJob {
         } else {
             let n = (size - off).min(PGSIZE);
             if self.own {
-                self.ino.write_page(off, unsafe { core::slice::from_raw_parts(self.page, n) })
+                crate::blkcg::paid(|| self.ino.write_page(off, unsafe { core::slice::from_raw_parts(self.page, n) }))
             } else {
                 if n < PGSIZE {
                     unsafe { core::ptr::write_bytes(self.page.add(n), 0, PGSIZE - n) };
@@ -207,7 +207,7 @@ fn run_batch(b: &[WriteJob]) -> Result<(), i64> {
         }
         buf.extend_from_slice(unsafe { core::slice::from_raw_parts(j.page, take) });
     }
-    let r = b[0].ino.write_page(off, &buf);
+    let r = crate::blkcg::paid(|| b[0].ino.write_page(off, &buf));
     if r.is_err() {
         println!("vm: write back of a shared mapping failed");
     }
@@ -470,8 +470,8 @@ struct PageCache {
 /// holes に入れるのはここまで (ページを持たないので、捨てるのは drop_caches と書いたときだけ)
 const HOLES_MAX: usize = 1 << 16;
 
-/// written の列の 1 つ: (鍵, ページ)
-struct Written(FileKey, *mut u8);
+/// written の列の 1 つ: (鍵, ページ, 書いた人の io の入れもの (blkcg::dirtier))
+struct Written(FileKey, *mut u8, u16);
 
 // ページはカーネルのもの (どの CPU からでも)
 unsafe impl Send for Written {}
@@ -936,6 +936,7 @@ pub fn write_fast(pt: &PageTable, id: (usize, u64), off: usize, va: usize, len: 
     if !(copied && all_written && TAKEN.load(Ordering::Acquire) == taken) {
         let mut put = [core::ptr::null_mut::<u8>(); WRITE_PAGES];
         let mut np = 0;
+        let by = crate::blkcg::dirtier();
         {
             let mut g = PRIV.lock();
             let PageCache { pages, written, written_since, .. } = &mut *g;
@@ -952,7 +953,7 @@ pub fn write_fast(pt: &PageTable, id: (usize, u64), off: usize, va: usize, len: 
                 if written.is_empty() {
                     *written_since = now;
                 }
-                written.push(Written(k, page));
+                written.push(Written(k, page, by));
             }
         }
         for &p in &put[..np] {
@@ -978,9 +979,9 @@ static TAKEN: AtomicU64 = AtomicU64::new(0);
 /// write_fast が 1 度に写すページの数の上限 (fast_pwrite の 256 KiB と、端のページ)
 const WRITE_PAGES: usize = 256 * 1024 / PGSIZE + 1;
 
-/// ファイルシステム fs が書き出す前に (大きなロックの中で): write_fast が書いたページ (ino, ページの番号, ページ)。
-/// ページの参照をひとつずつ持ったもの (呼んだほうが、書き出す印をつけてから返す)
-pub fn take_written(fs: usize) -> Vec<(u64, usize, *mut u8)> {
+/// ファイルシステム fs が書き出す前に (大きなロックの中で): write_fast が書いたページ (ino, ページの番号, ページ,
+/// 書いた人の入れもの)。ページの参照をひとつずつ持ったもの (呼んだほうが、書き出す印をつけてから返す)
+pub fn take_written(fs: usize) -> Vec<(u64, usize, *mut u8, u16)> {
     let mut g = PRIV.lock();
     let c = &mut *g;
     if c.written.is_empty() {
@@ -989,7 +990,7 @@ pub fn take_written(fs: usize) -> Vec<(u64, usize, *mut u8)> {
     let PageCache { pages, written, written_since, .. } = c;
     let mut out = Vec::new();
     TAKEN.fetch_add(1, Ordering::Release);
-    written.retain(|Written(k, page)| {
+    written.retain(|Written(k, page, by)| {
         if k.0 != fs {
             return true;
         }
@@ -999,7 +1000,7 @@ pub fn take_written(fs: usize) -> Vec<(u64, usize, *mut u8)> {
         {
             p.written = false;
         }
-        out.push((k.1, k.2, *page));
+        out.push((k.1, k.2, *page, *by));
         false
     });
     if !written.is_empty() && !out.is_empty() {

@@ -7,6 +7,10 @@
 //   数える     読み書きしたタスクの入れもの (Proc の iocg: cgroup.rs が cgroup と入れものが変わるたびになおす) から根の
 //              手前まで (Linux の blk_cgroup_bio_start: バイトは bio ごと、回数は分けたあとの要求ごと)。カーネルの
 //              スレッド (書き出し) のものは根に
+//   汚す       memory も持つ v2 の入れもののタスクがファイルに書いたものは、書き出すときでなく、キャッシュのブロックを汚したときに
+//              数える (dirtied。Linux の cgroup writeback: 書き出すのがだれでも、汚した cgroup のもの)。つづきのブロックは 1 MiB
+//              まで 1 回に。書き出すとき (paid) は、もう数えたので数えない。上限をこえた人は、書く前か戻るときに待つ (Linux は、
+//              書き出しを遅くして、汚れたものがたまると待たせる)。MAP_SHARED の写しに書いたものも、はじめて書くフォルトで
 //   上限       io.max の rbps、wbps、riops、wiops (Linux の throtl_grp の bps と iops)。読み書きするたびに、入れものと祖先の
 //              上限ごとに「次に出せる時刻」を進め (bytes / bps 秒。使わなかったぶんは 1 スライス (Linux の
 //              DFL_THROTL_SLICE: 100 ms) までしかためない)、いちばん遅いものまでタスクを待たせる (Proc の io_until:
@@ -218,6 +222,7 @@ pub fn cost_us(s: u16) -> u64 {
 }
 
 /// 入れもの b がディスクの sector から bytes バイト読み書きする重さ (Linux の calc_vtime_cost_builtin)
+// [lockless]
 fn vcost(b: &Blkcg, write: bool, sector: u64, bytes: u64) -> u64 {
     let c = &COEF[write as usize];
     let sectors = bytes / 512;
@@ -242,15 +247,82 @@ pub fn account_discard(bytes: u64, ios: u64) {
     }
 }
 
+/// ファイルに書いたものを、汚したときに数えるタスクの入れもの (でなければ 0)
+// [lockless]
+pub fn dirtier() -> u16 {
+    crate::proc::try_current().map_or(0, |p| early(p))
+}
+
+// [lockless]
+fn early(p: &crate::proc::Proc) -> u16 {
+    if p.memcg != 0 && !p.kthread && get(p.iocg).is_some_and(|b| !b.v1.load(Relaxed)) { p.iocg } else { 0 }
+}
+
+/// いまのタスクが、きれいだったブロック block (bytes バイト) を汚した: /proc/PID/io の write_bytes (Linux の
+/// folio_account_dirtied) と、入れものの数に。もう数えたもの (paid) なら何もしない
+// [lockless]
+pub fn dirtied(block: u64, bytes: u64) {
+    let Some(p) = crate::proc::try_current().filter(|p| !p.io_paid) else { return };
+    p.ioac.add(crate::proc::IO_WRITE_BYTES, bytes);
+    let s = early(p);
+    if s != 0 {
+        let more = follows(&mut p.io_dirtied, block, bytes);
+        p.io_until = p.io_until.max(charge(s, true, block * bytes / 512, bytes, !more as u64));
+    }
+}
+
+/// block は last のつづきで、1 つの要求 (1 MiB まで) に入るか。last を block に
+// [lockless]
+fn follows(last: &mut u64, block: u64, bytes: u64) -> bool {
+    block == core::mem::replace(last, block).wrapping_add(1) && block * bytes % (1 << 20) != 0
+}
+
+/// 入れもの s のタスクが大きなロックなしの pwrite (vm::write_fast) で書いていたブロックが、きれいなものだったと、いまわかった
+/// (last は前のもの)。書いた人は、次に書く前に待つ (pace)
+pub fn dirtied_by(s: u16, last: &mut u64, block: u64, bytes: u64) {
+    if s != 0 {
+        let more = follows(last, block, bytes);
+        charge(s, true, block * bytes / 512, bytes, !more as u64);
+    }
+}
+
+/// f の中で汚したり書いたりするのは、もう数えたもの
+pub fn paid<T>(f: impl FnOnce() -> T) -> T {
+    let set = |on| crate::proc::try_current().is_some_and(|p| core::mem::replace(&mut p.io_paid, on));
+    let old = set(true);
+    let r = f();
+    set(old);
+    r
+}
+
+/// ファイルに書くまえに (何も借りていないところ): 入れものが、もう 1 スライスより多く先まで使っていれば、そこまで待つ。1 度の大きな write
+/// が、上限よりずっと多く汚さないように (Linux の balance_dirty_pages)
+pub fn pace() {
+    if crate::proc::current().io_paid || !crate::proc::may_throttle() {
+        return;
+    }
+    let limit = |b: &Blkcg, k: usize, max| if b.lim[k].load(Relaxed) < max { b.next[k].load(Relaxed) } else { 0 };
+    let until = chain(dirtier()).map(|b| limit(b, WBPS, BPS_MAX).max(limit(b, WIOPS, IOPS_MAX))).max().unwrap_or(0);
+    if until > crate::timer::uptime_ns() + SLICE_NS {
+        let p = crate::proc::current();
+        p.io_until = p.io_until.max(until);
+        wait();
+    }
+}
+
 /// ディスクの sector から bytes バイト、ios 回 読んだ・書いた (block.rs の count: 読み書きしたタスクの中で。大きなロック
-/// なしでも)。入れものと祖先に足し、io.max の上限をこえていれば、ユーザーへ戻るときに待つ時刻をタスクに
+/// なしでも)
 pub fn account(write: bool, sector: u64, bytes: u64, ios: u64) {
     // 起動のとき (まだタスクがない) と、カーネルのスレッド (根にいる) は数えない
     let Some(p) = crate::proc::try_current() else { return };
-    let s = p.iocg;
-    if s == 0 || p.kthread {
-        return;
+    if p.iocg != 0 && !p.kthread && !(write && p.io_paid && early(p) != 0) {
+        p.io_until = p.io_until.max(charge(p.iocg, write, sector, bytes, ios));
     }
+}
+
+/// 入れもの s と祖先に足す。io.max の上限をこえていれば、待つ時刻 (Proc の io_until。でなければ 0)
+// [lockless]
+fn charge(s: u16, write: bool, sector: u64, bytes: u64, ios: u64) -> u64 {
     let (sb, si) = if write { (WBYTES, WIOS) } else { (RBYTES, RIOS) };
     let (lb, li) = if write { (WBPS, WIOPS) } else { (RBPS, RIOPS) };
     let now = crate::timer::uptime_ns();
@@ -299,9 +371,7 @@ pub fn account(write: bool, sector: u64, bytes: u64, ios: u64) {
             }
         }
     }
-    if until > now {
-        p.io_until = p.io_until.max(until);
-    }
+    if until > now { until } else { 0 }
 }
 
 /// ユーザーへ戻る前に (Proc の io_until があるとき): その時刻まで眠る (ふつうのシグナルでは起きない。Linux の throttle で

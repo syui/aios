@@ -1058,9 +1058,9 @@ impl Cache {
             Mark::Data(b) => {
                 self.dirty.remove(&b);
                 self.times.remove(&b);
-                // きれいなブロックを書いて dirty にした: 書いた人の write_bytes に (Linux の folio_account_dirtied)
+                // きれいなブロックを書いて dirty にした: 書いた人の数に
                 if self.data.insert(b) {
-                    crate::proc::io_add(crate::proc::IO_WRITE_BYTES, self.bsize);
+                    crate::blkcg::dirtied(b, self.bsize);
                 }
             }
             Mark::Lazy(b, ino, generation) => {
@@ -4122,11 +4122,12 @@ impl ExtFs {
     /// (前はページごとに inode を読んで extent の木をたどり、列がいっぱい (4096) になったときの書き出しが 12 ms かかった)
     fn take_fast_writes(&self) {
         let mut written = crate::vm::take_written(self.fs);
-        written.sort_unstable_by_key(|&(ino, index, _)| (ino, index));
+        written.sort_unstable_by_key(|&(ino, index, ..)| (ino, index));
         // いまの inode と、いまの extent の (はじめの論理ブロック, 物理ブロック, 長さ)
         let mut cur: Option<(u64, Option<Raw>)> = None;
         let mut run = (0u64, 0u64, 0u64);
-        for (ino, index, page) in written {
+        let mut last = 0;
+        for (ino, index, page, by) in written {
             if cur.as_ref().map(|c| c.0) != Some(ino) {
                 cur = Some((ino, self.read_inode(ino as u32).ok()));
                 run = (0, 0, 0);
@@ -4145,8 +4146,8 @@ impl ExtFs {
             };
             if b != 0 {
                 let mut c = self.cache.borrow_mut();
-                if c.map.get(&b) == Some(&page) && !c.dirty.contains(&b) {
-                    c.data.insert(b);
+                if c.map.get(&b) == Some(&page) && !c.dirty.contains(&b) && c.data.insert(b) {
+                    crate::blkcg::dirtied_by(by, &mut last, b, self.bsize as u64);
                 }
             }
             kalloc::put(page);
@@ -4348,7 +4349,7 @@ impl ExtFs {
         // キャッシュがいっぱいになると evict_one が印のないページを捨てるので、先に外すと、まだ書いていない
         // ページが捨てられて、ディスクの古い中身 (消したファイルのものなど) が書かれてしまう
         let data: Vec<u64> = self.cache.borrow().data.iter().copied().collect();
-        self.write_blocks(&data)?;
+        crate::blkcg::paid(|| self.write_blocks(&data))?;
         {
             let mut c = self.cache.borrow_mut();
             for b in &data {
@@ -4613,7 +4614,7 @@ impl ExtFs {
         while i < pages.len() {
             let j = run_end(i, pages.len(), &|k| pages[k].0);
             let ptrs: Vec<*const u8> = pages[i..j].iter().map(|&(_, p)| p as *const u8).collect();
-            crate::block::write_pages_wait(pages[i].0 * spb, &ptrs, self.bsize)?;
+            crate::blkcg::paid(|| crate::block::write_pages_wait(pages[i].0 * spb, &ptrs, self.bsize))?;
             i = j;
         }
         if snap.is_empty() {
@@ -6350,7 +6351,8 @@ impl ExtFs {
         if self.ro || buf.is_empty() || buf.len() > FAST_APPEND_MAX || self.bsize != PGSIZE || !self.extents {
             return refuse(4);
         }
-        if !self.fast_room() {
+        // io.max をこえて書いた人は、ふつうの道で待つ (blkcg::wait)
+        if !self.fast_room() || crate::proc::try_current().is_some_and(|p| p.io_until != 0) {
             return refuse(2);
         }
         let _i = dir_lock(ino);
@@ -7582,7 +7584,7 @@ impl ExtInode {
                     if b == 0 {
                         return Err(-EIO);
                     }
-                    let w = crate::block::write_atomic_root(b * (self.fs.bsize / crate::block::SECTOR) as u64, buf);
+                    let w = crate::blkcg::paid(|| crate::block::write_atomic_root(b * (self.fs.bsize / crate::block::SECTOR) as u64, buf));
                     if w.is_ok() {
                         self.fs.cache.borrow_mut().fresh.remove_range(b, b + 1, |_, _| ());
                     }
@@ -7644,6 +7646,9 @@ impl Inode for ExtInode {
     fn ready(&self, what: Soon) {
         crate::vm::free_room(0);
         if what.changes() {
+            if matches!(what, Soon::Write(..)) {
+                crate::blkcg::pace();
+            }
             self.fs.make_room();
         }
         crate::proc::io_restart(|| {
@@ -7943,12 +7948,20 @@ impl Inode for ExtInode {
             return Err(-ENODEV);
         }
         let b = self.fs.map(self.ino, &mut r, (foff / self.fs.bsize) as u64, false)?;
-        if b != 0 {
+        if self.fs.bsize != PGSIZE {
+            // 写しは読んだ写し (page_frame は ENODEV): ブロックを汚すのは書き出すとき (write_page) だが、書いたのはいまの人
+            if touch {
+                crate::blkcg::dirtied(b, PGSIZE as u64);
+            }
+        } else if b != 0 {
             let mut c = self.fs.cache.borrow_mut();
             if c.map.contains_key(&b) {
                 c.dirty.remove(&b);
                 c.times.remove(&b);
-                c.data.insert(b);
+                // きれいなページに、写しではじめて書いた (touch): 書いた人の数に
+                if c.data.insert(b) && touch {
+                    crate::blkcg::dirtied(b, c.bsize);
+                }
             }
         }
         if touch {
