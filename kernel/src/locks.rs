@@ -86,13 +86,27 @@ enum Owner {
 }
 
 /// レコードロック 1 つ: [start, end] (end は i64::MAX まで: 終わりなし)
+#[derive(Clone, Copy)]
 struct Rec {
-    owner: Owner,
     /// 持ち主のプロセス (F_GETLK の l_pid。OFD は -1 と答える)
     pid: u32,
     wr: bool,
     start: i64,
     end: i64,
+}
+
+/// 1 つの持ち主の、1 つのファイルのレコードロック: start の順で、重ならない (何万あっても、見るのは重なるところだけ)
+struct Held {
+    owner: Owner,
+    recs: Vec<Rec>,
+}
+
+impl Held {
+    /// [start, end] に重なるもの
+    fn over(&self, start: i64, end: i64) -> impl Iterator<Item = &Rec> {
+        let i = self.recs.partition_point(|r| r.end < start);
+        self.recs[i..].iter().take_while(move |r| r.start <= end)
+    }
 }
 
 /// flock のロック 1 つ: 開いたファイルごと
@@ -101,14 +115,14 @@ struct Flock {
     excl: bool,
 }
 
-/// ファイル (鍵) ごとのレコードロックの並び (Linux の flc_posix と同じ順)
-static RECS: Bkl<BTreeMap<Key, Vec<Rec>>> = Bkl::new(BTreeMap::new());
+/// ファイル (鍵) ごとのレコードロックの並び (持ち主がはじめて置いた順。Linux の flc_posix と同じ)
+static RECS: Bkl<BTreeMap<Key, Vec<Held>>> = Bkl::new(BTreeMap::new());
 static FLOCKS: Bkl<BTreeMap<Key, Vec<Flock>>> = Bkl::new(BTreeMap::new());
 /// 待っている人 (持ち主) と、待たれている持ち主 (行きどまりを見る)
 static WAITING: Bkl<Vec<(Owner, Owner)>> = Bkl::new(Vec::new());
 
 #[track_caller]
-fn recs() -> &'static mut BTreeMap<Key, Vec<Rec>> {
+fn recs() -> &'static mut BTreeMap<Key, Vec<Held>> {
     RECS.get()
 }
 
@@ -157,7 +171,7 @@ fn release_file(file: usize) {
     }
     for (_, v) in recs().iter_mut() {
         let n = v.len();
-        v.retain(|r| r.owner != Owner::Ofd(file));
+        v.retain(|h| h.owner != Owner::Ofd(file));
         changed |= v.len() != n;
     }
     if changed {
@@ -185,7 +199,7 @@ fn release_posix(files: usize, f: &OpenFile) {
     let Some(key) = key(f) else { return };
     if let Some(v) = recs().get_mut(&key) {
         let n = v.len();
-        v.retain(|r| r.owner != Owner::Posix(files));
+        v.retain(|h| h.owner != Owner::Posix(files));
         if v.len() != n {
             tidy();
             proc::wakeup(chan());
@@ -198,7 +212,7 @@ fn release_owner(files: usize) {
     let mut changed = false;
     for (_, v) in recs().iter_mut() {
         let n = v.len();
-        v.retain(|r| r.owner != Owner::Posix(files));
+        v.retain(|h| h.owner != Owner::Posix(files));
         changed |= v.len() != n;
     }
     if changed {
@@ -214,7 +228,7 @@ fn tidy() {
 
 /// (ロックの数, 待っている数): /proc/ai/fs
 pub fn stats() -> (usize, usize) {
-    (recs().values().map(|v| v.len()).sum::<usize>() + flocks().values().map(|v| v.len()).sum::<usize>(), waiting().len())
+    (recs().values().flatten().map(|h| h.recs.len()).sum::<usize>() + flocks().values().map(|v| v.len()).sum::<usize>(), waiting().len())
 }
 
 /// struct flock (arm64 / x86_64: l_type i16, l_whence i16, l_start i64, l_len i64, l_pid i32) の範囲を [start, end] に
@@ -249,10 +263,6 @@ fn range(whence: i16, l_start: i64, l_len: i64, pos: i64, size: i64) -> Result<(
         i64::MAX
     };
     Ok((start, end))
-}
-
-fn overlap(r: &Rec, start: i64, end: i64) -> bool {
-    r.end >= start && r.start <= end
 }
 
 /// 行きどまり: me が待とうとしている blocker (の持ち主) が、めぐって me を待っているか (Linux の posix_locks_deadlock)。
@@ -330,19 +340,17 @@ fn fcntl(file: &FileRef, files: usize, cmd: u64, arg: usize) -> Result<i64, i64>
         }
         no_locks(file)?;
         let hit = recs().get(&key).and_then(|v| {
-            v.iter().find(|r| {
-                overlap(r, start, end)
-                    && if l_type == F_UNLCK { r.owner == owner } else { r.owner != owner && (r.wr || l_type == F_WRLCK) }
-            })
+            let mine = l_type == F_UNLCK;
+            v.iter().filter(|h| (h.owner == owner) == mine).find_map(|h| h.over(start, end).find(|r| mine || r.wr || l_type == F_WRLCK).map(|r| (h.owner, *r)))
         });
         match hit {
-            Some(r) => {
+            Some((by, r)) => {
                 buf[0..2].copy_from_slice(&(if r.wr { F_WRLCK } else { F_RDLCK }).to_le_bytes());
                 buf[2..4].copy_from_slice(&0i16.to_le_bytes());
                 buf[8..16].copy_from_slice(&r.start.to_le_bytes());
                 buf[16..24].copy_from_slice(&(if r.end == i64::MAX { 0 } else { r.end - r.start + 1 }).to_le_bytes());
                 // 聞いた人の PID の namespace での番号 (見えなければ 0: Linux の locks_translate_pid)
-                let pid: i32 = if matches!(r.owner, Owner::Ofd(_)) { -1 } else { crate::ns::local_or_0(r.pid) as i32 };
+                let pid: i32 = if matches!(by, Owner::Ofd(_)) { -1 } else { crate::ns::local_or_0(r.pid) as i32 };
                 buf[24..28].copy_from_slice(&pid.to_le_bytes());
             }
             None => buf[0..2].copy_from_slice(&F_UNLCK.to_le_bytes()),
@@ -366,7 +374,7 @@ fn fcntl(file: &FileRef, files: usize, cmd: u64, arg: usize) -> Result<i64, i64>
     if l_type != F_UNLCK {
         let wr = l_type == F_WRLCK;
         loop {
-            let blocker = recs().get(&key).and_then(|v| v.iter().find(|r| r.owner != owner && overlap(r, start, end) && (r.wr || wr)).map(|r| r.owner));
+            let blocker = recs().get(&key).and_then(|v| v.iter().find(|h| h.owner != owner && h.over(start, end).any(|r| r.wr || wr)).map(|h| h.owner));
             let Some(b) = blocker else { break };
             if !wait {
                 return Err(-EAGAIN);
@@ -380,61 +388,53 @@ fn fcntl(file: &FileRef, files: usize, cmd: u64, arg: usize) -> Result<i64, i64>
             r?;
         }
     }
-    apply(key, owner, pid, l_type, start, end);
+    apply(key, owner, pid, l_type, start, end)?;
     Ok(0)
 }
 
 /// 持ち主 owner の鍵 key のロックに [start, end] を typ でかける (F_UNLCK は外す): 重なるか隣りあう同じ種類はまとめ、
-/// ちがう種類は切り分ける (Linux の posix_lock_inode)。持ち主の並びの場所は変えない (なくなって、またかけたら終わりに)
-fn apply(key: Key, owner: Owner, pid: u32, typ: i16, start: i64, end: i64) {
-    let v = recs().entry(key).or_default();
-    // 持ち主のものを取り出す (並びの場所を覚えて)
-    let first = v.iter().position(|r| r.owner == owner);
-    let mut mine: Vec<Rec> = Vec::new();
-    let mut i = 0;
-    while i < v.len() {
-        if v[i].owner == owner {
-            mine.push(v.remove(i));
-        } else {
-            i += 1;
-        }
-    }
-    let mut out: Vec<Rec> = Vec::new();
-    let (mut ns, mut ne) = (start, end);
+/// ちがう種類は切り分ける (Linux の posix_lock_inode)。持ち主の並びの場所は変えない (なくなって、またかけたら終わりに)。置く所が
+/// なければ ENOLCK
+fn apply(key: Key, owner: Owner, pid: u32, typ: i16, start: i64, end: i64) -> Result<(), i64> {
+    const ENOLCK: i64 = 37;
+    let all = recs().entry(key).or_default();
+    let at = all.iter().position(|h| h.owner == owner).unwrap_or_else(|| {
+        all.push(Held { owner, recs: Vec::new() });
+        all.len() - 1
+    });
+    let v = &mut all[at].recs;
     let wr = typ == F_WRLCK;
-    for r in mine {
-        if typ != F_UNLCK && r.wr == wr {
-            // 同じ種類: 重なるか隣りあえば 1 つに
-            if r.end >= ns.saturating_sub(1) && r.start.saturating_sub(1) <= ne {
-                ns = ns.min(r.start);
-                ne = ne.max(r.end);
-                continue;
-            }
-            out.push(r);
-        } else {
-            // ちがう種類 (外すのも): 重なるところを切り取る
-            if r.end < start || r.start > end {
-                out.push(r);
-                continue;
-            }
-            if r.start < start {
-                out.push(Rec { owner, pid: r.pid, wr: r.wr, start: r.start, end: start - 1 });
-            }
-            if r.end > end {
-                out.push(Rec { owner, pid: r.pid, wr: r.wr, start: end + 1, end: r.end });
-            }
+    let lock = typ != F_UNLCK;
+    // 重なるか隣りあうものを、そこにのこるもの (多くて 3 つ) に替える
+    let i = v.partition_point(|r| r.end < start.saturating_sub(1));
+    let j = v.partition_point(|r| r.start <= end.saturating_add(1));
+    let (mut new, mut left, mut right) = (Rec { pid, wr, start, end }, None, None);
+    for r in &v[i..j] {
+        if lock && r.wr == wr {
+            new.start = new.start.min(r.start);
+            new.end = new.end.max(r.end);
+            continue;
+        }
+        if r.start < start {
+            left = Some(Rec { end: r.end.min(start - 1), ..*r });
+        }
+        if r.end > end {
+            right = Some(Rec { start: r.start.max(end + 1), ..*r });
         }
     }
-    if typ != F_UNLCK {
-        out.push(Rec { owner, pid, wr, start: ns, end: ne });
+    let put = [left, lock.then_some(new), right];
+    let r = crate::heap::room_in(v, put.iter().flatten().count()).map_err(|_| -ENOLCK);
+    if r.is_ok() {
+        v.splice(i..j, put.into_iter().flatten());
     }
-    out.sort_by_key(|r| r.start);
-    let at = first.unwrap_or(v.len()).min(v.len());
-    for (k, r) in out.into_iter().enumerate() {
-        v.insert(at + k, r);
+    if v.is_empty() {
+        all.remove(at);
+        if all.is_empty() {
+            recs().remove(&key);
+        }
     }
-    tidy();
     proc::wakeup(chan());
+    r
 }
 
 /// nullfs は 1 つの inode をみなで分けるので、ロックを置けない (外すのも聞くのも ENOLCK: Linux の nullfs_nolock)

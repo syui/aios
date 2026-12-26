@@ -1458,7 +1458,7 @@ pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
             }
             return add_fd(s, cloexec);
         }
-        let u = crate::inet::create6(t, protocol as u32 as u64);
+        let u = crate::inet::create6(t, protocol as u32 as u64)?;
         let fd = proc::current().files().add(crate::inet::file_of(u, flags), cloexec, 0)?;
         return Ok(fd as i64);
     }
@@ -1484,7 +1484,7 @@ pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
     if t == SOCK_RAW {
         return Err(-EPROTONOSUPPORT);
     }
-    let u = crate::inet::create(t, protocol);
+    let u = crate::inet::create(t, protocol)?;
     let fd = proc::current().files().add(crate::inet::file_of(u, flags), cloexec, 0)?;
     Ok(fd as i64)
 }
@@ -2851,7 +2851,7 @@ fn inet_msg_out(m: &MsgHdr, namelen: i32, r: &crate::inet::Recv, flags: u64) -> 
 }
 
 /// /proc/net/tcp と /proc/net/udp (inet.rs)
-pub fn proc_net(want_tcp: bool) -> alloc::string::String {
+pub fn proc_net(want_tcp: bool) -> Result<alloc::string::String, i64> {
     crate::inet::proc_net(want_tcp)
 }
 
@@ -3070,7 +3070,7 @@ pub fn raw_inuse(v6: bool) -> usize {
 /// まぜたバケツの順なので、aios はプロトコルの順でバケツはプロトコルの番号。同じプロトコルは新しいものが先
 /// (sk_add_node_rcu)。ポートはプロトコル、相手のポートは 0、st は connect したら 1 (ESTABLISHED) でなければ 7
 /// (CLOSE)、rx_queue は受けて読んでいないバイト、ref は 2、番地 (%pK) は 0
-pub fn proc_raw(v6: bool) -> alloc::string::String {
+pub fn proc_raw(v6: bool) -> Result<alloc::string::String, i64> {
     let mut out = alloc::string::String::from(if v6 {
         "  sl  local_address                         remote_address                        "
     } else {
@@ -3099,9 +3099,9 @@ pub fn proc_raw(v6: bool) -> alloc::string::String {
         } else {
             alloc::format!("{:4}: {}:{:04X} {}:0000", p, hex4(local), p, hex4(peer))
         };
-        out.push_str(&alloc::format!("{} {:02X} 00000000:{:08X} 00:00000000 00000000 {:5}        0 {} 2 0 0\n", addrs, st, rx, s.uid, s.ino));
+        crate::heap::line(&mut out, format_args!("{} {:02X} 00000000:{:08X} 00:00000000 00000000 {:5}        0 {} 2 0 0\n", addrs, st, rx, s.uid, s.ino))?;
     }
-    out
+    Ok(out)
 }
 
 /// /proc/net/sockstat (ss -s が読む): 使っているソケットの数

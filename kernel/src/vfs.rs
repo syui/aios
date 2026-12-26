@@ -1023,7 +1023,8 @@ fn room(n: usize, add: usize) -> Result<(), i64> {
     if n + add > MOUNT_MAX.load(Relaxed) || MOUNTS.load(Relaxed) + add > crate::heap::max_total() / 4096 && !global_admin() {
         return Err(-ENOSPC);
     }
-    Ok(())
+    // 表の索引 (Index、Seen) や知らせの並びは、しくじれないところで、表の長さだけのひとかたまりを取る
+    crate::heap::may((n + add) * 128)
 }
 
 impl Mount {
@@ -3117,16 +3118,16 @@ fn mangle(s: &str, hash: bool) -> String {
 ///   番号 親の番号 major:minor 根 マウント先 マウントの印 - 種類 もと ファイルシステムの印
 /// 伝わり方 (shared: など) は、aios のマウントはいつも private なので出さない。root の外にあるマウントは出さない (Linux の
 /// seq_path_root の SEQ_SKIP)
-pub fn mountinfo_text_of(ns: Option<Rc<MountNs>>, root: &Spot) -> String {
+pub fn mountinfo_text_of(ns: Option<Rc<MountNs>>, root: &Spot) -> Result<String, i64> {
     let ns = ns.unwrap_or_else(init_mnt);
     let l = ns.list.borrow();
     let mut s = String::new();
     for (m, point) in l.iter().zip(points(&l, root)).skip(null_covered(&l) as usize) {
         let Some(point) = point else { continue };
         let (dev, sb) = (fs_dev(m.fs()), if sb_ro(m.fs()) { "ro" } else { "rw" });
-        s.push_str(&alloc::format!("{} {} {}:{} {} /{} {} - {} {} {}{}\n", m.id, m.parent, dev.0, dev.1, mangle(&m.root_path, false), mangle(point, false), mnt_opts(m.ro, m.attrs), mangle(&m.fstype, true), mangle(&m.source, true), sb, fs_opts(m.fs())));
+        crate::heap::line(&mut s, format_args!("{} {} {}:{} {} /{} {} - {} {} {}{}\n", m.id, m.parent, dev.0, dev.1, mangle(&m.root_path, false), mangle(point, false), mnt_opts(m.ro, m.attrs), mangle(&m.fstype, true), mangle(&m.source, true), sb, fs_opts(m.fs())))?;
     }
-    s
+    Ok(s)
 }
 
 /// からっぽの namespace の根 (nullfs) に、ほかのものをかぶせたか: 中のプロセスは、かぶせたものに chroot していて、下の
@@ -3136,21 +3137,21 @@ fn null_covered(l: &Table) -> bool {
 }
 
 /// /proc/mounts (いまの表)
-pub fn mounts_text() -> String {
+pub fn mounts_text() -> Result<String, i64> {
     mounts_text_of(crate::proc::current_mnt())
 }
 
 /// /proc/PID/mounts (ns の表。None ははじめのもの)
-pub fn mounts_text_of(ns: Option<Rc<MountNs>>) -> String {
+pub fn mounts_text_of(ns: Option<Rc<MountNs>>) -> Result<String, i64> {
     let ns = ns.unwrap_or_else(init_mnt);
     let l = ns.list.borrow();
     let mut s = String::new();
     for m in l.iter().skip(null_covered(&l) as usize) {
         // 印は Linux の show_vfsmnt: マウントの印 (rw か ro、nosuid ...、relatime) とファイルシステムのオプション
         let opts = mnt_opts(m.ro || sb_ro(m.fs()), m.attrs);
-        s.push_str(&alloc::format!("{} /{} {} {}{} 0 0\n", mangle(&m.source, true), mangle(&m.target, false), mangle(&m.fstype, true), opts, fs_opts(m.fs())));
+        crate::heap::line(&mut s, format_args!("{} /{} {} {}{} 0 0\n", mangle(&m.source, true), mangle(&m.target, false), mangle(&m.fstype, true), opts, fs_opts(m.fs())))?;
     }
-    s
+    Ok(s)
 }
 
 /// マウントしているすべてのファイルシステムを書き出す (sync)

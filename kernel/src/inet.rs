@@ -856,21 +856,22 @@ pub fn ll_kind(u: &InetRef) -> (Option<bool>, bool) {
     (kind, s.num != 0)
 }
 
-pub fn create(typ: u64, protocol: u64) -> InetRef {
+pub fn create(typ: u64, protocol: u64) -> Result<InetRef, i64> {
+    crate::heap::room_in(all(), 1)?;
     let tcp = typ == 1;
     let c = proc::current_cred_ref();
-    new_sock_as(tcp, if protocol != 0 { protocol as u8 } else if tcp { 6 } else { 17 }, c.fsuid, c.fsgid, crate::ns::net().unwrap_or(0))
+    Ok(new_sock_as(tcp, if protocol != 0 { protocol as u8 } else if tcp { 6 } else { 17 }, c.fsuid, c.fsgid, crate::ns::net().unwrap_or(0)))
 }
 
 /// socket(AF_INET6, ...): IPV6_V6ONLY ははじめ 0 (net.ipv6.bindv6only)。IPv4 の IP_MULTICAST_ALL ははじめ 0 (Linux の
 /// inet6_create は inet_create とちがって MC_ALL を立てない: 入っていない IPv4 の組あてのものは受けない)
-pub fn create6(typ: u64, protocol: u64) -> InetRef {
-    let u = create(typ, protocol);
+pub fn create6(typ: u64, protocol: u64) -> Result<InetRef, i64> {
+    let u = create(typ, protocol)?;
     let mut s = u.borrow_mut();
     s.family = AF_INET6;
     s.mc_all = false;
     drop(s);
-    u
+    Ok(u)
 }
 
 pub fn family(u: &InetRef) -> u16 {
@@ -8288,12 +8289,12 @@ pub fn debug(u: &InetRef) -> String {
 
 /// /proc/net/tcp と /proc/net/udp (Linux と同じ形。ss と netstat が読む)。inode は fstat のもの (fd のないもの、
 /// TIME_WAIT は 0)
-pub fn proc_net(want_tcp: bool) -> String {
+pub fn proc_net(want_tcp: bool) -> Result<String, i64> {
     proc_net_of(want_tcp, false)
 }
 
 /// /proc/net/tcp6 と udp6: AF_INET6 のもの (番地は 32 ビットずつ、Linux の s6_addr32 をホストの順で)
-pub fn proc_net6(want_tcp: bool) -> String {
+pub fn proc_net6(want_tcp: bool) -> Result<String, i64> {
     proc_net_of(want_tcp, true)
 }
 
@@ -8302,15 +8303,20 @@ fn shown_state(s: &Inet) -> St {
     if s.tcp && s.gate.is_some() { St::Listen } else { s.state }
 }
 
-fn proc_net_of(want_tcp: bool, v6: bool) -> String {
+fn proc_net_of(want_tcp: bool, v6: bool) -> Result<String, i64> {
     let hex4 = |a: u32| alloc::format!("{:08X}", a.swap_bytes());
     let hex6 = |a: u128| (0..4).map(|i| alloc::format!("{:08X}", ((a >> (96 - 32 * i)) as u32).swap_bytes())).collect::<String>();
-    let mut out = String::from(match (want_tcp, v6) {
+    let mut out = String::new();
+    // tcp4_seq_show と udp4_seq_show は 1 行を 149 (TMPSZ - 1) と 127 文字に空白でそろえる (seq_setwidth と seq_pad)。
+    // tcp6 と udp6 はそろえない
+    let width = if v6 { 0 } else if want_tcp { 149 } else { 127 };
+    let mut put = |l: &str| crate::heap::line(&mut out, format_args!("{:<width$}\n", l.trim_end_matches('\n'), width = width));
+    put(match (want_tcp, v6) {
         (true, false) => "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",
         (false, false) => "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n",
         (true, true) => "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",
         (false, true) => "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n",
-    });
+    })?;
     let netns = crate::ns::net().unwrap_or(0);
     let mut i = 0;
     for w in all().iter() {
@@ -8386,16 +8392,10 @@ fn proc_net_of(want_tcp: bool, v6: bool) -> String {
                 inode
             )
         };
-        out.push_str(&line);
+        put(&line)?;
         i += 1;
     }
-    if v6 {
-        return out;
-    }
-    // tcp4_seq_show と udp4_seq_show は 1 行を 149 (TMPSZ - 1) と 127 文字に空白でそろえる (seq_setwidth と seq_pad)。
-    // tcp6 と udp6 はそろえない
-    let width = if want_tcp { 149 } else { 127 };
-    out.lines().map(|l| alloc::format!("{:<width$}\n", l, width = width)).collect()
+    Ok(out)
 }
 
 /// TCP の受ける行列と送る行列のバイト (Linux の get_tcp4_sock と tcp_diag_get_info: まだ読んでいないもの (rcv_nxt -

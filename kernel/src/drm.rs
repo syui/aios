@@ -771,8 +771,8 @@ impl FileOps for DmaBuf {
     fn write_at(&self, _pos: usize, _src: &[u8]) -> Result<usize, i64> {
         Err(-EINVAL)
     }
-    fn fdinfo(&self) -> String {
-        format!("size:\t{}\ncount:\t1\nexp_name:\t{}\nname:\t{}\n", self.gem.size, self.gem.dev.drv.version().0, self.name.borrow())
+    fn fdinfo(&self) -> Result<String, i64> {
+        Ok(format!("size:\t{}\ncount:\t1\nexp_name:\t{}\nname:\t{}\n", self.gem.size, self.gem.dev.drv.version().0, self.name.borrow()))
     }
     fn pollable(&self) -> bool {
         true

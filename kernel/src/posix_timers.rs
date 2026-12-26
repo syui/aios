@@ -7,6 +7,7 @@ use crate::signal::{send_group, send_thread, PosixTimer, SigInfo, NSIG, SIGALRM,
 use alloc::vec::Vec;
 
 type R = Result<i64, i64>;
+const EAGAIN: i64 = 11;
 const EFAULT: i64 = 14;
 const EPERM: i64 = 1;
 
@@ -183,6 +184,10 @@ fn timer_create(clock: u64, sev: usize, idp: usize) -> R {
         return Err(-EPERM);
     }
     let leader = proc::current_leader();
+    // 1 つごとに、期限のシグナルの場所を先に取っておく: シグナルの数の上限まで (Linux の sigqueue_alloc。aios はプロセスごとに見る)
+    if leader.timers.len() as u64 >= proc::rlimit(leader, proc::RLIMIT_SIGPENDING)[0] {
+        return Err(-EAGAIN);
+    }
     // ID は使いまわさずに増やす (Linux の next_posix_timer_id: 使っているものはとばす。INT_MAX のあとは 0 から)。sevp が
     // なければ SIGALRM で、値は 0 (Linux 7.4 と同じ: si_timerid が ID)
     let id = loop {

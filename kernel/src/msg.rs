@@ -131,6 +131,7 @@ fn msgget(key: i32, flags: u64) -> Result<i64, i64> {
     if t.queues.len() >= MSGMNI {
         return Err(-ENOSPC);
     }
+    crate::heap::keep(core::mem::size_of::<Queue>())?;
     let span = (t.queues.len() * 3 / 2).max(MIN_CYCLE).min(MSGMNI);
     let start = ((t.last_idx + 1) as usize) % span;
     let idx = (0..span).map(|i| (start + i) % span).find(|i| !t.queues.contains_key(i)).ok_or(-ENOSPC)?;
@@ -173,6 +174,7 @@ fn msgsnd(id: i64, msgp: usize, size: i64, flags: u64) -> Result<i64, i64> {
     if mtype < 1 {
         return Err(crate::why::inval());
     }
+    crate::heap::keep(size as usize + core::mem::size_of::<Msg>())?;
     let mut data = alloc::vec![0u8; size as usize];
     pt.copy_in(&mut data, msgp + 8).ok_or(-EFAULT)?;
     let size = size as usize;
@@ -356,15 +358,12 @@ fn msgctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
 }
 
 /// /proc/sysvipc/msg (Linux の sysvipc_msg_proc_show の形)
-pub fn proc_text() -> alloc::string::String {
-    use core::fmt::Write;
+pub fn proc_text() -> Result<alloc::string::String, i64> {
     let t = table();
     let mut s = alloc::string::String::from("       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n");
     for (&idx, q) in &t.queues {
         let [uid, gid, cuid, cgid] = q.perm.ids();
-        let _ = writeln!(
-            s,
-            "{:>10} {:>10}  {:>4o}  {:>10} {:>10} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5} {:>10} {:>10} {:>10}",
+        crate::heap::line(&mut s, format_args!("{:>10} {:>10}  {:>4o}  {:>10} {:>10} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5} {:>10} {:>10} {:>10}\n",
             q.perm.key,
             q.id(idx),
             q.perm.mode,
@@ -379,9 +378,9 @@ pub fn proc_text() -> alloc::string::String {
             q.stime,
             q.rtime,
             q.ctime
-        );
+        ))?;
     }
-    s
+    Ok(s)
 }
 
 /// システムコール (main.rs が syscall::register で置く。Linux の ipc/msg.c、CONFIG_SYSVIPC)

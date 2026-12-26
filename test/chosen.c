@@ -1552,6 +1552,18 @@ static void mount_total(void) {
         check("mount-total", less, !less, got);
 }
 
+static void pipe_hard(void) {
+    long n = -1;
+    char got[80];
+    FILE *f = fopen("/proc/sys/fs/pipe-user-pages-hard", "r");
+    if (f) {
+        if (fscanf(f, "%ld", &n) != 1) n = -1;
+        fclose(f);
+    }
+    snprintf(got, sizeof got, "fs.pipe-user-pages-hard is %ld", n);
+    check("pipe-hard", n > 0, n == 0, got);
+}
+
 int main(int argc, char **argv) {
     struct utsname u;
     on_aios = uname(&u) == 0 && !strcmp(u.sysname, "aios");
@@ -1599,6 +1611,7 @@ int main(int argc, char **argv) {
             getrusage_fields();
             deep_path();
             mount_total();
+            pipe_hard();
         }
     }
     if (!on_aios)

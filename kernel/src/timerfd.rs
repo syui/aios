@@ -384,8 +384,8 @@ impl file::FileOps for TimerFile {
     fn nowait(&self) -> bool {
         true
     }
-    fn fdinfo(&self) -> alloc::string::String {
-        fdinfo(&self.0)
+    fn fdinfo(&self) -> Result<alloc::string::String, i64> {
+        Ok(fdinfo(&self.0))
     }
     fn event_gen(&self) -> u64 {
         generation(&self.0)

@@ -1803,8 +1803,8 @@ impl file::FileOps for FanotifyFile {
     fn rw_iter(&self, _write: bool) -> Option<bool> {
         Some(false)
     }
-    fn fdinfo(&self) -> String {
-        fdinfo(&self.0)
+    fn fdinfo(&self) -> Result<String, i64> {
+        Ok(fdinfo(&self.0))
     }
     fn event_gen(&self) -> u64 {
         self.0.borrow().generation

@@ -7,7 +7,7 @@
 //   core のほかを使わないので、test/heap.py が開発のマシンでビルドして、でたらめに取り・返して確かめる (check)
 //
 // ブロック: [大きさ | FREE | PREV_FREE] [2 語目] ...   大きさはヘッダこみで 16 の倍数、MIN_BLOCK 以上
-//   使っているもの: 2 語目は使う人のもの (heap.rs は取ったところの番号)。中身は 16 バイト目から
+//   使っているもの: 2 語目は使う人のもの (heap.rs は、だれが取ったかの札)。中身は 16 バイト目から
 //   空いているもの: 2 語目と 3 語目がリストの次と前、終わりの語に大きさ (うしろのブロックが、空いた前をたどる)
 //   となりあう空きはない (返すときにつなげる)。空きの前のブロックは、いつも使っているもの
 // 区画 (add_region) の終わりの 16 バイトは、大きさ 0 の使っている印 (番兵)。うしろへはそこで止まる
@@ -235,6 +235,23 @@ impl Tlsf {
             }
         }
         (n, big, bytes)
+    }
+
+    /// 使っているブロックをみな (アドレスの順に、区画ごとに): (大きさ, 2 語目)
+    pub unsafe fn each_used(&self, mut f: impl FnMut(usize, usize)) {
+        for &(start, _) in &self.regions[..self.nregions] {
+            let mut b = start as *mut u8;
+            loop {
+                let (h, s) = unsafe { (hdr(b), block_size(b)) };
+                if s == 0 {
+                    break;
+                }
+                if h & FREE == 0 {
+                    f(s, unsafe { *(b.add(8) as *const usize) });
+                }
+                b = unsafe { b.add(s) };
+            }
+        }
     }
 
     /// 決まりが守られているか (test/heap.py)。区画を頭からたどって: 大きさ、PREV_FREE、となりあう空きがない、

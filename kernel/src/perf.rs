@@ -823,7 +823,8 @@ impl PerfFile {
             return Ok(crate::vm::Backing::Pages { pages: rb.pages.clone(), off: 0, ro: false, dev: 0, hold: Some(fr.clone()) });
         }
         let locked = Locked::take(n as u64)?;
-        let mut pages = Vec::with_capacity(n);
+        let mut pages = Vec::new();
+        crate::heap::room_in(&mut pages, n)?;
         for _ in 0..n {
             match crate::kalloc::alloc() {
                 Some(p) => pages.push(p),

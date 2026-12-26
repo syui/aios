@@ -636,8 +636,8 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
     // seccomp のフィルタが引数によらずいつも許す番号でなければ、フィルタを通すためにふつうの道へ (番号は呼んだままのもの)。
     // LSM のラベルのついたもの (AppArmor のプロファイル) も (決まりを見るのはふつうの道だけ)
     // 監査のシステムコールのルールがあれば、入れもののあるスレッドも (入口と出口でルールを見る)
-    // PR_SET_SYSCALL_USER_DISPATCH で横取りするもの (か、するかもしれないもの) も
-    if (p.has_cred_work(proc::CRED_PTRACE | proc::CRED_SUD) && (p.has_cred_work(proc::CRED_PTRACE) || !crate::sud::allows(p, tf))) || !p.seccomp_allows(tf.sysno()) || p.cred.label.is_some() || (p.audit.is_some() && crate::security::AUDIT_N_RULES.load(core::sync::atomic::Ordering::Relaxed) != 0) {
+    // PR_SET_SYSCALL_USER_DISPATCH で横取りするもの (か、するかもしれないもの) も。ヒープが足りないあいだは、みな入り口で待つ (oom::check)
+    if crate::heap::EMERGENCY.load(core::sync::atomic::Ordering::Relaxed) || (p.has_cred_work(proc::CRED_PTRACE | proc::CRED_SUD) && (p.has_cred_work(proc::CRED_PTRACE) || !crate::sud::allows(p, tf))) || !p.seccomp_allows(tf.sysno()) || p.cred.label.is_some() || (p.audit.is_some() && crate::security::AUDIT_N_RULES.load(core::sync::atomic::Ordering::Relaxed) != 0) {
         return false;
     }
     let r = match nr {

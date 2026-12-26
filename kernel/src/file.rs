@@ -229,8 +229,8 @@ pub trait FileOps: core::any::Any {
         (vfs::ANON_MNT, false)
     }
     /// /proc/PID/fdinfo/N に足すもの
-    fn fdinfo(&self) -> String {
-        String::new()
+    fn fdinfo(&self) -> Result<String, i64> {
+        Ok(String::new())
     }
     /// 状態が変わるたびに増える数 (epoll の EPOLLET 用)
     fn event_gen(&self) -> u64 {
@@ -2222,16 +2222,16 @@ impl OpenFile {
     }
 
     /// /proc/PID/fdinfo/N の中身 (Linux の seq_show と、ものごとの show_fdinfo)。cloexec はその fd の FD_CLOEXEC
-    pub fn fdinfo(&self, cloexec: bool) -> String {
+    pub fn fdinfo(&self, cloexec: bool) -> Result<String, i64> {
         const O_CLOEXEC: u32 = 0o2000000;
         let flags = self.linux_flags() | if cloexec { O_CLOEXEC } else { 0 };
         let mut s = alloc::format!("pos:\t{}\nflags:\t0{:o}\nmnt_id:\t{}\nino:\t{}\n", self.offset, flags, self.mount().0, self.stat().ino);
         match &self.kind {
             Kind::PidFd(pid) => s.push_str(&crate::pidfd::fdinfo(*pid, self.flags & PIDFD_THREAD != 0)),
-            Kind::Ops(o) => s.push_str(&o.fdinfo()),
+            Kind::Ops(o) => crate::heap::line(&mut s, format_args!("{}", o.fdinfo()?))?,
             _ => {}
         }
-        s
+        Ok(s)
     }
 
     /// 状態が変わるたびに増える数 (epoll の EPOLLET 用)。数えていないものは 0
@@ -2812,8 +2812,16 @@ fn pipe_released(p: &Rc<PipeCell>) {
     }
 }
 
-/// パイプの大きさ (Linux と同じ既定値と、F_SETPIPE_SZ で広げられる上限)
+/// パイプの大きさ (Linux と同じ既定値と、ふつうの人が F_SETPIPE_SZ で広げられる上限 fs.pipe-max-size)
 pub const PIPE_SIZE: usize = 64 * 1024;
+pub static PIPE_MAX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1024 * 1024);
+/// ふつうの人が持っているパイプのページがこれをこえると、新しいパイプは 2 ページだけ (fs.pipe-user-pages-soft)。0 は限りなし
+pub static PIPE_SOFT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(16384);
+
+/// 頼まれたパイプの大きさを 2 の累乗のページに (Linux の round_pipe_size)。2 GiB をこえれば EINVAL
+pub fn round_pipe(n: u32) -> Result<usize, i64> {
+    if n > 1 << 31 { Err(crate::why::inval()) } else { Ok((n as usize).max(PGSIZE).next_power_of_two()) }
+}
 
 /// 大きなロックなしの read/write (Pipe::fast_rw) の数: [0] はうまくいったもの、ほかはふつうの道へ行ったわけ
 /// (2 大きさ、3 fd の表をほかのスレッドが変えている途中、4 パイプでない、5 6 ... は fast_rw_inner を見よ)。7 は、うまくいった
@@ -2824,7 +2832,6 @@ pub static FAST_RW: [core::sync::atomic::AtomicU64; 14] = [const { core::sync::a
 /// 位置を使っている途中 (pos_slow)、5 ext4 のファイルでない、6 ページキャッシュにない、7 atime を変えるかもしれない
 /// (vfs::atime_fresh))。/proc/bkl に出す
 pub static FAST_READ: [core::sync::atomic::AtomicU64; 8] = [const { core::sync::atomic::AtomicU64::new(0) }; 8];
-pub const PIPE_MAX: usize = 1024 * 1024;
 
 /// パイプの中身: Linux の pipe_buffer と同じく、ページ (4KiB) ひとつずつの箱の列。箱の数はパイプの大きさ / 4KiB
 /// まで (Linux の max_usage。POLLOUT は箱があいていること)。write は、書く長さの 4KiB の端数が前の箱にまるごと
@@ -2983,6 +2990,8 @@ impl Drop for PageQueue {
 pub struct Pipe {
     pub data: PageQueue,
     pub cap: usize,
+    /// 作った人の、パイプのページの数 (cap のぶん)
+    count: crate::ns::Count,
     pub readers: usize,
     pub writers: usize,
     /// FIFO が読み/書きで開かれた回数 (相手がすぐ閉じても、来たことはわかる)
@@ -3477,11 +3486,11 @@ pub fn wake_key(key: usize) {
 /// poll / select が待っているあいだ、見ているパイプに印をつける (watchers)。大きなロックなしの read/write
 /// (fast_rw) は、印のあるパイプでは起こしを頼む。readiness を見る前につけること
 /// AF_UNIX のソケットも (unix::fast_rw)
-pub struct PollWatch(Vec<Rc<PipeCell>>, Vec<Rc<dyn FileOps>>);
+pub struct PollWatch(crate::heap::Bag<Rc<PipeCell>>, crate::heap::Bag<Rc<dyn FileOps>>);
 
 impl PollWatch {
     pub fn new<'a>(files: impl Iterator<Item = &'a FileRef>) -> Self {
-        let (mut v, mut us) = (Vec::new(), Vec::new());
+        let (mut v, mut us) = (crate::heap::Bag::new(), crate::heap::Bag::new());
         for f in files {
             match &f.borrow().kind {
                 Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => {
@@ -3501,10 +3510,10 @@ impl PollWatch {
 
 impl Drop for PollWatch {
     fn drop(&mut self) {
-        for p in &self.0 {
+        for p in self.0.iter() {
             p.borrow_mut().watchers -= 1;
         }
-        for o in &self.1 {
+        for o in self.1.iter() {
             o.watch(false);
         }
     }
@@ -3590,10 +3599,69 @@ impl core::ops::DerefMut for PipeGuard<'_> {
 }
 
 impl Pipe {
-    pub fn new() -> (Kind, Kind) {
-        let q = PageQueue::new();
-        let p = Rc::new(PipeCell::new(Pipe { data: q, cap: PIPE_SIZE, readers: 1, writers: 1, r_opened: 1, w_opened: 1, generation: 0, wrote: 0, taken: 0, sleepers: 0, watchers: 0, epolled: false, fasync: false, taking: false, packets: false }));
-        (Kind::PipeRead(p.clone()), Kind::PipeWrite(p))
+    pub fn new() -> Result<(Kind, Kind), i64> {
+        let p = Self::alloc(1)?;
+        Ok((Kind::PipeRead(p.clone()), Kind::PipeWrite(p)))
+    }
+
+    /// 読む口と書く口が ends こずつのパイプ。ふつうの人は、持っているページの数で小さくなり、しまいには ENFILE (Linux の alloc_pipe_info)
+    fn alloc(ends: usize) -> Result<Rc<PipeCell>, i64> {
+        const ENFILE: i64 = 23;
+        let mut count = crate::ns::Count::of(crate::cred::current(), crate::ns::PIPES);
+        let mut cap = PIPE_SIZE;
+        let held = count.put((cap / PGSIZE) as u32);
+        if Self::over_soft(held) {
+            cap = 2 * PGSIZE;
+            if Self::over_hard(count.put(2)) {
+                return Err(-ENFILE);
+            }
+        }
+        let n = ends as u64;
+        Ok(Rc::new(PipeCell::new(Pipe { data: PageQueue::new(), cap, count, readers: ends, writers: ends, r_opened: n, w_opened: n, generation: 0, wrote: 0, taken: 0, sleepers: 0, watchers: 0, epolled: false, fasync: false, taking: false, packets: false })))
+    }
+
+    /// 持っているパイプのページ held が、soft か hard をこえた、ふつうの人か (Linux の too_many_pipe_buffers_* と pipe_is_unprivileged_user)
+    fn over_soft(held: u32) -> bool {
+        let soft = PIPE_SOFT.load(core::sync::atomic::Ordering::Relaxed);
+        soft != 0 && held as usize > soft && Self::plain() || Self::over_hard(held)
+    }
+
+    fn over_hard(held: u32) -> bool {
+        let hard = crate::ns::init_max(crate::ns::PIPES);
+        hard != 0 && held > hard && Self::plain()
+    }
+
+    fn plain() -> bool {
+        let c = crate::cred::current();
+        !c.capable(crate::cred::CAP_SYS_RESOURCE) && !c.capable(crate::cred::CAP_SYS_ADMIN)
+    }
+
+    /// F_SETPIPE_SZ (Linux の pipe_set_size): ふつうの人は fs.pipe-max-size まで、持っているページの数が多ければ広げられない (EPERM)。
+    /// 使っている箱が入らなければ EBUSY
+    pub fn set_size(&mut self, arg: u32) -> Result<i64, i64> {
+        const EPERM: i64 = 1;
+        const ENOMEM: i64 = 12;
+        const EBUSY: i64 = 16;
+        let want = round_pipe(arg)?;
+        let grow = want > self.cap;
+        if grow && want > PIPE_MAX.load(core::sync::atomic::Ordering::Relaxed) && !crate::cred::current().capable(crate::cred::CAP_SYS_RESOURCE) {
+            return Err(-EPERM);
+        }
+        // (Linux は箱の表をひとかたまりで取るので、kmalloc の上限で ENOMEM)
+        if want > 256 << 20 {
+            return Err(-ENOMEM);
+        }
+        let held = self.count.put((want / PGSIZE) as u32);
+        let r = if grow && Self::over_soft(held) {
+            Err(-EPERM)
+        } else if want / PGSIZE < self.used_slots() {
+            Err(-EBUSY)
+        } else {
+            self.cap = want;
+            Ok(want as i64)
+        };
+        self.count.put((self.cap / PGSIZE) as u32);
+        r
     }
 
     pub fn len(&self) -> usize {
@@ -3698,9 +3766,8 @@ impl Pipe {
     }
 
     /// 誰も開いていない FIFO 用
-    pub fn empty() -> Rc<PipeCell> {
-        let q = PageQueue::new();
-        Rc::new(PipeCell::new(Pipe { data: q, cap: PIPE_SIZE, readers: 0, writers: 0, r_opened: 0, w_opened: 0, generation: 0, wrote: 0, taken: 0, sleepers: 0, watchers: 0, epolled: false, fasync: false, taking: false, packets: false }))
+    pub fn empty() -> Result<Rc<PipeCell>, i64> {
+        Self::alloc(0)
     }
 
     /// 大きなロックなしの read / write (syscall::fast)。パイプで、眠らずにすむときだけ。ほかは None で

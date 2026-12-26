@@ -324,6 +324,7 @@ fn exception(tf: &mut TrapFrame, info: u64, (sig, code, addr): (i32, i32, u64)) 
 
 /// 割り込み raw (claim したもの)。user はユーザーから入ったか
 fn interrupt(tf: &mut TrapFrame, raw: u32, user: bool) {
+    let nobody = crate::heap::as_tag(0);
     let id = irq::id(raw);
     crate::debug::trace_irq(id);
     // tick (perf の期限だけで鳴ったものでない)
@@ -347,6 +348,7 @@ fn interrupt(tf: &mut TrapFrame, raw: u32, user: bool) {
         id if crate::irqact::handle(id) => {}
         _ => println!("irq: unexpected {}", id),
     }
+    drop(nobody);
     irq::complete(raw);
     if pmu && let Some(h) = proc::perf() {
         h.pmu_irq(tf, user);

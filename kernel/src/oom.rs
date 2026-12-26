@@ -1,6 +1,7 @@
 // メモリが足りないとき (OOM): ヒープが予備 (heap.rs の RESERVE) にまで手をつけたら (heap::EMERGENCY)、次のシステム
-// コールの入り口 (syscall::dispatch → check) で、いちばんメモリ (rss) を持っているプロセスを SIGKILL で終わらせて空ける。
-// Linux の OOM killer と同じく badness (持っているページ + oom_score_adj × 全部のページ / 1000。-1000 は選ばない) で選ぶ。alloc の中では殺せない (カーネルの表を変えている途中かも
+// コールの入り口 (syscall::dispatch → check) で、ヒープをいちばん多く取ったまま持っているプロセスを SIGKILL で終わらせて空ける
+// (hoarder)。終わるまで、ほかのものは入り口で待つ (そのあいだに予備を使いきらないように)。
+// ページが足りないときは、いちばんメモリ (rss) を持っているものを: Linux の OOM killer と同じく badness (持っているページ + oom_score_adj × 全部のページ / 1000。-1000 は選ばない) で選ぶ。alloc の中では殺せない (カーネルの表を変えている途中かも
 // しれない) ので、安全なところまで待つ。init (pid 1) は殺さない。前の相手がまだ終わっていなければ待つ。
 // ふつうの道に空きが戻れば (heap::recovered) EMERGENCY を下ろす。殺した数は /proc/ai/mem の heap の oom_kills、
 // 入れもの (cgroup) が自分の memory.max をこえて殺した数は memcg_oom_kills (機械のメモリは足りている)。
@@ -36,10 +37,11 @@ fn emergency() {
         crate::println!("heap: back to normal (used {} of {})", crate::heap::used(), crate::heap::size());
         return;
     }
-    if dying().is_some() {
-        return; // まだ終わっていない (終われば持ち物が戻る)
+    // まだ終わっていない (終われば持ち物が戻る)
+    if let Some(v) = dying() {
+        return stand_by(v);
     }
-    let Some(best) = biggest() else {
+    let Some(best) = hoarder().or_else(biggest) else {
         if !NOBODY.swap(true, Relaxed) {
             crate::println!("oom: nothing to kill (only init); the heap stays on the reserve");
         }
@@ -47,6 +49,37 @@ fn emergency() {
     };
     let (_, _, reserve, _) = crate::heap::stats_more();
     kill(best, format_args!("heap used {} of {}, {} bytes of the reserve in use", crate::heap::used(), crate::heap::size(), reserve));
+    stand_by(best.0);
+}
+
+/// v が終わるのを少し待つ (自分がそれなら、すぐ終わりへ)。10 ms ずつ: v が、ここで待つもののすることを待っていても進めるように
+fn stand_by(v: u32) {
+    if v != crate::proc::current().tgid {
+        let _ = crate::proc::sleep_killable_until(0, crate::timer::ticks_after(10_000_000));
+    }
+}
+
+/// ヒープを上限の半分より使っているとき、ヒープをいちばん多く取ったまま持っているもの (heap::hoard)。そのプロセスがもういないか、
+/// 同じ (箱, uid) のほかのものが取ったぶんよりずっと小さければ、その組のいちばん大きいもの (root の組はのぞく)。どちらもヒープの 1/16
+/// より小さければ None (ふつうに rss で)
+fn hoarder() -> Option<(u32, usize, [u8; 16])> {
+    let used = crate::heap::used();
+    if used < crate::heap::max_total() / 2 {
+        return None;
+    }
+    let (h, total) = (crate::heap::hoard(), total_pages());
+    if h.bytes >= (used / 16).max(h.group_bytes / 4)
+        && let Some(p) = crate::proc::find_leader(h.tgid)
+        && let Some((_, rss)) = badness(p, total)
+    {
+        crate::println!("oom: pid {} holds {} bytes of the heap", h.tgid, h.bytes);
+        return Some((p.tgid, rss, p.comm));
+    }
+    if h.group == 0 || h.group_bytes < used / 16 {
+        return None;
+    }
+    crate::println!("oom: uid {} (memcg {}) holds {} bytes of the heap", h.group & 0x1f_ffff, h.group >> 21, h.group_bytes);
+    pick(|p| crate::heap::group(p.memcg, p.cred.uid) == h.group, total)
 }
 
 /// ページフォルトでページが取れなかった (回収してもだめだった) とき: Linux の pagefault_out_of_memory と同じく、
@@ -176,12 +209,16 @@ pub fn score(p: &crate::proc::Proc) -> i64 {
     badness(p, total).map_or(0, |(b, _)| ((1000 + b * 1000 / total) * 2 / 3).max(0))
 }
 
-/// いちばん badness の大きいもの (init とカーネルのスレッドと oom_score_adj -1000 のほか): (tgid, rss, comm)
+/// いちばん badness の大きいもの (init とカーネルのスレッドと oom_score_adj -1000 のほか): (tgid, rss, comm)。ヒープをいちばん多く
+/// 持っているものには、そのぶんも足す
 fn biggest() -> Option<(u32, usize, [u8; 16])> {
-    let total = total_pages();
+    let (h, total) = (crate::heap::hoard(), total_pages());
     let mut best: Option<(u32, usize, [u8; 16], i64)> = None;
     crate::proc::each_leader(|p| {
-        let Some((b, rss)) = badness(p, total) else { return };
+        let Some((mut b, rss)) = badness(p, total) else { return };
+        if p.tgid == h.tgid {
+            b += (h.bytes / crate::memlayout::PGSIZE) as i64;
+        }
         if best.is_none_or(|x| b > x.3) {
             best = Some((p.tgid, rss, p.comm, b));
         }

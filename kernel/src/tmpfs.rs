@@ -451,17 +451,16 @@ pub const F_SEAL_EXEC: u32 = 0x20;
 
 static NEXT_INO: Bkl<u64> = Bkl::new(1);
 
-/// inode の数と上限 (ヒープを使いきらないように: 1 つ 300 バイトほどで、作りつづけるとヒープが足りなくなる。
-/// 上限で ENOSPC。Linux の nr_inodes と同じ考え。ヒープの大きさに合わせて: 64 MiB で 65536)
+/// inode の数 (/proc/ai/mem の tmpfs)
 static INODES: Bkl<usize> = Bkl::new(0);
 
-fn inode_limit() -> usize {
-    (crate::heap::size() / 1024).max(65536)
+pub fn inodes() -> usize {
+    *INODES.get()
 }
 
-/// (いまの inode の数, 上限)。/proc/ai/mem の tmpfs
-pub fn inodes() -> (usize, usize) {
-    (*INODES.get(), inode_limit())
+/// 名前か inode を 1 つふやしてよいか: 名前もリンク先もヒープにあり、消すまでのこる (heap::keep)。だめなら ENOSPC
+fn room() -> Result<(), i64> {
+    crate::heap::keep(crate::memlayout::PGSIZE).map_err(|_| -ENOSPC)
 }
 
 impl Drop for TmpInode {
@@ -469,10 +468,10 @@ impl Drop for TmpInode {
         *INODES.get() -= 1;
         self.sb.put_inode();
         // 中のものは 1 つずつ (ふつうに落とすと、深いディレクトリでカーネルのスタックがあふれる)
-        let mut kids: Vec<Rc<TmpInode>> = match self.node.get_mut() {
-            Node::Dir(m) => core::mem::take(m).into_values().collect(),
-            _ => Vec::new(),
-        };
+        let mut kids = crate::heap::Bag::new();
+        if let Node::Dir(m) = self.node.get_mut() {
+            kids.extend(core::mem::take(m).into_values());
+        }
         while let Some(c) = kids.pop() {
             if Rc::strong_count(&c) == 1
                 && let Node::Dir(m) = &mut *c.node.borrow_mut()
@@ -1112,9 +1111,7 @@ impl Inode for TmpInode {
     }
 
     fn create(&self, name: &str, mode: u32, node: NewNode) -> Result<InodeRef, i64> {
-        if *INODES.get() >= inode_limit() {
-            return Err(-ENOSPC);
-        }
+        room()?;
         crate::vfs::name_changed(self.id(), name);
         let mode = node.type_bits() | (mode & 0o7777);
         let node = match node {
@@ -1141,9 +1138,7 @@ impl Inode for TmpInode {
         if !matches!(*self.node.borrow(), Node::Dir(_)) {
             return Err(-ENOTDIR);
         }
-        if *INODES.get() >= inode_limit() {
-            return Err(-ENOSPC);
-        }
+        room()?;
         let t = TmpInode::new(&self.sb, S_IFREG | (mode & 0o7777), Node::File(Data::Owned(Pages::new(&self.sb))))?;
         t.attr.borrow_mut().nlink = 0;
         t.linkable.set(linkable);
@@ -1162,6 +1157,7 @@ impl Inode for TmpInode {
         }
         // つけたしたリンクも 1 つに数える (Linux の shmem_link。はじめの名前は inode の分)
         let more = t.attr.borrow().nlink > 0;
+        room()?;
         if more {
             self.sb.take_inode()?;
         }

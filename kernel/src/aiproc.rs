@@ -106,7 +106,6 @@ pub fn mem_json() -> String {
     let pg = crate::memlayout::PGSIZE;
     let (hsize, hused, hpeak, hblocks, hbig, hfree, hfails) = crate::heap::stats();
     let (hgrown, hreclaims, hreserve, hemerg) = crate::heap::stats_more();
-    let (tino, tino_limit) = crate::tmpfs::inodes();
     let (swt, swf) = crate::swap::totals();
     let (tmp, tmp_limit) = crate::tmpfs::stats();
     let (shp, shd) = crate::vm::shared_stats();
@@ -130,7 +129,7 @@ pub fn mem_json() -> String {
     let (blocks, hot) = crate::kalloc::orders();
     let procs: alloc::vec::Vec<String> = procs.iter().map(|(pid, name, rss, vs)| format!("{{\"pid\":{},\"name\":\"{}\",\"rss\":{},\"vsize\":{}}}", pid, esc(name), rss, vs)).collect();
     format!(
-        "{{\"page\":{},\"ram\":{{\"total\":{},\"free\":{},\"min_free\":{},\"blocks\":[{}],\"hot\":{}}},\"kernel\":{{\"heap\":{{\"size\":{},\"used\":{},\"peak\":{},\"free\":{},\"free_blocks\":{},\"largest_free\":{},\"fails\":{},\"grown\":{},\"reclaims\":{},\"reserve_used\":{},\"emergencies\":{},\"oom_kills\":{},\"memcg_oom_kills\":{}}},\"stacks\":{}}},\"page_cache\":{},\"shared\":{{\"pages\":{},\"dirty\":{}}},\"tmpfs\":{{\"pages\":{},\"limit\":{},\"inodes\":{},\"inodes_limit\":{}}},\"swap\":{{\"total\":{},\"used\":{},\"in\":{},\"out\":{}}},\"faults\":{{\"all\":{},\"fast\":{}}},\"procs\":[{}]}}\n",
+        "{{\"page\":{},\"ram\":{{\"total\":{},\"free\":{},\"min_free\":{},\"blocks\":[{}],\"hot\":{}}},\"kernel\":{{\"heap\":{{\"size\":{},\"used\":{},\"peak\":{},\"free\":{},\"free_blocks\":{},\"largest_free\":{},\"fails\":{},\"grown\":{},\"reclaims\":{},\"reserve_used\":{},\"emergencies\":{},\"oom_kills\":{},\"memcg_oom_kills\":{}}},\"stacks\":{}}},\"page_cache\":{},\"shared\":{{\"pages\":{},\"dirty\":{}}},\"tmpfs\":{{\"pages\":{},\"limit\":{},\"inodes\":{}}},\"swap\":{{\"total\":{},\"used\":{},\"in\":{},\"out\":{}}},\"faults\":{{\"all\":{},\"fast\":{}}},\"procs\":[{}]}}\n",
         pg,
         crate::memlayout::ram_size() / pg,
         crate::kalloc::nfree(),
@@ -156,8 +155,7 @@ pub fn mem_json() -> String {
         shd,
         tmp,
         tmp_limit,
-        tino,
-        tino_limit,
+        crate::tmpfs::inodes(),
         swt,
         swt - swf,
         crate::swap::PSWPIN.load(Relaxed),
@@ -516,8 +514,9 @@ pub fn raw_dump(tid: u32) {
 pub fn heap_json() -> alloc::string::String {
     let (size, used, peak, n, big, _, fails) = heap::stats();
     let (grown, reclaims, reserve_used, emergencies) = heap::stats_more();
+    let top = heap::hoard();
     let mut s = alloc::format!(
-        "{{\"size\":{},\"used\":{},\"peak\":{},\"free_blocks\":{},\"largest_free\":{},\"fails\":{},\"grown\":{},\"reclaims\":{},\"reserve_used\":{},\"emergencies\":{},\"oom_kills\":{},\"memcg_oom_kills\":{},\"cached\":{}}}\n",
+        "{{\"size\":{},\"used\":{},\"peak\":{},\"free_blocks\":{},\"largest_free\":{},\"fails\":{},\"grown\":{},\"reclaims\":{},\"reserve_used\":{},\"emergencies\":{},\"oom_kills\":{},\"memcg_oom_kills\":{},\"cached\":{},\"most\":{{\"pid\":{},\"bytes\":{}}}}}\n",
         size,
         used,
         peak,
@@ -530,7 +529,9 @@ pub fn heap_json() -> alloc::string::String {
         emergencies,
         crate::oom::kills()[0],
         crate::oom::kills()[1],
-        heap::cached()
+        heap::cached(),
+        top.tgid,
+        top.bytes
     );
     heap::sites_json(&mut s);
     s

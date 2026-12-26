@@ -248,8 +248,7 @@ pub struct Fd {
     pub cloexec: bool,
 }
 
-/// fd テーブルとカレントディレクトリ (先頭 / なし)
-#[derive(Clone)]
+/// fd テーブルとカレントディレクトリ (先頭 / なし)。写すのは copy だけ
 pub struct Files {
     pub fds: Vec<Option<Fd>>,
     /// これより下の fd はみな埋まっている: 空きはここからさがす (Linux の fdtable の next_fd。1 万本のつながりを持つものが、
@@ -580,6 +579,7 @@ impl Files {
         }
         let _w = self.gate.write();
         let i = self.free_fd(minfd, self.nofile).ok_or(-EMFILE)?;
+        self.reach(i)?;
         self.set(i, Some(Fd { file, cloexec }));
         Ok(i)
     }
@@ -590,10 +590,41 @@ impl Files {
         crate::file::room(1)
     }
 
-    /// cwd と根の文字を、もう 1 組持ってよいか (fork、unshare)
-    fn may_copy(&self) -> Result<(), i64> {
+    /// 写しを 1 つ (fork、unshare、close_range、分けていたものの exec)。cwd と根の文字を、もう 1 組持ってよいか、fd の表が取れるか
+    pub fn copy(&self) -> Result<Files, i64> {
         crate::home::may_hold(self.cwd.text(), 1)?;
-        crate::home::may_hold(self.root.text(), 1)
+        crate::home::may_hold(self.root.text(), 1)?;
+        let mut fds = Vec::new();
+        crate::heap::room_in(&mut fds, self.fds.len())?;
+        fds.extend(self.fds.iter().cloned());
+        let mut new = self.bare();
+        new.fds = fds;
+        Ok(new)
+    }
+
+    /// fd のない写し
+    fn bare(&self) -> Files {
+        let Files { fds: _, low, cwd, cwd_ino, cwd_seen, root, root_ino, nofile, umask, gate, shelf, posix_locked } = self;
+        Files {
+            fds: Vec::new(),
+            low: low.clone(),
+            cwd: cwd.clone(),
+            cwd_ino: cwd_ino.clone(),
+            cwd_seen: cwd_seen.clone(),
+            root: root.clone(),
+            root_ino: root_ino.clone(),
+            nofile: *nofile,
+            umask: *umask,
+            gate: gate.clone(),
+            shelf: shelf.clone(),
+            posix_locked: *posix_locked,
+        }
+    }
+
+    /// fd i までの表を取る (取れなければ ENOMEM: Linux の expand_files)
+    fn reach(&mut self, i: usize) -> Result<(), i64> {
+        let n = (i + 1).saturating_sub(self.fds.len());
+        crate::heap::room_in(&mut self.fds, n)
     }
 
     /// fd i に置く (あったものは閉じる: dup2 と同じ。Linux の replace_fd: RLIMIT_NOFILE をこえれば EBADF)
@@ -607,6 +638,7 @@ impl Files {
             if self.shelf.reserved(i) {
                 return Err(-16);
             }
+            self.reach(i)?;
             self.set(i, Some(Fd { file, cloexec }))
         };
         // もとのものは門の外で落とす (最後の口なら、消したファイルの片づけでディスクを待って眠ることがある: そのあいだ、門を
@@ -2771,6 +2803,7 @@ pub fn scheduler() -> ! {
             }
             p.cpu = crate::smp::id();
             crate::rseq::switch_in(p);
+            crate::heap::run_as(Some(p));
             unsafe {
                 set_cur(Some(i));
                 ON_CPU[crate::smp::id()].store(i + 1, Relaxed);
@@ -2807,6 +2840,7 @@ pub fn scheduler() -> ! {
                 p.pcount += 1;
                 let sys0 = p.sys_ns;
                 swtch(sched_ctx(), &p.context);
+                crate::heap::run_as(None);
                 crate::rseq::switch_out(p);
                 // 止まった: PMU のカウンタを読む (Linux の perf_event_task_sched_out)
                 if hw && let Some(h) = perf() {
@@ -3435,8 +3469,7 @@ fn park(status: i32) -> Result<(), i64> {
     let p = current();
     exit_mm_release(p);
     // fd の表は手放す (Linux の exit_files。/proc/PID/fd は空)。ディレクトリは残す
-    let mut empty = p.files().clone();
-    empty.fds.clear();
+    let empty = p.files().bare();
     empty.freed(0);
     exit_files(p);
     let empty = Shared::new(empty);
@@ -3467,9 +3500,10 @@ fn park_chan(leader: &Proc) -> usize {
 /// filp_close の f_op->flush。FUSE。答えは見ない)
 fn exit_files(p: &mut Proc) {
     if p.files.as_ref().is_some_and(|f| f.private()) {
-        let open: Vec<crate::file::FileRef> = p.files().fds.iter().flatten().map(|e| e.file.clone()).collect();
-        for f in &open {
-            let _ = crate::sysfile::flush_closed(Some(f));
+        // (写しは 1 つずつ: 終わるときに、大きなものは取らない)
+        for i in 0..p.files().fds.len() {
+            let f = p.files().fds.get(i).cloned().flatten().map(|e| e.file);
+            let _ = crate::sysfile::flush_closed(f.as_ref());
         }
     }
     p.files = None;
@@ -4048,8 +4082,7 @@ pub fn unshare(flags: u64) -> Result<i64, i64> {
     p.cred = cred;
     p.sync_cred_work();
     if flags & CLONE_FILES != 0 {
-        p.files().may_copy()?;
-        let f = Shared::new(p.files().clone());
+        let f = Shared::new(p.files().copy()?);
         crate::smp::set_user_files(f.id());
         p.files = Some(f);
     }
@@ -4162,8 +4195,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         parent.files.clone().unwrap()
     } else {
         let _p = crate::debug::span("proc:fork_files");
-        parent.files().may_copy()?;
-        let mut f = parent.files().clone();
+        let mut f = parent.files().copy()?;
         if has(CLONE_EMPTY_MNTNS) {
             (f.root, f.root_ino, f.cwd, f.cwd_ino) = (Spot::root(), None, Spot::root(), None);
             f.cwd_seen.set(0);
@@ -4572,22 +4604,29 @@ fn finish_exec(p: &mut Proc, mut img: Image, comm: &str) {
     // vfork の子: 親のメモリを離れたので、親は動ける
     p.vfork_child = false;
     vfork_done(p);
-    // files を他と共有していたなら切り離す
-    let files = Shared::new(p.files().clone());
-    crate::smp::set_user_files(files.id());
-    p.files = Some(files);
+    // files を他と共有していたなら切り離す (Linux の unshare_files。表が取れなければ、戻れないところの先なので SIGSEGV)。していなければ
+    // そのまま使う (fcntl のレコードロックの持ち主はこの表なので、exec のあとも持ったまま: fcntl_locking(2))
+    let own = if p.files.as_ref().is_some_and(|f| f.private()) {
+        p.files().shelf = Default::default();
+        true
+    } else if let Ok(f) = p.files().copy() {
+        let files = Shared::new(f);
+        crate::smp::set_user_files(files.id());
+        p.files = Some(files);
+        true
+    } else {
+        crate::signal::send_thread(p, crate::signal::SIGSEGV, crate::signal::SigInfo::from(crate::signal::SI_KERNEL));
+        false
+    };
     // 大きい番号から閉じる (Linux 7.4 の close_cloexec_files。filp_close の f_op->flush: FUSE の FLUSH)
-    let mut closed = Vec::new();
     p.files().freed(0);
-    for f in p.files().fds.iter_mut().rev() {
-        if f.as_ref().is_some_and(|f| f.cloexec) {
-            closed.extend(f.take());
+    for i in (0..p.files().fds.len()).rev().take_while(|_| own) {
+        if p.files().fds[i].as_ref().is_some_and(|f| f.cloexec)
+            && let Some(f) = p.files().set(i, None)
+        {
+            let _ = crate::sysfile::flush_closed(Some(&f.file));
         }
     }
-    for f in &closed {
-        let _ = crate::sysfile::flush_closed(Some(&f.file));
-    }
-    drop(closed);
     // 前のアドレス空間 (持っていた前のプログラム)、それから #! のスクリプトを閉じる (Linux はどれも fput の task_work で、
     // execve から戻るときに積んだのと逆の順: O_CLOEXEC の口、exec_mmap の mmput、exec_binprm のスクリプト)
     drop(old);

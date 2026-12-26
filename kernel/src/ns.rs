@@ -770,7 +770,7 @@ pub struct User {
     level: u32,
     /// 作った人が CAP_SETFCAP を持っていた (外の 0 を、自分で地図に書ける: Linux の parent_could_setfcap)
     setfcap: bool,
-    /// ここと、この内で作れる namespace の数 (user.max_*_namespaces)
+    /// ここと、この内で作れるものの数 (user.max_*)
     max: [Cell<u32>; KINDS],
     pub maps: Maps,
 }
@@ -815,7 +815,8 @@ pub fn in_userns(c: &crate::cred::Cred, out: u64) -> bool {
 // ---- 数の限り (Linux の kernel/ucount.c) ----
 // namespace を 1 つ作ると、作った人 (いまのユーザーの namespace の euid) の数と、そのユーザーの namespace を作った人の (ひとつ
 // 外での) 数、と、はじめのものまで足す。どこかで限り (user.max_*_namespaces) をこえれば ENOSPC。中の root が限りを下げれば、
-// 中のみなが作れなくなる (bwrap --disable-userns は max_user_namespaces を 1 にして、もう 1 度入る)
+// 中のみなが作れなくなる (bwrap --disable-userns は max_user_namespaces を 1 にして、もう 1 度入る)。inotify と、本当の uid だけで数える
+// epoll とパイプ (Linux の user_struct) も、同じ表に: どれもカーネルのメモリにだけたまり、rss にも RLIMIT_AS にも出ない
 
 const USER: usize = 0;
 const PID: usize = 1;
@@ -824,9 +825,29 @@ const IPC: usize = 3;
 const NET: usize = 4;
 const MNT: usize = 5;
 const CGROUP: usize = 6;
-pub const KINDS: usize = 7;
+/// inotify の数 (user.max_inotify_instances) と見張りの数 (user.max_inotify_watches)
+pub const INOTIFY: usize = 7;
+pub const WATCHES: usize = 8;
+/// ここから先は、ユーザーの namespace によらず本当の uid ごと (Linux の user_struct): epoll の登録 (fs.epoll.max_user_watches) と、
+/// パイプのページ (fs.pipe-user-pages-hard)
+pub const EPOLL: usize = 9;
+pub const PIPES: usize = 10;
+pub const KINDS: usize = 11;
 
-/// はじめのユーザーの namespace の限り (Linux の fork_init: max_threads / 2)
+/// はじめの限り (Linux の fork_init: max_threads / 2、inotify_user_setup: 見張りは RAM の 1% まで、eventpoll_init: 登録は RAM の 4% まで)
+/// aios がえらんだちがい (pipe-hard): パイプのページは、はじめから RAM の 1/8 まで (Linux の既定は 0: 限りなし)
+fn first_max(kind: usize) -> usize {
+    let ram = crate::memlayout::ram_size();
+    match kind {
+        INOTIFY => 128,
+        WATCHES => (ram / 100 / 1280).clamp(8192, 1 << 20),
+        EPOLL => ram / 25 / 192,
+        PIPES => ram / crate::memlayout::PGSIZE / 8,
+        _ => (crate::proc::max_threads() / 2) as usize,
+    }
+}
+
+/// はじめのユーザーの namespace の限り
 static INIT_MAX: Bkl<[Option<u32>; KINDS]> = Bkl::new([None; KINDS]);
 /// (ユーザーの namespace, uid) の、いまある数
 static COUNTS: Bkl<alloc::collections::BTreeMap<(u64, u32), [u32; KINDS]>> = Bkl::new(alloc::collections::BTreeMap::new());
@@ -834,11 +855,20 @@ static COUNTS: Bkl<alloc::collections::BTreeMap<(u64, u32), [u32; KINDS]>> = Bkl
 fn limit(u: &Option<Rc<User>>, kind: usize) -> u32 {
     match u {
         Some(u) => u.max[kind].get(),
-        None => INIT_MAX.get()[kind].unwrap_or_else(|| (crate::proc::max_threads() / 2) as u32),
+        None => init_max(kind),
     }
 }
 
-/// いまのプロセスのユーザーの namespace の限り (/proc/sys/user/max_*_namespaces)
+/// はじめのユーザーの namespace の限り (/proc/sys/fs のもの)
+pub fn init_max(kind: usize) -> u32 {
+    INIT_MAX.get()[kind].unwrap_or_else(|| first_max(kind) as u32)
+}
+
+pub fn set_init_max(kind: usize, v: u32) {
+    INIT_MAX.get()[kind] = Some(v);
+}
+
+/// いまのプロセスのユーザーの namespace の限り (/proc/sys/user/max_*)
 pub fn max(kind: usize) -> u32 {
     limit(&crate::proc::current_cred_ref().ns.user, kind)
 }
@@ -846,35 +876,67 @@ pub fn max(kind: usize) -> u32 {
 pub fn set_max(kind: usize, v: u32) {
     match &crate::proc::current_cred_ref().ns.user {
         Some(u) => u.max[kind].set(v),
-        None => INIT_MAX.get()[kind] = Some(v),
+        None => set_init_max(kind, v),
     }
 }
 
-/// namespace 1 つぶんの数: なくなると返す。user は作った人のいたユーザーの namespace (これがあるあいだ、なくならない)
-struct Count {
+/// n こぶんの数: なくなると返す。user は作った人のいたユーザーの namespace (これがあるあいだ、なくならない)
+pub struct Count {
     user: Option<Rc<User>>,
     uid: u32,
+    n: u32,
     kind: usize,
+}
+
+impl Default for Count {
+    fn default() -> Count {
+        Count::INIT
+    }
 }
 
 impl Count {
     /// はじめからあるもの (数えない)
-    const INIT: Count = Count { user: None, uid: 0, kind: KINDS };
+    const INIT: Count = Count { user: None, uid: 0, n: 0, kind: 0 };
+
+    /// c の数 (まだ 0 こ)。kind が EPOLL から先なら、本当の uid だけの
+    pub fn of(c: &crate::cred::Cred, kind: usize) -> Count {
+        let flat = kind >= EPOLL;
+        Count { user: if flat { None } else { c.ns.user.clone() }, uid: if flat { c.uid } else { c.euid }, n: 0, kind }
+    }
 
     fn new(c: &crate::cred::Cred, kind: usize) -> Result<Count, i64> {
+        let mut n = Count::of(c, kind);
+        n.resize(1)?;
+        Ok(n)
+    }
+
+    /// n こにする。ふやすと、どこかで限りをこえるなら ENOSPC (そのまま)
+    pub fn resize(&mut self, n: u32) -> Result<(), i64> {
         const ENOSPC: i64 = 28;
-        let n = Count { user: c.ns.user.clone(), uid: c.euid, kind };
-        let full = n.chain().any(|(u, uid)| COUNTS.get().get(&(id_of(u), uid)).map_or(0, |a| a[kind]) >= limit(u, kind));
-        if full {
-            // まだ足していないので、返さずに捨てる
-            let mut n = n;
-            n.kind = KINDS;
+        let more = n.saturating_sub(self.n);
+        if more != 0 && self.chain().any(|(u, uid)| COUNTS.get().get(&(id_of(u), uid)).map_or(0, |a| a[self.kind]).saturating_add(more) > limit(u, self.kind)) {
             return Err(-ENOSPC);
         }
-        for (u, uid) in n.chain() {
-            COUNTS.get().entry((id_of(u), uid)).or_default()[kind] += 1;
+        self.put(n);
+        Ok(())
+    }
+
+    /// 限りを見ずに n こにする。答えは、この人がいま持っている数
+    pub fn put(&mut self, n: u32) -> u32 {
+        let mut held = 0;
+        for (i, (u, uid)) in self.chain().enumerate() {
+            let key = (id_of(u), uid);
+            let a = COUNTS.get().entry(key).or_default();
+            a[self.kind] = a[self.kind].saturating_sub(self.n).saturating_add(n);
+            if i == 0 {
+                held = a[self.kind];
+            }
+            if a.iter().all(|&n| n == 0) {
+                COUNTS.get().remove(&key);
+            }
         }
-        Ok(n)
+        self.n = n;
+        held
     }
 
     /// (ユーザーの namespace, そこでの作った人) を、はじめのものまで
@@ -885,17 +947,8 @@ impl Count {
 
 impl Drop for Count {
     fn drop(&mut self) {
-        if self.kind == KINDS {
-            return;
-        }
-        for (u, uid) in self.chain() {
-            let key = (id_of(u), uid);
-            if let Some(a) = COUNTS.get().get_mut(&key) {
-                a[self.kind] = a[self.kind].saturating_sub(1);
-                if a.iter().all(|&n| n == 0) {
-                    COUNTS.get().remove(&key);
-                }
-            }
+        if self.n != 0 {
+            self.put(0);
         }
     }
 }

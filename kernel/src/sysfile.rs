@@ -8,6 +8,7 @@ use crate::vfs::notify as inotify;
 use crate::proc;
 use crate::security::PathOp;
 use crate::vfs::{self, InodeRef, NewNode, S_IFMT};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -630,7 +631,7 @@ fn read_flags(fd: u64, buf: usize, len: usize, flags: u32, dontwait: bool, ra: u
             // パイプは、いまある分をみな 1 回で (大きくしたパイプは 1 MiB まで: Linux の pipe_read)
             let pipe = pipe_packets(&f);
             if pipe.is_some() {
-                want = (len - done).min(have).min(file::PIPE_MAX);
+                want = (len - done).min(have).min(1 << 20);
             }
             let room = proc::current().pt().reachable(buf + done, want, true);
             if room < want {
@@ -1368,7 +1369,7 @@ fn gather(v: &[(usize, usize)], total: usize) -> Result<Vec<u8>, i64> {
 fn readv_pipe(f: &FileRef, v: &[(usize, usize)], total: usize, nowait: bool, packets: bool) -> R {
     let mut max = total.min(CHUNK);
     if let Some(have) = stream_has_data(f) {
-        max = total.min(have).min(file::PIPE_MAX);
+        max = total.min(have).min(1 << 20);
         let pt = proc::current().pt();
         let mut room = 0;
         for &(base, len) in v {
@@ -2069,7 +2070,7 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
             Some(file::open_blkdev(ma, mi, flags as u32)?)
         }
         vfs::S_IFIFO => {
-            let p = fifo_pipe(&ino);
+            let p = fifo_pipe(&ino)?;
             let (r, w) = match accmode {
                 file::O_RDONLY => (true, false),
                 file::O_WRONLY => (false, true),
@@ -3839,22 +3840,7 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
         F_GETPIPE_SZ | F_SETPIPE_SZ => match &file.borrow().kind {
             Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => {
                 let mut p = p.borrow_mut();
-                if cmd == F_SETPIPE_SZ {
-                    // 下の 32 ビットだけを見て、2 GiB をこえれば EINVAL (Linux の round_pipe_size)
-                    if arg as u32 > 1 << 31 {
-                        return Err(crate::why::inval());
-                    }
-                    let want = (arg as u32 as usize).max(4096).next_power_of_two();
-                    if want > file::PIPE_MAX {
-                        return Err(-1); // EPERM
-                    }
-                    // 使っている箱が入らなければ EBUSY (Linux の pipe_resize_ring)
-                    if want / 4096 < p.used_slots() {
-                        return Err(-16); // EBUSY
-                    }
-                    p.cap = want;
-                }
-                Ok(p.cap as i64)
+                if cmd == F_SETPIPE_SZ { p.set_size(arg as u32) } else { Ok(p.cap as i64) }
             }
             _ => Err(-EBADF),
         },
@@ -3891,7 +3877,7 @@ pub fn pipe2(fds: usize, flags: u64) -> R {
     if flags & O_EXCL != 0 {
         return Err(-ENOPKG);
     }
-    let (r, w) = Pipe::new();
+    let (r, w) = Pipe::new()?;
     let cloexec = flags & O_CLOEXEC != 0;
     let nb = flags as u32 & O_NONBLOCK;
     let direct = flags as u32 & O_DIRECT;
@@ -4832,7 +4818,7 @@ pub fn poll_until(fds: usize, nfds: usize, deadline: Option<u64>) -> R {
     if nfds > proc::NOFILE {
         return Err(crate::why::inval());
     }
-    let mut raw = vec![0u8; nfds * 8];
+    let mut raw = crate::heap::try_vec(nfds * 8, true)?;
     proc::current().pt().copy_in(&mut raw, fds).ok_or(-EFAULT)?;
     // 見張るものの印 (どれかわからないものがあれば、何でも起こしてもらう)
     let mut keys = Some(alloc::vec::Vec::new());
@@ -4850,13 +4836,10 @@ pub fn poll_until(fds: usize, nfds: usize, deadline: Option<u64>) -> R {
     let peek = deadline.is_some_and(|d| d <= crate::timer::uptime_ns());
     let _watch = (!peek).then(|| {
         let files = proc::current().files();
-        let fs: alloc::vec::Vec<FileRef> = (0..nfds)
-            .filter_map(|i| {
-                let fd = i32::from_le_bytes(raw[i * 8..i * 8 + 4].try_into().unwrap());
-                if fd >= 0 { files.get(fd as u64).cloned() } else { None }
-            })
-            .collect();
-        file::PollWatch::new(fs.iter())
+        file::PollWatch::new((0..nfds).filter_map(|i| {
+            let fd = i32::from_le_bytes(raw[i * 8..i * 8 + 4].try_into().unwrap());
+            if fd >= 0 { files.get(fd as u64) } else { None }
+        }))
     });
     let mut fsp = FsPoll::new(peek);
     loop {
@@ -5070,18 +5053,22 @@ pub fn select_until(nfds: usize, rd: usize, wr: usize, ex: usize, deadline: Opti
     }
 }
 
-/// FIFO の inode ごとのパイプ (誰かが開いている間だけ生きている)
-static FIFOS: crate::cell::Bkl<alloc::vec::Vec<((usize, u64), alloc::rc::Weak<crate::file::PipeCell>)>> = crate::cell::Bkl::new(alloc::vec::Vec::new());
+/// FIFO の inode ごとのパイプ (誰かが開いている間だけ生きている) と、つぎに掃く数 (均せば 1 つに O(1))
+#[allow(clippy::type_complexity)]
+static FIFOS: crate::cell::Bkl<(BTreeMap<(usize, u64), alloc::rc::Weak<crate::file::PipeCell>>, usize)> = crate::cell::Bkl::new((BTreeMap::new(), 64));
 
-fn fifo_pipe(ino: &InodeRef) -> alloc::rc::Rc<crate::file::PipeCell> {
-    let fifos = FIFOS.get();
-    fifos.retain(|(_, w)| w.strong_count() > 0);
-    if let Some(p) = fifos.iter().find(|(id, _)| *id == ino.id()).and_then(|(_, w)| w.upgrade()) {
-        return p;
+fn fifo_pipe(ino: &InodeRef) -> Result<alloc::rc::Rc<crate::file::PipeCell>, i64> {
+    let (fifos, sweep) = FIFOS.get();
+    if let Some(p) = fifos.get(&ino.id()).and_then(|w| w.upgrade()) {
+        return Ok(p);
     }
-    let p = Pipe::empty();
-    fifos.push((ino.id(), alloc::rc::Rc::downgrade(&p)));
-    p
+    let p = Pipe::empty()?;
+    if fifos.len() >= *sweep {
+        fifos.retain(|_, w| w.strong_count() > 0);
+        *sweep = (fifos.len() * 2).max(64);
+    }
+    fifos.insert(ino.id(), alloc::rc::Rc::downgrade(&p));
+    Ok(p)
 }
 
 pub fn pipe_in(f: &FileRef) -> Option<alloc::rc::Rc<crate::file::PipeCell>> {
@@ -5125,7 +5112,7 @@ pub fn close_range(first: u64, last: u64, flags: u64) -> R {
     }
     let p = proc::current();
     if flags & UNSHARE != 0 && p.files.as_ref().is_some_and(|f| !f.private()) {
-        let mine = p.files().clone();
+        let mine = p.files().copy()?;
         p.files = Some(proc::Shared::new(mine));
     }
     let files = p.files();

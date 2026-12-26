@@ -262,8 +262,19 @@ membarrier でも、順番のテストはまず落ちないので)。
 2. **捨てる**: だれも写していないページキャッシュを捨て、まとまった空きでもう一度足しにいく
 3. **耐えるところ** (`heap::fallible` の区間: read / write / splice の入れ物、exec の引数) には null を返し、ユーザーには ENOMEM
 4. **耐えないところ** (`Vec::push` など) には **予備** (2 MiB) から渡し、次のシステムコールの入り口で kernel/src/oom.rs が、
-   いちばんメモリ (rss) を持っているプロセス (init のほか) を SIGKILL で終わらせる (alloc の中では、表を変えている途中かも
-   しれないので殺せない)。空きが戻れば `heap: back to normal`。予備もなければ panic (使っている量と割れぐあいを出す)
+   ヒープをいちばん多く取ったまま持っているプロセス (init のほか) を SIGKILL で終わらせる (alloc の中では、表を変えている途中かも
+   しれないので殺せない)。終わるまで、ほかのものは入り口で 10 ms ずつ待つ。空きが戻れば `heap: back to normal`。予備もなければ panic
+   (使っている量と割れぐあいを出す)
+
+だれが持っているかは **札** で分かる: ブロックのヘッダの 2 語目 (前は空いていた) に、取ったときに走っていたものの箱 (memcg の番号)、uid、
+プロセスの番号を書いておく (`heap::run_as`)。ふだんは書くだけで数えず、足りなくなったときにヒープを 2 度歩いてさがす (`heap::hoard`。
+100 万ブロックで 10 ms ほど)。ソケットのメッセージやメモリの領域のように、カーネルの中にだけたまるものは rss に出ないので、rss で選ぶと、
+ためたものより先に、ふつうに使っているものが殺された。そのプロセスがもういないか、同じ uid のみなで少しずつためていれば、その (箱, uid) の
+組でいちばん大きいものを。inotify のできごとは、起こした人でなく、読まずにいる人の札で取る (`heap::as_tag`)。割り込みの中とカーネルの
+スレッドは札なし。
+
+予備 (2 MiB) に入らない大きなかたまりは、しくじれる形でだけ取る (`heap::room_in`、`heap::may`): ソケットの列は ENOBUFS、fork で写す領域と
+fd の表は ENOMEM、レコードロックは ENOLCK。
 
 取れなくなる前にも足す (`heap::crowded`): ヒープの 3/4 をこえて使っていたら、ページキャッシュの表とパスの覚えは入れるのを
 やめるが、RAM の 1/8 より多く空いていれば、その前に大きさの 1/8 ずつ足す (上限は同じ)。前はいまの大きさとだけくらべたので、
@@ -271,14 +282,18 @@ tmpfs に大きな木があると、RAM が空いていてもページキャッ�
 
 特権のない人が長く持てるものには、数か量の上限がある: 開いたもの (fs.file-max: RAM の 10 KiB に 1 つ。こえると ENFILE。CAP_SYS_ADMIN は
 こえてよい。file::room。数は CPU ごとに数えて 32 こずつ合計へ: `fs.file-nr`)、長いパス (home::may_hold)、マウント (vfs::room)、パスの覚え
-(数とバイトの両方。ヒープの 1/16: vfs::paths_full)。どれも、こえた呼び出しがエラーになるだけで、oom も予備も使わない。test/filemax.c、
-test/deeppath.c、test/mountmax.c。
+(数とバイトの両方。ヒープの 1/16: vfs::paths_full)。1 人ごと (ns::Count。namespace の数と同じ表) には、inotify とその見張り
+(fs.inotify.max_user_instances と max_user_watches)、epoll の登録 (fs.epoll.max_user_watches)、パイプのページ (fs.pipe-user-pages-soft
+をこえると新しいパイプは 2 ページ、-hard で ENFILE: aios がえらんだちがい pipe-hard)、プロセスごとに POSIX のタイマー (RLIMIT_SIGPENDING)。
+どれも、こえた呼び出しがエラーになるだけで、oom も予備も使わない。test/filemax.c、test/deeppath.c、test/mountmax.c、test/kmem.c。
+
+プロセスが終わってものこるもの (tmpfs の名前、SysV のメッセージとセマフォ) は、ヒープの上限の 3/4 まで (`heap::keep`。こえると tmpfs は
+ENOSPC、SysV は ENOMEM)。のこりの 1/4 は、持ち主を終わらせれば返るものだけになるので、足りなくなっても殺せば空く。
 
 OOM で殺したものがページを返しおわるまで (vm::RELEASING が 0 でないあいだ) は、次を選ばない (Linux の oom_evaluate_task の
-MMF_OOM_SKIP と同じ。test/oomfault は Linux と同じ ok)。tmpfs の inode は上限 (ヒープの大きさ / 1 KiB) で ENOSPC (Linux の
-`nr_inodes`)。
+MMF_OOM_SKIP と同じ。test/oomfault は Linux と同じ ok)。
 
-- 様子: `/proc/ai/mem` の `heap` (`grown`、`reclaims`、`reserve_used`、`emergencies`、`oom_kills`、箱が自分の上限をこえた `memcg_oom_kills`) と `tmpfs` の `inodes`
+- 様子: `/proc/ai/mem` の `heap` (`grown`、`reclaims`、`reserve_used`、`emergencies`、`oom_kills`、箱が自分の上限をこえた `memcg_oom_kills`) と `tmpfs` の `inodes`。いちばん多く持っているプロセスは `/proc/ai/heap` の `most`
 - わざと起こす: `fail ... heap` と `fail ... oom` (vm-check の ai-heap-enomem と ai-oom)、`ctl` の `heap hog N` (N MiB を
   取って持つ。`heap hog 0` で返す: ai-heap-grow)
 

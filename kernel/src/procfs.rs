@@ -343,6 +343,34 @@ fn leader_any(pid: u32) -> Result<&'static mut Proc, i64> {
 }
 
 impl ProcInode {
+    /// readdir_offsets のなかみ
+    fn each_name(&self, pid: u32, pos: u64, f: &mut dyn FnMut(u64, &str, u64, u32) -> bool) -> Result<(), i64> {
+        let l = leader(pid)?;
+        if is_zombie(pid) {
+            return Ok(());
+        }
+        let from = pos.saturating_sub(2) as usize;
+        let mut give = |at: usize, name: String, node: Node| {
+            let c = ProcInode { fs: self.fs, node, mm: None, auxv: Vec::new(), map: None };
+            f(at as u64 + 2, &name, c.ino(), c.meta().mode)
+        };
+        match self.node {
+            // ptrace で読める人だけ (proc_map_files_readdir: EACCES)
+            Node::MapFilesDir(_) => {
+                aa_ptrace(pid, true)?;
+                let pt = &l.mm().pt;
+                let _h = pt.hold();
+                let _ = pt.file_maps().enumerate().skip(from).all(|(i, (s, e))| give(i, format!("{:x}-{:x}", s, e), Node::MapFile(pid, s, e)));
+            }
+            _ => {
+                let info = matches!(self.node, Node::FdInfoDir(_));
+                let n = l.files().fds.len();
+                let _ = (from..n).all(|i| l.files().fds.get(i).is_none_or(|f| f.is_none()) || give(i, format!("{}", i), if info { Node::FdInfo(pid, i) } else { Node::Fd(pid, i) }));
+            }
+        }
+        Ok(())
+    }
+
     /// プロセスのメモリ。開いたときのものでなくなっていれば (exec した、終わった) None: 読めるものも書けるものもない
     /// (Linux は開くときに mm_access で得た mm を持ち、使うときに mmget_not_zero。exec のあとの、権限の上がったプログラムの
     /// メモリを、その前に開いた口でさわれない)
@@ -503,7 +531,7 @@ impl ProcInode {
             // 終わって回収されていないもの (ゾンビ): アドレス空間から作るものは空か 0
             Node::Cmdline(p) | Node::Maps(p) | Node::Smaps(p) | Node::CoredumpFilter(p) | Node::Timers(p) if is_zombie(p) => String::new(),
             Node::Statm(p) if is_zombie(p) => "0 0 0 0 0 0 0\n".into(),
-            Node::Mounts => crate::vfs::mounts_text(),
+            Node::Mounts => crate::vfs::mounts_text()?,
             Node::Cgroups => crate::cgroup::proc_cgroups().into(),
             // mount(2) で使える種類: tmpfs と、置いた順の proc、sysfs ... (ブロック装置の上のもの (fuseblk) は nodev なし)
             Node::Filesystems => core::iter::once(("tmpfs", true))
@@ -605,14 +633,14 @@ impl ProcInode {
                 s
             }
             Node::NetConntrack => crate::conntrack::proc_text(),
-            Node::NetTcp => crate::socket::proc_net(true),
-            Node::NetUdp => crate::socket::proc_net(false),
+            Node::NetTcp => crate::socket::proc_net(true)?,
+            Node::NetUdp => crate::socket::proc_net(false)?,
             Node::NetSockstat => crate::socket::proc_sockstat(),
             Node::NetSnmp => crate::socket::proc_snmp(),
-            Node::NetUnix => crate::unix::proc_net(),
+            Node::NetUnix => crate::unix::proc_net()?,
             Node::NetStub(i) => match NET_STUBS[i as usize].0 {
-                "tcp6" => crate::inet::proc_net6(true),
-                "udp6" => crate::inet::proc_net6(false),
+                "tcp6" => crate::inet::proc_net6(true)?,
+                "udp6" => crate::inet::proc_net6(false)?,
                 "if_inet6" => crate::netlink::proc_if_inet6(),
                 "ipv6_route" => crate::netlink::proc_ipv6_route(),
                 "arp" => crate::netlink::proc_arp(),
@@ -621,8 +649,8 @@ impl ProcInode {
                 "igmp6" => crate::netlink::proc_igmp6(),
                 "mcfilter6" => crate::netlink::proc_mcfilter6(),
                 "netstat" => crate::syncookie::proc_netstat(),
-                "raw" => crate::socket::proc_raw(false),
-                "raw6" => crate::socket::proc_raw(true),
+                "raw" => crate::socket::proc_raw(false)?,
+                "raw6" => crate::socket::proc_raw(true)?,
                 "sockstat6" => {
                     let c = crate::inet::counts();
                     let raw6 = crate::socket::raw_inuse(true);
@@ -652,7 +680,7 @@ impl ProcInode {
                 let n = map_names(p);
                 let pt = &mm.get().pt;
                 let _h = pt.hold();
-                pt.maps_text_named(n)
+                pt.maps_text_named(n)?
             }
             Node::Smaps(pid) => {
                 let p = self.opened_task(pid)?;
@@ -660,7 +688,7 @@ impl ProcInode {
                 let n = map_names(p);
                 let pt = &mm.get().pt;
                 let _h = pt.hold();
-                pt.smaps_text(n)
+                pt.smaps_text(n)?
             }
             Node::Stack(pid) => {
                 aa_ptrace(pid, false)?;
@@ -681,7 +709,7 @@ impl ProcInode {
             Node::FdInfo(pid, n) => {
                 let p = leader(pid)?;
                 let (f, cloexec) = p.files().get_other(n as u64).ok_or(-ENOENT)?;
-                let s = f.borrow().fdinfo(cloexec);
+                let s = f.borrow().fdinfo(cloexec)?;
                 s
             }
             // 開くときに mm_access (permission)
@@ -708,9 +736,9 @@ impl ProcInode {
             Node::Partitions => crate::block::proc_partitions(),
             Node::Buddyinfo => buddyinfo(),
             Node::Driver(i, d) if !driver_is_dir(i, d) => DRIVER.lock()[i as usize].1.clone(),
-            Node::SysvipcShm => crate::shm::proc_text(),
-            Node::SysvipcMsg => crate::msg::proc_text(),
-            Node::SysvipcSem => crate::sem::proc_text(),
+            Node::SysvipcShm => crate::shm::proc_text()?,
+            Node::SysvipcMsg => crate::msg::proc_text()?,
+            Node::SysvipcSem => crate::sem::proc_text()?,
             Node::Asound(k) => crate::sound::proc_text(k),
             Node::Vmstat => {
                 use core::sync::atomic::Ordering::Relaxed;
@@ -789,7 +817,7 @@ impl ProcInode {
                 pt.smaps_rollup_text()
             }
             // mounts の行の device、場所、種類を (Linux の show_vfsstat: nfs などの数はない)
-            Node::Mountstats(pid) => crate::vfs::mounts_text_of(leader(pid)?.cred.ns.mnt.clone())
+            Node::Mountstats(pid) => crate::vfs::mounts_text_of(leader(pid)?.cred.ns.mnt.clone())?
                 .lines()
                 .map(|l| {
                     let f: Vec<&str> = l.split(' ').collect();
@@ -802,12 +830,12 @@ impl ProcInode {
             // 改行なし (Linux の proc_loginuid_read と proc_sessionid_read)
             Node::LoginUid(pid) => format!("{}", crate::ns::show_uid_raw(leader_any(pid)?.cred.loginuid)),
             Node::SessionId(pid) => format!("{}", leader_any(pid)?.cred.sessionid),
-            Node::PidMounts(pid) => crate::vfs::mounts_text_of(leader(pid)?.cred.ns.mnt.clone()),
+            Node::PidMounts(pid) => crate::vfs::mounts_text_of(leader(pid)?.cred.ns.mnt.clone())?,
             // そのプロセスの namespace の表を、そのプロセスの chroot の根から
             Node::MountInfo(pid) => {
                 let p = leader(pid)?;
                 let root = p.files.as_ref().map_or_else(Spot::root, |f| f.get().root_spot().into_owned());
-                crate::vfs::mountinfo_text_of(p.cred.ns.mnt.clone(), &root)
+                crate::vfs::mountinfo_text_of(p.cred.ns.mnt.clone(), &root)?
             }
             Node::TaskFile(pid, tid, k) => {
                 let t = thread(pid, tid)?;
@@ -2296,16 +2324,6 @@ impl Inode for ProcInode {
                 add("cgroup".into(), Node::Cgroup(p));
             }
             // ptrace で読める人だけ (proc_map_files_readdir: EACCES)
-            Node::MapFilesDir(p) | Node::FdDir(p) | Node::FdInfoDir(p) if is_zombie(p) => {}
-            Node::MapFilesDir(p) => {
-                aa_ptrace(p, true)?;
-                let l = leader(p)?;
-                let pt = &l.mm().pt;
-                let _h = pt.hold();
-                for (s, e) in pt.file_maps() {
-                    add(format!("{:x}-{:x}", s, e), Node::MapFile(p, s, e));
-                }
-            }
             Node::AttrDir(p, a) => {
                 for (k, n) in ATTRS.iter().enumerate() {
                     add((*n).into(), Node::Attr(p, a, k as u8));
@@ -2338,16 +2356,16 @@ impl Inode for ProcInode {
                     add((*k).into(), Node::NsLink(p, i as u8));
                 }
             }
-            Node::FdDir(p) | Node::FdInfoDir(p) => {
-                let fds: Vec<usize> = leader(p)?.files().fds.iter().enumerate().filter(|(_, f)| f.is_some()).map(|(i, _)| i).collect();
-                let info = matches!(self.node, Node::FdInfoDir(_));
-                for n in fds {
-                    add(format!("{}", n), if info { Node::FdInfo(p, n) } else { Node::Fd(p, n) });
-                }
-            }
             _ => return Err(-ENOTDIR),
         }
         Ok(v)
+    }
+
+    /// fd と map_files (どちらも何万もある) は、位置から 1 つずつ。位置は Linux と同じ (proc_readfd_common は fd + 2、
+    /// proc_map_files_readdir は何番め + 2)
+    fn readdir_offsets(&self, pos: u64, f: &mut dyn FnMut(u64, &str, u64, u32) -> bool) -> Option<Result<(), i64>> {
+        let (Node::MapFilesDir(p) | Node::FdDir(p) | Node::FdInfoDir(p)) = self.node else { return None };
+        Some(self.each_name(p, pos, f))
     }
 
     fn create(&self, _: &str, _: u32, _: NewNode) -> Result<InodeRef, i64> {

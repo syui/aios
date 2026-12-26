@@ -69,9 +69,9 @@ impl file::FileOps for SignalFile {
     fn nowait(&self) -> bool {
         true
     }
-    fn fdinfo(&self) -> alloc::string::String {
+    fn fdinfo(&self) -> Result<alloc::string::String, i64> {
         // Linux と同じ: 待っているシグナルの組 (16 進)
-        alloc::format!("sigmask:\t{:016x}\n", self.mask.get())
+        Ok(alloc::format!("sigmask:\t{:016x}\n", self.mask.get()))
     }
     fn event_gen(&self) -> u64 {
         crate::signal::GEN.load(core::sync::atomic::Ordering::Relaxed)
