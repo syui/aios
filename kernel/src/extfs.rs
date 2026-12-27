@@ -10102,6 +10102,14 @@ impl Inode for ExtInode {
         self.fs.flush_for(data, Some(self.ino))
     }
 
+    fn sync_place(&self) -> Result<(), i64> {
+        let _e = fs_lock();
+        if self.fs.disk.gone() || self.fs.no_write() {
+            return Ok(());
+        }
+        self.fs.ckpt_sync()
+    }
+
     fn sync_alone(&self) -> bool {
         true
     }

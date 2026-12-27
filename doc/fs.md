@@ -214,7 +214,8 @@ test/fchroot.c は root で Linux と 8 行同じ。
   - **本当の場所へは、あとで** (Linux の jbd2 の checkpoint): fsync は、コミットがディスクに着けば戻る。コミットした写しは
     `Cache::ckpt` に (ブロックごとに、いちばん新しいもの)、書き出しのスレッドが 30 秒たつか、たまったときに、あいだにコミットを通しながら
     書く (ckpt_pass)。ジャーナルに場所がなければ、コミットの前にみな。書くまで、そのブロックはキャッシュから捨てない。のこりの数は
-    /proc/ai/fs の `unplaced_meta`。test/flashsync.py
+    /proc/ai/fs の `unplaced_meta`。test/flashsync.py。`sync` と `syncfs` は、Linux と同じく本当の場所まで書いて戻る (ckpt_sync。
+    ジャーナルを読まずにディスクを見る debugfs などのため。test/x86-vm.py の sysdiff は、sync のあとの像からファイルを取り出す)
   - ジャーナルに残っているブロックは、放してコミットしても、ジャーナルの後ろがそこを過ぎるまで取らない (`Cache::logged`、committed)。
     すぐほかのファイルの中身に使うと、落ちたあとの再生が、古いメタデータをその上に書く (Linux は revoke を書く)。空きが足りなければ、先に
     みな本当の場所へ (commit_freed)。e2fsck には見えないこわれなので、test/logreuse.py が中身をくらべる

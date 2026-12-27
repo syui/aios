@@ -1059,7 +1059,14 @@ pub fn fsync(fd: u64, fs: bool, datasync: bool) -> R {
         }
     }
     // syncfs も同じ (Linux の f_sb_err は 1 度だけ)。fsync と fdatasync はファイルごとにも (FUSE の FSYNC)
-    sync_file(&f, (!fs).then_some(datasync)).map(|_| 0)
+    sync_file(&f, (!fs).then_some(datasync))?;
+    if fs {
+        let ino = f.borrow().node().map(|(i, _)| i.clone());
+        if let Some(i) = ino {
+            i.sync_place()?;
+        }
+    }
+    Ok(0)
 }
 
 /// f のファイルシステムを書いて待ち (sync_alone でなければ、みなを: vfs::sync_all_wait)、しくじっていればそのエラー。aios がえらんだ

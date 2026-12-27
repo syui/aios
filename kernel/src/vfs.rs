@@ -584,6 +584,11 @@ pub trait Inode {
         Err(-EOPNOTSUPP)
     }
 
+    /// sync と syncfs のおしまいに (sync のあと、眠ってよいところで): ジャーナルにあるだけのものを、本当の場所へも
+    fn sync_place(&self) -> Result<(), i64> {
+        Ok(())
+    }
+
     fn set_mode(&self, mode: u32) -> Result<(), i64>;
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), i64>;
     /// 作ったばかりのものの持ち主 (sysfile::own_new)。chown とちがい時刻 (ctime) は変えない: 作った時刻のまま
@@ -3915,6 +3920,20 @@ pub fn sync_all_wait() -> SyncErrors {
         crate::vm::sync_shared(true, |_| true);
     }
     if sleep { crate::proc::flush_sleepable(|| sync_roots(&[])) } else { sync_roots(&[]) }
+}
+
+/// sync(2) のおしまいに (sync_all_wait のあと): どのファイルシステムも、本当の場所まで (Inode::sync_place)。loop の上のものから
+pub fn place_all() {
+    let ids: Vec<usize> = newest_first().map(|r| r.id().0).collect();
+    for id in ids {
+        let _busy = Syncing::new(id);
+        let Some(r) = all_roots().into_iter().find(|r| r.id().0 == id) else { continue };
+        if let Err(e) = r.sync_place()
+            && !r.gone()
+        {
+            println!("sync: error {}", e);
+        }
+    }
 }
 
 /// ino のファイルシステムだけを書いて待つ (ino.sync_alone() のとき。待ちかたは sync_all_wait と同じ): tmpfs や速いディスクの
