@@ -853,7 +853,12 @@ impl Conn {
         let old = self.st.borrow().nodes.get(&nodeid).and_then(|w| w.upgrade());
         let n = match old {
             Some(n) if n.st.borrow().meta.mode & S_IFMT == ty => n,
-            _ => Node::new(self, nodeid, Meta { mode: ty, ..Meta::default() }),
+            old => {
+                // 種類の変わった、前のもの: これからは表にないので、名前の覚えはここで捨てる (輪になっていると、umount のときに見つからない)
+                let names = old.map(|o| core::mem::take(&mut o.st.borrow_mut().entries));
+                drop(names);
+                Node::new(self, nodeid, Meta { mode: ty, ..Meta::default() })
+            }
         };
         n.set_attr(attr, valid, nsec);
         n.nlookup.set(n.nlookup.get() + 1);
@@ -3406,6 +3411,12 @@ impl Inode for Node {
             let _ = self.conn.request(DESTROY, 0, &[], 0, false, How::NoCreds);
         }
         self.conn.abort();
+        // 名前の覚えをみな捨てる。サーバーが、ディレクトリの中の名前にそのディレクトリ自身や上のものの nodeid を答えていると、覚えどうしが
+        // 輪になって持ちあい、だれも使わなくなっても、inode とそのページのメモリがもどらない (切ったあとなので、もう増えない)
+        let nodes: Vec<Rc<Node>> = self.conn.st.borrow().nodes.values().filter_map(|w| w.upgrade()).collect();
+        let names: Vec<_> = nodes.iter().map(|n| core::mem::take(&mut n.st.borrow_mut().entries)).collect();
+        drop(names);
+        drop(nodes);
         let bdev = self.conn.st.borrow_mut().bdev.take();
         drop(bdev);
     }

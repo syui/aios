@@ -1605,6 +1605,17 @@ fn put_port(u: &InetRef) {
             ports().remove(&k.0);
         }
     }
+    // listen の表からも。ここで消さないと、だれもつなぎに来ないポートの行と、その弱い参照がつかむソケットのメモリがのこる (掃くのは、
+    // つなぐ人がそのポートをさがしたときだけ: socket、listen、close をくりかえすだけで、メモリが 1.5 KB ずつ永久にへっていた)
+    let l = (k.0.0, k.0.2);
+    if k.0.1 {
+        if let Some(v) = listeners().get_mut(&l) {
+            v.remove(&k.1);
+            if v.is_empty() {
+                listeners().remove(&l);
+            }
+        }
+    }
 }
 
 /// bind をしらべるときの自分
