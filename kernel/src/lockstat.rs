@@ -44,7 +44,7 @@ pub fn reset(all: bool) {
     smp::STATS.slept.store(0, Ordering::Relaxed);
     smp::FAST_FAULTS.store(0, Ordering::Relaxed);
     smp::PREEMPTS.store(0, Ordering::Relaxed);
-    for c in crate::file::FAST_RW.iter().chain(crate::fastdir::FAST_NS.iter()).chain(smp::FS_WAIT.iter()).chain(smp::DISK_HELD.iter()).chain([&smp::DISK_SLEPT, &crate::file::IO_RETRIES]) {
+    for c in crate::file::FAST_RW.iter().chain(crate::fastdir::FAST_NS.iter()).chain(smp::FS_WAIT.iter()).chain(smp::DISK_HELD.iter()).chain([&smp::DISK_SLEPT, &smp::TRADES, &crate::file::IO_RETRIES]) {
         c.store(0, Ordering::Relaxed);
     }
     smp::STATS.start.store(crate::timer::uptime_ns(), Ordering::Relaxed);
@@ -141,6 +141,7 @@ pub fn text() -> alloc::string::String {
     s.push_str(&format!("ディスクを眠って待った: {} 回 (大きなロックを放して)、書かれたのでやりなおした読み: {} 回\n", smp::DISK_SLEPT.load(Ordering::Relaxed), crate::file::IO_RETRIES.load(Ordering::Relaxed)));
     let [n, t, max] = smp::DISK_HELD.each_ref().map(|c| c.load(Ordering::Relaxed));
     s.push_str(&format!("ディスクを眠らずに待った: {} 回 {:.1} ms、いちばん長いのは {:.1} ms (大きなロックを持ったまま)\n", n, ms(t), ms(max)));
+    s.push_str(&format!("番の来た CPU が動いていない (VM の中) ので、札をとりかえて先に取った: {} 回\n", smp::TRADES.load(Ordering::Relaxed)));
     let (paths, missing) = crate::vfs::paths_len();
     s.push_str(&format!("パスの覚え: {} 個 (うちないもの {})、覚えから答えた {} 回\n", paths, missing, crate::vfs::PATHS_HIT.load(Ordering::Relaxed)));
     s.push_str(&format!("ロックなしの stat (statc.rs): {} 回 (ふつうの道へ {}、表 {})\n", crate::statc::HITS.load(Ordering::Relaxed), crate::statc::MISSES.load(Ordering::Relaxed), crate::statc::slots()));

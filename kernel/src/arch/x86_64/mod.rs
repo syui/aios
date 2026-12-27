@@ -32,4 +32,5 @@ pub mod vdso;
 pub mod vmap;
 
 pub use cpu::*;
+pub use cpuvuln::guest;
 pub use hardlockup::hard_beat;

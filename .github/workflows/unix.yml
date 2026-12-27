@@ -90,6 +90,8 @@ jobs:
           AIOS_ACCEL=kvm AIOS_SMP=1 python3 test/x86-vm.py run tlbrace fpregs forkcow hrtimers itimerq
           # 1 つのコアに 2 つのスレッド (SMT) の機械で、空いているコアから使うか
           AIOS_ACCEL=kvm AIOS_SMP=4,cores=2,threads=2 python3 test/x86-vm.py run smtpick
+          # ホストより CPU の多い VM: 番の来た CPU が動いていなくても進み、だれも置いていかれないか。createrace は、CPU が多くてもロックなしの道を通るかも
+          AIOS_ACCEL=kvm AIOS_SMP=12 python3 test/x86-vm.py run lockturn createrace
           # P コアと E コアのように、速さのちがう機械で、速いコアから使うか
           AIOS_ACCEL=kvm AIOS_SMP=4 AIOS_ARGS='aios.rank=41,41,68,68' python3 test/x86-vm.py run smtpick
           # CPU が 40 こ、メモリが 96 GiB の機械 (memmap= で 4 から 70 GiB を使わせず、その上だけを。使わないメモリは用意しない)

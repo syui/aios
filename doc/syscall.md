@@ -159,6 +159,9 @@ SCHED_FLAG_KEEP_PARAMS でほかの決まりにするのは EINVAL (7.5)。
   (Linux の ITMT と SD_ASYM_PACKING。速さは arch の pstate::rank。試すときは `aios.rank=41,41,68,68`)。ひまな CPU が受けた割り込みで起きたものは、その CPU が走らせる (前は、ほかの CPU にも割り込みを送った)
 - 待つものを見つけても、1 ms はゆずらない (proc::turn_over)。前は、起こされた CPU が取りにくるまでのあいだに tick が来ると、計算しているものが
   ゆずって、空いている CPU へ引っこした (test/smtpick.c)
+- 大きなロックは来た順 (smp.rs)。VM の中では、番の来た CPU をホストが止めていることがあるので、空いたまま 3 µs たったら、動いて
+  待っている CPU がその番で取り、札をとりかえる (Linux の qspinlock_paravirt.h の、追いこしのある列)。`aios.trade=0` で来た順だけに
+  (test/lockturn.c、`/proc/bkl` の「札をとりかえて」)
 - 人は、実の uid (ns::payer。ユーザーの namespace の中は、作った人)。変わったら (setuid、unshare、setns)、同じセッションの中の、
   その人の組へ移る。番号と nice はセッションのもの
 - `/proc/PID/autogroup` (nice を書ける。負は RLIMIT_NICE か CAP_SYS_NICE、CAP_SYS_ADMIN がなければ 100 ms に 1 度) と

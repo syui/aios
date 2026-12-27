@@ -220,12 +220,100 @@ pub fn online() -> usize {
 
 // ---- 大きなロック ----
 
-/// 持っている CPU の番号 + 1 (0 なら空き)
+/// いま持てる番号 << 8 | 持っている CPU の番号 + 1 (0 なら空き)。1 つの語なので、放すのは番号を進めて空きにする 1 回の書きこみ
 static BKL: AtomicUsize = AtomicUsize::new(0);
-/// チケット: 次に配る番号と、いま持てる番号。来た順に持つ (早い者勝ちだと、放したばかりの CPU が
+const HOLDER: usize = 0xff;
+const _: () = assert!(MAXCPU < HOLDER);
+/// チケット: 次に配る番号。来た順に持つ (早い者勝ちだと、放したばかりの CPU が
 /// すぐまた取り、ほかの CPU (起こされた音のスレッドなど) がいつまでも取れないことがある)
 static NEXT: AtomicUsize = AtomicUsize::new(0);
-static SERVING: AtomicUsize = AtomicUsize::new(0);
+
+// VM の中では、番の来た CPU をホストが止めていることがある (ホストの CPU より多い CPU の VM、ホストがいそがしいとき)。来た順だけだと、
+// ロックは空いているのに、その CPU がまた動くまで (ミリ秒) ほかの CPU がみな回って待ち、回っているぶんホストの CPU を取って、もっと
+// おそくなる。Linux は、VM の中では来た順をやめる (x86 の virt_spin_lock) か、頭の CPU が動いていないあいだだけ追いこさせる
+// (qspinlock_paravirt.h の pv_hybrid_queued_unfair_trylock)。ここは後のほうの考えで、空いたまま LATE たっても番の CPU が取らなければ、
+// 動いて待っている CPU がその番で取り、札をとりかえる (trade): 遅れた CPU は、追いこした CPU の番を待つ。札の数は変わらず、
+// 動いている CPU の順はそのままなので、待ちつづけるものはない
+
+/// 待っている CPU の札 (trade が書きかえる)
+static TICKET: [AtomicUsize; MAXCPU] = [const { AtomicUsize::new(usize::MAX) }; MAXCPU];
+/// 札をとりかえてよいか: VM の中 (aios.trade=0 か 1 で決められる。2 からは、LATE の ns)。ほかの CPU を起こす前に決める
+static TRADE: AtomicBool = AtomicBool::new(false);
+/// 空いたままこれだけ (ns) たったら。動いている CPU なら 1 µs もかからず、止められた CPU がもどるのは数ミリ秒あと。
+/// QEMU の TCG、ホストの CPU 4 つに 8 つの CPU の VM で、みなが大きなロックを取りつづけるとき (test/lockturn.c)、1 秒に
+/// 1.1 万回が 2.2 万回に (50 µs では 1.2 万回)
+static LATE: AtomicU64 = AtomicU64::new(3_000);
+/// 札をとりかえた数 (/proc/bkl)
+pub static TRADES: AtomicU64 = AtomicU64::new(0);
+/// 時計を読む前に、空いているのを見る回数 (x86 の pause は 0.1 µs ほど。aarch64 の wfe は、だれも放さなければ 0.1 ms ごとに起きる)
+const LOOKS: u32 = if cfg!(target_arch = "x86_64") { 16 } else { 2 };
+
+/// 番号 turn の番で、空いていれば取る
+#[inline(always)]
+fn claim(turn: usize, me: usize) -> bool {
+    if !TRADE.load(Ordering::Relaxed) {
+        // 番の CPU のほかは、だれも書かない
+        if BKL.load(Ordering::Acquire) != turn << 8 {
+            return false;
+        }
+        BKL.store(turn << 8 | me, Ordering::Relaxed);
+        return true;
+    }
+    BKL.compare_exchange(turn << 8, turn << 8 | me, Ordering::Acquire, Ordering::Relaxed).is_ok()
+}
+
+/// 番号 turn の番でロックを取ったこの CPU の札を、turn の札の CPU のものととりかえる。その CPU がまだ札を書いていなければ false
+fn trade(turn: usize, me: usize) -> bool {
+    let Some(late) = TICKET.iter().find(|t| t.load(Ordering::Acquire) == turn) else { return false };
+    late.store(TICKET[me - 1].swap(usize::MAX, Ordering::Relaxed), Ordering::Release);
+    TRADES.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// 番を待って取る
+#[cold]
+fn queue(ticket: usize, me: usize) {
+    let mine = &TICKET[me - 1];
+    mine.store(ticket, Ordering::Release);
+    let (mut n, mut watch) = (0u32, crate::lastwords::Watch::new());
+    // 空いているのを見た番と、その回数と、LOOKS 回見たときの時刻
+    let (mut idle, mut looks, mut since) = (usize::MAX, 0u32, 0u64);
+    loop {
+        // 順番が来るまで wfe で休む (放す側が sev で起こす)。回りつづけると、QEMU (TCG) では待っている CPU が
+        // 本当の CPU を取りあって、ロックを持っている CPU まで遅くなる
+        crate::arch::wait_event();
+        // ロックを持ったものが membarrier で待っているかもしれない
+        crate::membarrier::serve();
+        let v = BKL.load(Ordering::Acquire);
+        let turn = v >> 8;
+        n = n.wrapping_add(1);
+        if n % (1 << 12) == 0 {
+            watch.look(turn, v & HOLDER);
+        }
+        if turn == mine.load(Ordering::Acquire) {
+            if v & HOLDER == 0 && claim(turn, me) {
+                return;
+            }
+            continue;
+        }
+        if v & HOLDER != 0 || !TRADE.load(Ordering::Relaxed) {
+            continue;
+        }
+        if idle != turn {
+            (idle, looks) = (turn, 0);
+        }
+        looks += 1;
+        if looks == LOOKS {
+            since = crate::timer::uptime_ns();
+        } else if looks > LOOKS && looks % LOOKS == 0 && crate::timer::uptime_ns() - since > LATE.load(Ordering::Relaxed) && claim(turn, me) {
+            if trade(turn, me) {
+                return;
+            }
+            BKL.store(turn << 8, Ordering::Release);
+            crate::arch::send_event();
+        }
+    }
+}
 
 /// CPU ごとの、いま走らせているプロセスのページ表 (vm::PageTable のアドレス。スケジューラの中や眠っているあいだは 0)。
 /// スケジューラがプロセスへ切りかえるときに置き、もどったときに 0 にする (set_user_pt)
@@ -307,30 +395,18 @@ pub fn bkl_pt() -> usize {
 /// 時計を読むのはくじにあたったときだけ (SAMPLE。待ったものも)
 pub fn lock() -> u64 {
     let me = id() + 1;
-    debug_assert!(BKL.load(Ordering::Relaxed) != me, "BKL: cpu{} locks twice", me - 1);
+    debug_assert!(!holding(), "BKL: cpu{} locks twice", me - 1);
     let c = &STATS.cpu[me - 1];
     let w = weigh(c);
     let timed = w != 0;
     let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
-    let t0 = if SERVING.load(Ordering::Acquire) == ticket {
+    let t0 = if claim(ticket, me) {
         None
     } else {
         let t0 = if timed { crate::timer::uptime_ns() } else { 0 };
-        // 順番が来るまで wfe で休む (放す側が sev で起こす)。回りつづけると、QEMU (TCG) では待っている CPU が
-        // 本当の CPU を取りあって、ロックを持っている CPU まで遅くなる
-        let (mut n, mut watch) = (0u32, crate::lastwords::Watch::new());
-        while SERVING.load(Ordering::Acquire) != ticket {
-            crate::arch::wait_event();
-            // ロックを持ったものが membarrier で待っているかもしれない
-            crate::membarrier::serve();
-            n = n.wrapping_add(1);
-            if n % (1 << 12) == 0 {
-                watch.look(SERVING.load(Ordering::Relaxed), BKL.load(Ordering::Relaxed));
-            }
-        }
+        queue(ticket, me);
         Some(t0)
     };
-    BKL.store(me, Ordering::Relaxed);
     add(&c.locks, 1);
     // くじにあたったものだけ、待った時間と持っていた時間を測って SAMPLE 倍。待ったものをいつも測ると、TCG では
     // 取ったあとに時計を読むのが重く (いくつもの CPU が同時に読むと 1 回 1 µs ほど: timer の粗い時計)、ロックを持つ
@@ -351,11 +427,15 @@ pub fn lock() -> u64 {
 /// 空いていれば取る (待たない)
 fn try_lock() -> bool {
     let me = id() + 1;
-    let s = SERVING.load(Ordering::Acquire);
+    let s = BKL.load(Ordering::Acquire) >> 8;
     if NEXT.compare_exchange(s, s + 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
         return false;
     }
-    BKL.store(me, Ordering::Relaxed);
+    // 持っているものも待っているものもなかった。あとから来たものが trade しようとして (この札は書いていないので、できずに)
+    // すこしのあいだ持つことがあるだけ
+    while !claim(s, me) {
+        core::hint::spin_loop();
+    }
     let c = &STATS.cpu[me - 1];
     add(&c.locks, 1);
     let w = weigh(c);
@@ -380,9 +460,8 @@ fn release(now: u64) {
     }
     BKL_PT.store(0, Ordering::SeqCst);
     BKL_FILES.store(0, Ordering::SeqCst);
-    BKL.store(0, Ordering::Relaxed);
-    // SERVING を書くのは持っているものだけなので、読んで書くだけでいい
-    SERVING.store(SERVING.load(Ordering::Relaxed) + 1, Ordering::Release);
+    // 持っているあいだは、ほかのだれも書かないので、読んで書くだけでいい
+    BKL.store(turn() + 1 << 8, Ordering::Release);
     // wfe で待っている CPU を起こす
     crate::arch::send_event();
 }
@@ -1000,18 +1079,18 @@ pub fn disk_wait(t0: u64, sleep: bool) {
 
 /// いまの番 (放すたびに 1 つ進む: 同じなら、そのあいだ持ったまま)
 pub fn turn() -> usize {
-    SERVING.load(Ordering::Relaxed)
+    BKL.load(Ordering::Relaxed) >> 8
 }
 
 /// 持っているロックを、ほかの CPU が待っているか
 pub fn waited() -> bool {
-    NEXT.load(Ordering::Relaxed) != SERVING.load(Ordering::Relaxed).wrapping_add(1)
+    NEXT.load(Ordering::Relaxed) != turn() + 1
 }
 
 /// この CPU がロックを持っているか
 // [lockless]
 pub fn holding() -> bool {
-    BKL.load(Ordering::Relaxed) == id() + 1
+    BKL.load(Ordering::Relaxed) & HOLDER == id() + 1
 }
 
 /// 持っていれば大きなロックを放して f をし、取りなおす (gpu::unlocked と同じ)。f は大きなロックのものにさわらない
@@ -1051,6 +1130,11 @@ pub fn start() {
     let me = crate::arch::hw_cpu_id();
     TARGET[0].store(crate::arch::ipi_target(me), Ordering::Relaxed);
     init_topology(0);
+    let trade = crate::dtb::arg("aios.trade").map_or_else(crate::arch::guest, |v| v != "0");
+    TRADE.store(trade, Ordering::Relaxed);
+    if let Some(ns) = crate::dtb::arg("aios.trade").and_then(|v| v.parse().ok()).filter(|&ns| ns > 1) {
+        LATE.store(ns, Ordering::Relaxed);
+    }
     let mut n = 1;
     let mut started = 0;
     crate::dtb::each_cpu(|mpidr, method, release| {

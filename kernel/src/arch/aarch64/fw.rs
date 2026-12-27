@@ -44,6 +44,11 @@ pub fn psci_method() -> Option<&'static str> {
     dtb::scan(|n| (n.is_compatible("arm,psci") || n.is_compatible("arm,psci-0.2") || n.is_compatible("arm,psci-1.0")).then(|| n.str("method")).flatten())
 }
 
+/// ハイパーバイザーの上か: PSCI を hvc で呼ぶ (ほんものの機械は smc)
+pub fn guest() -> bool {
+    psci_method() == Some("hvc")
+}
+
 /// MADT の GIC MSI Frame に書いた SPI のはじめと数 (flags の 0 ビット。なければ GICv2m の MSI_TYPER を読む)
 pub fn msi_spis() -> Option<(u32, u32)> {
     acpi::INFO.get().msi_spis.filter(|_| acpi::present())

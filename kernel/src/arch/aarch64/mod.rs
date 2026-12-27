@@ -27,5 +27,6 @@ pub mod trap;
 pub mod vdso;
 
 pub use cpu::*;
+pub use fw::guest;
 /// 電源を切る、起こしなおす
 pub use psci as power;
