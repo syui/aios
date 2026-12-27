@@ -14,6 +14,7 @@ use crate::memlayout::{p2v, v2p};
 use crate::spinlock::SpinLock;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub type Status = usize;
 pub const SUCCESS: Status = 0;
@@ -39,10 +40,25 @@ const RT_HDR_SIZE: usize = 12;
 /// 1:1 の表の物理アドレス。0 ならランタイムサービスはない
 static ROOT: crate::cell::Early<usize> = crate::cell::Early::new(0);
 static LOCK: SpinLock<()> = SpinLock::new(());
+/// ファームウェアを呼んでいる CPU (番号 + 1)
+static CALLER: AtomicUsize = AtomicUsize::new(0);
+/// 呼んだら、ファームウェアの中で例外が出た。もう呼ばない
+static BROKEN: AtomicBool = AtomicBool::new(false);
 
-/// ランタイムサービスが使えるか
+/// ランタイムサービスがあるか (BROKEN になってもかわらない。/sys/firmware/efi も Linux と同じく残る)
 pub fn available() -> bool {
     *ROOT.get() != 0
+}
+
+/// カーネルの中の例外 (番地 pc で、addr にさわって): ファームウェアの中なら、呼んだところへもどる番地 (呼んだ人には ABORTED)。
+/// 使ってよいと言っていないメモリにさわるファームウェアがある (Linux の efi_crash_gracefully_on_page_fault も、もう呼ばないことにして進む)
+pub fn fault(pc: usize, addr: usize) -> Option<usize> {
+    if CALLER.load(Ordering::Relaxed) != crate::smp::id() + 1 || pc >= paging::MAXVA {
+        return None;
+    }
+    BROKEN.store(true, Ordering::Relaxed);
+    crate::println!("efi: [Firmware Bug]: a runtime service faulted at {:#x} (address {:#x}), runtime services disabled", pc, addr);
+    Some(crate::arch::efientry::rt_fault_pc())
 }
 
 /// 起動のとき (kalloc のあと): 1:1 の表を作る。Linux と同じく「efi: EFI v2.7 by EDK II」と出す
@@ -125,11 +141,35 @@ fn call(off: usize, a: [usize; 5]) -> Status {
     if f == 0 {
         return UNSUPPORTED;
     }
+    let go = || paging::with_low(root, || unsafe { efi_rt_call(f, a[0], a[1], a[2], a[3], a[4]) });
+    if crate::lastwords::dying() {
+        // 止めた CPU がファームウェアの中にいたなら、呼べない。もどす人もいないので、FP のレジスタはそのまま (NMI の小さなスタックかもしれない)
+        let Some(_g) = LOCK.try_lock() else { return ABORTED };
+        return alone(go);
+    }
     let _g = LOCK.lock();
     let fp = crate::proc::fp_snapshot();
-    let r = paging::with_low(root, || unsafe { efi_rt_call(f, a[0], a[1], a[2], a[3], a[4]) });
+    let r = alone(go);
     crate::proc::fp_restore(&fp);
     r
+}
+
+/// LOCK を持って go を: この CPU が呼んでいる印をつけて (fault)。もう呼べなければ、Linux と同じ DEVICE_ERROR (EIO)
+fn alone(go: impl FnOnce() -> Status) -> Status {
+    if BROKEN.load(Ordering::Relaxed) {
+        return DEVICE_ERROR;
+    }
+    CALLER.store(crate::smp::id() + 1, Ordering::Relaxed);
+    let r = go();
+    CALLER.store(0, Ordering::Relaxed);
+    r
+}
+
+/// たしかめ用: ファームウェアに、写していないところを読ませる
+pub fn make_fault() {
+    let (mut attr, mut size) = (0u32, 0usize);
+    let r = call(RT_GET_VARIABLE, [0x10, 0x10, &raw mut attr as usize, &raw mut size as usize, 0]);
+    crate::println!("efi: GetVariable of a bad address: {:#x}", r);
 }
 
 /// EFI_TIME (16 バイト)
@@ -207,7 +247,8 @@ pub fn set_variable(name: &[u16], guid: &Guid, attr: u32, data: &[u8]) -> Status
 /// 変数の一覧 (GetNextVariableName をくりかえす): (名前 (NUL なし), GUID)
 pub fn variables() -> Result<Vec<(Vec<u16>, Guid)>, Status> {
     let mut out = Vec::new();
-    let mut name: Vec<u16> = vec![0; 512];
+    // (512 バイトより大きいと言うと、ことわるファームウェアがある: Linux の efivar_init)
+    let mut name: Vec<u16> = vec![0; 256];
     let mut guid = Guid([0; 16]);
     loop {
         let mut size = name.len() * 2;

@@ -851,6 +851,10 @@ fn kernel_exception(tf: &mut TrapFrame) {
         tf.rip = to;
         return;
     }
+    if let Some(to) = crate::entry::firmware_fault(tf.rip as usize, cr2() as usize) {
+        tf.rip = to as u64;
+        return;
+    }
     regs(tf);
     panic!("kernel exception {} (error {:#x}) rip={:#x} cr2={:#x}", tf.vec, tf.orig, tf.rip, cr2());
 }

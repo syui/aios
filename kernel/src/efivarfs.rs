@@ -288,6 +288,24 @@ pub fn new_root() -> Result<InodeRef, i64> {
     Ok(Rc::new(EfiNode { fs, ino: 1 }))
 }
 
+/// guid の変数の名前 (NUL まで。efipstore.rs)
+pub fn names(guid: &Guid) -> Vec<Vec<u16>> {
+    FS.get().iter().flat_map(|fs| fs.vars.borrow().iter().filter(|v| v.guid == *guid).map(|v| v.name16.clone()).collect::<Vec<_>>()).collect()
+}
+
+/// カーネルが、変数を消した: 一覧からも (だれかが開いていれば、閉じるまで 0 バイトで残る)
+pub fn erased(name16: &[u16], guid: &Guid) {
+    if let Some(fs) = FS.get() {
+        fs.vars.borrow_mut().retain_mut(|v| {
+            let it = v.guid == *guid && v.name16 == name16;
+            if it {
+                v.size = 0;
+            }
+            !it || v.open > 0
+        });
+    }
+}
+
 impl Fs {
     fn add(&self, file: String, name16: Vec<u16>, guid: Guid, mode: u32, immutable: bool, size: u64) -> u64 {
         let ino = self.next_ino.get();

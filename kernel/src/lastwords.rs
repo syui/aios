@@ -5,8 +5,9 @@
 //                       落ちたときに、記録の終わりを UDP で送る (Linux の oops_only。送るのは net.rs: register)
 //   softlockup_panic=0  止まった CPU を見つけても、知らせるだけ (言わなければ、落ちたことにする)
 // 記録の終わりは、起こしなおしても消えない RAM の決まった場所にも残し、次の起動で /proc/ai/crash/kernel から読める (Linux の
-// ramoops)。aiosd がそれを /var/log/crash に移す。落ちずに固まったときのために、動いているあいだも 1 秒ごとに書いておき、手順どおりに
-// 止めるときに消す。panic と softlockup_panic は、動いているあいだも /proc/sys/kernel の同じ名前で変えられる
+// ramoops)。電源を切っても残るように、UEFI の変数にも (efipstore.rs)。aiosd がそれを /var/log/crash に移す。落ちずに固まったときの
+// ために、RAM のほうは動いているあいだも 1 秒ごとに書いておき、手順どおりに止めるときに消す。panic と softlockup_panic は、動いて
+// いるあいだも /proc/sys/kernel の同じ名前で変えられる
 //
 // 止まった CPU は、4 つの見張りで見つける。カーネルは割り込みを止めて走るので、止まった CPU にはタイマも来ない:
 //   Watch         大きなロックを待つ CPU が、番が進むかを見る
@@ -34,6 +35,21 @@ static SEND: crate::cell::Early<Option<fn()>> = crate::cell::Early::new(None);
 /// 起動のときに 1 度 (main.rs): 記録の終わりを送るもの
 pub fn register(send: fn()) {
     SEND.set(Some(send));
+}
+
+/// 記録の終わりを、電源を切っても消えないところに残すもの (efipstore.rs)
+static STORE: crate::cell::Early<Option<fn(fn())>> = crate::cell::Early::new(None);
+/// 前の起動がそこに残したもの (時刻と、その文)
+static STORED: crate::cell::Early<Option<(u64, &'static [u8])>> = crate::cell::Early::new(None);
+
+/// 起動のときに 1 度: 残すもの
+pub fn register_store(save: fn(fn())) {
+    STORE.set(Some(save));
+}
+
+/// 起動のときに: 前の起動が残したものがあった
+pub fn found(time: u64, text: &'static [u8]) {
+    STORED.set(Some((time, text)));
 }
 
 /// 装置の番犬をなでるもの (true)。false なら止める
@@ -66,6 +82,11 @@ pub fn enter() {
         Err(by) if by == me => {}
         Err(_) => crate::halt(),
     }
+}
+
+/// この CPU が落ちた (ほかの CPU は止まっている): 止めた CPU が持っているかもしれないロックを、待ってはいけない
+pub fn dying() -> bool {
+    BY.load(Ordering::SeqCst) == crate::smp::id() + 1
 }
 
 /// ほかの CPU が落ちていれば、止まる
@@ -135,6 +156,12 @@ pub fn run(say: impl Fn()) -> ! {
                 }
             }
             5 => {
+                // (ファームウェアが答えなくなっても、ほかはもうすんでいる)
+                if let Some(store) = STORE.get() {
+                    store(watch_dog);
+                }
+            }
+            6 => {
                 if let Some(n) = wait_secs() {
                     for _ in 0..n {
                         spin_ns(1_000_000_000);
@@ -437,9 +464,9 @@ pub fn find_kept() {
     KEPT.set((if old.is_some_and(|o| o.0 == pa) { pa + KEEP } else { pa }, old));
 }
 
-/// 前の起動が落ちたか、固まったときの記録の終わり: 時刻 (エポック秒) と、その文
+/// 前の起動が落ちたか、固まったときの記録の終わり: 時刻 (エポック秒) と、その文。RAM のもの (長い) がなければ、STORED
 pub fn kept() -> Option<(u64, &'static [u8])> {
-    KEPT.val().1.map(|(pa, len, time)| (time, unsafe { &(&*body(pa))[..len] }))
+    KEPT.val().1.map(|(pa, len, time)| (time, unsafe { &(&*body(pa))[..len] })).or(*STORED.get())
 }
 
 /// 1 秒ごとに (cpu0): 記録がふえていれば残し、そうでなければ時刻だけ。このまま固まって、番犬や人が起こしなおしたら、次の起動で読める

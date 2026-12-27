@@ -14,6 +14,7 @@ mod perf;
 mod ptrace;
 mod kcmp;
 mod securityfs;
+mod efipstore;
 mod efirt;
 mod efivarfs;
 mod trace;
@@ -241,6 +242,7 @@ pub extern "C" fn kmain() -> ! {
     println!("kalloc: {} pages free", kalloc::nfree());
     // UEFI のランタイムサービス (efivarfs が使う)
     efirt::init();
+    entry::register_firmware_fault(efirt::fault);
     // CPU のぜい弱性 (Spectre / Meltdown) と、SSBS の手当て
     cpuvuln::init();
     // コードを書きかえるのはここまで: カーネルのどこも、書けるか走らせられるかのどちらかだけに
@@ -423,6 +425,9 @@ pub extern "C" fn kmain() -> ! {
     sysfile::register_fd_link(procfs::fd_link_file);
     // ルート: ディスクがあれば (block::mount_root: Linux の mount_root)、なければ initramfs
     fs::init(block::mount_root());
+    // 前の起動が落ちていれば、UEFI の変数に残したもの。これから落ちたら、そこにも残す
+    efipstore::init();
+    lastwords::register_store(efipstore::save);
     if !parts::off(parts::Part::Net) {
         net::init();
     }
@@ -432,6 +437,7 @@ pub extern "C" fn kmain() -> ! {
     proc::user_init();
     vfs::start_flusher();
     sysrq::start();
+    efipstore::start();
     usb::start_hub();
     blkq::hire(block::FsDisk::root().lanes());
     // NVIDIA の GPU (AIOS_NVIDIA をつけてビルドしたものだけ)

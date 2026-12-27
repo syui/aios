@@ -892,6 +892,7 @@ impl ProcInode {
             // 1 行目は落ちた時刻。あとは記録 (dmesg_restrict のあるもの) なので、root だけ (0400)
             Node::AiCrashKernel => {
                 let (t, log) = crate::lastwords::kept().ok_or(-ENOENT)?;
+                crate::efipstore::taken();
                 format!("time {}\n{}", t, String::from_utf8_lossy(log))
             }
             Node::AiThreads => crate::aiproc::ai_threads(),

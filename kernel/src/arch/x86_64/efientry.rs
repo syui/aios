@@ -60,12 +60,17 @@ efi_enter:
     mov     rsi, r12
     jmp     primary64
 
-// rt_call(f, a0, a1, a2, a3, a4): f(a0..a4) を呼ぶ (ファームウェアも ret で戻る。呼ぶあいだは IBRS: cpuvuln.rs)
+// rt_call(f, a0, a1, a2, a3, a4): f(a0..a4) を、RT_STACK の上で呼ぶ (ファームウェアも ret で戻る。呼ぶあいだは IBRS: cpuvuln.rs)
 rt_call:
     push    rbp
-    mov     rbp, rsp
-    sub     rsp, 48
-    and     rsp, -16
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     [rip + {rt_sp}], rsp
+    lea     rsp, [rip + {rt_stack}]
+    add     rsp, {rt_size} - 48
     mov     rax, rdi
     mov     [rsp + 32], r9
     mov     r9, r8
@@ -73,10 +78,37 @@ rt_call:
     mov     rcx, rsi
     mov     r11, rax
     call    __x86_indirect_thunk_r11
-    leave
+1:  cld
+    mov     rsp, [rip + {rt_sp}]
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    pop     rbp
     jmp     __x86_return_thunk
-"#
+// ファームウェアの中の例外からもどるところ (efirt::fault): EFI_ABORTED を答えに
+.global rt_fault
+rt_fault:
+    movabs  rax, 0x8000000000000015
+    jmp     1b
+"#,
+    rt_sp = sym RT_SP,
+    rt_stack = sym RT_STACK,
+    rt_size = const RT_STACK_SIZE,
 );
+
+/// ファームウェアを呼ぶあいだのスタック (UEFI は 8 KiB より多く要ると言う。落ちたときに NMI の小さなスタックから呼んでも足りるように)
+const RT_STACK_SIZE: usize = 16 * 1024;
+#[repr(C, align(16))]
+struct RtStack([u8; RT_STACK_SIZE]);
+static RT_STACK: crate::cell::Raw<RtStack> = crate::cell::Raw::new(RtStack([0; RT_STACK_SIZE]));
+/// 呼ぶ前のスタック
+static RT_SP: crate::cell::Raw<usize> = crate::cell::Raw::new(0);
+
+pub fn rt_fault_pc() -> usize {
+    rt_fault as *const () as usize
+}
 
 /// place は、読み込まれた Image にかからないところか、そのままのところを選ぶ
 pub const ASIDE: bool = false;
@@ -106,6 +138,7 @@ pub fn place(_base: usize, _ram: usize, size: usize, n: usize, desc: impl Fn(usi
 unsafe extern "C" {
     pub fn efi_enter(dest: usize, src: usize, size: usize, dtb: usize, dtb_size: usize) -> !;
     fn rt_call(f: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> usize;
+    fn rt_fault();
 }
 
 /// ランタイムサービス f を呼ぶ (efirt.rs)

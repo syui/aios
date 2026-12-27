@@ -27,13 +27,15 @@ UEFI から起動したとき (aiboot、systemd-boot、ファームウェアか�
 - kernel/src/efirt.rs が、ランタイムの領域を 1:1 に写した表を作り、呼ぶあいだだけ TTBR0 をそれにする
   (SetVirtualAddressMap は呼ばない。TTBR1 はそのままなので、引数のバッファはカーネルのもののまま)。ひとつのロックで、
   割り込みも止めて呼ぶ。起動のときに Linux と同じく `efi: EFI v2.7 by EDK II` と出す。コマンドラインの `efi=noruntime` で
-  ファームウェアを呼ばない (Linux と同じ。efivarfs はなくなる)
+  ファームウェアを呼ばない (Linux と同じ。efivarfs はなくなる)。ファームウェアの中で例外が出たら (使うと言っていないメモリにさわるものが
+  ある)、`[Firmware Bug]` と出して、呼んだものには EFI_ABORTED を返し、そのあとはもう呼ばずに EIO (Linux も同じ)。スタックは、呼ぶためのものを別に
 - /sys/firmware/efi/ に `fw_platform_size`、`systab` (root だけ)、`efivars/`。efivarfs は起動のときに
   /sys/firmware/efi/efivars にかぶせる (Linux では systemd が。UEFI から起動していなければ ENODEV)
 - efivarfs (kernel/src/efivarfs.rs) は Linux 7.3 の fs/efivarfs と同じ: ファイルの名前は「名前-GUID」、読むと属性 (4 バイト)
   と中身、1 回の write が 1 回の SetVariable (頭の 4 バイトが属性。APPEND_WRITE で足す、中身 0 バイトで消す)。Linux が知って
   いる変数 (BootOrder、Boot####、Timeout など) のほかは FS_IMMUTABLE_FL がつくので、書く・消すには `chattr -i` を先に。
   Boot#### と Driver#### は EFI_LOAD_OPTION の形を確かめる。statfs は QueryVariableInfo
+- カーネルが落ちたときの記録も、ここの変数に残す (kernel/src/efipstore.rs。doc/debug.md)
 - 確かめかた: `test/efivarfs.c` (root で)。aios と、`LINUX_EFI=1 test/linux-vm.sh rootexec` で UEFI のファームウェアから
   起こした手本の Linux で同じ答え (aios 73、Linux 74: efivarfs をかぶせる 1 つが多い)。CI の ctests でも sudo で
 

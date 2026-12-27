@@ -131,12 +131,23 @@ efi_mmu_off:
 core::arch::global_asm!(
     r#"
 .section .text
-// efi_rt_call(f, a0, a1, a2, a3, a4): f(a0..a4) を呼ぶ。x18 はファームウェアが変えても戻す
+// efi_rt_call(f, a0, a1, a2, a3, a4): f(a0..a4) を、RT_STACK の上で呼ぶ。x18 はファームウェアが変えても戻す
 .global efi_rt_call
 efi_rt_call:
-    stp     x29, x30, [sp, #-32]!
-    mov     x29, sp
-    str     x18, [sp, #16]
+    stp     x29, x30, [sp, #-112]!
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    str     x18, [sp, #96]
+    mov     x9, sp
+    adrp    x10, {rt_sp}
+    str     x9, [x10, :lo12:{rt_sp}]
+    adrp    x10, {rt_stack}
+    add     x10, x10, :lo12:{rt_stack}
+    add     sp, x10, #{rt_size}
+    mov     x29, xzr
     mov     x9, x0
     mov     x0, x1
     mov     x1, x2
@@ -144,11 +155,41 @@ efi_rt_call:
     mov     x3, x4
     mov     x4, x5
     blr     x9
-    ldr     x18, [sp, #16]
-    ldp     x29, x30, [sp], #32
+1:  adrp    x10, {rt_sp}
+    ldr     x9, [x10, :lo12:{rt_sp}]
+    mov     sp, x9
+    ldr     x18, [sp, #96]
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #112
     ret
-"#
+// ファームウェアの中の例外からもどるところ (efirt::fault): EFI_ABORTED を答えに
+.global rt_fault
+rt_fault:
+    mov     x0, #0x15
+    movk    x0, #0x8000, lsl #48
+    b       1b
+"#,
+    rt_sp = sym RT_SP,
+    rt_stack = sym RT_STACK,
+    rt_size = const RT_STACK_SIZE,
 );
+
+/// ファームウェアを呼ぶあいだのスタック (UEFI は 8 KiB より多く要ると言う)。例外の入口が見る 14 ビットめ (trap.rs の VENTRY_EL1) が
+/// 0 になる、32 KiB の境目から
+const RT_STACK_SIZE: usize = 16 * 1024;
+#[repr(C, align(32768))]
+struct RtStack([u8; RT_STACK_SIZE]);
+static RT_STACK: crate::cell::Raw<RtStack> = crate::cell::Raw::new(RtStack([0; RT_STACK_SIZE]));
+/// 呼ぶ前のスタック
+static RT_SP: crate::cell::Raw<usize> = crate::cell::Raw::new(0);
+
+pub fn rt_fault_pc() -> usize {
+    rt_fault as *const () as usize
+}
 
 /// ブートローダーの initrd は読まない
 pub const INITRD: bool = false;
@@ -179,4 +220,5 @@ unsafe extern "C" {
     pub fn efi_enter(dest: usize, src: usize, size: usize, dtb: usize, dtb_size: usize) -> !;
     fn efi_enter_aside(dest: usize, src: usize, size: usize, dtb: usize, dtb_size: usize) -> !;
     pub fn efi_rt_call(f: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> usize;
+    fn rt_fault();
 }

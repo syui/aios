@@ -321,6 +321,18 @@ pub fn ctl(b: &[u8]) -> Result<(), i64> {
                 _ => return Err(crate::why::inval()),
             }
         }
+        // たしかめ用: ファームウェアの中で例外を出す (efirt.rs の fault)
+        "efi" if arg == "fault" => {
+            const EPERM: i64 = 1;
+            const ENODEV: i64 = 19;
+            if crate::proc::current().cred.euid != 0 {
+                return Err(-EPERM);
+            }
+            if !crate::efirt::available() {
+                return Err(-ENODEV);
+            }
+            crate::efirt::make_fault();
+        }
         "stack" if arg == "exhaust" => {
             const EPERM: i64 = 1;
             if crate::proc::current().cred.euid != 0 {

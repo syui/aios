@@ -641,6 +641,10 @@ fn kernel_sync(tf: &mut TrapFrame) {
         tf.elr += 4;
         return;
     }
+    if let Some(to) = crate::entry::firmware_fault(tf.elr as usize, far as usize) {
+        tf.elr = to as u64;
+        return;
+    }
     panic!("kernel sync exception: esr={:#x} (ec={:#x}) elr={:#x} far={:#x}", esr, ec, tf.elr, far);
 }
 

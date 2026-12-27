@@ -16,6 +16,17 @@ pub enum Event {
     Other,
 }
 
+/// カーネルの中の例外 (番地 pc で、addr にさわって) が UEFI のファームウェアの中なら、つづけるところ (efirt.rs)
+static FIRMWARE_FAULT: crate::cell::Early<fn(usize, usize) -> Option<usize>> = crate::cell::Early::new(|_, _| None);
+
+pub fn register_firmware_fault(f: fn(usize, usize) -> Option<usize>) {
+    FIRMWARE_FAULT.set(f);
+}
+
+pub fn firmware_fault(pc: usize, addr: usize) -> Option<usize> {
+    FIRMWARE_FAULT.get()(pc, addr)
+}
+
 /// 大きなロックを取ってから処理し、戻る前に放す (smp.rs)。info は arch の trap.rs のもの (例外の理由)
 #[inline(always)]
 pub fn enter(tf: &mut TrapFrame, ev: Event, info: u64) {

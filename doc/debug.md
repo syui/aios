@@ -101,6 +101,7 @@ aish-sys の `stack` の `file` でたどれる)。Claude は aish-sys の `watc
 |---|---|
 | `panic=N` | N 秒たったら起こしなおす (負なら、すぐ。0 なら止まったまま)。書かなければ 10 (aios がえらんだちがい panic-reboot: Linux は止まったまま) |
 | `netconsole=@こちらの番地/eth0,@むこうの番地/むこうのMAC` | 落ちたときに、記録 (dmesg) の終わりの 24 KB を UDP の 6666 番に送る (Linux の oops_only。ポートは `@` の前に書ける。MAC を書かなければ、みなに)。ふだんは何も送らない |
+| `efi_pstore.pstore_disable=1` | 落ちた記録を UEFI の変数に書かない (下) |
 | `softlockup_panic=0` | 止まった CPU を見つけても、`watchdog: BUG: soft lockup` と記録に出すだけ。書かなければ、落ちたことにする |
 | `nmi_watchdog=0` | 計数器の NMI (下) を使わない |
 | `iTCO_wdt.heartbeat=N` | Intel のチップセットの番犬 (下) の秒数。書かなければ 30、0 なら使わない |
@@ -113,6 +114,12 @@ aish-sys の `stack` の `file` でたどれる)。Claude は aish-sys の `watc
 出し、aiosd が `/var/log/crash/kernel-時刻.log` に残す (Linux の ramoops と systemd-pstore)。電源を切ると消える。和が合わないもの (起こす
 あいだにファームウェアが使った) は出さない。128 MB より小さい RAM では残さない。落ちずに固まったときのために、動いているあいだも 1 秒ごとに同じ
 ことをしていて、手順どおりに止めるときに消す。だから、固まって起こしなおした機械でも、その 1 秒前までの記録と時刻が読める。
+
+RAM のものは、電源を切ると消える。起こしなおすだけでも読めなくなる PC もある (メモリの中身をかきまぜる鍵を、起動のたびにかえるもの)。UEFI で起動した
+機械では、落ちたとき (panic) に、記録の終わりの 16 KB までをマザーボードのフラッシュの中の UEFI の変数にも書く (kernel/src/efipstore.rs。名前と形は Linux の
+efi-pstore と同じ `dump-type0-…`)。電源を切っても残り、次の起動で同じ `/proc/ai/crash/kernel` に出て、aiosd が残したあと、1 分で消す。フラッシュを
+すりへらしたり、いっぱいにしたりしないように、書くのは落ちたときだけで、空きの半分まで。まだ片づけていないものがあれば、また落ちても書かない (はじめの
+ものを残す)。test/efipstore.py
 
 止まった CPU は、大きなロックの番が 20 秒進まないとき (持っている CPU)、ほかのロックやほかの CPU の答えを 20 秒待ったとき (待っている
 CPU)、tick が 30 秒来ないとき (cpu0 と cpu1 がほかを見る) に見つける。x86_64 では、止まった CPU に NMI を送って、どこにいるかを出す。
@@ -152,7 +159,8 @@ Linux の softdog と同じ。10:130 で 0600)。開くと数えはじめ、決�
 
 受ける側は `nc -u -l 6666`。ファイアウォールが閉じている機械なら、AF_PACKET のソケットで読む。出てくる番地は、同じときに建てた
 カーネルの ELF の名前で引く (llvm-nm -n)。たしかめは test/x86-net.py の終わりの 8 つ (`/proc/ai/ctl` に `panic` と
-`lockup`、`lockup wait`、`lockup silent`、x86_64 だけの `lockup all`。`panic` と `lockup all` は、次の起動に記録が残ることも)。
+`lockup`、`lockup wait`、`lockup silent`、x86_64 だけの `lockup all`。`panic` と `lockup all` は、次の起動に記録が残ることも)。UEFI で起動した機械の
+`efi fault` は、ファームウェアに悪い番地をわたす (test/efipstore.py)。
 
 ## でたらめと、借りたままの写し (test/fuzz.py、AIOS_YIELD=1)
 
