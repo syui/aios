@@ -6027,6 +6027,10 @@ pub fn noio_on() -> bool {
 
 // [lockless]
 pub fn noio<R>(f: impl FnOnce() -> R) -> R {
+    // (休んでいる CPU が、終わったプロセスのものを返すとちゅうなら、いまのプロセスはない: そのまま)
+    if try_current().is_none() {
+        return f();
+    }
     current().noio += 1;
     let r = f();
     current().noio -= 1;

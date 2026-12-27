@@ -8,7 +8,7 @@ typedef long i64;
 typedef unsigned char u8;
 
 #ifdef __x86_64__
-enum { READ = 0, WRITE = 1, CLOSE = 3, LSEEK = 8, MMAP = 9, MPROTECT = 10, MUNMAP = 11, PREAD = 17, PWRITE = 18, MREMAP = 25, MADVISE = 28, EXIT = 60, WAIT4 = 61, EXECVE = 59, CLONE = 56, OPENAT = 257, UNLINKAT = 263, PIPE2 = 293, FUTEX = 202, EXIT_GROUP = 231, UTIMENSAT = 280 };
+enum { READ = 0, WRITE = 1, CLOSE = 3, LSEEK = 8, MMAP = 9, MPROTECT = 10, MUNMAP = 11, PREAD = 17, PWRITE = 18, MREMAP = 25, MADVISE = 28, EXIT = 60, WAIT4 = 61, EXECVE = 59, CLONE = 56, OPENAT = 257, UNLINKAT = 263, PIPE2 = 293, FUTEX = 202, EXIT_GROUP = 231 };
 static i64 sys(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
   register i64 r10 __asm__("r10") = d, r8 __asm__("r8") = e, r9 __asm__("r9") = f;
   i64 r;
@@ -20,7 +20,7 @@ __asm__(".globl _start\n_start:\n xor %ebp,%ebp\n mov %rsp,%rdi\n .hidden _DYNAM
         ".globl thread\nthread:\n mov %rdi,%r9\n mov %rdx,%rdi\n xor %edx,%edx\n xor %r10d,%r10d\n xor %r8d,%r8d\n mov $56,%eax\n syscall\n"
         " test %eax,%eax\n jnz 1f\n xor %ebp,%ebp\n call *%r9\n xor %edi,%edi\n mov $60,%eax\n syscall\n1: ret\n");
 #else
-enum { READ = 63, WRITE = 64, CLOSE = 57, LSEEK = 62, MMAP = 222, MPROTECT = 226, MUNMAP = 215, PREAD = 67, PWRITE = 68, MREMAP = 216, MADVISE = 233, EXIT = 93, WAIT4 = 260, EXECVE = 221, CLONE = 220, OPENAT = 56, UNLINKAT = 35, PIPE2 = 59, FUTEX = 98, EXIT_GROUP = 94, UTIMENSAT = 88 };
+enum { READ = 63, WRITE = 64, CLOSE = 57, LSEEK = 62, MMAP = 222, MPROTECT = 226, MUNMAP = 215, PREAD = 67, PWRITE = 68, MREMAP = 216, MADVISE = 233, EXIT = 93, WAIT4 = 260, EXECVE = 221, CLONE = 220, OPENAT = 56, UNLINKAT = 35, PIPE2 = 59, FUTEX = 98, EXIT_GROUP = 94 };
 static i64 sys(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
   register i64 x8 __asm__("x8") = n, x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c, x3 __asm__("x3") = d, x4 __asm__("x4") = e, x5 __asm__("x5") = f;
   __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
@@ -161,15 +161,12 @@ static int edit(const char *path, const volatile void *which, int off, int add) 
   i64 fd = S(OPENAT, -100, path, 2, 0);
   if (fd < 0) return 0;
   u64 want = (u64)which - (u64)base, r[3];
-  static u64 last;  // 前に見つけたところから
   int ok = 0;
-  for (u64 k = 0; k < rela_n && !ok; k++) {
-    u64 i = (last + k) % rela_n;
+  for (u64 i = 0; i < rela_n && !ok; i++) {
     if (S(PREAD, fd, r, 24, rela_at + i * 24) != 24) break;
     if (r[0] != want) continue;
     r[0] += off, r[2] += add;
     ok = S(PWRITE, fd, r, 24, rela_at + i * 24) == 24;
-    last = i;
   }
   S(CLOSE, fd, 0, 0, 0);
   return ok;
@@ -243,12 +240,10 @@ static void tests(void) {
   const char *t = "staticpie.tmp";
   ok = copy_self(t) && run(t, "plain");
   check("exec a copy", ok);
-  // すぐ続けて変える: 更新時刻は tick ごと (ここでは、いつも同じにもどす) なので、大きさも時刻も同じまま、中身だけがちがう
-  i64 when[4] = {1000000000, 0, 1000000000, 0};
-  int again = ok;
-  for (int i = 0; i < 6; i++) again = again && edit(t, patch, 0, i % 2 ? -8 : 8) && !S(UTIMENSAT, -100, t, when, 0) && run(t, i % 2 ? "plain" : "patch");
-  check("exec after each of many changes", again);
   check("exec after the file changed", ok && edit(t, patch, 0, 8) && run(t, "patch"));
+  // 大きさも時刻の tick も同じうちに、何度も書きかえて
+  for (int i = 0; i < 20; i++) ok = ok && edit(t, patch, 0, i & 1 ? 8 : -8) && run(t, i & 1 ? "patch" : "plain");
+  check("exec right after each of 20 changes", ok);
   check("a relocation at an odd address", ok && edit(t, spare, 4, 0) && run(t, "spare"));
   S(UNLINKAT, -100, t, 0, 0);
   check("a relocation in .bss", copy_self(t) && edit(t, spare, (u8 *)&bss_[2047] - (u8 *)spare, 0) && run(t, "bss"));

@@ -281,6 +281,11 @@ pub trait Inode {
     fn page_frame(&self, _foff: usize, _alloc: bool, _ra: &FaultRa) -> Result<Option<*mut u8>, i64> {
         Err(-ENODEV)
     }
+    /// いまの大きさを f に。f が終わるまで、だれもこのファイルを伸ばさない (大きなロックなしの書きたし (fast_append) も): 終わりの
+    /// 先を 0 にするものは、読んだ大きさのあとに伸びると、足したばかりの中身を消す。f は眠らない
+    fn size_held(&self, f: &mut dyn FnMut(usize)) {
+        f(self.meta().size as usize)
+    }
     /// 写し (MAP_SHARED) で foff のページに書いた (書いていた): ディスクに書き出す印をつけ、touch なら更新時刻をいまに
     /// (はじめて書いたとき。Linux の page_mkwrite の file_update_time)
     fn page_written(&self, _foff: usize, _touch: bool) -> Result<(), i64> {
@@ -2853,6 +2858,10 @@ static LATER_ANY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 pub fn later(what: Rc<dyn Later>) {
     LATER.get().push(Shed { tid: crate::proc::try_current().map_or(0, |p| p.pid), at: crate::timer::ticks(), what });
     LATER_ANY.store(true, core::sync::atomic::Ordering::Relaxed);
+    if crate::proc::try_current().is_none() {
+        // (休んでいる CPU が手放した: 終わりにくる呼び出しがない)
+        kick_flusher();
+    }
 }
 
 /// later のうち、mine がはいと言うものを、時刻 until まで。みな終わったら true
