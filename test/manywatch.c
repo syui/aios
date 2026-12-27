@@ -59,11 +59,31 @@ static void check(const char *what, int n, struct cost few, struct cost many) {
     bad += !ok, fflush(stdout);
 }
 
+static int fd[70000];
+// 1 つのファイルを n 回開いて、リースを置く時間と、消す時間 (us)
+static void same(int in, int n, double *lease, double *gone) {
+    *lease = *gone = 1e9;
+    for (int k = 0; k < 3; k++) {
+        close(open(at("s", 0), O_CREAT | O_WRONLY, 0600));
+        for (int i = 0; i < n; i++)
+            if ((fd[i] = open(at("s", 0), O_RDONLY)) < 0)
+                perror("open"), bad++;
+        inotify_add_watch(in, at("s", 0), IN_DELETE_SELF);
+        double t = now(), u;
+        if (fcntl(fd[0], F_SETLEASE, (long)F_RDLCK))
+            perror("F_SETLEASE"), bad++;
+        u = now() - t, *lease = u < *lease ? u : *lease;
+        fcntl(fd[0], F_SETLEASE, (long)F_UNLCK);
+        t = now(), unlink(at("s", 0)), u = now() - t, *gone = u < *gone ? u : *gone;
+        for (int i = 0; i < n; i++)
+            close(fd[i]);
+    }
+}
+
 int main(int argc, char **argv) {
     struct rlimit r;
     getrlimit(RLIMIT_NOFILE, &r), r.rlim_cur = r.rlim_max < 70000 ? r.rlim_max : 70000, setrlimit(RLIMIT_NOFILE, &r);
     int most = r.rlim_cur < FILES + 100 ? (int)r.rlim_cur - 100 : FILES;
-    static int fd[70000];
     struct cost few, many;
     signal(SIGIO, SIG_IGN);
     snprintf(dir, sizeof dir, "%s/manywatch.%d", argc > 1 ? argv[1] : "/tmp", getpid());
@@ -126,26 +146,13 @@ int main(int argc, char **argv) {
     for (int i = 0; i < n; i++)
         close(fd[i]), unlink(at("f", i));
 
-    // 1 つのファイルをたくさん開いて、リースを置く、見張っているそれを消す (口の数の 2 乗にならないか)
-    for (n = 0; n < (int)r.rlim_cur - 100; n++)
-        if ((fd[n] = open(at("s", 0), n ? O_RDONLY : O_CREAT | O_WRONLY, 0600)) < 0)
-            break;
-        else if (!n)
-            close(fd[0]), fd[0] = open(at("s", 0), O_RDONLY);
-    inotify_add_watch(in, at("s", 0), IN_DELETE_SELF);
-    double lease = 1e9, gone;
-    for (int k = 0; k < 3; k++) {
-        t = now();
-        if (fcntl(fd[0], F_SETLEASE, (long)F_RDLCK))
-            perror("F_SETLEASE"), bad++;
-        lease = now() - t < lease ? now() - t : lease;
-        fcntl(fd[0], F_SETLEASE, (long)F_UNLCK);
-    }
-    t = now(), unlink(at("s", 0)), gone = now() - t;
-    int ok = lease / n < 0.5 && gone / n < 0.5;
-    printf("%s %d opens of one file: a lease %.1f us, unlink %.1f us\n", ok ? "ok" : "FAIL", n, lease, gone), bad += !ok;
-    for (int i = 0; i < n; i++)
-        close(fd[i]);
+    // 1 つのファイルをたくさん開いて、リースを置く、見張っているそれを消す (口の数の 2 乗にならないか: 8 倍で 64 倍)
+    double lease[2], gone[2];
+    n = (int)r.rlim_cur - 100;
+    for (int k = 0; k < 2; k++)
+        same(in, k ? n : n / 8, &lease[k], &gone[k]);
+    int ok = lease[1] < lease[0] * 24 + 20 && gone[1] < gone[0] * 24 + 20;
+    printf("%s %d and %d opens of one file: a lease %.1f and %.1f us, unlink %.1f and %.1f us\n", ok ? "ok" : "FAIL", n / 8, n, lease[0], lease[1], gone[0], gone[1]), bad += !ok;
     close(in);
 
     for (int i = 0; i < FILES; i++)
