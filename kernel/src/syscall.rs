@@ -625,6 +625,7 @@ fn timespec(ns: u64) -> [u8; 16] {
 
 const CLOCK_REALTIME: u64 = 0;
 const CLOCK_REALTIME_COARSE: u64 = 5;
+const CLOCK_MONOTONIC_COARSE: u64 = 6;
 
 /// 大きなロックなしで済むシステムコール: 自分のことを読むだけのもの (smp.rs)。済ませたら true。
 /// ユーザーのメモリに書くのは、もう写っていて書けるページだけ (なければ false でふつうの道へ)。
@@ -672,7 +673,9 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
         // 自分のスレッドの CPU の時計 (3) まで。プロセスやほかのものの CPU の時計、知らない時計はふつうの道へ
         CLOCK_GETTIME if matches!(a[0], 0 | 1 | 3..=7 | 11) => {
             let ns = match a[0] {
-                CLOCK_REALTIME | CLOCK_REALTIME_COARSE => timer::epoch_ns(),
+                CLOCK_REALTIME => timer::epoch_ns(),
+                CLOCK_REALTIME_COARSE => timer::coarse_real_ns(),
+                CLOCK_MONOTONIC_COARSE => timer::coarse_mono_ns(),
                 11 => timer::tai_ns(),
                 3 => proc::cpu_ns(p),
                 _ => timer::uptime_ns(),
@@ -916,7 +919,11 @@ fn io_account(nr: u64, r: Result<i64, i64>) {
 
 /// clock_gettime: 時計は timer::clock_of (知らないもの、いない CPU の時計は EINVAL)
 fn sys_clock_gettime(clk: u64, ts: usize) -> R {
-    let ns = timer::clock_ns(timer::clock_of(clk as i32, true)?)?;
+    let ns = match clk as u32 as u64 {
+        CLOCK_REALTIME_COARSE => timer::coarse_real_ns(),
+        CLOCK_MONOTONIC_COARSE => timer::coarse_mono_ns(),
+        _ => timer::clock_ns(timer::clock_of(clk as i32, true)?)?,
+    };
     out(ts, &timespec(ns))?;
     Ok(0)
 }

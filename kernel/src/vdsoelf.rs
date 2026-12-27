@@ -212,6 +212,25 @@ pub fn set_word(i: usize, v: u64) {
     }
 }
 
+/// さいごの tick の時刻 (起動からの ns)。vvar の 3 番めの語
+// [lockless]
+fn tick_word() -> Option<&'static core::sync::atomic::AtomicU64> {
+    let p = VVAR.val();
+    // SAFETY: start が置いた、返さないページ
+    (!p.is_null()).then(|| unsafe { &*(p.add(3 * 8) as *const core::sync::atomic::AtomicU64) })
+}
+
+/// それを進める (いくつもの CPU から: 戻らないように)
+pub fn tick(ns: u64) {
+    tick_word().inspect(|w| _ = w.fetch_max(ns, core::sync::atomic::Ordering::Release));
+}
+
+/// ユーザーが vDSO で読むのと同じ値
+// [lockless]
+pub fn ticked() -> Option<u64> {
+    Some(tick_word()?.load(core::sync::atomic::Ordering::Acquire))
+}
+
 /// プロセスのアドレス空間の va に写す (vvar はその前のページ。vDSO のコードは vvar を、自分の場所から引く)
 pub fn map(pt: &mut crate::vm::PageTable, va: usize) -> Option<()> {
     use crate::vm::{Backing, PROT_EXEC, PROT_READ, Special};

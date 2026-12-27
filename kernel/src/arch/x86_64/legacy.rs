@@ -97,7 +97,7 @@ pub fn sys(nr: u64, a: &[u64; 6]) -> Option<R> {
         UTIMES => times(AT_FDCWD, a[0], a[1], usec),
         FUTIMESAT => times(a[0], a[1], a[2], usec),
         TIME => {
-            let t = timer::epoch_ns() / 1_000_000_000;
+            let t = timer::coarse_real_ns() / 1_000_000_000;
             if a[0] != 0 && proc::current().pt().copy_out(a[0] as usize, &t.to_le_bytes()).is_none() { Err(-EFAULT) } else { Ok(t as i64) }
         }
         ARCH_PRCTL => arch_prctl(a[0] as u32, a[1]),

@@ -21,6 +21,11 @@ core::arch::global_asm!(
     mul     qword ptr [r8]
     shrd    rax, rdx, 60
 .endm
+// 同じく、さいごの tick の時刻 (timer.rs の COARSE)
+.macro VDSO_TICK
+    lea     r8, [rip + vdso_code_start - {vvar}]
+    mov     rax, [r8 + 24]
+.endm
 // rax の ns を、rdx = 秒 と r9 = のこりの ns に (1e9 = 2^9 * 5^9 で割るかわりの掛け算。どの 64 ビットの数でも正しい)
 .macro VDSO_SPLIT
     mov     r9, rax
@@ -44,8 +49,14 @@ vdso_clock_gettime:
     mov     eax, 0xf3
     bt      eax, edi
     jnc     9f
+    // 粗い時計 (5、6): さいごの tick の時刻
+    mov     ecx, 0x60
+    bt      ecx, edi
+    jc      3f
     VDSO_NOW
-    // 壁の時計 (0、5)
+    jmp     4f
+3:  VDSO_TICK
+4:  // 壁の時計 (0、5)
     mov     ecx, 0x21
     bt      ecx, edi
     jnc     1f
@@ -78,11 +89,12 @@ vdso_gettimeofday:
 9:  mov     eax, 96             // gettimeofday
     syscall
     ret
-// time_t __vdso_time(time_t *t)
+// time_t __vdso_time(time_t *t): Linux と同じく粗い時計で。細かい時計で答えると、秒のかわりめに、そのあとつけたファイルの時刻
+// (tick の時刻) より先になる
 .balign 16
 .global vdso_time
 vdso_time:
-    VDSO_NOW
+    VDSO_TICK
     add     rax, [r8 + 8]
     VDSO_SPLIT
     mov     rax, rdx
@@ -219,7 +231,7 @@ pub fn init() {
     ];
     let syms = names.map(|(name, i, info)| Sym { name, off: at[i], size: at[i + 1] - at[i], info });
     let page = vdsoelf::build(62, VERSION, TEXT, code, &syms);
-    vdsoelf::start(page, &[super::cpu::ns_mult(), crate::timer::real_off(), super::cpu::has_rdtscp() as u64]);
+    vdsoelf::start(page, &[super::cpu::ns_mult(), crate::timer::real_off(), super::cpu::has_rdtscp() as u64, crate::timer::coarse_uptime_ns()]);
 }
 
 /// ユーザーにカウンタを読ませる (rdtsc は、はじめから読める)

@@ -98,8 +98,13 @@ vdso_clock_gettime:
     tst     x2, x3
     b.eq    9f
     mov     x16, x30
+    mov     x3, #0x60
+    tst     x2, x3
+    b.ne    3f
     bl      vdso_now
-    mov     x30, x16
+    b       4f
+3:  bl      vdso_tick
+4:  mov     x30, x16
     cmp     x0, #0
     b.eq    1f
     cmp     x0, #5
@@ -137,6 +142,19 @@ vdso_now:
     movk    x15, #0x3b9a, lsl #16   // 1e9
     mul     x14, x14, x15
     udiv    x14, x14, x11       // ns = 余り * 1e9 / f
+    ret
+// 同じものを、さいごの tick の時刻 (timer.rs の COARSE) で: 粗い時計。ファイルの時刻と同じ細かさ
+vdso_tick:
+    adr     x9, vdso_tick
+    and     x9, x9, #0xfffffffffffff000
+    sub     x9, x9, #0x1000
+    add     x10, x9, #24
+    ldar    x10, [x10]          // (このあとのシステムコールが読む COARSE は、これより古くない)
+    ldr     x12, [x9, #8]
+    movz    x15, #0xca00
+    movk    x15, #0x3b9a, lsl #16   // 1e9
+    udiv    x13, x10, x15
+    msub    x14, x13, x15, x10
     ret
 .global vdso_code_end
 vdso_code_end:
@@ -203,7 +221,7 @@ pub fn init() {
         a += 64;
     }
     unsafe { core::arch::asm!("dsb ish", "isb") };
-    vdsoelf::start(page, &[crate::timer::freq(), pack_real(crate::timer::real_off())]);
+    vdsoelf::start(page, &[crate::timer::freq(), pack_real(crate::timer::real_off()), 0, crate::timer::coarse_uptime_ns()]);
 }
 
 /// EL0 からタイマのカウンタを読めるようにする (CPU ごと)。あわせて、wfe で待つ CPU を 0.1 ms ほどごとに起こす (Linux の

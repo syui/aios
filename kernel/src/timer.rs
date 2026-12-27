@@ -133,6 +133,24 @@ pub fn coarse_uptime_ns() -> u64 {
     COARSE.load(Ordering::Relaxed)
 }
 
+/// 粗い時計を進める。ユーザーが vDSO で読むものはあとから: 読んだ時刻のあとにつけるファイルの時刻が、それより前にならないように
+fn coarse_at(ns: u64) {
+    COARSE.fetch_max(ns, Ordering::SeqCst);
+    crate::vdsoelf::tick(ns);
+}
+
+/// CLOCK_MONOTONIC_COARSE (ns)。vDSO と同じ語から: COARSE はそれより先に進むので、まぜて読むと戻って見える
+// [lockless]
+pub fn coarse_mono_ns() -> u64 {
+    crate::vdsoelf::ticked().unwrap_or_else(coarse_uptime_ns)
+}
+
+/// CLOCK_REALTIME_COARSE と time(2) (UNIX ns)
+// [lockless]
+pub fn coarse_real_ns() -> u64 {
+    REAL_OFF.load(Ordering::Relaxed).wrapping_add(coarse_mono_ns())
+}
+
 /// 粗い時計の UNIX ns: ファイルの時刻に (細かい時計でつけたものより前にはならない)
 // [lockless]
 pub fn coarse_epoch_ns() -> u64 {
@@ -426,7 +444,7 @@ pub fn idle(on: bool) {
         // 進める)。眠っては少しだけ動く CPU には tick が来ないので、cpu0 が割り込みを止めたまま長くいると (端末に字を
         // 出すなど)、動いているのに時計が止まり、30 ms ずつあけて書いたファイルの mtime が同じになった
         let now = counter();
-        COARSE.fetch_max(crate::arch::counter_ns(now), Ordering::Relaxed);
+        coarse_at(crate::arch::counter_ns(now));
         rearm_from(now);
         crate::arch::pstate::update();
     }
@@ -458,7 +476,7 @@ pub fn tick() -> bool {
     crate::proc::account_tick();
     crate::arch::pstate::update();
     // 粗い時計 (どの CPU でも: cpu0 が長く割り込みを止めていても進む)
-    COARSE.fetch_max(uptime_ns(), Ordering::Relaxed);
+    coarse_at(uptime_ns());
     if crate::smp::id() != 0 {
         rearm();
         return true;

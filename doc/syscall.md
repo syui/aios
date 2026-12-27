@@ -495,6 +495,9 @@ Linux の posix-timers と posix-cpu-timers と同じ。
   時間。負のもの (`clock_getcpuclockid`、`pthread_getcpuclockid`) はその pid の CPU 時間 (スレッドの時計は同じスレッドグループ
   のものだけ)。知らない番号は EINVAL
 - clock_getres: 壁と起動からの時計と CPU の時計の SCHED は 1 ns、COARSE とほかの CPU の時計は tick (10 ms)
+- COARSE と x86_64 の time(2) は、さいごの tick の時刻 (vDSO でも: [vvar] の 3 番めの語。カウンタを読まない)。ファイルの時刻も同じ粗い
+  時計なので、読んだあとに作ったファイルは、読んだ時刻より前にならない。前は細かい時計で答えたので、秒のかわりめに、time() のあとに
+  作ったファイルが 1 秒前のものになることがあった (test/coarseclock.c)
 - timer_create: MONOTONIC_RAW と COARSE は EOPNOTSUPP、ALARM は CAP_WAKE_ALARM。CPU の時計のタイマは tick ごとに見て鳴らす
   (Linux も)。timerfd の CPU の時計は aios がえらんだちがい timerfd-cputime
 - clock_nanosleep: 眠れない時計は EOPNOTSUPP。プロセスの CPU の時計は、その CPU 時間になるまで tick ごとに見て眠る
