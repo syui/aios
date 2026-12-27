@@ -28,6 +28,14 @@ static void nr(long v[3]) {
     v[0] = v[1] = v[2] = -1, sscanf(b, "%ld %ld %ld", v, v + 1, v + 2);
 }
 
+// 前のテストが閉じかけているものがなくなるまで (数が 0.1 秒変わらない) 待ってから
+static void settled(long v[3]) {
+    long w[3];
+    nr(v);
+    for (int same = 0, i = 0; same < 5 && i < 200; i++) usleep(20000), nr(w), same = w[0] == v[0] ? same + 1 : 0, v[0] = w[0];
+    nr(v);
+}
+
 static int full_table(void) {
     struct rlimit r = {32, 32};
     int p[2];
@@ -67,7 +75,7 @@ int main(void) {
     if (!c) _exit(full_table());
     waitpid(c, &st, 0), check("a full table", st == 0, st);
     long a[3], b[3];
-    nr(a);
+    settled(a);
     check("file-nr has three numbers", a[0] > 0 && a[1] == 0 && a[2] >= 8192, a[0]);
     int fd[300];
     for (int i = 0; i < 300; i++) fd[i] = eventfd(0, 0);

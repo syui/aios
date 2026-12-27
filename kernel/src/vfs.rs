@@ -850,6 +850,9 @@ impl Soon<'_> {
 /// カーネルの中だけの戻り値: ディスクを眠って待つあいだにファイルシステムが書きかえられたので、読みを
 /// 頭からやりなおす (extfs の with_block → file::read_sleepable がやりなおす。ユーザーには返さない)
 pub const ERETRY: i64 = 512;
+/// カーネルの中だけの戻り値: 調べてから変えるまでのあいだに待ったので、システムコールを頭からやりなおす (Linux の retry_deleg と
+/// ERESTARTNOINTR。syscall::dispatch がやりなおす。ユーザーには返さない)
+pub const ERESTART: i64 = 513;
 
 /// write / pwrite / sendfile で off から len 書いてよいか (memfd の封)。
 /// 共有の写像の書き戻しはここを通らない (Linux でも F_SEAL_FUTURE_WRITE の前の写像は書ける)

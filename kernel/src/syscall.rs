@@ -245,9 +245,20 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
     let plan = if p.audit.is_some() && !crate::security::audit_dummy_context() { crate::security::audit_names_pre(cnr, &ca) } else { None };
     // 開いたファイルの位置を使うもの (Linux の fdget_pos): 終わるまで、大きなロックなしの read などに位置を使わせない
     let _pos = pos_guard(cnr, &ca);
-    let r = match changes_mm(cnr) {
-        true => proc::current().pt().undisturbed().and_then(|_| call(tf, cnr, ca)),
-        false => call(tf, cnr, ca),
+    let r = loop {
+        let r = match changes_mm(cnr) {
+            true => proc::current().pt().undisturbed().and_then(|_| call(tf, cnr, ca)),
+            false => call(tf, cnr, ca),
+        };
+        // 調べてから変えるまでに待った (まだ何も変えていない): 頭から
+        match r {
+            Err(e) if e == -crate::vfs::ERESTART => {}
+            r => break r,
+        }
+        if proc::current().killed {
+            break Err(-EINTR_);
+        }
+        proc::give_way();
     };
     tf.set_ret(r.unwrap_or_else(|e| e) as u64);
     io_account(cnr, r);
