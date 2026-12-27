@@ -15,6 +15,7 @@ import os
 import re
 import mmap
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -50,6 +51,19 @@ def pick(ram, out):
     return len(kept)
 
 
+# loop でマウントする小さな像: ブロックが 1 KiB の ext4 と ext2、FAT16
+def images(to):
+    os.makedirs(to)
+    for name, kind in (("e4", "ext4"), ("e2", "ext2")):
+        subprocess.run([fragin.find_mke2fs(), "-q", "-F", "-t", kind, "-b", "1024", os.path.join(to, name), "4M"], check=True)
+    b = bytearray(9000 * 512)  # 予約 1 セクタ、FAT 2 つ (36 セクタずつ)、ルート 32 セクタ、クラスタは 1 セクタ
+    b[0:11] = b"\xeb\x3c\x90MSDOS5.0"
+    b[11:36] = struct.pack("<HBHBHHBHHHII", 512, 1, 1, 2, 512, 9000, 0xf8, 36, 63, 255, 0, 0)
+    b[36], b[38], b[43:62], b[510:512] = 0x80, 0x29, b"FUZZ       FAT16   ", b"\x55\xaa"
+    b[512:516] = b[37 * 512:37 * 512 + 4] = b"\xf8\xff\xff\xff"
+    open(os.path.join(to, "fat"), "wb").write(b)
+
+
 def main():
     a = [x for x in sys.argv[1:] if not x.startswith("--")]
     linux = "--linux" in sys.argv
@@ -68,6 +82,7 @@ def main():
         m = re.fullmatch(r"--(corpus|prog)=(.*)", x)
         if m:
             shutil.copy(m.group(2), os.path.join(root, m.group(1)))
+    images(os.path.join(root, "img"))
     fragin.out = out
     disk, args = fragin.pack(root, linux)
     log = os.path.join(out, "log")
@@ -81,7 +96,7 @@ def main():
         accel = "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg"
         q, con = ["qemu-system-x86_64", "-M", "q35"], "ttyS0"
     q += ["-accel", accel, "-cpu", "max" if accel == "tcg" else "host", "-smp", os.environ.get("AIOS_SMP", "4"), "-m", os.environ.get("AIOS_MEM", "2G"), "-display", "none", "-serial", "file:" + log,
-          "-no-reboot", "-nic", "none", "-device", "virtio-gpu-device" if arm else "virtio-gpu-pci", "-kernel", a[0], "-append", "console=%s init=/init panic=1 softlockup_panic=1 fuzz=%s,%s,%s %s" % (con, secs, seed, many, args)] + disk + os.environ.get("AIOS_QEMU_ARGS", "").split()
+          "-no-reboot", "-netdev", "user,id=n,restrict=on", "-device", ("virtio-net-device" if arm else "virtio-net-pci") + ",netdev=n", "-device", "virtio-gpu-device" if arm else "virtio-gpu-pci", "-kernel", a[0], "-append", "console=%s init=/init panic=1 softlockup_panic=1 fuzz=%s,%s,%s %s" % (con, secs, seed, many, args)] + disk + os.environ.get("AIOS_QEMU_ARGS", "").split()
     ram = os.path.join(out, "ram")
     if many == "0":
         q += ["-object", "memory-backend-file,id=ram,share=on,mem-path=%s,size=%s" % (ram, os.environ.get("AIOS_MEM", "2G")), "-machine", "memory-backend=ram"]
@@ -96,7 +111,7 @@ def main():
     ok = "\nfuzz: alive\n" in text and not re.search(r"panic: |Kernel panic|BUG:|borrowed: ", text)
     for l in text.split("\n"):
         # 端末にでたらめを書くものもあるので、行の途中からでも
-        m = re.search(r"\d+ rounds, .*|accepted: .*|mem \w+.*kB|left: .*|cov: .*|.*does not count where.*|\d+ runs of the program|seed \d+: .*|panic: .*|watchdog: .*|heap: no.*|borrowed: .*|backtrace: .*|NMI backtrace.*", l)
+        m = re.search(r"\d+ rounds, .*|accepted: .*|mem\b.*kB|left: .*|cov: .*|.*does not count where.*|\d+ runs of the program|seed \d+: .*|panic: .*|watchdog: .*|heap: no.*|borrowed: .*|backtrace: .*|NMI backtrace.*", l)
         if m:
             print("  " + m.group()[:400])
     if "\nfuzz: " not in text:

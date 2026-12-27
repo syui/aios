@@ -858,8 +858,8 @@ pub fn new(mut kind: Kind, flags: u32) -> FileRef {
     tally(1);
     let mut hsm = false;
     if let Kind::Inode(ino, path) = &mut kind {
-        // nsfs の口は、どのマウントの namespace のものでもない
-        if ino.as_any().is::<crate::ns::NsInode>() {
+        // bind していない nsfs の口は、どのマウントの namespace のものでもない
+        if crate::ns::bare(ino, path.text()).is_some() {
             *path = Spot::nowhere(String::from(path.text()));
         }
         path.mine(ino.id());
@@ -2444,7 +2444,7 @@ impl OpenFile {
             Kind::Zero => "/dev/zero".into(),
             Kind::Random => "/dev/urandom".into(),
             // nsfs の口は "uts:[N]" (Linux の ns_dname)
-            Kind::Inode(ino, path) if ino.as_any().is::<crate::ns::NsInode>() => path.text().into(),
+            Kind::Inode(ino, path) if crate::ns::bare(ino, path.text()).is_some() => path.text().into(),
             Kind::Inode(_, path) => alloc::format!("/{}", path.name()),
             Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => alloc::format!("pipe:[{}]", p.ino),
             Kind::Ops(o) => o.describe(),

@@ -387,6 +387,10 @@ def tree(busybox, nft, modules):
     return root
 
 
+def find_mke2fs():
+    return shutil.which("mke2fs") or shutil.which("mke2fs", path="/usr/sbin:/sbin:/opt/homebrew/opt/e2fsprogs/sbin:/usr/local/opt/e2fsprogs/sbin") or sys.exit("fragin: no mke2fs")
+
+
 def pack(root, linux):
     """aios は ext4 のディスク、Linux は initramfs"""
     if linux:
@@ -396,7 +400,7 @@ def pack(root, linux):
             subprocess.run(["cpio", "-o", "-H", "newc", "--quiet"], cwd=root, input=names, stdout=f, check=True)
         return ["-initrd", cpio], "rdinit=/init"
     img = os.path.join(out, "root.img")
-    mke2fs = shutil.which("mke2fs") or shutil.which("mke2fs", path="/usr/sbin:/sbin:/opt/homebrew/opt/e2fsprogs/sbin:/usr/local/opt/e2fsprogs/sbin") or sys.exit("fragin: no mke2fs")
+    mke2fs = find_mke2fs()
     if os.path.exists(img):
         os.remove(img)
     subprocess.run([mke2fs, "-q", "-F", "-t", "ext4", "-E", "root_owner=0:0", "-d", root, img, "128M"], check=True)

@@ -1,7 +1,7 @@
 // 答えない FUSE のサーバーを待つ人が、SIGKILL で終わるか。root で
 //   サーバーが読む前の要求なら、すぐ終わる (Linux も)。読んだあとは、答えを 5 秒まで待って終わる (aios がえらんだちがい
 //   fuse-killed-wait: Linux は答えまでずっと)。待つ人が /dev/fuse の口を自分でも持っていると、サーバーが死んでもつながりは切れない。
-//   1 度待ちきれなかったら、次の人は待たない (開いた口がいくつあっても 5 秒)。遅れて来た答えの inode は FORGET で、開いた口は
+//   SIGKILL からの 5 秒なので、開いた口やマウントがいくつあっても 5 秒。遅れて来た答えの inode は FORGET で、開いた口は
 //   RELEASE で返る。そのあとも、ファイルシステムは使える
 #define _GNU_SOURCE
 #include <errno.h>
@@ -97,6 +97,9 @@ static void do_stat(void) {
     _exit(stat(DIR "/a", &s) != 0);
 }
 static void do_open(void) { open(DIR "/a", O_RDONLY); }
+static void do_two(void) {
+    open(DIR "/a", O_RDONLY), open(DIR "2/a", O_RDONLY);
+}
 static void do_many(void) {
     for (int i = 0; i < 8; i++)
         open(DIR "/a", O_RDONLY);
@@ -147,10 +150,6 @@ int main(void) {
     memcpy(kept, &q, sizeof kept);
     kill(p, SIGKILL), t = ends(p);
     say(t > 3000 && t < 9000, "no answer: ends in 5 s", t);
-    p = child(do_open);
-    say(take(FUSE_LOOKUP, 2000), "another LOOKUP is read", 0);
-    kill(p, SIGKILL), t = ends(p);
-    say(t >= 0 && t < 1000, "the next one does not wait again", t);
     memcpy(&q, kept, sizeof kept), answer();
     say(take(FUSE_FORGET, 2000) && q.h.nodeid == 2 && ((struct fuse_forget_in *)(&q.h + 1))->nlookup == 1, "the late LOOKUP is forgotten", q.h.nodeid);
 
@@ -175,8 +174,24 @@ int main(void) {
     usleep(200000), kill(p, SIGKILL), t = ends(p);
     say(t > 3000 && t < 9000, "killed while it exits: ends in 5 s", t);
 
-    // 遅れた答え (知らない人のものでも) が 1 つ来れば、また待つ
+    // 口が 2 つのマウントに: 1 つずつ 5 秒待たない
     answer();
+    int one = dev, two = open("/dev/fuse", O_RDWR | O_NONBLOCK);
+    snprintf(o, sizeof o, "fd=%d,rootmode=40000,user_id=0,group_id=0", two);
+    mkdir(DIR "2", 0755);
+    say(!mount("fusekill2", DIR "2", "fuse", 0, o), "a second mount", errno);
+    dev = two;
+    if (take(FUSE_INIT, 2000))
+        answer();
+    p = child(do_two);
+    int got = 0;
+    for (int i = 0; i < 20 && !got; i++)
+        dev = i & 1 ? two : one, got = take(FUSE_FLUSH, 100);
+    say(got, "a FLUSH of files on two mounts is read", 0);
+    kill(p, SIGKILL), t = ends(p);
+    say(t > 3000 && t < 7500, "files on two silent mounts: ends in 5 s", t);
+    dev = one, umount2(DIR "2", MNT_DETACH), close(two), rmdir(DIR "2");
+
     p = child(do_stat);
     int st = -1;
     for (long end = ms() + 3000; ms() < end && waitpid(p, &st, WNOHANG) != p;)

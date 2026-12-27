@@ -1643,7 +1643,7 @@ fn fd_target(pid: u32, n: usize) -> Result<String, i64> {
     let (f, _) = p.files().get_other(n as u64).ok_or(-ENOENT)?;
     let f = f.borrow();
     let d = match f.node() {
-        Some((i, p)) if !i.as_any().is::<crate::ns::NsInode>() => crate::vfs::seen(&p.here()),
+        Some((i, p)) if crate::ns::bare(i, p.text()).is_none() => crate::vfs::seen(&p.here()),
         _ => f.describe(),
     };
     // 消したファイル (リンクが 0) は " (deleted)" つき (Linux の d_path: d_unlinked)

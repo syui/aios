@@ -31,6 +31,8 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/fanotify.h>
+#include <sys/ptrace.h>
 #include <sys/reboot.h>
 #include <sys/resource.h>
 #include <sys/signalfd.h>
@@ -42,6 +44,8 @@
 #include <sys/sendfile.h>
 #include <sys/un.h>
 #include <sys/uio.h>
+#include <sys/statfs.h>
+#include <sys/swap.h>
 #include <sys/xattr.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -620,6 +624,473 @@ static void talk(void) {
     }
 }
 
+// ---- FUSE: ちゃんと答えるサーバーの上で、ファイルの仕事をする ----
+
+static struct { unsigned mode, nlink; uint64_t size; } node[8]; // 1 は根。2 からは名前から決まる
+
+static void put_attr(uint32_t *o, int i) {
+    uint64_t t[6] = { i, node[i].size, node[i].size / 512, R(2000), R(2000), R(2000) };
+    uint32_t r[10] = { 0, 0, 0, node[i].mode, node[i].nlink, 0, 0, few(), 4096, 0 };
+    memcpy(o, t, 48), memcpy(o + 12, r, 40);
+}
+static int put_entry(uint32_t *o, int i) {
+    uint64_t t[5] = { i, 0, R(3), R(3), 0 };
+    memcpy(o, t, 40), put_attr(o + 10, i);
+    return 128;
+}
+static int named(const char *s) { unsigned h = 5381; while (*s) h = h * 33 + *(unsigned char *)s++; return 2 + h % 6; }
+
+static void serve(int f) {
+    static uint32_t in[70000], o[17000];
+    node[1].mode = 040755, node[1].nlink = 2;
+    for (int k = 0; k < 4000; k++) {
+        int n = read(f, in, sizeof in);
+        if (n < 40) { if (n < 0 && errno == ENODEV) return; usleep(200); continue; }
+        uint32_t op = in[1], id = in[4], *a = in + 10, *w = o + 4, i = 1 + (id - 1) % 7;
+        int len = 0, err = R(25) ? 0 : -(1 + R(40));
+        memset(o, 0, 512);
+        switch (op) {
+        case 1: i = named((char *)a), len = put_entry(w, i); if (!node[i].mode && !err) { if (R(3)) err = -2; else memset(w, 0, 8); } break;
+        case 2: case 42: continue;
+        case 3: w[0] = R(3), put_attr(w + 4, i), len = 104; break;
+        case 4: if (a[0] & 8) node[i].size = *(uint64_t *)(a + 4) & 0xffffff; if (a[0] & 1) node[i].mode = (node[i].mode & 0170000) | (a[17] & 07777); put_attr(w + 4, i), len = 104; break;
+        case 5: len = 1 + R(60), memset(w, 'a', len); break;
+        case 6: i = named((char *)a), node[i].mode = 0120777, node[i].nlink = 1, node[i].size = 9, len = put_entry(w, i); break;
+        case 8: i = named((char *)(a + 4)), node[i].mode = a[0], node[i].nlink = 1, node[i].size = 0, len = put_entry(w, i); break;
+        case 9: i = named((char *)(a + 2)), node[i].mode = 040755, node[i].nlink = 2, len = put_entry(w, i); break;
+        case 10: case 11: i = named((char *)a), node[i].mode = 0; break;
+        case 12: case 45: { char *s = (char *)(a + (op == 12 ? 2 : 4)); int p = named(s), q = named(s + strlen(s) + 1); node[q] = node[p]; if (p != q) node[p].mode = 0; break; }
+        case 13: i = named((char *)(a + 2)), node[i] = node[1 + (a[0] - 1) % 7], len = put_entry(w, i); break;
+        case 14: case 27: w[0] = R(9), w[2] = R(2) ? 0 : R(128), len = 16; break;
+        case 35: i = named((char *)(a + 4)), node[i].mode = 0100644, node[i].nlink = 1, node[i].size = 0, put_entry(w, i), w[34] = R(2) ? 0 : R(128), len = 144; break;
+        case 15: { uint64_t p = *(uint64_t *)(a + 2), z = node[i].size; len = p < z ? z - p : 0; if (len > a[4]) len = a[4]; if (len > 65536) len = 65536; if (!R(12)) len = R(len + 1); break; }
+        case 16: { uint64_t p = *(uint64_t *)(a + 2) + a[4]; if (p > node[i].size) node[i].size = p; w[0] = R(20) ? a[4] : R(a[4] + 1), len = 8; break; }
+        case 17: for (int q = 0; q < 10; q++) w[q] = R(9999); w[10] = 4096, w[11] = 255, w[12] = 4096, len = 80; break;
+        case 22: case 23: if (a[0]) len = R(a[0] < 500 ? a[0] + 1 : 500); else w[0] = R(500), len = 8; break;
+        case 26: { uint32_t m = rnd() | rnd(); w[0] = 7, w[1] = R(4) ? 31 + R(17) : R(48), w[2] = few(), w[3] = a[3] & m, w[5] = R(4) ? 4096 << R(5) : few(), w[6] = R(4) ? 1 : few(), w[7] = R(2) ? R(256) : few(), w[8] = n > 60 ? a[4] & rnd() : 0, len = R(6) ? 64 : R(2) ? 24 : 8; err = 0; break; }
+        case 28: case 44: for (int q = a[2] % 8; q < 8; q++) if (node[q].mode) { // off は、つぎの番号
+                char nm[12]; int l = q == 1 ? 1 : snprintf(nm, 12, "f%d", q), e = op == 44 ? 128 : 0; uint32_t *d = w + len / 4;
+                if (q == 1) nm[0] = '.';
+                if (len + e + 40 > a[4]) break;
+                if (e) put_entry(d, q), d += 32;
+                uint64_t h[2] = { q, q + 1 }; memcpy(d, h, 16), d[4] = l, d[5] = node[q].mode >> 12, memset(d + 6, 0, 16), memcpy(d + 6, nm, l), len += e + 24 + ((l + 7) & ~7);
+            } break;
+        case 31: *(uint64_t *)w = 0, *(uint64_t *)(w + 2) = few(), w[4] = R(3), w[5] = 1, len = 24; break;
+        case 36: if (R(3)) continue; err = R(2) ? -11 : -38; break;
+        case 37: case 46: *(uint64_t *)w = R(100000), len = 8; break;
+        case 39: w[0] = R(3), w[1] = R(3), w[2] = R(3), w[3] = R(3), len = 16 + R(60); break;
+        case 40: w[0] = R(64), len = 8; break;
+        case 47: w[0] = R(20000), len = 8; break;
+        case 52: put_attr(w + 4, i), len = 256; if (R(2)) err = -38; break;
+        }
+        if (err) len = 0;
+        if (!R(60)) len = R(300);
+        o[0] = 16 + len, o[1] = err, o[2] = in[2], o[3] = in[3];
+        tally(FUSE, write(f, o, o[0]) > 0);
+        if (!R(12)) { // 知らせ: POLL、INVAL_INODE、INVAL_ENTRY、STORE、RETRIEVE、DELETE、RESEND、INC_EPOCH、PRUNE
+            int c = 1 + R(9), z = 0;
+            memset(o, 0, 128), o[1] = c;
+            if (c == 1) z = 8;
+            if (c == 2) w[0] = 1 + R(7), w[2] = R(2) ? 0 : R(20000), w[4] = R(2) ? 0 : R(20000), z = 24;
+            if (c == 3 || c == 6) { int k = c == 6 ? 6 : 4; w[0] = 1; if (c == 6) w[2] = 2 + R(6); w[k - 2] = 2, w[k - 1] = R(2), memcpy(w + k, "f3", 3), z = k * 4 + 3; }
+            if (c == 4) w[0] = 1 + R(7), w[2] = R(4) * 4096, w[4] = R(8000), z = 24 + w[4];
+            if (c == 5) w[0] = k, w[2] = 1 + R(7), w[4] = R(8000), w[6] = R(9000), z = 32;
+            if (c == 9) w[0] = 2, w[2] = 1 + R(7), w[4] = 1 + R(7), z = 24;
+            o[0] = 16 + z, (void)!write(f, o, o[0]);
+        }
+    }
+}
+
+static void served(void) {
+    char o[160];
+    int f = open("/dev/fuse", O_RDWR | O_NONBLOCK);
+    mkdir("fu", 0755);
+    snprintf(o, sizeof o, "fd=%d,rootmode=40000,user_id=0,group_id=0%s%s%s", f, R(2) ? ",default_permissions" : "", R(2) ? ",allow_other" : "", R(3) ? "" : ",max_read=8192");
+    if (mount("f", "fu", R(4) ? "fuse" : "fuse.x", R(2) ? MS_NOSUID | MS_NODEV : R(2) ? MS_SYNCHRONOUS : MS_NOATIME, o)) { close(f); return; }
+    int home = open(".", O_PATH), c = syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);
+    if (!c) { setitimer(ITIMER_REAL, &(struct itimerval) { { 0 } }, 0), close(home), serve(f), _exit(0); }
+    close(f);
+    if (!chdir("fu")) {
+        for (int k = 1 + R(5); k; k--) files();
+        if (!R(3)) { DIR *d = opendir("."); if (d) { while (readdir(d)); closedir(d); } }
+        if (!R(4)) syncfs(home);
+    }
+    fchdir(home), close(home);
+    if (R(3)) umount2("fu", R(2) ? MNT_DETACH : MNT_FORCE);
+    kill(c, SIGKILL), waitpid(c, 0, 0);
+}
+
+// ---- マウント: 新しい口と古い口。小さな像 (/img) は、root なら loop で ----
+
+static const char *fst[] = { "tmpfs", "tmpfs", "tmpfs", "proc", "sysfs", "cgroup2", "cgroup", "devpts", "devtmpfs", "mqueue", "debugfs", "tracefs", "securityfs", "configfs", "bpf", "fusectl", "nullfs", "ramfs", "efivarfs", "ext4", "vfat", "ntfs3", "overlay", "nfs" };
+static const char *fso[] = { "", "size=1M,nr_inodes=20,mode=700", "size=50%,uid=0,gid=0,huge=always", "size=8k,noswap", "nr_blocks=9,usrquota", "hidepid=2,gid=0", "hidepid=invisible,subset=pid", "newinstance,ptmxmode=0666,mode=620,gid=0", "max=3", "nsdelegate,memory_recursiveprot,favordynmods",
+    "cpu,cpuacct", "memory", "none,name=x,release_agent=/x", "freezer,pids,devices", "ro", "size=-1", "mode=99999", "uid=0,fmask=0133,dmask=0022,shortname=mixed,iocharset=utf8", "errors=remount-ro,data=ordered,commit=1", "noload,ro", "lowerdir=d,upperdir=d/e,workdir=d", "uni_xlate,tz=UTC,flush,quiet" };
+static const char *keys[] = { "size", "mode", "uid", "gid", "source", "nr_inodes", "hidepid", "subset", "max", "ro", "rw", "nosuid", "fd", "rootmode", "name", "errors", "noexec", "sync", "lazytime", "huge", "ptmxmode", "none", "cpu", "fmask", "commit" };
+static const char *vals[] = { "1M", "0", "755", "2", "pid", "invisible", "4k", "x", "", "-1", "50%", "remount-ro", "always", "99999999999", "within_size", "0777" };
+
+static const char *place(void) { static const char *p[] = { "d", "d", "d/e", "mn", "mn", "mn/x", ".", "a", "/proc", "/tmp", "/", "/sys/fs/cgroup" }; return p[R(N(p))]; }
+
+static int looped(void) {
+    struct { uint32_t fd, bs; uint64_t dev, ino, rdev, off, lim; uint32_t num, et, es, flags; char rest[64 + 64 + 32 + 16 + 64]; } c = { 0 };
+    static const char *im[] = { "/img/e4", "/img/e2", "/img/fat" };
+    int n, k = R(3), i = open(im[k], O_RDONLY), t = open("im", O_RDWR | O_CREAT | O_TRUNC, 0600), ctl = open("/dev/loop-control", O_RDWR), l = -1;
+    while ((n = sendfile(t, i, 0, 1 << 20)) > 0);
+    if (!R(4)) for (int q = 1 + R(6); q; q--) { uint32_t v = few(); pwrite(t, &v, 1 + R(4), R(2) ? R(4096) : R(1 << 18)); } // こわれた像も
+    if ((n = ioctl(ctl, 0x4c82)) >= 0) {
+        char p[24];
+        snprintf(p, 24, "/dev/loop%d", n), l = open(p, O_RDWR);
+        c.fd = t, c.bs = R(3) ? 0 : 512 << R(5), c.flags = 4 | (R(3) ? 0 : 16) | (R(6) ? 0 : 1);
+        if (!ioctl(l, 0x4c0a, &c)) {
+            if (!R(4)) ioctl(l, 0x4c00 | R(12), R(2) ? (long)buf : (long)R(5000));
+            mkdir("mn", 0755), mount(p, "mn", k == 2 ? "vfat" : "ext4", R(5) ? 0 : rnd() & 0x1a1fff, R(2) ? "" : fso[R(N(fso))]);
+        }
+        close(l);
+    }
+    close(i), close(t), close(ctl);
+    return k;
+}
+
+static void mounts(void) {
+    static const int prop[] = { MS_SHARED, MS_PRIVATE, MS_SLAVE, MS_UNBINDABLE };
+    mkdir("mn", 0755), mkdir("mn/x", 0755);
+    int fd = -1, f = AT_FDCWD;
+    for (int k = 2 + R(7); k; k--) switch (R(17)) {
+        case 0: case 1: case 2: mount("x", place(), fst[R(N(fst))], R(3) ? 0 : rnd() & 0x3ffffff & ~MS_REMOUNT, fso[R(N(fso))]); break;
+        case 3: case 4: { // fsopen、fsconfig、fsmount、move_mount
+            int c = syscall(430, fst[R(N(fst))], R(2));
+            for (int q = R(5); q; q--) { const char *s = keys[R(N(keys))]; int h = R(6); h == 5 ? syscall(431, c, 5, s, 0, fds[R(nfd)]) : h > 1 ? syscall(431, c, 1, s, vals[R(N(vals))], 0) : syscall(431, c, h ? 0 : R(9), s, R(2) ? 0 : (long)buf, R(40)); }
+            syscall(431, c, R(8) ? 6 : 8, 0, 0, 0), read(c, buf, 300);
+            if (fd >= 0) close(fd);
+            fd = syscall(432, c, R(2), R(3) ? 0 : R(256));
+            if (R(3) == 0) syscall(431, c, 1, "ro", 0, 0), syscall(431, c, 7, 0, 0, 0);
+            close(c), syscall(429, fd, "", AT_FDCWD, place(), 4 | (R(5) ? 0 : R(1024)));
+            break;
+        }
+        case 5: { int t = syscall(428, AT_FDCWD, place(), (R(4) ? 1 : 0) | (R(2) ? 0x8000 : 0) | (R(2) ? O_CLOEXEC : 0)); syscall(429, t, "", R(4) ? AT_FDCWD : fd, place(), 4 | (R(5) ? 0 : R(1024))); if (fd >= 0) close(fd); fd = t; break; }
+        case 6: { uint64_t a[4] = { R(2) ? 1ull << R(21) : rnd() & 0x3fffff, R(2) ? 0 : rnd() & 0x3fffff, R(2) ? 0 : (uint64_t)prop[R(4)], fds[R(nfd)] }; syscall(442, R(2) ? fd : AT_FDCWD, R(2) ? "" : place(), 0x1000 | (R(2) ? 0x8000 : 0), a, 32); break; }
+        case 7: case 8: mount(place(), place(), 0, MS_BIND | (R(2) ? MS_REC : 0), 0); break;
+        case 9: mount(0, place(), 0, prop[R(4)] | (R(2) ? MS_REC : 0), 0); break;
+        case 10: mount(0, place(), 0, MS_REMOUNT | (R(2) ? MS_BIND : 0) | (rnd() & 0x20041f), R(2) ? 0 : fso[R(N(fso))]); break;
+        case 11: mount(place(), place(), 0, MS_MOVE, 0); break;
+        case 12: umount2(place(), R(16)); break;
+        case 13: { uint64_t q[4] = { 24, R(2) ? -1ull : R(5000), rnd() & 0x7fff, 0 }; char b[600]; uint64_t l[40]; syscall(458, q, l, 40, 0); if (R(2)) q[1] = l[R(8)]; syscall(457, q, b, sizeof b, 0); int m = open("/proc/self/mountinfo", O_RDONLY); read(m, buf, 6000), close(m); break; }
+        case 14: if (!R(4)) { int h = open("/", O_PATH); if (!syscall(SYS_pivot_root, place(), place())) fchdir(h), umount2(".", MNT_DETACH); close(h); } else { int h = open(".", O_PATH), r = open("/", O_PATH); if (!chdir(place())) files(), chroot("."), stat("/../..", (void *)buf), fchdir(r), chroot("."); fchdir(h), close(h), close(r); } break;
+        case 15: if (real_root) looped(); // fallthrough
+        case 16: { int h = open(".", O_PATH); if (!chdir(R(2) ? "mn" : "d")) for (int q = 1 + R(4); q; q--) files(); fchdir(h), close(h); break; }
+    }
+    if (fd >= 0) R(3) ? close(fd) : keep(fd);
+    if (R(2)) umount2("mn", MNT_DETACH), umount2("d", MNT_DETACH);
+}
+
+// ---- ネット: 外の口 (eth0。QEMU の中だけにつながる) と lo を、決まり (nftables) と覚え (conntrack) を通して ----
+
+static void nl(int proto) { // msg を送って、答えを読む
+    int s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, proto), kind = proto == 12 ? NFT : ROUTE;
+    struct sockaddr_nl k = { AF_NETLINK };
+    sendto(s, msg, at, MSG_DONTWAIT, (void *)&k, sizeof k);
+    for (int n; (n = recv(s, buf, 65536, MSG_DONTWAIT)) > 0;)
+        for (struct nlmsghdr *h = (void *)buf; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) tally(kind, h->nlmsg_type != NLMSG_ERROR || !*(int *)NLMSG_DATA(h));
+    close(s);
+}
+static void shut(int o) { uint16_t n = at - o; memcpy(msg + o, &n, 2); }
+static void raw32(int t, uint32_t v) { attr(t, &v, 4); }
+static void str(int t, const char *s) { attr(t, s, strlen(s) + 1); }
+
+static void link_set(const char *n, const char *kind, int master, int up) {
+    uint32_t h[4] = { 0, 0, up ? 1 : 0, up ? 1 : 0 };
+    at = 0;
+    int o = nlmsg(16, 1 | 4 | (kind ? 0x600 : 0));
+    put(h, 16), str(3, n);
+    if (master) raw32(10, master);
+    if (kind) {
+        int q = open_attr(18);
+        str(1, kind), shut(q);
+    }
+    nlend(o), nl(0);
+}
+static void addr_set(int idx, uint32_t a, int del) {
+    uint32_t h[2] = { 2 | 24 << 8, idx };
+    at = 0;
+    int o = nlmsg(20 + del, 1 | 4 | 0x400);
+    put(h, 8), raw32(2, a), raw32(1, a), nlend(o), nl(0);
+}
+static void route_set(uint32_t dst, int bits, uint32_t gw, int idx, int del) {
+    uint32_t h[3] = { 2 | bits << 8, 254 | 3 << 8 | (gw ? 0 : 253) << 16 | 1 << 24, 0 };
+    at = 0;
+    int o = nlmsg(24 + del, 1 | 4 | 0x400);
+    put(h, 12); if (bits) raw32(1, dst); if (gw) raw32(5, gw); if (idx) raw32(4, idx);
+    nlend(o), nl(0);
+}
+
+#define IP(a, b, c, d) ((uint32_t)(d) << 24 | (c) << 16 | (b) << 8 | (a)) // (どちらの CPU も小さい端から)
+#define ME IP(10, 0, 2, 15)
+#define GATE IP(10, 0, 2, 2)
+
+static void through(void) {
+    static const uint32_t to[] = { ME, GATE, GATE, IP(127, 0, 0, 1), IP(127, 0, 0, 1), IP(127, 0, 0, 1), IP(10, 0, 2, 3), IP(10, 0, 2, 9), IP(10, 0, 2, 255), IP(8, 8, 8, 8), IP(224, 0, 0, 5), IP(127, 0, 0, 2) };
+    static const int port[] = { 53, 80, 8080, 5353, 53, 80 };
+    static int ear[2] = { -1, -1 };
+    if (ear[0] < 0) for (int i = 0; i < 2; i++) { struct sockaddr_in a = { AF_INET, htons(i ? 80 : 53) }; ear[i] = socket(AF_INET, (i ? SOCK_STREAM : SOCK_DGRAM) | SOCK_NONBLOCK, 0), bind(ear[i], (void *)&a, sizeof a), listen(ear[i], 8); }
+    for (int k = 2 + R(8); k; k--) {
+        struct sockaddr_in a = { AF_INET, htons(port[R(N(port))]), { to[R(N(to))] } };
+        socklen_t l = sizeof a;
+        int s, n;
+        switch (R(8)) {
+        case 0: case 1: s = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0), setsockopt(s, 1, SO_BROADCAST, &(int) { 1 }, 4), sendto(s, buf, R(2) ? R(200) : R(9000), 0, (void *)&a, l), R(3) ? close(s) : keep(s); break;
+        case 2: while ((n = recvfrom(ear[0], buf, 9000, 0, (void *)&a, &l)) >= 0) if (R(3)) sendto(ear[0], buf, n, 0, (void *)&a, l); break;
+        case 3: case 4: s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0), connect(s, (void *)&a, l), send(s, buf, R(3000), MSG_NOSIGNAL), R(3) ? close(s) : keep(s); break;
+        case 5: if ((s = accept4(ear[1], (void *)&a, &l, SOCK_NONBLOCK)) >= 0) { n = recv(s, buf, 3000, 0), send(s, buf, R(5000), MSG_NOSIGNAL), getsockopt(s, 0, 80, &a, &l), R(3) ? close(s) : keep(s); } break;
+        case 6: { unsigned char e[64] = { 8 }; s = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 1), setsockopt(s, 0, IP_TTL, &(int) { 1 + R(3) }, 4), sendto(s, e, 8 + R(56), 0, (void *)&a, l), recv(s, buf, 200, 0), close(s); break; }
+        case 7: { // 生の IP: 欠けた断片、変なヘッダー
+            unsigned char p[80] = { 0x45, 0, 0, 0, R(3), 0, R(3) ? 0 : R(64), R(3) ? 0 : R(256), 64, R(2) ? 17 : R(2) ? 6 : R(256) };
+            memcpy(p + 12, &to[R(3) ? 0 : R(N(to))], 4), memcpy(p + 16, &a.sin_addr, 4), p[21] = R(256), p[23] = 53, p[25] = 40, p[32] = R(2) ? 0x50 : R(256), p[33] = R(64);
+            if (!R(5)) p[0] = 0x40 | R(16);
+            s = socket(AF_INET, SOCK_RAW | SOCK_NONBLOCK, 255), sendto(s, p, 20 + R(60), 0, (void *)&a, l), close(s);
+        }
+        }
+    }
+}
+
+// nftables の、意味の通った決まり
+static int ex0, ex1;
+static void ex(const char *n) { ex0 = open_attr(1 | 0x8000), str(1, n), ex1 = open_attr(2 | 0x8000); }
+static void xe(void) { shut(ex1), shut(ex0); }
+static void num64(int t, uint64_t v) { uint32_t b[2] = { htonl(v >> 32), htonl(v) }; attr(t, b, 8); }
+static void val(int t, const void *p, int n) { int o = open_attr(t | 0x8000); attr(1, p, n), shut(o); }
+static void verdict(int t, int code, const char *chain) { int o = open_attr(t | 0x8000), q = open_attr(2 | 0x8000); num(1, code); if (chain) str(2, chain); shut(q), shut(o); }
+static void meta(int key, int reg) { ex("meta"), num(2, key), num(1, reg), xe(); }
+static void load(int base, int off, int len, int reg) { ex("payload"), num(1, reg), num(2, base), num(3, off), num(4, len), xe(); }
+static void cmp(int reg, int op, const void *p, int n) { ex("cmp"), num(1, reg), num(2, op), val(3, p, n), xe(); }
+static void imm(int reg, const void *p, int n) { ex("immediate"), num(1, reg), val(2, p, n), xe(); }
+
+static void match(void) {
+    static const unsigned char l4[] = { 6, 17, 17, 1 };
+    uint32_t v = few(), me = GATE, mask = htonl(0xffffff00), z = 0;
+    uint16_t port = htons(R(2) ? 53 : 80);
+    static const char rare[] = { 10, 11, 16, 18 }; // fib、dynset、numgen / hash、connlimit
+    int k = R(20);
+    if (memchr(rare, k, 4) && R(12)) k = R(10);
+    switch (k) {
+    case 0: case 1: case 2: meta(16, 1), cmp(1, 0, &l4[R(4)], 1), load(2, 2, 2, 1), cmp(1, R(3) ? 0 : R(6), &port, 2); break;
+    case 3: load(1, 12, 4, 1), ex("lookup"), str(1, "s"), num(2, 1), num(5, R(2)), xe(); break;
+    case 4: case 5: { uint32_t st = 2 << R(3); ex("ct"), num(1, 1), num(2, 0), xe(), ex("bitwise"), num(1, 1), num(2, 1), num(3, 4), val(4, &st, 4), val(5, &z, 4), xe(), cmp(1, 1, &z, 4); break; }
+    case 6: { char n[16] = "eth0"; if (R(2)) strcpy(n, "lo"); meta(6 + R(2), 1), cmp(1, R(2), n, 16); break; }
+    case 7: ex("limit"), num64(1, 1 + R(50)), num64(2, 1), num(3, R(9)), num(4, R(2)), num(5, R(2)), xe(); break;
+    case 8: ex("counter"), xe(); break;
+    case 9: load(1, 16, 4, 1), ex("bitwise"), num(1, 1), num(2, 1), num(3, 4), val(4, &mask, 4), val(5, &z, 4), xe(), me &= mask, cmp(1, 0, &me, 4); break;
+    case 10: ex("fib"), num(1, 1), num(2, 1 + R(3)), num(3, 1 << R(2) | (R(2) ? 8 : 0)), xe(), cmp(1, 1, &z, 4); break;
+    case 11: load(1, 12, 4, 1), ex("dynset"), str(1, "y"), num(3, R(3)), num(4, 1), num64(6, R(5000)), xe(); break;
+    case 12: { uint8_t tos = R(256); imm(1, &tos, 1), ex("payload"), num(5, 1), num(2, 1), num(3, 1), num(4, 1), num(6, 1), num(7, 10), num(8, 1), xe(); break; }
+    case 13: imm(1, &v, 4), ex(R(2) ? "meta" : "ct"), num(2, 3), num(ex0 && msg[ex0 + 8] == 'm' ? 3 : 4, 1), xe(); break;
+    case 14: { uint16_t a = htons(R(100)), b = htons(R(65536)); load(2, 0, 2, 1), ex("range"), num(1, 1), num(2, R(2)), val(3, &a, 2), val(4, &b, 2), xe(); break; }
+    case 15: ex("quota"), num64(1, R(1 << 20)), num(2, R(2)), xe(); break;
+    case 16: ex(R(2) ? "numgen" : "hash"); if (msg[ex0 + 8] == 'n') num(1, 1), num(2, 1 + R(9)), num(3, R(2)), num(4, R(9)); else num(2, 1), num(4, 1 + R(9)), num(7, 1); xe(); cmp(1, R(6), &v, 4); break;
+    case 17: load(1, 12, 8, 1), ex("lookup"), str(1, "i"), num(2, 1), xe(); break; // 2 つつないだもの
+    case 18: ex("connlimit"), num(1, R(20)), num(2, R(2)), xe(); break;
+    case 19: meta(R(35), 1), cmp(1, R(6), &v, 4); break;
+    }
+}
+static void act(int natted, int hook) {
+    uint32_t a = R(2) ? GATE : IP(127, 0, 0, 1);
+    uint16_t p[2] = { htons(R(3) ? 80 : 53), htons(R(65536)) };
+    if (natted) switch (R(4)) {
+        case 0: ex("masq"); if (R(2)) num(1, R(32)); xe(); return;
+        case 1: imm(1, p, 2), ex("redir"), num(1, 1), xe(); return;
+        default: imm(1, &a, 4), imm(2, p, 2); if (R(3) == 0) imm(3, p + 1, 2); ex("nat"), num(1, hook == 0 || hook == 3 ? R(8) != 0 : !R(8)), num(2, 2), num(3, 1); if (R(4)) num(5, 2); if (!R(3)) num(6, 3), num(7, 2 | R(32)); xe(); return;
+    }
+    switch (R(9)) {
+    case 0: case 1: ex("immediate"), num(1, 0), verdict(2, R(3) ? 1 : 0, 0), xe(); break;
+    case 2: ex("immediate"), num(1, 0), verdict(2, -3 - R(2), "x"), xe(); break;
+    case 3: ex("reject"), num(1, R(3)), attr(2, (char[]) { R(5) }, 1), xe(); break;
+    case 4: ex("log"), str(2, "fuzz "), xe(); break;
+    case 5: load(2, 2, 2, 1), ex("lookup"), str(1, "m"), num(2, 1), num(3, 0), xe(); break;
+    case 6: ex("notrack"), xe(); break;
+    case 7: if (R(12)) { ex("rt"), num(1, 1), num(2, R(5)), xe(); break; } ex("objref"), num(1, 1), str(2, "o"), xe(); break;
+    case 8: ex("immediate"), num(1, 0), verdict(2, -5, 0), xe(); break;
+    }
+}
+
+static void firewall(void) {
+    static const int fam[] = { 2, 2, 2, 1, 1, 1, 10, 10, 2, 1, 7, 5 };
+    static const char *types[] = { "filter", "filter", "filter", "filter", "filter", "route", "route" };
+    uint32_t g = htonl(10) & 0xffff0000, f = fam[R(N(fam))];
+    int o, q, hook[3] = { R(5), R(2) ? 0 : R(2) ? 3 : 4, R(5) };
+    at = 0, o = nlmsg(16, 1), put(&g, 4), nlend(o);
+    if (R(4)) o = nlmsg(10 << 8 | 26, 1 | 4), put(&f, 4), str(1, "u"), nlend(o);
+    #define NEW(ty) o = nlmsg(10 << 8 | (ty), 1 | 4 | 0x400), put(&f, 4), str(1, "u")
+    NEW(0), nlend(o);
+    NEW(3), str(3, "x"), nlend(o);
+    NEW(9), str(2, "s"), num(3, 0), num(4, 7), num(5, 4), num(10, 1), nlend(o);                      // 番地
+    NEW(9), str(2, "y"), num(3, 16 | 32), num(4, 7), num(5, 4), num(10, 2), num64(11, 5000), nlend(o); // 期限つき、決まりが足す
+    NEW(9), str(2, "m"), num(3, 8), num(4, 13), num(5, 2), num(6, 0xffffff00), num(7, 16), num(10, 3), nlend(o);
+    NEW(9), str(2, "i"), num(3, (R(2) ? 4 : 0) | (R(20) ? 128 : 0)), num(4, 7 << 6 | 7), num(5, 8), num(10, 4), q = open_attr(9 | 0x8000);
+    { int w = open_attr(2 | 0x8000); for (int k = 0; k < 2; k++) { int e = open_attr(1 | 0x8000); num(1, 4), shut(e); } shut(w); }
+    shut(q), nlend(o);
+    if (!R(20)) NEW(18), str(2, "o"), num(3, 1), q = open_attr(4 | 0x8000), num64(1, 0), num64(2, 0), shut(q), nlend(o);
+    for (int k = R(4); k; k--) { // 中身
+        int w = R(3);
+        NEW(12), str(2, w == 0 ? "s" : w == 1 ? "m" : "i"), q = open_attr(3 | 0x8000);
+        for (int e = 1 + R(4); e; e--) {
+            int l = open_attr(1 | 0x8000);
+            uint32_t a[2] = { IP(10, 0, 2, 2 + R(2) * 13), IP(127, 0, 0, R(3)) };
+            uint16_t p = htons(R(2) ? 53 : R(100));
+            if (w == 0) val(1, a, 4); else if (w == 1) val(1, &p, 2), verdict(2, R(2) ? R(2) : -3, R(2) ? 0 : "x"); else { val(1, a, 8), a[0] = IP(10, 0, 2, 99), a[1] = IP(127, 0, 0, 9), val(10, a, 8); }
+            shut(l);
+        }
+        shut(q), nlend(o);
+    }
+    for (int c = 0; c < 3; c++) {
+        const char *cn = c == 0 ? "f" : c == 1 ? "n" : "x", *ty = types[R(7)];
+        int nat = c == 1 && !R(12); // (aios の nftables には、nat の鎖がない: 断る道)
+        if (hook[c] != 3 && ty[0] == 'r') ty = "filter";
+        if (c < 2) { NEW(3), str(3, cn), q = open_attr(4 | 0x8000), num(1, f == 5 ? 0 : hook[c]), num(2, c ? hook[c] == 4 ? 100 : -100 : R(300) - 150); if (f == 5) str(3, "lo"); shut(q), num(5, R(6) != 0), str(7, nat ? "nat" : ty), nlend(o); }
+        for (int k = R(5); k; k--) {
+            NEW(6), str(2, cn), q = open_attr(4 | 0x8000);
+            for (int e = R(4); e; e--) match();
+            act(nat, hook[1]), shut(q), nlend(o);
+        }
+    }
+    o = nlmsg(17, 1), put(&g, 4), nlend(o), nl(12);
+    // 見る、消す
+    static const unsigned char get[] = { 1, 4, 7, 10, 13, 16, 19, 21, 24, 7, 13 }, del[] = { 5, 8, 11, 14, 20, 15, 25, 28 };
+    for (int k = R(5); k; k--) {
+        at = 0;
+        if (R(3)) { o = nlmsg(10 << 8 | get[R(N(get))], 1 | (R(3) ? 0x300 : 0)), put(&f, 4), str(1, "u"), str(2, R(2) ? "s" : "n"); nlend(o), nl(12); continue; }
+        o = nlmsg(16, 1), put(&g, 4), nlend(o), NEW(del[R(N(del))]), str(R(2) ? 2 : 3, R(2) ? "n" : R(2) ? "s" : "x"); if (R(2)) num64(3, R(20));
+        nlend(o), o = nlmsg(17, 1), put(&g, 4), nlend(o), nl(12);
+    }
+}
+
+static void tracked(void) { // ctnetlink: 覚えを見る、数える、消す、足す
+    static const unsigned char t[] = { 1, 1, 2, 3, 4, 5, 0, 6, 7 };
+    uint32_t f = R(3) ? 2 : R(11), a = R(2) ? ME : IP(127, 0, 0, 1), b = R(2) ? GATE : IP(127, 0, 0, 1);
+    uint16_t p = htons(R(2) ? 53 : 80), s = htons(R(65536));
+    int k = t[R(N(t))], o, q, w;
+    at = 0, o = nlmsg((R(5) ? 1 : 2) << 8 | k, 1 | (k == 1 && R(4) ? 0x300 : k == 0 ? 0x600 : 4)), put(&f, 4);
+    if (k == 0 || !R(3)) for (int d = 1; d < 3; d++) {
+        q = open_attr(d | 0x8000), w = open_attr(1 | 0x8000), attr(1, d == 1 ? &a : &b, 4), attr(2, d == 1 ? &b : &a, 4), shut(w);
+        w = open_attr(2 | 0x8000), attr(1, (char[]) { R(3) ? 17 : 6 }, 1), attr(d == 1 ? 2 : 3, &s, 2), attr(d == 1 ? 3 : 2, &p, 2), shut(w), shut(q);
+    }
+    if (k == 0) num(7, R(600)), num(3, 8 | R(512)), num(8, few());
+    nlend(o), nl(12);
+    int c = open("/proc/net/nf_conntrack", O_RDONLY); read(c, buf, 5000), close(c);
+}
+
+static void nets(void) {
+    for (int k = 1 + R(4); k; k--) switch (R(10)) {
+        case 0: case 1: case 2: if (real_root) { firewall(); break; } // fallthrough
+        case 3: case 4: case 5: through(); break;
+        case 6: if (real_root) { tracked(); break; } // fallthrough
+        case 7: { const char *n = R(3) ? "eth0" : R(2) ? "lo" : "br0"; int i = if_nametoindex(n); R(3) == 0 ? link_set(n, R(4) ? 0 : "bridge", R(4) ? 0 : i + R(3), R(6)) : addr_set(i, IP(R(2) ? 10 : 127, 0, 2, R(9)), R(2)); break; }
+        case 8: route_set(IP(10, R(12), 0, 0), 8 + R(25), R(2) ? GATE : 0, R(2) ? if_nametoindex(R(2) ? "eth0" : "lo") : 0, !R(3)); break;
+        case 9: { at = 0; int o = nlmsg(18 + 4 * R(8), 1 | 0x300); uint32_t h[3] = { R(3) ? 2 : R(30) }; put(h, 12), nlend(o), nl(0); break; }
+    }
+}
+
+// ---- ptrace、見張り (fanotify、inotify、epoll、userfaultfd)、perf、スワップ ----
+
+static void traced(void) {
+    static const int req[] = { 1, 2, 3, 4, 5, 6, 7, 9, 12, 13, 14, 15, 16896, 16897, 16898, 16901, 16902, 16903, 16904, 16905, 16906, 16907, 16908, 16909, 16911, 16912, 24, 25 };
+    static const int regs[] = { 1, 2, 0x202, 0x400, 0x401, 0x402, 0x403, 0x404, 0x405, 0x406, 0x407, 0x409, 0x40a };
+    static long area[600];
+    int c = syscall(SYS_clone, SIGCHLD | (R(2) ? CLONE_VM : 0), R(2) ? (long)(stacks[0] + 65536) : 0, 0, 0, 0), st;
+    if (!c) { // (CLONE_VM のときは、スタックを使わずに)
+        for (;;) syscall(SYS_getppid), syscall(SYS_sched_yield);
+    }
+    ptrace(R(3) ? 16902 : 16, c, 0, R(2) ? 0 : (void *)(long)(rnd() & 0x3000ff));
+    if (R(2)) ptrace(16903, c, 0, 0);
+    for (int k = 3 + R(12); k; k--) {
+        for (int q = 0; q < 20 && waitpid(c, &st, WNOHANG | __WALL) != c; q++) usleep(50);
+        struct iovec v = { area, R(3) ? sizeof area : R(900) };
+        long r = regs[R(N(regs))];
+        switch (R(7)) {
+        case 0: case 1: if (ptrace(16900, c, r, &v) == 0 && R(2)) { if (R(2)) area[R(v.iov_len / 8 + 1)] = few(); ptrace(16901, c, r, &v); } break;
+        case 2: { long at_ = R(2) ? (long)stacks[0] + R(65536) : (long)(R(2) ? (void *)body : buf); errno = 0; long w = ptrace(1, c, at_, 0); if (!errno && R(2)) ptrace(4, c, at_, w); break; }
+        case 3: ptrace(R(2) ? 7 : 24, c, 0, R(4) ? 0 : R(65)); break;
+        case 4: ptrace(9, c, 0, R(5) ? 0 : R(65)); break;
+        case 5: ptrace(req[R(N(req))], c, R(2) ? 0 : R(128), R(2) ? (long)area : (long)R(64)); break;
+        case 6: ptrace(16907, c, 0, 0), kill(c, R(2) ? SIGSTOP : SIGCONT); break;
+        }
+    }
+    if (R(3)) ptrace(17, c, 0, R(4) ? 0 : R(65));
+    kill(c, SIGKILL), waitpid(c, &st, __WALL);
+}
+
+static void watch(void) {
+    static const unsigned init[] = { 0x200, 0x200, 0xe00, 0x1e00, 0x600, 0, 4, 8, 0x80, 0x2200 };
+    unsigned w = init[R(N(init))] | (R(3) ? 2 : 0) | (R(4) ? 0 : 0x30);
+    int f = syscall(SYS_fanotify_init, w, O_RDWR), i = inotify_init1(IN_NONBLOCK), e = epoll_create1(0), u = syscall(SYS_userfaultfd, 0x801 | (R(2) ? O_CLOEXEC : 0));
+    for (int k = 1 + R(4); k; k--) syscall(SYS_fanotify_mark, f, (R(5) ? 1 : 1 << R(8)) | (R(2) ? 0 : 1u << (R(2) ? 4 : R(9))) | (R(8) ? 0 : 0x200), R(3) ? 0xfebull | 0x48000000 : rnd() & 0x5a3fffffull, AT_FDCWD, R(2) ? "." : leaf());
+    inotify_add_watch(i, R(2) ? "." : leaf(), R(2) ? 0xfff : rnd());
+    struct epoll_event v = { rnd() & 0xf000201f, { 0 } };
+    for (int k = R(6); k; k--) epoll_ctl(e, 1 + R(3), R(3) ? fds[R(nfd)] : R(2) ? f : i, &v);
+    if (u >= 0) { // 足りないページを、自分で入れる
+        uint64_t api[3] = { 0xaa, R(2) ? 0 : rnd() & 0x1ffff, 0 };
+        char *p = mmap(0, 65536, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        struct { uint64_t s, l, m, o; } r = { (long)p, 65536, R(3) ? 1 : R(8), 0 };
+        struct { uint64_t d, s, l, m, c; } c = { (long)p + 4096 * R(16), (long)buf, 4096 * (1 + R(3)), R(2) ? 0 : R(4), 0 };
+        ioctl(u, 0xc018aa3f, api), ioctl(u, 0xc020aa00, &r), ioctl(u, 0xc028aa03, &c);
+        ioctl(u, 0xc020aa04, &c), ioctl(u, 0xc018aa06, &c), ioctl(u, 0x8010aa02, &c), ioctl(u, 0x8010aa01, &r), read(u, buf, 100), munmap(p, 65536);
+    }
+    for (int k = 1 + R(3); k; k--) files();
+    struct { int fd; uint32_t r; } a;
+    int n = read(f, buf, 4000);
+    for (struct fanotify_event_metadata { uint32_t len; uint8_t v, r; uint16_t ml; uint64_t mask; int32_t fd, pid; } *m = (void *)buf; n >= 24 && m->len >= 24 && m->len <= n; n -= m->len, m = (void *)((char *)m + m->len)) if (m->fd >= 0) a.fd = m->fd, a.r = 1 + R(2), (void)!write(f, &a, 8), close(m->fd);
+    read(i, buf, R(3000)), epoll_wait(e, (void *)buf, 1 + R(20), 0);
+    char p[40];
+    snprintf(p, 40, "/proc/self/fdinfo/%d", R(3) == 0 ? f : R(2) ? i : e);
+    int q = open(p, O_RDONLY);
+    read(q, buf, 3000), close(q), close(e), close(u), R(2) ? close(i) : keep(i), R(2) ? close(f) : keep(f);
+}
+
+static void counts(void) {
+    struct { uint32_t type, size; uint64_t config, period, sample, read, flags; uint32_t wake, bp; uint64_t c1, c2, br; uint32_t rest[10]; } a = { R(3) ? 1 : R(6), R(4) ? 112 : R(136), R(12), R(2) ? 0 : 1 + R(100000), rnd() & 0x3ffff, R(32), (R(2) ? 1 : 0) | (R(2) ? 0x60 : rnd() & 0xffffff) };
+    if (a.type == 5) a.config = 0, a.bp = 1 + R(4), a.c1 = R(2) ? (long)buf + R(64) : (long)body, a.c2 = 1 << R(4);
+    if (a.type == 2) a.config = R(400);
+    int e = syscall(SYS_perf_event_open, &a, R(4) ? 0 : -1, R(3) ? -1 : R(4), -1, R(9)), g = syscall(SYS_perf_event_open, &a, 0, -1, R(2) ? e : -1, 0);
+    char *p = mmap(0, 4096 * 5, 3, MAP_SHARED, e, 0);
+    for (int k = R(9); k; k--) switch (R(4)) {
+        case 0: ioctl(e, 0x2400 | R(12), R(3) ? 0 : (long)buf); break;
+        case 1: read(R(2) ? e : g, buf, R(200)); break;
+        case 2: files(); break;
+        case 3: if (p != MAP_FAILED) *(uint64_t *)(p + 1032) = R(2) ? *(uint64_t *)(p + 1024) : few(); break;
+    }
+    if (p != MAP_FAILED) munmap(p, 4096 * 5);
+    close(e), R(3) ? close(g) : keep(g);
+}
+
+static void swapping(void) {
+    int f = open("/fz/sw", O_RDWR | O_CREAT, 0600);
+    static uint32_t h[1024];
+    h[256] = 1, h[257] = R(6) ? 511 : R(2000), h[258] = 0, memcpy((char *)h + 4086, "SWAPSPACE2", 10);
+    posix_fallocate(f, 0, 2 << 20), pwrite(f, h, 4096, 0), fsync(f);
+    swapon("/fz/sw", R(3) ? 0 : rnd() & 0x7ffff);
+    char *p = mmap(0, 1 << 20, 3, (R(3) ? MAP_PRIVATE : MAP_SHARED) | MAP_ANONYMOUS, -1, 0);
+    memset(p, 7, 1 << 20), madvise(p, 1 << 20, 21);
+    for (int k = R(12); k; k--) switch (R(6)) {
+        case 0: case 1: p[R(1 << 20)]++; break;
+        case 2: madvise(p + R(200) * 4096, 4096 * (1 + R(50)), R(2) ? 21 : R(2) ? 4 : 20); break;
+        case 3: if (!syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0)) p[R(1 << 20)]++, _exit(0); break;
+        case 4: if (R(3)) ftruncate(f, R(3 << 20)); else (void)!write(f, buf, 5000); break;
+        case 5: mlock(p + R(200) * 4096, 40960), munlock(p, 1 << 20); break;
+    }
+    if (R(4)) swapoff("/fz/sw");
+    munmap(p, 1 << 20), close(f); // (消すのは fresh_net: スワップに使っているものを消すと、外せなくなる)
+}
+
+// 手順のいるもの (箱の中の人にも、root にも届く面)
+static void craft(void) {
+    switch (R(12)) {
+    case 0: case 1: case 2: served(); break;
+    case 3: case 4: case 5: nets(); break;
+    case 6: case 7: mounts(); break;
+    case 8: traced(); break;
+    case 9: watch(); break;
+    case 10: counts(); break;
+    case 11: real_root ? swapping() : watch(); break;
+    }
+}
+
 static void deed(void) {
     switch (R(12)) {
     case 0: case 1: case 2: case 3: case 4: files(); break;
@@ -671,6 +1142,7 @@ static void steps(const struct prog *p, int verbose) {
         int what = R(20);
         if (what < 2) shaped();
         else if (what < 10) deed();
+        else if (what < 13) craft();
         else call(-1, verbose, k, p->tweak[k]);
     }
 }
@@ -705,6 +1177,7 @@ static void one(uint64_t seed, const struct prog *p, int verbose, int calm) {
         if (i % 3 == 0 && !madvise(buf, 4096, MADV_NORMAL)) fill();
         if (!R(12)) shaped();
         if (!R(12)) deed();
+        if (!R(40)) craft();
         call(only, verbose, i, 0);
     }
 }
@@ -854,6 +1327,9 @@ static int gone(const char *p, const struct stat *s, int how, struct FTW *f) {
 
 static int empty(const char *p, const struct stat *s, int how, struct FTW *f) { return how == FTW_DP && rmdir(p), 0; }
 
+static long heavy;
+static int weigh(const char *p, const struct stat *s, int how, struct FTW *f) { heavy += s->st_blocks / 2; if (s->st_blocks > 2000) printf("  mem: %s %ld kB\n", p, (long)s->st_blocks / 2); return 0; }
+
 static void clean(const char *in, uint64_t seed) {
     char d[64];
     snprintf(d, sizeof d, "%s/fz%llx", in, (unsigned long long)seed);
@@ -906,16 +1382,26 @@ static void fresh_net(void) {
     struct ifreq lo = { .ifr_name = "lo", .ifr_flags = IFF_UP };
     uint32_t m[15] = { 20, 16 | 1 << 16, 1, 0, 10 << 24, 20, (10 << 8 | 2) | 1 << 16, 2, 0, 0, 20, 17 | 1 << 16, 3, 0, 10 << 24 };
     (void)!send(s, m, sizeof m, MSG_DONTWAIT), ioctl(up, SIOCSIFFLAGS, &lo), close(up), close(s);
+    link_set("eth0", 0, 0, 1), addr_set(if_nametoindex("eth0"), ME, 0), route_set(0, 0, GATE, 0, 0);
+    swapoff("/fz/sw"), unlink("/fz/sw");
+    // 列が AUTOCLEAR を消した loop は、つないだファイルと、そのファイルのあるマウントを持ったままのこる: 外して、装置も消す
+    DIR *d = opendir("/dev");
+    int ctl = open("/dev/loop-control", O_RDWR);
+    for (struct dirent *e; d && (e = readdir(d));) if (!strncmp(e->d_name, "loop", 4) && e->d_name[4] >= '0' && e->d_name[4] <= '9') {
+        int l = openat(dirfd(d), e->d_name, O_RDWR);
+        ioctl(l, 0x4c01), close(l), ioctl(ctl, 0x4c81, atoi(e->d_name + 4)); // LOOP_CLR_FD、LOOP_CTL_REMOVE
+    }
+    close(ctl), d && closedir(d);
 }
 
-// 1 つの列 (とその片づけ) が 10 秒で終わらない: のこっている人が何を待っているかを書いて、止める
+// 1 つの列 (とその片づけ) が 30 秒で終わらない (答えない FUSE を待つ人は 5 秒ずつかかる): のこっている人が何を待っているかを書いて、止める
 static void over(int s) {
     printf("  cov: the program does not end\n"), left(), printf("fuzz: stuck\n");
     sync(), reboot(RB_POWER_OFF);
 }
 
 static void run(const struct prog *p) {
-    if (getpid() == 1) signal(SIGALRM, over), alarm(10);
+    if (getpid() == 1) signal(SIGALRM, over), alarm(30);
     pid_t k = start(p->open, p, 0), q;
     while ((q = waitpid(-1, 0, 0)) > 0 && q != k) ;
     clean(p->how & 2 ? "/fz" : "/tmp", p->open);
@@ -953,6 +1439,7 @@ static void grow(double secs, uint64_t seed) {
         printf("  %ld runs of the program\n", runs);
         return;
     }
+    f = open("/proc/ai/ctl", O_WRONLY), (void)!write(f, "heap trace on", 13), close(f);
     f = open("/corpus", O_RDONLY), fresh(&seen, &all);
     while (now() - t0 < secs && n < PAGES * 10) {
         int given = f >= 0 && read(f, now_, sizeof old) == sizeof old && now_->n - 1u < STEPS;
@@ -1008,7 +1495,7 @@ int main(int c, char **v) {
     long before = 0;
     double t0 = now(), slow = 0;
     long rounds = 0, stuck = 0;
-    if (!n) grow(secs, seed), secs = 0;
+    if (!n) before = avail("MemAvailable:"), meminfo(mem0), grow(secs, seed), secs = 0;
     struct prog *given = 0;
     struct stat gs;
     int gf = open("/corpus", O_RDONLY), many = 0;
@@ -1043,6 +1530,14 @@ int main(int c, char **v) {
     for (int i = 1; i < KINDS; i++) printf(" %s %ld of %ld", kinds[i], count[i * 2], count[i * 2] + count[i * 2 + 1]);
     puts("");
     meminfo(mem1), changed();
+    if (before - after > 65536) {
+        heavy = 0, nftw("/tmp", weigh, 16, FTW_PHYS), printf("  mem: %ld kB in /tmp\n", heavy);
+        for (int i = 0; i < 2; i++) { // aios: カーネルのどこが持っているか
+            int f = open(i ? "/proc/ai/heap" : "/proc/ai/mem", O_RDONLY), q = read(f, msg, sizeof msg - 1);
+            msg[q > 0 ? q : 0] = 0, close(f);
+            for (char *l = strtok((char *)msg, "\n"); l; l = strtok(0, "\n")) printf("  mem: %.600s kB\n", l);
+        }
+    }
     stuck += left();
     printf("%s\n", stuck ? "fuzz: stuck" : "fuzz: alive");
     if (getpid() == 1) sync(), reboot(RB_POWER_OFF);

@@ -1557,8 +1557,6 @@ impl crate::vfs::Inode for NsInode {
     }
 }
 
-/// /proc/PID/ns/KIND を開いたもの: (名前 "uts:[N]", nsfs の口)。pid はそのプロセスのもの、pid_for_children はこれから
-/// 作る子のもの
 /// nsfs の口のマウントの namespace (statmount と listmount の mnt_ns_fd)。nsfs でないか、ほかの種類なら None (EINVAL)
 pub fn mnt_ns_of(ino: &crate::vfs::InodeRef) -> Option<Rc<crate::vfs::MountNs>> {
     match &ino.as_any().downcast_ref::<NsInode>()?.which {
@@ -1567,6 +1565,16 @@ pub fn mnt_ns_of(ino: &crate::vfs::InodeRef) -> Option<Rc<crate::vfs::MountNs>> 
     }
 }
 
+/// ino が、マウントの表にいない nsfs の口 (/proc/PID/ns/X と、それを開いた fd。path はその名前 "net:[N]") なら、その名前。どこかに
+/// bind したもの (path はそこ) は、そのマウントの中のふつうのもの
+pub fn bare(ino: &crate::vfs::InodeRef, path: &str) -> Option<alloc::string::String> {
+    let w = &ino.as_any().downcast_ref::<NsInode>()?.which;
+    let name = alloc::format!("{}:[{}]", w.name(), w.id());
+    (crate::home::split(path).is_none_or(|(m, _)| m == 0) && crate::home::plain(path) == name).then_some(name)
+}
+
+/// /proc/PID/ns/KIND を開いたもの: (名前 "uts:[N]", nsfs の口)。pid はそのプロセスのもの、pid_for_children はこれから
+/// 作る子のもの
 pub fn ns_file(kind: &str, p: &crate::proc::Proc) -> (alloc::string::String, crate::vfs::InodeRef) {
     let n = &p.cred.ns;
     let w = match kind {
