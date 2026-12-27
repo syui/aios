@@ -2974,9 +2974,9 @@ pub fn linkat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) ->
     let turn = crate::smp::turn();
     ino.ready(vfs::Soon::Attr);
     if crate::smp::turn() != turn {
-        proc::ready_together(|| {
-            p.dir.ready(vfs::Soon::Create(&p.name, false));
-            ino.ready(vfs::Soon::Attr);
+        proc::ready_together(|again| {
+            vfs::ready_or_again(&p.dir, vfs::Soon::Create(&p.name, false), again);
+            vfs::ready_or_again(&ino, vfs::Soon::Attr, again);
         });
         if p.dir.lookup(&p.name).is_ok() {
             return Err(-EEXIST);
@@ -3031,9 +3031,9 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     o.name_ok()?;
     // 行き先を先に: 書きだまりを待って、長く眠ることがある (そのあいだに、先に読んだものは捨てられる)
     let (od, nd) = (o.dir.id(), n.dir.id());
-    let goes = |p: &vfs::Parent, to: u64| p.dir.ready(if od == nd { vfs::Soon::Look(&p.name) } else { vfs::Soon::Move(&p.name, to) });
-    proc::ready_together(|| {
-        n.dir.ready(vfs::Soon::Replace(&n.name));
+    proc::ready_together(|again| {
+        let goes = |p: &vfs::Parent, to: u64| vfs::ready_or_again(&p.dir, if od == nd { vfs::Soon::Look(&p.name) } else { vfs::Soon::Move(&p.name, to) }, again);
+        vfs::ready_or_again(&n.dir, vfs::Soon::Replace(&n.name), again);
         goes(&o, nd.1);
         if flags & RENAME_EXCHANGE != 0 {
             goes(&n, od.1);

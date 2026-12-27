@@ -243,6 +243,18 @@ fn run_batch(b: &[WriteJob], sleep: bool) -> Result<(), i64> {
     r
 }
 
+/// ファイルシステム fs の、書いた印のあるファイルの (inode の番号, はじめのページ, 終わりのページ)
+pub fn wrote_files(fs: usize) -> Vec<(u64, usize, usize)> {
+    let (mut v, mut from) = (Vec::new(), (fs, 0, 0));
+    while let Some(k) = WROTE.get().range(from..=(fs, u64::MAX, usize::MAX)).next() {
+        let last = WROTE.get().range(*k..=(fs, k.1, usize::MAX)).next_back().map_or(k.2, |l| l.2);
+        v.push((k.1, k.2, last));
+        let Some(next) = k.1.checked_add(1) else { break };
+        from = (fs, next, 0);
+    }
+    v
+}
+
 /// 書いた印のある鍵を、ファイル id のページ first から last まで (多くても max こ)
 fn wrote(id: (usize, u64), first: usize, last: usize, max: usize) -> Vec<FileKey> {
     WROTE.get().range((id.0, id.1, first)..=(id.0, id.1, last)).take(max).copied().collect()

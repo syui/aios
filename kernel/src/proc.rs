@@ -5968,16 +5968,17 @@ pub fn io_restart<R>(mut f: impl FnMut() -> R) -> R {
 }
 
 /// f (先に眠って読んでおくもの: Inode::ready) を、大きなロックを 1 度も放さずに終わるまでくり返す。あとの 1 つを読むのに眠るあいだに、
-/// はじめの 1 つの読んだものが、また捨てられていることがある。もどったときには、みなキャッシュにある (ready は、書き残しが減るのも
-/// 待つので、いつも放すほど混んでいるなら、8 回であきらめる)
-pub fn ready_together(mut f: impl FnMut()) {
+/// はじめの 1 つの読んだものが、また捨てられていることがある。もどったときには、みなキャッシュにある。f の引数は、2 度めからか
+/// (vfs::ready_or_again: 書き残しが減るのを待つのは 1 度だけ)。前は 8 回であきらめていて、キャッシュを捨てつづける人がいると、
+/// 数千回に 1 度はそのまま進んだ。2 度めでもそろわなければ、捨てる人に待ってもらう
+pub fn ready_together(mut f: impl FnMut(bool)) {
     let mut _starved = None;
-    for i in 0..8 {
-        if i == 2 {
+    for k in 0..256 {
+        if k == 2 {
             _starved = Some(Starved::new());
         }
         let turn = crate::smp::turn();
-        f();
+        f(k > 0);
         if crate::smp::turn() == turn {
             break;
         }

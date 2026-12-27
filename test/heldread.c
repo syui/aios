@@ -136,7 +136,7 @@ static int rest(const char *d, int i, const char *self) {
     snprintf(a, sizeof a, "%s/r/n%d", d, i % 30), snprintf(b, sizeof b, "%s/r/dir%d", d, i % 6);
     long got = 0;
     errno = 0;
-    switch (i % 24) {
+    switch (i % 25) {
     case 0: if ((fd = open(a, O_RDWR | O_CREAT | O_SYNC, 0644)) >= 0) got = write(fd, buf, 7000) != 7000, close(fd); break;
     case 1: if ((fd = open(a, O_RDWR | O_CREAT, 0644)) >= 0) got = pwrite(fd, buf, 9000, i * 777) != 9000 || sync_file_range(fd, 0, 0, 7), close(fd); break;
     case 2: got = chown(a, i % 3, i % 5) && errno != ENOENT; break;
@@ -173,9 +173,17 @@ static int rest(const char *d, int i, const char *self) {
         break;
     case 21: if ((fd = open(a, O_RDONLY)) >= 0) { struct { struct fiemap f; struct fiemap_extent e[20]; } q = {{.fm_length = ~0ull, .fm_extent_count = 20, .fm_flags = FIEMAP_FLAG_SYNC}}; got = ioctl(fd, FS_IOC_FIEMAP, &q), close(fd); } break;
     case 22: fd = open(d, O_RDONLY | O_DIRECTORY), got = fsync(fd) || syncfs(fd), close(fd); break;
+    case 24: // とっただけで書いていないものと、終わりの先にとったもの、ばらばらなものを消す
+        for (int k = 0; k < 3; k++) {
+            snprintf(b, sizeof b, "%s/r/z%d", d, k);
+            if ((fd = open(b, O_RDWR | O_CREAT, 0644)) < 0) continue;
+            for (int j = 0; j < (k == 2 ? 12 : 1); j++) got |= fallocate(fd, k ? FALLOC_FL_KEEP_SIZE : 0, j * 400000L, 200000);
+            close(fd), got |= unlink(b);
+        }
+        break;
     case 23: rmdir(b), unlink(a), got = mknod(a, S_IFIFO | 0600, 0) || unlink(a); break;
     }
-    if (got) bad++, printf("  FAIL other %d: %s\n", i % 24, strerror(errno));
+    if (got) bad++, printf("  FAIL other %d: %s\n", i % 25, strerror(errno));
     return bad;
 }
 
@@ -209,10 +217,12 @@ int main(int argc, char **argv) {
         for (;; usleep(300)) put("/proc/sys/vm/drop_caches", "3\n"), n[1]++;
     for (int p = 0; p < 5; p++) waitpid(c[p], &st, 0), bad += st != 0;
     kill(k, SIGKILL), waitpid(k, 0, 0);
+    snprintf(cmd, sizeof cmd, "rm -rf %s", d);
+    // のこりをみな消すのも
+    put("/proc/sys/vm/drop_caches", "3\n");
+    if (system(cmd)) bad++;
     long got = held() - h;
     printf("%d + %d rounds, %d times without a cache, %ld waits for the disk with the kernel lock held\n", n[0], n[2], n[1], got);
-    snprintf(cmd, sizeof cmd, "rm -rf %s", d);
-    if (system(cmd)) bad++;
     if (got > 0) bad++, printf("  FAIL the kernel lock was held: %s", who);
     printf("heldread: %d failed\n", bad);
     return bad != 0;

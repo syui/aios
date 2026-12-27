@@ -728,6 +728,8 @@ pub trait Inode {
     }
     /// これからすること (Soon) が読むブロックを、先にキャッシュへ。眠る (proc::io_restart)。何も変えない
     fn ready(&self, _what: Soon) {}
+    /// ready を、眠ったあとにもう 1 度 (proc::ready_together): 捨てられたものを読むだけで、書き残しが減るのは待たない
+    fn ready_again(&self, _what: Soon) {}
     // ---- 呼ぶと眠るもの (FUSE: 答えはサーバーから。fuse.rs) ----
     /// 書けないファイルシステムか (ntfs3): 書けるように付けなおしても、読むだけのまま (Linux の squashfs_reconfigure)
     fn always_ro(&self) -> bool {
@@ -881,6 +883,13 @@ pub enum Soon<'a> {
     Punch(usize, usize),
     /// 拡張属性を引く (true なら変える)
     Xattr(bool),
+    /// 名前のもうないこの inode を、ブロックごと返す
+    Gone,
+}
+
+/// ready か、2 度めからは ready_again (proc::ready_together の中で)
+pub fn ready_or_again(ino: &InodeRef, what: Soon, again: bool) {
+    if again { ino.ready_again(what) } else { ino.ready(what) }
 }
 
 impl Soon<'_> {
