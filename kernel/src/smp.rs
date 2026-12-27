@@ -245,8 +245,8 @@ static TRADE: AtomicBool = AtomicBool::new(false);
 static LATE: AtomicU64 = AtomicU64::new(3_000);
 /// 札をとりかえた数 (/proc/bkl)
 pub static TRADES: AtomicU64 = AtomicU64::new(0);
-/// 時計を読む前に、空いているのを見る回数 (x86 の pause は 0.1 µs ほど。aarch64 の wfe は、だれも放さなければ 0.1 ms ごとに起きる)
-const LOOKS: u32 = if cfg!(target_arch = "x86_64") { 16 } else { 2 };
+/// 時計を読む前に、空いているのを見る回数
+const LOOKS: u32 = crate::arch::WAIT_LOOKS;
 
 /// 番号 turn の番で、空いていれば取る
 #[inline(always)]

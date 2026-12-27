@@ -45,6 +45,9 @@ pub fn flush_dcache(va: usize, len: usize) {
     unsafe { asm!("dsb sy", options(nostack)) };
 }
 
+/// 時計を読む前に wait_event を呼ぶ回数 (だれも起こさなければ、1 回は 0.1 ms)
+pub const WAIT_LOOKS: u32 = 2;
+
 /// ほかの CPU が send_event するまで休む (ひとりでに起きることもある: 呼ぶ側が条件を見なおす)
 #[inline(always)]
 // [lockless]

@@ -31,7 +31,7 @@ impl Marks {
     /// id の 2 つのビット (語の番号と、その中の印)。hash の、vm::mapped が見ないところから: 両方がいっしょに重ならないように
     // [lockless]
     fn bits(id: Id) -> [(usize, u64); 2] {
-        let h = crate::vfs::ino_hash(id);
+        let h = crate::vfs::ino_hash(crate::vfs::ino_key(id));
         [h >> 44 & 0xff, h >> 36 & 0xff].map(|b| ((b >> 6) as usize, 1 << (b & 63)))
     }
 

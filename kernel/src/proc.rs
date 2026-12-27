@@ -272,20 +272,66 @@ pub struct Fd {
     pub cloexec: bool,
 }
 
+/// cwd か根 (Linux の fs_struct の pwd と root) と、CHAIRS に数えたところ: rmdir が、だれかのいるディレクトリかを、みなを見て回らずに知る
+/// (seated)
+struct Chair(Spot, Option<u16>);
+
+/// inode の hash ごとに、いくつあるか
+static CHAIRS: [core::sync::atomic::AtomicU32; 4096] = [const { core::sync::atomic::AtomicU32::new(0) }; 4096];
+
+impl Chair {
+    fn new(s: Spot) -> Chair {
+        let i = (s.mnt() != 0).then(|| Chair::slot(s.key()));
+        if let Some(i) = i {
+            CHAIRS[i as usize].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        Chair(s, i)
+    }
+
+    fn root() -> Chair {
+        Chair(Spot::root(), None)
+    }
+
+    fn slot(key: u64) -> u16 {
+        (crate::vfs::ino_hash(key) >> 52) as u16
+    }
+}
+
+impl core::ops::Deref for Chair {
+    type Target = Spot;
+    fn deref(&self) -> &Spot {
+        &self.0
+    }
+}
+
+impl Clone for Chair {
+    fn clone(&self) -> Chair {
+        Chair::new(self.0.clone())
+    }
+}
+
+impl Drop for Chair {
+    fn drop(&mut self) {
+        if let Some(i) = self.1 {
+            CHAIRS[i as usize].fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 /// fd テーブルとカレントディレクトリ (先頭 / なし)。写すのは copy だけ
 pub struct Files {
     pub fds: Vec<Option<Fd>>,
     /// これより下の fd はみな埋まっている: 空きはここからさがす (Linux の fdtable の next_fd。1 万本のつながりを持つものが、
     /// 開くたびにはじめから見て回らないように)。空けた人が下げる (freed)
     low: Seen,
-    cwd: Spot,
+    cwd: Chair,
     /// いまのディレクトリの inode (Linux の fs->pwd の dentry のかわり: chdir と fchdir で持つ。None はまだ引いていない)。
     /// 消されたか (リンクが 0) を getcwd が見る (パスは同じ名前で作りなおされたものを指すかもしれない)
     pub cwd_ino: Option<crate::vfs::InodeRef>,
     /// cwd があるのをたしかめたときの vfs::dirs_gone (大きなロックなしの getcwd は、それからディレクトリが消えていなければ見ない)
     pub cwd_seen: Seen,
     /// chroot のルート (Spot::root() なら、していない。fork と exec で受けつぐ)
-    root: Spot,
+    root: Chair,
     /// chroot しているとき、root の inode (名前ではたどれなくなることがある)
     pub root_ino: Option<crate::vfs::InodeRef>,
     /// RLIMIT_NOFILE のソフトの上限 (fork と exec で受けつぐ)
@@ -457,15 +503,23 @@ impl Gate {
 /// 表には写す前のものがのこるので、写したほうのものに
 fn own(s: &Spot) -> alloc::borrow::Cow<'_, Spot> {
     use alloc::borrow::Cow;
-    let me = current();
+    let (me, now) = (current(), s.now());
     match &me.cred.ns.mnt {
-        Some(ns) if s.mnt() != 0 && !me.files.as_ref().is_some_and(|f| f.private()) && !s.clear(ns.id, crate::vfs::mounts_ver()) => {
-            let mut c = s.clone();
+        Some(ns) if s.mnt() != 0 && !me.files.as_ref().is_some_and(|f| f.private()) && !now.clear(ns.id, crate::vfs::mounts_ver()) => {
+            let mut c = Spot::clone(&now);
             crate::vfs::follow(ns, &mut c);
-            if c.mnt() == s.mnt() { Cow::Borrowed(s) } else { Cow::Owned(c) }
+            if c.mnt() == s.mnt() { now } else { Cow::Owned(c) }
         }
-        _ => Cow::Borrowed(s),
+        _ => now,
     }
+}
+
+/// 名前 path の、inode ino (わかれば) のところ
+fn chair(path: String, ino: &Option<crate::vfs::InodeRef>) -> Chair {
+    Chair::new(match ino {
+        Some(i) => Spot::of(path, i),
+        None => Spot::new(path),
+    })
 }
 
 impl Files {
@@ -508,7 +562,7 @@ impl Files {
     /// (statc::usable) で読んでいるあいだは待つ (前のものは門の外で落とす)。ino はそのディレクトリ (None ならパスから
     /// あとで引く: マウントを動かしたときなど)
     pub fn set_cwd_at(&mut self, cwd: String, ino: Option<crate::vfs::InodeRef>) {
-        let cwd = Spot::new(cwd);
+        let cwd = chair(cwd, &ino);
         let old = {
             let _w = self.gate.write();
             self.cwd_seen.set(0);
@@ -530,7 +584,7 @@ impl Files {
 
     /// chroot のルートを変える (set_cwd と同じく門を通して)
     pub fn set_root(&mut self, root: String, ino: Option<crate::vfs::InodeRef>) {
-        let root = if root.is_empty() { Spot::root() } else { Spot::new(root) };
+        let root = if root.is_empty() { Chair::root() } else { chair(root, &ino) };
         let old_ino = core::mem::replace(&mut self.root_ino, ino.filter(|_| !root.is_root()));
         let old = {
             let _w = self.gate.write();
@@ -542,7 +596,29 @@ impl Files {
 
     /// いまのディレクトリ (いまのプロセスの文字。先頭 / なし)
     pub fn cwd(&self) -> String {
+        // 名前が変わっていれば、覚えも直す: つぎからは、大きなロックなしの道でも引ける
+        if self.cwd.stale()
+            && let Some(f) = current().files.as_ref().map(|f| f.get()).filter(|f| core::ptr::eq(*f, self))
+        {
+            let _w = f.gate.write();
+            f.cwd.0.settle();
+        }
         own(&self.cwd).here().into_owned()
+    }
+
+    /// cwd と根と、from からの n こまでの fd の名前を、いまのものに (settle_names)。(変わるか, みな直せたか)
+    fn settle(&mut self, from: usize, n: usize, apply: bool) -> (bool, bool) {
+        let mut r = (false, true);
+        let _w = self.gate.write();
+        let _s = self.shelf.hold();
+        for s in [&mut self.cwd, &mut self.root].into_iter().filter(|s| from == 0 && s.stale()) {
+            r.0 = true;
+            if apply {
+                s.0.settle();
+            }
+        }
+        self.fds.iter().skip(from).take(n).flatten().for_each(|fd| crate::file::settle(&fd.file, apply, &mut r));
+        r
     }
 
     /// いまのディレクトリの覚え (大きなロックなしの道から)
@@ -569,8 +645,8 @@ impl Files {
     /// マウントの namespace を写して入った人の cwd と根を、写したほうへ
     pub fn follow(&mut self, ns: &crate::vfs::MountNs) {
         let _w = self.gate.write();
-        crate::vfs::follow(ns, &mut self.cwd);
-        crate::vfs::follow(ns, &mut self.root);
+        crate::vfs::follow(ns, &mut self.cwd.0);
+        crate::vfs::follow(ns, &mut self.root.0);
     }
 
     /// ほかのプロセスの表から写す (procfs、pidfd_getfd)。持ち主は大きなロックなしで fd を置いたり棚へしまったり
@@ -1795,91 +1871,102 @@ pub fn each_spot(f: &mut dyn FnMut(&Spot)) {
     }
 }
 
-/// 最後の名前が name のディレクトリを cwd か根にしているプロセスがいるか (vfs::removed の前に。ほかの namespace や chroot でも、
-/// 最後の名前は同じ)
-pub fn cwd_named(name: &str) -> bool {
-    let is = |s: &Spot| s.text().rsplit('/').next() == Some(name);
-    live().filter(|p| p.state != State::Zombie).any(|p| p.files.as_ref().is_some_and(|f| is(&f.get().cwd) || is(&f.get().root)))
+/// ディレクトリ id を、だれかが cwd か根にしているか (hash が同じほかのものなら、していなくても true)
+pub fn seated(id: (usize, u64)) -> bool {
+    CHAIRS[Chair::slot(crate::vfs::ino_key(id)) as usize].load(core::sync::atomic::Ordering::Relaxed) != 0
 }
 
-/// 覚えているところの書きかえ (vfs の renamed、removed、pivot_root、move_mount)
-pub struct Turn<'a> {
-    /// 開いたもの、写したもの、動かしているプログラム、cwd、根の、新しいところ (変わらなければ None): (見る人のマウントの namespace,
-    /// cwd か根か, いまのところ, わかれば inode の id)
-    #[allow(clippy::type_complexity)]
-    pub spot: &'a dyn Fn(u64, bool, &Spot, Option<(usize, u64)>) -> Option<Spot>,
-    /// 名前の変わるもののあるディレクトリの印 (vm::dir_bit。空なら写したものはみな見る)
-    pub dirs: &'a [u8],
-}
-
-/// どのプロセスの覚えているところも、t で書きかえる。apply がなければ何も変えずに、変わるものがあるかだけを答える (1 つ見つけたら
-/// 終わる)。apply は membarrier::stopped の中で: 大きなロックなしの道は、分けていない表の cwd とパスを、門を通らずに読む。もう使わない
-/// inode は apply に入れる (捨てると眠るかもしれないので、stopped を出てから)
-pub fn turn(t: &Turn, apply: Option<&mut Vec<crate::vfs::InodeRef>>) -> bool {
-    let mut unused = Vec::new();
-    let (apply, old) = (apply.is_some(), apply.unwrap_or(&mut unused));
-    let walk = mm_id();
-    // 同じ OpenFile がいくつもの表にある (fork、dup): 入れかえのとき、2 度変えるともどってしまう
-    let mut done = alloc::collections::BTreeSet::new();
-    let mut hit = false;
-    for p in live() {
-        if p.state == State::Zombie {
-            continue;
-        }
-        let ns = p.cred.ns.mnt_id();
-        let mut open = |of: &FileRef| {
-            let key = Rc::as_ptr(of) as *const u8;
-            if done.contains(&key) || !crate::file::turn(of, &|s, id| (t.spot)(ns, false, s, Some(id)), apply) {
-                return false;
-            }
-            done.insert(key);
-            true
-        };
-        if let Some(files) = &p.files
-            && first_seen(&mut files.get().walked, walk)
-        {
+/// どのプロセスの cwd と根も、seat の言うところへ (変わらなければ None: Linux の chroot_fs_refs)。seat には、見る人のマウントの namespace と、
+/// いまのところを。変わるものがあるときだけ、ほかの CPU を止めて書きかえる: 大きなロックなしの道は、分けていない表の cwd を、門を通らずに読む
+pub fn reseat(seat: &dyn Fn(u64, &Spot) -> Option<Spot>) {
+    // もう使わない inode は、止めているあいだに捨てない (捨てると眠るかもしれない)
+    let mut old = Vec::new();
+    let mut go = |apply: bool| {
+        let (walk, mut hit) = (mm_id(), false);
+        for p in live() {
+            let Some(files) = p.files.as_ref().filter(|_| p.state != State::Zombie) else { continue };
             let f = files.get();
+            if !first_seen(&mut f.walked, walk) {
+                continue;
+            }
             let _w = f.gate.write();
-            let _s = f.shelf.hold();
-            // ほかのマウントへ行ったら、そこにあるものも変わった (inode は引きなおす)
             for (s, ino) in [(&mut f.cwd, &mut f.cwd_ino), (&mut f.root, &mut f.root_ino)] {
-                if let Some(n) = (t.spot)(ns, true, s, ino.as_ref().map(|i| i.id())) {
-                    hit = true;
-                    if apply {
-                        if n.mnt() != s.mnt() {
-                            old.extend(ino.take());
-                        }
-                        *s = n;
-                    }
-                }
-            }
-            if apply {
-                f.cwd_seen.set(0);
-            }
-            for fd in f.fds.iter().flatten() {
-                hit |= open(&fd.file);
-            }
-        }
-        if let Some(mm) = &p.mm
-            && first_seen(&mut mm.get().walked, walk)
-        {
-            let m = mm.get();
-            if let Some(n) = (t.spot)(ns, false, &m.exe, Some(m.exe_id)) {
+                let Some(n) = seat(p.cred.ns.mnt_id(), &s.now()) else { continue };
                 hit = true;
                 if apply {
-                    m.exe = Rc::new(n);
+                    // ほかのマウントへ行ったら、そこにあるものも変わった (inode は引きなおす)
+                    if n.mnt() != s.mnt() {
+                        old.extend(ino.take());
+                    }
+                    *s = Chair::new(n);
+                    f.cwd_seen.set(0);
+                } else {
+                    return true;
                 }
             }
-            for of in &m.files {
-                hit |= open(of);
-            }
-            hit |= m.pt.turn_vmas(t.dirs, &|s, id| (t.spot)(ns, false, s, Some(id)), &mut open, apply);
         }
-        if hit && !apply {
-            return true;
+        hit
+    };
+    if go(false) {
+        crate::membarrier::stopped(|| go(true));
+    }
+}
+
+/// みなの覚えている名前 (cwd、根、開いたもの、写したもの、動かしているプログラム、送っている途中のもの) を、いまのものに (vfs::settle_names)。
+/// すこしずつ、ゆずりながら。使っている途中 (借りている) で直せないものがあれば false
+pub fn settle_names() -> bool {
+    /// 1 度に見る数
+    const SOME: usize = 256;
+    let (walk, mut all) = (mm_id(), true);
+    // 変わるものがあるときだけ、ほかの CPU を止めて
+    let mut each = |f: &mut dyn FnMut(bool) -> (bool, bool)| {
+        if f(false).0 {
+            all &= crate::membarrier::stopped(|| f(true)).1;
+        }
+        give_way();
+    };
+    for i in live_slots() {
+        // ゆずるあいだに終わったり、ほかのプロセスになったりするので、そのたびに見る。あとからできたものの名前は、新しい
+        let mut from = 0;
+        while let Some(f) = live_at(i).and_then(|p| p.files.as_ref()).map(|f| f.get())
+            && (from == 0 && first_seen(&mut f.walked, walk) || from != 0 && from < f.fds.len())
+        {
+            each(&mut |apply| f.settle(from, SOME, apply));
+            from += SOME;
+        }
+        let mut from = 0;
+        while let Some(m) = live_at(i).and_then(|p| p.mm.as_ref()).map(|m| m.get())
+            && (from != 0 || first_seen(&mut m.walked, walk))
+        {
+            let mut next = None;
+            each(&mut |apply| {
+                let mut r = (false, true);
+                if from == 0 {
+                    if m.exe.stale() {
+                        r.0 = true;
+                        if apply {
+                            m.exe = Rc::new(m.exe.now().into_owned());
+                        }
+                    }
+                    m.files.iter().for_each(|f| crate::file::settle(f, apply, &mut r));
+                }
+                next = m.pt.settle(from, SOME, apply, &mut r);
+                r
+            });
+            let Some(n) = next else { break };
+            from = n;
         }
     }
-    hit
+    let mut kept = Vec::new();
+    crate::file::each_kept(&mut |f| kept.push(f.clone()));
+    for some in kept.chunks(SOME) {
+        each(&mut |apply| {
+            let mut r = (false, true);
+            some.iter().for_each(|f| crate::file::settle(f, apply, &mut r));
+            r
+        });
+    }
+    all
 }
 
 /// 生きているプロセスの fd の表にある開いたファイルをみな f に (表ごとに 1 度。listns が nsfs の口を数える)。借りられない
@@ -2046,6 +2133,11 @@ impl Iterator for Bits {
 /// 印のついたスロットの番号を順に
 fn live_slots() -> impl Iterator<Item = usize> {
     (0..LIVE.get().top).flat_map(|w| Bits { base: w * 64, bits: LIVE.get().bits[w] })
+}
+
+/// スロット i のプロセス (空なら None): 見て回るとちゅうでゆずるもの
+fn live_at(i: usize) -> Option<&'static mut Proc> {
+    (LIVE.get().bits[i / 64] >> (i % 64) & 1 != 0).then(|| &mut procs()[i]).filter(|p| !matches!(p.state, State::Unused | State::Zombie))
 }
 
 // ---- 眠りの待ち行列 ----
@@ -2801,7 +2893,7 @@ pub fn user_init() {
     }
     let p = alloc_proc().expect("user_init: no proc slot");
     p.load_image(img);
-    let mut files = Files { fds: Vec::new(), low: Seen::default(), cwd: Spot::root(), root_ino: None, cwd_ino: None, cwd_seen: Seen::default(), root: Spot::root(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false, walked: 0 };
+    let mut files = Files { fds: Vec::new(), low: Seen::default(), cwd: Chair::root(), root_ino: None, cwd_ino: None, cwd_seen: Seen::default(), root: Chair::root(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false, walked: 0 };
     let console = file::new(Kind::Tty(crate::tty::console()), 2);
     for _ in 0..3 {
         let _ = files.add(console.clone(), false, 0);
@@ -4176,7 +4268,7 @@ fn empty_mm() -> Option<Shared<Mm>> {
 
 /// 空の fd の表
 fn empty_files() -> Shared<Files> {
-    Shared::new(Files { fds: Vec::new(), low: Seen::default(), cwd: Spot::root(), root_ino: None, cwd_ino: None, cwd_seen: Seen::default(), root: Spot::root(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false, walked: 0 })
+    Shared::new(Files { fds: Vec::new(), low: Seen::default(), cwd: Chair::root(), root_ino: None, cwd_ino: None, cwd_seen: Seen::default(), root: Chair::root(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false, walked: 0 })
 }
 
 /// tgid のプロセスに、まだ終わっていない (ゾンビでない) スレッドが代表のほかにいるか (Linux の !thread_group_empty)。
@@ -4504,7 +4596,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         let _p = crate::debug::span("proc:fork_files");
         let mut f = parent.files().copy()?;
         if has(CLONE_EMPTY_MNTNS) {
-            (f.root, f.root_ino, f.cwd, f.cwd_ino) = (Spot::root(), None, Spot::root(), None);
+            (f.root, f.root_ino, f.cwd, f.cwd_ino) = (Chair::root(), None, Chair::root(), None);
             f.cwd_seen.set(0);
         } else if has(crate::ns::CLONE_NEWNS)
             && let Some(ns) = &cred.ns.mnt

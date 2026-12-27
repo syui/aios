@@ -264,7 +264,7 @@ fn exec_depth(
 ) -> Result<Image, i64> {
     let cwd = crate::proc::current_cwd();
     let (exe, ino) = (t.exe, t.ino);
-    let at = Rc::new(Spot::new(exe.clone()));
+    let at = Rc::new(Spot::of(exe.clone(), &ino));
     ino.ready(crate::vfs::Soon::Xattr(false));
     let m = ino.meta();
     let (mut bprm, file) = match bprm {
@@ -354,7 +354,7 @@ fn exec_depth(
     let (entry, interp_base) = match &main.interp {
         Some(ip) => {
             let (ipath, iino) = open_interp(&cwd, ip)?;
-            let iat = Rc::new(Spot::new(ipath.clone()));
+            let iat = Rc::new(Spot::of(ipath.clone(), &iino));
             open_exec(&ipath)?;
             let ifile = exec_open(&ipath, Spot::clone(&iat), &iino)?;
             bprm.fatal |= !crate::security::bprm_mmap_file(&bprm, &ipath, iino.meta().uid);

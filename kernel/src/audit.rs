@@ -350,7 +350,7 @@ fn recv_head() -> String {
 fn comm_exe() -> (String, String) {
     let p = proc::current();
     let n = p.comm.iter().position(|&x| x == 0).unwrap_or(p.comm.len());
-    let exe = if p.mm.is_some() { untrusted(format!("/{}", crate::home::plain(p.mm().exe.text())).as_bytes()) } else { "(null)".into() };
+    let exe = if p.mm.is_some() { untrusted(format!("/{}", p.mm().exe.name()).as_bytes()) } else { "(null)".into() };
     (untrusted(&p.comm[..n]), exe)
 }
 

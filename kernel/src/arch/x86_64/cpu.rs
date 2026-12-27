@@ -135,6 +135,9 @@ pub fn flush_dcache(va: usize, len: usize) {
     unsafe { asm!("mfence", options(nostack, preserves_flags)) };
 }
 
+/// wait_event が 1 µs ほどになる回数 (pause は 0.1 µs より短い)
+pub const WAIT_LOOKS: u32 = 16;
+
 /// ほかの CPU を待って回るあいだの 1 回 (aarch64 の wfe のように眠るものはない)
 #[inline(always)]
 // [lockless]

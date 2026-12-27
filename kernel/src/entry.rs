@@ -162,8 +162,8 @@ const FAST_FETCHES: usize = 128;
 fn fast_fetch(want: proc::IoWant, nr: u64, a0: u64) -> bool {
     crate::smp::wake_deferred();
     proc::kernel_enter();
-    let cause = crate::smp::Cause::sys(nr, a0);
     let t0 = crate::smp::lock();
+    let cause = crate::smp::Cause::sys(nr, a0);
     crate::smp::seg_begin(&cause, t0);
     let sw = crate::smp::SWITCHES.load(Ordering::Relaxed);
     let ok = proc::fast_fetch(want);
@@ -181,8 +181,8 @@ fn fast_fetch(want: proc::IoWant, nr: u64, a0: u64) -> bool {
 #[cold]
 fn throttled(tf: &mut TrapFrame, nr: u64, a0: u64) {
     proc::kernel_enter();
-    let cause = crate::smp::Cause::sys(nr, a0);
     let t0 = crate::smp::lock();
+    let cause = crate::smp::Cause::sys(nr, a0);
     crate::smp::seg_begin(&cause, t0);
     let sw = crate::smp::SWITCHES.load(Ordering::Relaxed);
     crate::vfs::balance_dirty();
@@ -205,8 +205,8 @@ fn events_due_fast(cause: impl FnOnce() -> crate::smp::Cause) {
     if !crate::memcg::due() {
         return;
     }
-    let cause = cause();
     let t0 = crate::smp::lock();
+    let cause = cause();
     crate::smp::seg_begin(&cause, t0);
     crate::memcg::events_due();
     let t1 = crate::smp::timed_now();
