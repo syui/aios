@@ -680,7 +680,7 @@ pub struct OpenFile {
     reading: bool, // 位置を使っている途中 (pos_hold)
     /// 閉じたら棚 (Shelf) にしまってよい: ext4 のふつうのファイルを、読むだけの口で、ほかの印なしに開いたもの
     /// (sysfile::open_found がつける)
-    pub reuse: bool,
+    pub reuse: u32,
     /// flock か OFD ロックを置いたことがある (閉じるときに外す): 棚にはしまわない
     pub locked: bool,
     /// LSM (landlock) が開いたときに覚えたもの: 許されなかった TRUNCATE と IOCTL_DEV (デバイスだけ)。あとの ftruncate と
@@ -873,7 +873,7 @@ pub fn new(mut kind: Kind, flags: u32) -> FileRef {
         flags,
         dirents: None,
         reading: false,
-        reuse: false,
+        reuse: 0,
         locked: false,
         lsm_deny: 0,
         recv_err: 0,
@@ -1034,8 +1034,7 @@ impl Clone for Shelf {
 /// 表が落ちる (exit、exec で前の表を手放す): しまってあったものもいっしょに落ちる
 impl Drop for Shelf {
     fn drop(&mut self) {
-        let n = self.0.lock().len();
-        SHELVED.fetch_sub(n, core::sync::atomic::Ordering::Relaxed);
+        self.0.lock().iter().for_each(|s| unshelve(unsafe { &*s.file.as_ptr() }));
     }
 }
 
@@ -1045,46 +1044,54 @@ const SHELF_MAX: usize = 8;
 /// 棚にあるものの数 (みなの表の。0 なら捨てるときに表をなめない)
 static SHELVED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// reuse の印のついた OpenFile の数 (表にあるものも棚にあるものも。0 なら、ファイルを消すときに表をなめない)
-pub static REUSABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-/// REUSABLE を、inode の id のハッシュで 256 の箱に分けたもの。ファイルを消すとき (shelf_forget)、その inode の箱が 0 なら
-/// 表も棚もなめない (ほかのファイルが棚にあっても: 消すたびにみなのプロセスの fd をなめていた)
-static REUSE_IDS: [core::sync::atomic::AtomicUsize; 256] = [const { core::sync::atomic::AtomicUsize::new(0) }; 256];
-
-fn reuse_box(of: &OpenFile) -> Option<&'static core::sync::atomic::AtomicUsize> {
-    match &of.kind {
-        Kind::Inode(ino, _) => Some(id_box(ino.id())),
-        _ => None,
-    }
+/// 消したファイルを棚に残さないためのもの。inode の id のハッシュで箱に分ける
+struct IdBox {
+    /// 棚にあるものの数 (しまう途中のものも)
+    shelved: core::sync::atomic::AtomicU32,
+    /// リンクが 0 になるたびに 2 ふえる版。開いたとき (OpenFile::reuse) とちがえば、閉じても棚にしまわない: 前は、消すたびに
+    /// みなのプロセスの fd を見て印を落としていた (20000 こ開いている人がいると、消すたびに 0.35 ms)
+    gone: core::sync::atomic::AtomicU32,
 }
 
-fn id_box(id: (usize, u64)) -> &'static core::sync::atomic::AtomicUsize {
-    &REUSE_IDS[((id.1 ^ (id.0 as u64).rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize]
+static ID_BOXES: [IdBox; 1024] = [const { IdBox { shelved: core::sync::atomic::AtomicU32::new(0), gone: core::sync::atomic::AtomicU32::new(0) } }; 1024];
+
+// [lockless]
+fn id_box(id: (usize, u64)) -> &'static IdBox {
+    &ID_BOXES[((id.1 ^ (id.0 as u64).rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize]
 }
 
-/// 大きなロックの中で: 閉じたら棚にしまってよい印をつける (sysfile の open_found)
+/// 閉じたら棚にしまってよい印をつける (sysfile の open_found は大きなロックの中で、fastdir::fast_open は ext4 のロックの中で)
 pub fn reuse_on(f: &FileRef) {
-    use core::sync::atomic::Ordering::Relaxed;
     let mut b = f.borrow_mut();
-    if !b.reuse {
-        b.reuse = true;
-        REUSABLE.fetch_add(1, Relaxed);
-        if let Some(c) = reuse_box(&b) {
-            c.fetch_add(1, Relaxed);
-        }
+    if let Kind::Inode(ino, _) = &b.kind {
+        let v = id_box(ino.id()).gone.load(core::sync::atomic::Ordering::Relaxed) | 1;
+        b.reuse = v;
     }
 }
 
-/// reuse の印を落とす (数も)
-fn reuse_off(of: &mut OpenFile) {
-    use core::sync::atomic::Ordering::Relaxed;
-    if of.reuse {
-        of.reuse = false;
-        REUSABLE.fetch_sub(1, Relaxed);
-        if let Some(c) = reuse_box(of) {
-            c.fetch_sub(1, Relaxed);
-        }
+/// 棚のロックの中で: 棚にしまう数に入れる。開いてからリンクが 0 になった (かもしれない) ものは false (しまわない)。数を足してから
+/// 版を見る: 消す側 (shelf_forget) は、版を進めてから数を見る
+// [lockless]
+fn shelve(of: &OpenFile) -> bool {
+    use core::sync::atomic::Ordering::SeqCst;
+    let Kind::Inode(ino, _) = &of.kind else { return false };
+    let b = id_box(ino.id());
+    SHELVED.fetch_add(1, SeqCst);
+    b.shelved.fetch_add(1, SeqCst);
+    let ok = b.gone.load(SeqCst) | 1 == of.reuse;
+    if !ok {
+        unshelve(of);
+    }
+    ok
+}
+
+/// 棚から出したものを数から引く
+// [lockless]
+fn unshelve(of: &OpenFile) {
+    use core::sync::atomic::Ordering::SeqCst;
+    if let Kind::Inode(ino, _) = &of.kind {
+        id_box(ino.id()).shelved.fetch_sub(1, SeqCst);
+        SHELVED.fetch_sub(1, SeqCst);
     }
 }
 
@@ -1247,6 +1254,7 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
     let file = shelf.swap_remove(i).file;
     // 棚のものは自分だけのもの (しまうときに確かめ、棚にあるあいだはだれも見つけられない): 借りずに開きなおしの形に
     let of = unsafe { &mut *file.as_ptr() };
+    unshelve(of);
     of.offset = 0;
     of.dirents = None;
     of.reading = false;
@@ -1259,7 +1267,6 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
     let fd = place_locked(&mut t.fds, &t.shelf, slot, file, flags & O_CLOEXEC != 0);
     drop(shelf);
     drop(gate);
-    SHELVED.fetch_sub(1, Relaxed);
     note(0);
     Some(fd as i64)
 }
@@ -1299,7 +1306,7 @@ pub fn fast_close(me: &proc::Proc, fd: u64) -> Option<i64> {
         note(6);
         return None;
     }
-    if !(of.reuse || quiet_dir(of)) {
+    if !(of.reuse != 0 || quiet_dir(of)) {
         // 書いた口など: 棚にはしまわず、その場で落とせるものだけ
         let Some(_e) = put_down(f) else {
             note(6);
@@ -1314,17 +1321,18 @@ pub fn fast_close(me: &proc::Proc, fd: u64) -> Option<i64> {
         return Some(0);
     }
     let mut shelf = t.shelf.0.lock();
-    // reuse と、自分だけが持っていることは棚のロックの中で見る (ファイルを消すとき、shelf_forget がこのロックの中で
-    // 落とす。ほかのプロセスの表を読む procfs や pidfd_getfd は、このロックの中で写す: Files::get_other)
+    // 消されていないか (shelve) と、自分だけが持っていることは棚のロックの中で見る (ほかのプロセスの表を読む procfs や
+    // pidfd_getfd は、このロックの中で写す: Files::get_other)
     let file = slot.take()?.file;
     t.freed(fd as usize);
-    let out = if unsafe { (*file.as_ptr()).reuse } && Rc::strong_count(&file) == 1 {
+    let of = unsafe { &*file.as_ptr() };
+    let out = if of.reuse != 0 && Rc::strong_count(&file) == 1 && shelve(of) {
         // 棚がいっぱいなら、いちばん前にしまったものを落とす (前は、いっぱいになるとふつうの道へ行っていた: ちがうファイルを
         // 次々に開いて閉じるもの (木をたどるもの) は、9 つめから、閉じるたびに大きなロックを取っていた)
         let old = (shelf.len() >= SHELF_MAX).then(|| shelf.remove(0).file);
         shelf.push(Shelved { file, epoch: crate::statc::epoch() });
-        if old.is_none() {
-            SHELVED.fetch_add(1, Relaxed);
+        if let Some(f) = &old {
+            unshelve(unsafe { &*f.as_ptr() });
         }
         note(2);
         old
@@ -1352,7 +1360,7 @@ pub fn shelf_let_go(me: &proc::Proc, dir: &[u8], name: &str) {
     let Some(i) = it else { return };
     let file = shelf.swap_remove(i).file;
     drop(shelf);
-    SHELVED.fetch_sub(1, Relaxed);
+    unshelve(unsafe { &*file.as_ptr() });
     put_away(file);
 }
 
@@ -1530,7 +1538,7 @@ fn fast_close_shared(files: &proc::Shared<proc::Files>, fd: u64) -> Option<i64> 
                 {
                     let of = unsafe { &*s.as_ptr() };
                     ok = !of.locked && !watched(s);
-                    if ok && !(of.reuse || quiet_dir(of)) {
+                    if ok && !(of.reuse != 0 || quiet_dir(of)) {
                         last = put_down(s);
                         ok = last.is_some();
                     }
@@ -1575,26 +1583,14 @@ pub fn drop_closed() {
     drop(v);
 }
 
-/// 大きなロックの中で: 棚から、which が真のものを捨てる (みなの表の)。捨てた OpenFile はそこで落ちる。open_too なら、
-/// 表で開いているもののうち which が真のものも、もう棚にしまわない (reuse を落とす。棚のロックの中で: fast_close は
-/// しまう前にそのロックの中で reuse を見なおす)
-fn shelf_drop(open_too: bool, mut which: impl FnMut(&OpenFile) -> bool) {
-    use core::sync::atomic::Ordering::Relaxed;
-    if SHELVED.load(Relaxed) == 0 && (!open_too || REUSABLE.load(Relaxed) == 0) {
+/// 大きなロックの中で: 棚から、which が真のものを捨てる (みなの表の)。捨てた OpenFile はそこで落ちる
+fn shelf_drop(mut which: impl FnMut(&OpenFile) -> bool) {
+    if SHELVED.load(core::sync::atomic::Ordering::SeqCst) == 0 {
         return;
     }
     let mut out: Vec<FileRef> = Vec::new();
     proc::each_files(|t| {
         let mut shelf = t.shelf.0.lock();
-        if open_too {
-            for fd in t.fds.iter().flatten() {
-                // 借りずに (持ち主が大きなロックなしで見ているかもしれない。こちらは印を落とすだけ)
-                let of = unsafe { &mut *fd.file.as_ptr() };
-                if of.reuse && which(of) {
-                    reuse_off(of);
-                }
-            }
-        }
         let mut i = 0;
         while i < shelf.len() {
             if which(&shelf[i].file.borrow()) {
@@ -1604,34 +1600,36 @@ fn shelf_drop(open_too: bool, mut which: impl FnMut(&OpenFile) -> bool) {
             }
         }
     });
-    SHELVED.fetch_sub(out.len(), Relaxed);
+    out.iter().for_each(|f| unshelve(&f.borrow()));
     // 落とすのは棚のロックの外で (OpenFile と inode の後片づけは大きなロックの中の仕事)
     drop(out);
 }
 
 /// 大きなロックの中で: f を閉じても棚にはしまわない (epoll に入れたものなど、落ちることを見ている人がいる)
 pub fn no_reuse(f: &FileRef) {
-    reuse_off(&mut f.borrow_mut());
+    f.borrow_mut().reuse = 0;
 }
 
 /// inode id のリンクが 0 になる (消した、上書きした): 棚のものを捨てる (ほかに開いている人がいなければ、そこで片づく)。
-/// いま開いているもの (消したあとも読める) も、閉じたら棚にはしまわない (しまうと、消したファイルの場所が返らない)
+/// いま開いているもの (消したあとも読める) も、閉じたら棚にはしまわない (しまうと、消したファイルの場所が返らない: 版で見分ける)
 pub fn shelf_forget(id: (usize, u64)) {
-    if id_box(id).load(core::sync::atomic::Ordering::Relaxed) == 0 {
+    use core::sync::atomic::Ordering::SeqCst;
+    let b = id_box(id);
+    b.gone.fetch_add(2, SeqCst);
+    if b.shelved.load(SeqCst) == 0 {
         return;
     }
-    shelf_drop(true, |of| matches!(&of.kind, Kind::Inode(ino, _) if ino.id() == id));
+    shelf_drop(|of| matches!(&of.kind, Kind::Inode(ino, _) if ino.id() == id));
 }
 
 /// 棚をみな空に (umount、IN_OPEN / IN_CLOSE の見張りを置くとき)
 pub fn shelf_flush_all() {
-    shelf_drop(false, |_| true);
+    shelf_drop(|_| true);
 }
 
 /// 大きなロックの中の close から: 自分の棚の、マウントが変わる前のもの (もう使えない) を捨てる。いっぱいなら、
 /// いちばん古いものも (名前を変えたものなど、もう開かれないものが棚をふさがないように)
 pub fn shelf_prune(t: &mut proc::Files) {
-    use core::sync::atomic::Ordering::Relaxed;
     let epoch = crate::statc::epoch();
     // 棚の Vec はその場で (前は閉じるたびに Vec を 3 つ作りなおし、棚の場所も手放していた)。落とすのは棚のロックの外で
     let (oldest, stale) = {
@@ -1644,7 +1642,7 @@ pub fn shelf_prune(t: &mut proc::Files) {
         let oldest = (shelf.len() >= SHELF_MAX).then(|| shelf.remove(0).file);
         (oldest, stale)
     };
-    SHELVED.fetch_sub(stale.len() + oldest.is_some() as usize, Relaxed);
+    stale.iter().chain(&oldest).for_each(|f| unshelve(&f.borrow()));
 }
 
 /// fd から読む。眠るかもしれないものは OpenFile を借りたまま眠らない
@@ -2838,7 +2836,6 @@ fn dtype(mode: u32) -> u8 {
 impl Drop for OpenFile {
     fn drop(&mut self) {
         tally(-1);
-        reuse_off(self);
         use core::sync::atomic::Ordering::Relaxed;
         // 大きなロックなしで落とすとき (fast_drop) は、リースも見張りもないのを先に見た。そのあと置かれたものは、このファイルの
         // ものではない (表にもうない) ので見ない: 見ると、大きなロックなしで、その表をさわる
@@ -2846,6 +2843,10 @@ impl Drop for OpenFile {
         // flock のロックと OFD ロック、リースは OpenFile ごと (その場所で見分ける): 最後の参照が閉じたら外す
         if self.locked || alone && LEASES.load(Relaxed) != 0 {
             locks().release_file(self);
+        }
+        // (表の弱い参照があるので、大きなロックなしでは落とさない)
+        if alone && (self.flags & crate::fasync::FASYNC != 0 || self.fown.is_some()) {
+            crate::fasync::closed(self);
         }
         // 名前つきのパイプ (FIFO) を閉じた (Linux の __fput の fsnotify_close: f_op->release の前)
         if let Some((ino, path)) = &self.fifo

@@ -10,7 +10,7 @@ use crate::file::{self, Kind};
 use crate::ns::Count;
 use crate::proc;
 use crate::vfs::{self, InodeRef};
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
 
@@ -37,15 +37,18 @@ const IN_CLOEXEC: u64 = 0o2000000;
 // ためておくできごとの数 (こえたら IN_Q_OVERFLOW) と、1 人の inotify と見張りの数は
 // /proc/sys/fs/inotify/max_queued_events、max_user_instances、max_user_watches (sysctl.rs)
 
+/// inode (InodeRef::id)
+type Id = (usize, u64);
+
 struct Watch {
-    wd: i32,
-    /// 見張っている inode (InodeRef::id)
-    id: (usize, u64),
+    /// 見張っている inode
+    id: Id,
     mask: u32,
 }
 
 pub struct Inotify {
-    watches: Vec<Watch>,
+    /// wd ごと
+    watches: BTreeMap<i32, Watch>,
     /// できごと (struct inotify_event の形のバイト列)
     queue: VecDeque<Vec<u8>>,
     next_wd: i32,
@@ -72,9 +75,9 @@ pub type InotifyRef = Rc<RefCell<Inotify>>;
 pub fn fdinfo(n: &InotifyRef) -> Result<alloc::string::String, i64> {
     const USER_MASK: u32 = 0xfff | 0x0400_0000 | 0x8000_0000;
     let mut s = alloc::string::String::new();
-    for w in n.borrow().watches.iter() {
+    for (wd, w) in n.borrow().watches.iter() {
         let (ma, mi) = crate::vfs::fs_dev(w.id.0);
-        crate::heap::line(&mut s, format_args!("inotify wd:{:x} ino:{:x} sdev:{:x} mask:{:x} ignored_mask:0 \n", w.wd, w.id.1, ma << 20 | mi, w.mask & USER_MASK))?;
+        crate::heap::line(&mut s, format_args!("inotify wd:{:x} ino:{:x} sdev:{:x} mask:{:x} ignored_mask:0 \n", wd, w.id.1, ma << 20 | mi, w.mask & USER_MASK))?;
     }
     Ok(s)
 }
@@ -104,24 +107,57 @@ fn count(mask: u32, add: bool) {
     f(&NAME_WATCHED, NAME_BITS);
     f(&crate::file::OPEN_WATCHED, OPEN_BITS);
     f(&crate::file::MODIFY_WATCHED, IN_MODIFY);
+    for (i, a) in WAITING.iter().enumerate() {
+        f(a, 1 << i);
+    }
 }
 
-impl Drop for Inotify {
-    fn drop(&mut self) {
-        for w in &self.watches {
-            count(w.mask, false);
+/// できごと (IN_ALL_EVENTS の 1 ビット) ごとの、待っている見張りの数
+static WAITING: [core::sync::atomic::AtomicUsize; IN_ALL_EVENTS.count_ones() as usize] = [const { core::sync::atomic::AtomicUsize::new(0) }; _];
+
+/// inode ごとの、見張っている inotify とその wd (Linux の i_fsnotify_marks)。できごとのたびに見るのは、その inode のものだけ: 前は機械じゅうの
+/// 見張りを見て回り、1 人が 25000 こ置くと、ほかの人の open と close が 0.7 us から 92 us になった
+static BY_INODE: Bkl<BTreeMap<Id, Vec<(Weak<RefCell<Inotify>>, i32)>>> = Bkl::new(BTreeMap::new());
+
+/// id を見張っているもの
+fn watchers(id: Id) -> Vec<(InotifyRef, i32)> {
+    BY_INODE.get().get(&id).into_iter().flatten().filter_map(|(n, wd)| Some((n.upgrade()?, *wd))).collect()
+}
+
+/// id を見張っているものから、on でないものを外す
+fn leave(id: Id, on: impl Fn(&Weak<RefCell<Inotify>>) -> bool) {
+    let all = BY_INODE.get();
+    if let Some(v) = all.get_mut(&id) {
+        v.retain(|(n, _)| on(n));
+        if v.is_empty() {
+            all.remove(&id);
         }
     }
 }
 
-/// 生きている inotify (見張りがあるかを速く知るため)
-static LIST: Bkl<Vec<Weak<RefCell<Inotify>>>> = Bkl::new(Vec::new());
-static COOKIE: Bkl<u32> = Bkl::new(0);
-
-#[track_caller]
-fn list() -> &'static mut Vec<Weak<RefCell<Inotify>>> {
-    LIST.get()
+/// 見張りを外す (なければ false)
+fn unwatch(n: &InotifyRef, wd: i32) -> bool {
+    let w = {
+        let mut b = n.borrow_mut();
+        let Some(w) = b.watches.remove(&wd) else { return false };
+        b.unmark();
+        w
+    };
+    count(w.mask, false);
+    leave(w.id, |x| !core::ptr::eq(x.as_ptr(), Rc::as_ptr(n)));
+    true
 }
+
+impl Drop for Inotify {
+    fn drop(&mut self) {
+        for w in self.watches.values() {
+            count(w.mask, false);
+            leave(w.id, |n| n.strong_count() > 0);
+        }
+    }
+}
+
+static COOKIE: Bkl<u32> = Bkl::new(0);
 
 /// poll で見張るときの印 (poll_keys) にも
 pub fn chan(n: &InotifyRef) -> usize {
@@ -136,10 +172,7 @@ pub fn init1(flags: u64) -> Result<i64, i64> {
     let c = crate::cred::current();
     let mut one = Count::of(c, crate::ns::INOTIFY);
     one.resize(1).map_err(|_| -EMFILE)?;
-    let n = Rc::new(RefCell::new(Inotify { watches: Vec::new(), queue: VecDeque::new(), next_wd: 1, generation: 0, _one: one, marks: Count::of(c, crate::ns::WATCHES), stamp: crate::heap::Stamp::new() }));
-    let l = list();
-    l.retain(|w| w.strong_count() > 0);
-    l.push(Rc::downgrade(&n));
+    let n = Rc::new(RefCell::new(Inotify { watches: BTreeMap::new(), queue: VecDeque::new(), next_wd: 1, generation: 0, _one: one, marks: Count::of(c, crate::ns::WATCHES), stamp: crate::heap::Stamp::new() }));
     let fl = file::O_RDONLY | if flags & IN_NONBLOCK != 0 { file::O_NONBLOCK } else { 0 };
     let fd = proc::current().files().add(file::new(Kind::Ops(Rc::new(InotifyFile(n))), fl), flags & IN_CLOEXEC != 0, 0)?;
     Ok(fd as i64)
@@ -193,7 +226,8 @@ pub fn add_watch(fd: u64, path: &str, mask: u32) -> Result<i64, i64> {
     let id = ino.id();
     let keep = mask & (IN_ALL_EVENTS | IN_ONESHOT | IN_EXCL_UNLINK);
     // 同じ inode の見張りがあれば、その印をかえる (IN_MASK_ADD なら足す)
-    let old = n.borrow().watches.iter().find(|w| w.id == id).map(|w| w.mask);
+    let was = BY_INODE.get().get(&id).and_then(|v| v.iter().find(|(x, _)| core::ptr::eq(x.as_ptr(), Rc::as_ptr(&n)))).map(|(_, wd)| *wd);
+    let old = was.and_then(|wd| n.borrow().watches.get(&wd).map(|w| w.mask));
     if old.is_some() && mask & IN_MASK_CREATE != 0 {
         return Err(-EEXIST);
     }
@@ -219,32 +253,30 @@ pub fn add_watch(fd: u64, path: &str, mask: u32) -> Result<i64, i64> {
     // いま大きなロックなしで作っている・消しているもの (fastdir.rs) が終わるのを待つ (ext4 のロック): あとから来るものは、
     // ロックを取ってから数を見るので、ふつうの道へ行く
     drop(crate::smp::fs_lock());
-    let mut n = n.borrow_mut();
-    if let Some(w) = n.watches.iter_mut().find(|w| w.id == id) {
+    let mut b = n.borrow_mut();
+    if let Some(wd) = was
+        && let Some(w) = b.watches.get_mut(&wd)
+    {
         count(w.mask, false);
         w.mask = new;
-        return Ok(w.wd as i64);
+        return Ok(wd as i64);
     }
-    let wd = n.next_wd;
-    n.next_wd += 1;
-    n.watches.push(Watch { wd, id, mask: new });
+    let wd = b.next_wd;
+    b.next_wd += 1;
+    b.watches.insert(wd, Watch { id, mask: new });
+    drop(b);
+    BY_INODE.get().entry(id).or_default().push((Rc::downgrade(&n), wd));
+    vfs::notify::watched(&ino);
     Ok(wd as i64)
 }
 
 /// inotify_rm_watch(fd, wd)
 pub fn rm_watch(fd: u64, wd: i32) -> Result<i64, i64> {
     let n = of_fd(fd)?;
-    let found = {
-        let mut b = n.borrow_mut();
-        let i = b.watches.iter().position(|w| w.wd == wd).ok_or_else(|| crate::why::inval())?;
-        let w = b.watches.remove(i);
-        b.unmark();
-        count(w.mask, false);
-        true
-    };
-    if found {
-        push(&n, wd, IN_IGNORED, 0, None);
+    if !unwatch(&n, wd) {
+        return Err(crate::why::inval());
     }
+    push(&n, wd, IN_IGNORED, 0, None);
     Ok(0)
 }
 
@@ -297,54 +329,44 @@ fn push(n: &InotifyRef, wd: i32, mask: u32, cookie: u32, name: Option<&str>) {
 
 /// 見張っている inotify があるか (なければ知らせるところは何もしない)
 pub fn active() -> bool {
-    !dnotify().is_empty() || list().iter().any(|w| w.upgrade().is_some_and(|n| !n.borrow().watches.is_empty()))
+    !dnotify().is_empty() || !BY_INODE.get().is_empty()
 }
 
 /// IN_MODIFY を待っている watch があるか (ext4 が大きなロックなしの pwrite を許すまえに: vm::write_permit)
 pub fn modify_watched() -> bool {
-    wanted(IN_MODIFY, (0, 0)).0
+    waiting(IN_MODIFY) != 0
+}
+
+/// ev を待っている見張り (F_NOTIFY も) の数 (ビットごとに数える)
+fn waiting(ev: u32) -> usize {
+    WAITING.iter().enumerate().filter(|(i, _)| ev >> i & 1 != 0).map(|(_, a)| a.load(core::sync::atomic::Ordering::Relaxed)).sum()
 }
 
 /// ev を待っている watch があるか、と、そのうち id 以外 (親ディレクトリかもしれない) のものがあるか
-fn wanted(ev: u32, id: (usize, u64)) -> (bool, bool) {
-    let (mut any, mut others) = (false, false);
+fn wanted(ev: u32, id: Id) -> (bool, bool) {
+    let all = waiting(ev);
+    if all == 0 {
+        return (false, false);
+    }
+    let mut here: u32 = watchers(id).iter().filter_map(|(n, wd)| n.borrow().watches.get(wd).map(|w| (w.mask & ev).count_ones())).sum();
     // F_NOTIFY (ディレクトリを見張る: 中のもののできごとは親に)
-    for d in dnotify().iter().filter(|d| dn_bits(ev) & d.mask != 0) {
-        any = true;
-        others |= d.id != id;
-    }
-    for w in list().iter() {
-        let Some(n) = w.upgrade() else { continue };
-        for w in n.borrow().watches.iter().filter(|w| w.mask & ev != 0) {
-            any = true;
-            others |= w.id != id;
-        }
-    }
-    (any, others)
+    here += dnotify().get(&id).into_iter().flat_map(|v| v.values()).map(|d| (in_bits(d.mask) & ev).count_ones()).sum::<u32>();
+    (true, all > here as usize)
 }
 
 /// id の inode を見張るものに、できごと (mask。IN_ISDIR はついていてよい) を届ける。name はディレクトリの中のもの
 fn deliver(id: (usize, u64), mask: u32, cookie: u32, name: Option<&str>) {
     let ev = mask & IN_ALL_EVENTS;
     dn_deliver(id, mask, name.is_some());
-    for w in list().clone() {
-        let Some(n) = w.upgrade() else { continue };
-        let hits: Vec<(i32, bool)> = n.borrow().watches.iter().filter(|w| w.id == id && w.mask & ev != 0).map(|w| (w.wd, w.mask & IN_ONESHOT != 0)).collect();
-        for (wd, oneshot) in hits {
-            push(&n, wd, mask, cookie, name);
-            if oneshot {
-                let mut b = n.borrow_mut();
-                b.watches.retain(|w| {
-                    let keep = w.wd != wd;
-                    if !keep {
-                        count(w.mask, false);
-                    }
-                    keep
-                });
-                b.unmark();
-                drop(b);
-                push(&n, wd, IN_IGNORED, 0, None);
-            }
+    for (n, wd) in watchers(id) {
+        let m = n.borrow().watches.get(&wd).map_or(0, |w| w.mask);
+        if m & ev == 0 {
+            continue;
+        }
+        push(&n, wd, mask, cookie, name);
+        if m & IN_ONESHOT != 0 {
+            unwatch(&n, wd);
+            push(&n, wd, IN_IGNORED, 0, None);
         }
     }
 }
@@ -385,27 +407,11 @@ pub fn file_event(path: &str, ino: &InodeRef, mask: u32) {
 
 /// inode がなくなった (リンクが 0 か、ディレクトリを消した): IN_DELETE_SELF、それから watch を外して IN_IGNORED
 pub fn gone(ino: &InodeRef) {
-    if !active() {
-        return;
-    }
     let id = ino.id();
     deliver(id, IN_DELETE_SELF, 0, None);
-    for w in list().clone() {
-        let Some(n) = w.upgrade() else { continue };
-        let wds: Vec<i32> = n.borrow().watches.iter().filter(|w| w.id == id).map(|w| w.wd).collect();
-        let mut b = n.borrow_mut();
-        b.watches.retain(|w| {
-            let keep = w.id != id;
-            if !keep {
-                count(w.mask, false);
-            }
-            keep
-        });
-        b.unmark();
-        drop(b);
-        for wd in wds {
-            push(&n, wd, IN_IGNORED, 0, None);
-        }
+    for (n, wd) in watchers(id) {
+        unwatch(&n, wd);
+        push(&n, wd, IN_IGNORED, 0, None);
     }
 }
 
@@ -542,6 +548,9 @@ impl crate::vfs::notify::Notify for Ops {
     fn gone(&self, ino: &InodeRef) {
         gone(ino);
     }
+    fn wants_gone(&self, id: (usize, u64)) -> bool {
+        BY_INODE.get().contains_key(&id)
+    }
     fn cookie(&self) -> u32 {
         cookie()
     }
@@ -575,18 +584,19 @@ pub static DIR_NOTIFY_ENABLE: core::sync::atomic::AtomicUsize = core::sync::atom
 
 struct Dn {
     file: Weak<RefCell<file::OpenFile>>,
-    ptr: usize,
-    /// 置いたプロセスのファイルの表
-    files: usize,
     fd: i32,
     mask: u32,
-    /// 見張るディレクトリ
-    id: (usize, u64),
 }
 
-static DNOTIFY: Bkl<Vec<Dn>> = Bkl::new(Vec::new());
+/// (置いたプロセスのファイルの表, ファイル)
+type Placed = (usize, usize);
 
-fn dnotify() -> &'static mut Vec<Dn> {
+/// 見張るディレクトリごと
+static DNOTIFY: Bkl<BTreeMap<Id, BTreeMap<Placed, Dn>>> = Bkl::new(BTreeMap::new());
+/// 置いたところから、見張るディレクトリ (fd を閉じると外れるので、閉じるたびに見る)
+static DN_AT: Bkl<BTreeMap<Placed, Id>> = Bkl::new(BTreeMap::new());
+
+fn dnotify() -> &'static mut BTreeMap<Id, BTreeMap<Placed, Dn>> {
     DNOTIFY.get()
 }
 
@@ -636,38 +646,48 @@ fn in_bits(dn: u32) -> u32 {
 }
 
 fn dn_count() {
-    crate::vfs::notify::DNOTIFY.store(dnotify().len(), core::sync::atomic::Ordering::Relaxed);
+    crate::vfs::notify::DNOTIFY.store(DN_AT.get().len(), core::sync::atomic::Ordering::Relaxed);
 }
 
 /// 見張るディレクトリ id に届いたできごと: 中のもの (child) か、ディレクトリ自身 (IN_ISDIR) のものだけ (Linux の
 /// dnotify_handle_event)。名前を変えたもの (IN_MOVED_FROM) は、DN_RENAME と DN_DELETE の 2 つのできごと (Linux の
 /// FS_RENAME と FS_MOVED_FROM)
 fn dn_deliver(id: (usize, u64), mask: u32, child: bool) {
-    if dnotify().is_empty() || !(child || mask & IN_ISDIR != 0) {
+    if !(child || mask & IN_ISDIR != 0) || !dnotify().contains_key(&id) {
         return;
     }
     let ev = mask & IN_ALL_EVENTS;
     let events: Vec<u32> = if ev & IN_MOVED_FROM != 0 { alloc::vec![DN_RENAME, DN_DELETE] } else { alloc::vec![dn_bits(ev)] };
     for e in events {
-        let mut send = Vec::new();
-        dnotify().retain(|d| {
-            if d.id != id || d.mask & e == 0 {
-                return true;
-            }
+        let (mut send, mut once) = (Vec::new(), Vec::new());
+        for (at, d) in dnotify().get(&id).into_iter().flatten().filter(|(_, d)| d.mask & e != 0) {
             send.push((d.file.clone(), d.fd));
-            if d.mask & DN_MULTISHOT != 0 {
-                return true;
+            if d.mask & DN_MULTISHOT == 0 {
+                once.push(*at);
             }
-            count(in_bits(d.mask), false);
-            false
-        });
-        dn_count();
+        }
+        dn_remove(&once);
         for (f, fd) in send {
             if let Some(f) = f.upgrade() {
                 crate::fasync::send_file(&f, fd, crate::fasync::POLL_MSG);
             }
         }
     }
+}
+
+/// at に置いたものを外す
+fn dn_remove(at: &[Placed]) {
+    for at in at {
+        let Some(id) = DN_AT.get().remove(at) else { continue };
+        let Some(v) = dnotify().get_mut(&id) else { continue };
+        if let Some(d) = v.remove(at) {
+            count(in_bits(d.mask), false);
+        }
+        if v.is_empty() {
+            dnotify().remove(&id);
+        }
+    }
+    dn_count();
 }
 
 /// fcntl の F_NOTIFY (Linux の fcntl_dirnotify)
@@ -688,28 +708,21 @@ pub fn dirnotify(fd: i32, f: &file::FileRef, files: usize, arg: u32) -> Result<i
     // 持ち主がまだなければ自分のプロセスに (Linux の __f_setown の force 0)
     crate::fasync::set(f, proc::current().tgid, crate::fasync::PidType::Tgid, false);
     // 同じ表の同じファイルなら DN_* を足す (Linux の attach_dn)
-    let v = dnotify();
-    if let Some(d) = v.iter_mut().find(|d| d.files == files && d.ptr == ptr) {
-        count(in_bits(d.mask), false);
-        d.fd = fd;
-        d.mask |= arg;
-        count(in_bits(d.mask), true);
-    } else {
-        v.push(Dn { file: Rc::downgrade(f), ptr, files, fd, mask: arg, id });
-        count(in_bits(arg), true);
-    }
+    let d = dnotify().entry(id).or_default().entry((files, ptr)).or_insert_with(|| Dn { file: Rc::downgrade(f), fd, mask: 0 });
+    count(in_bits(d.mask), false);
+    d.fd = fd;
+    d.mask |= arg;
+    count(in_bits(d.mask), true);
+    DN_AT.get().insert((files, ptr), id);
     dn_count();
     Ok(0)
 }
 
 /// fd を閉じた (file が 0 ならファイルの表がなくなった): その F_NOTIFY を外す
 fn dn_closed(files: usize, file: usize) {
-    dnotify().retain(|d| {
-        let gone = d.files == files && (file == 0 || d.ptr == file) || d.file.strong_count() == 0;
-        if gone {
-            count(in_bits(d.mask), false);
-        }
-        !gone
-    });
-    dn_count();
+    let last = if file == 0 { usize::MAX } else { file };
+    let at: Vec<Placed> = DN_AT.get().range((files, file)..=(files, last)).map(|(at, _)| *at).collect();
+    if !at.is_empty() {
+        dn_remove(&at);
+    }
 }

@@ -2,6 +2,7 @@
 //   listen したソケットを、つなぎに来る人がないまま閉じる (socket、listen、close だけで 1 回に 1.5 KB ずつ、もどらなくなっていた)
 //   FUSE のサーバーが、ディレクトリの中の名前に、そのディレクトリ自身の番号を答える (名前の覚えどうしが輪になって、umount しても、
 //   読んだページごともどらなかった)。その番号の種類があとで変わっても
+//   リースや O_ASYNC を置いた口を、外さないまま閉じる (置いた人の表に、閉じた口が 1 つ 450 バイトずつのこっていた)
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -13,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -63,6 +65,35 @@ static void undo(int i) {
     struct sockaddr a = {.sa_family = AF_UNSPEC};
     int s = lis(AF_INET, 0, 0);
     connect(s, &a, sizeof a), listen(s, 5), close(s);
+}
+
+// ---- 置いたまま閉じる ----
+
+static void lease(int i) {
+    int f = open("/tmp/leaklease", O_CREAT | O_RDWR, 0600);
+    if (fcntl(f, F_SETLEASE, (long)F_WRLCK))
+        perror("F_SETLEASE"), bad++;
+    close(f);
+}
+static void async(int i) {
+    int p[2] = {-1, -1}, k = i % 5;
+    if (k == 0 && pipe(p) || k == 1 && socketpair(AF_UNIX, SOCK_STREAM, 0, p))
+        perror("pipe"), bad++;
+    if (k > 1)
+        p[0] = k == 2 ? inotify_init() : k == 3 ? open("/dev/urandom", O_RDONLY) : socket(AF_INET, SOCK_DGRAM, 0);
+    for (int j = 0; j < 2; j++)
+        if (p[j] >= 0) {
+            fcntl(p[j], F_SETOWN, getpid());
+            if (fcntl(p[j], F_SETFL, O_ASYNC))
+                perror("O_ASYNC"), bad++;
+            close(p[j]);
+        }
+}
+static void signame(int i) {
+    int f = open("/tmp", O_RDONLY | O_DIRECTORY);
+    if (fcntl(f, F_NOTIFY, (long)(DN_CREATE | DN_MULTISHOT)))
+        perror("F_NOTIFY"), bad++;
+    close(f);
 }
 
 // ---- 輪になる FUSE ----
@@ -178,13 +209,16 @@ static void many(void (*f)(int), int n, const char *what) {
 }
 
 int main(void) {
-    signal(SIGPIPE, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN), signal(SIGIO, SIG_IGN);
     many(plain, 5000, "listen, then close");
     many(six, 5000, "listen on IPv6, then close");
     many(fixed, 5000, "listen on a fixed port, then close");
     many(group, 2500, "two in a SO_REUSEPORT group");
     many(shut, 3000, "shutdown, listen again, close");
     many(undo, 3000, "connect AF_UNSPEC, listen again, close");
+    many(lease, 5000, "a lease, then close");
+    many(async, 5000, "O_ASYNC, then close");
+    many(signame, 5000, "F_NOTIFY, then close");
     many(ring, 60, "a FUSE directory inside itself, then umount");
     many(turn, 60, "the same, and the number turns into a file");
     many(self, 400, "a mount namespace bound inside itself");

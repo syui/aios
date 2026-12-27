@@ -1975,6 +1975,14 @@ pub fn settle_names() -> bool {
 /// 生きているプロセスの fd の表にある開いたファイルをみな f に (表ごとに 1 度。listns が nsfs の口を数える)。借りられない
 /// もの (いま使っている途中) はとばす。f は門と棚のロックの中で動く (get_other と同じ): fd の表にはさわらない
 pub fn each_open_file(mut f: impl FnMut(&crate::file::OpenFile)) {
+    any_open_file(|of| {
+        f(of);
+        false
+    });
+}
+
+/// 開いているもののどれかが f か (見つけたら、そこでやめる)
+pub fn any_open_file(mut f: impl FnMut(&crate::file::OpenFile) -> bool) -> bool {
     let walk = mm_id();
     for p in live() {
         if p.state == State::Zombie {
@@ -1987,13 +1995,12 @@ pub fn each_open_file(mut f: impl FnMut(&crate::file::OpenFile)) {
             // each_spot と同じ
             let _w = t.gate.write();
             let _s = t.shelf.hold();
-            for fd in t.fds.iter().flatten() {
-                if let Ok(of) = fd.file.try_borrow() {
-                    f(&of);
-                }
+            if t.fds.iter().flatten().any(|fd| fd.file.try_borrow().is_ok_and(|of| f(&of))) {
+                return true;
             }
         }
     }
+    false
 }
 
 /// 生きているプロセスの写し (mmap) をみな f に (アドレス空間ごとに 1 度)

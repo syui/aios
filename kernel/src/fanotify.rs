@@ -30,7 +30,7 @@ use crate::file::{self, Kind};
 use crate::home::Spot;
 use crate::proc;
 use crate::vfs::{self, InodeRef};
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::{Rc, Weak};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -187,8 +187,10 @@ pub static MAX_MARKS: AtomicUsize = AtomicUsize::new(8192);
 static MARKS: AtomicUsize = AtomicUsize::new(0);
 /// MODIFY を待つ印 (書くと消える無視の印も) の数 (modify_watched)
 static MODIFY: AtomicUsize = AtomicUsize::new(0);
+/// 子のできごとも待つ印の数 (0 なら親を探さない)
+static CHILD: AtomicUsize = AtomicUsize::new(0);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Obj {
     /// inode (InodeRef::id)。fd で置いた、inode のないもの (パイプなど) は (usize::MAX, st_ino)
     Inode((usize, u64)),
@@ -201,7 +203,8 @@ enum Obj {
 }
 
 struct Mark {
-    obj: Obj,
+    /// 置いた順
+    seq: u64,
     mask: u32,
     ignore: u32,
     flags: u32,
@@ -297,8 +300,10 @@ pub struct Group {
     f_flags: u32,
     /// FAN_CLASS_* (0 notif、4 content、8 pre-content)
     class: u32,
-    /// 新しいものが先 (fdinfo の順。Linux の group->marks_list の list_add)
-    marks: Vec<Mark>,
+    /// 置いたところごと (できごとのたびに、みなを見て回らないように)
+    marks: BTreeMap<Obj, Mark>,
+    /// つぎに置く印の番号
+    next: u64,
     queue: VecDeque<Event>,
     max_events: usize,
     /// FAN_Q_OVERFLOW がためてある
@@ -339,6 +344,7 @@ fn count(mask: u32, add: bool) {
     f(&file::OPEN_WATCHED, FAN_OPEN | CLOSE | FAN_OPEN_PERM | FAN_OPEN_EXEC | FAN_OPEN_EXEC_PERM | FAN_PRE_ACCESS);
     f(&file::MODIFY_WATCHED, FAN_MODIFY | FAN_PRE_ACCESS);
     f(&MODIFY, FAN_MODIFY | FAN_PRE_ACCESS);
+    f(&CHILD, FAN_EVENT_ON_CHILD);
     f(&crate::vfs::notify::PRE_WATCHED, FAN_PRE_ACCESS);
     // 作る・消すの FID のできごと (大きなロックなしの作る・消す (fastdir.rs) はしない)
     f(&crate::vfs::notify::NAME_WATCHED, FAN_CREATE | FAN_DELETE | FAN_ATTRIB | FAN_DELETE_SELF);
@@ -360,7 +366,7 @@ impl Drop for Group {
     /// 閉じた (Linux の fanotify_release): 印を外し、答えを待っている許しのできごと (読まれたものもまだのものも) は
     /// FAN_ALLOW で答える
     fn drop(&mut self) {
-        for m in &self.marks {
+        for m in self.marks.values() {
             count(calc_mask(m), false);
             mark_count(self.class, false);
         }
@@ -458,7 +464,8 @@ pub fn init(flags: u32, event_f_flags: u32) -> Result<i64, i64> {
         unpriv,
         f_flags: event_f_flags | O_LARGEFILE,
         class,
-        marks: Vec::new(),
+        marks: BTreeMap::new(),
+        next: 0,
         queue: VecDeque::new(),
         max_events,
         overflowed: false,
@@ -524,16 +531,7 @@ fn find(dfd: i32, pathp: usize, flags: u32) -> Result<Target, i64> {
 
 /// だれかが書く口で開いているか (Linux の inode_is_open_for_write)
 fn open_for_write(id: (usize, u64)) -> bool {
-    let mut found = false;
-    proc::each_open_file(|f| {
-        if let Kind::Inode(i, _) = &f.kind
-            && i.id() == id
-            && f.writable()
-        {
-            found = true;
-        }
-    });
-    found
+    proc::any_open_file(|f| f.writable() && matches!(&f.kind, Kind::Inode(i, _) if i.id() == id))
 }
 
 /// fanotify_mark(fd, flags, mask, dirfd, pathname) (Linux の do_fanotify_mark の順で見る)
@@ -681,7 +679,12 @@ pub fn mark(fd: i32, flags: u32, mask64: u64, dfd: i32, pathp: usize) -> Result<
             {
                 return Ok(0);
             }
-            add(&g, obj, mask, flags, target.map(|(i, _)| i), other, fsid)
+            let ino = target.map(|(i, _)| i);
+            let r = add(&g, obj, mask, flags, ino.clone(), other, fsid)?;
+            if let Some(i) = &ino {
+                vfs::notify::watched(i);
+            }
+            Ok(r)
         }
         _ => remove(&g, obj, mask, flags, umask),
     }
@@ -706,8 +709,7 @@ fn add(g: &GroupRef, obj: Obj, mask: u32, flags: u32, ino: Option<InodeRef>, oth
         let b = g.borrow();
         (b.euid, b.flags & FAN_UNLIMITED_MARKS != 0)
     };
-    let exists = g.borrow().marks.iter().any(|m| m.obj == obj);
-    if !exists {
+    if !g.borrow().marks.contains_key(&obj) {
         // 1 人の印の数 (限りなしのグループのものは数えない)
         if !unlimited {
             let n: usize = groups().iter().map(|g| g.borrow()).filter(|b| b.euid == euid && b.flags & FAN_UNLIMITED_MARKS == 0).map(|b| b.marks.len()).sum();
@@ -722,13 +724,14 @@ fn add(g: &GroupRef, obj: Obj, mask: u32, flags: u32, ino: Option<InodeRef>, oth
             }
             None => other,
         };
-        let m = Mark { obj, mask: 0, ignore: 0, flags: if flags & FAN_MARK_EVICTABLE != 0 { M_NOIREF } else { 0 }, ino, stat, fsid };
         mark_count(g.borrow().class, true);
-        g.borrow_mut().marks.insert(0, m);
+        let mut b = g.borrow_mut();
+        let m = Mark { seq: b.next, mask: 0, ignore: 0, flags: if flags & FAN_MARK_EVICTABLE != 0 { M_NOIREF } else { 0 }, ino, stat, fsid };
+        b.next += 1;
+        b.marks.insert(obj, m);
     }
     let b = g.borrow();
-    let i = b.marks.iter().position(|m| m.obj == obj).unwrap();
-    let old = &b.marks[i];
+    let old = b.marks.get(&obj).ok_or(-ENOENT)?;
     // いまの印と合わないもの (Linux の fanotify_may_update_existing_mark)
     if flags & FAN_MARK_EVICTABLE != 0 && old.flags & M_NOIREF == 0 {
         return Err(-EEXIST);
@@ -743,7 +746,7 @@ fn add(g: &GroupRef, obj: Obj, mask: u32, flags: u32, ino: Option<InodeRef>, oth
         return Err(-EEXIST);
     }
     let before = calc_mask(old);
-    let mut new = Mark { obj, mask: old.mask, ignore: old.ignore, flags: old.flags, ino: None, stat: old.stat, fsid: old.fsid };
+    let mut new = Mark { seq: old.seq, mask: old.mask, ignore: old.ignore, flags: old.flags, ino: None, stat: old.stat, fsid: old.fsid };
     if ignore == 0 {
         new.mask |= mask;
     } else {
@@ -763,7 +766,10 @@ fn add(g: &GroupRef, obj: Obj, mask: u32, flags: u32, ino: Option<InodeRef>, oth
     drop(b);
     prepare(after);
     let mut b = g.borrow_mut();
-    let m = &mut b.marks[i];
+    let Some(m) = b.marks.get_mut(&obj) else {
+        count(after, false);
+        return Ok(0);
+    };
     (m.mask, m.ignore, m.flags) = (new.mask, new.ignore, new.flags);
     drop(b);
     count(before, false);
@@ -772,9 +778,8 @@ fn add(g: &GroupRef, obj: Obj, mask: u32, flags: u32, ino: Option<InodeRef>, oth
 
 fn remove(g: &GroupRef, obj: Obj, mask: u32, flags: u32, umask: u32) -> Result<i64, i64> {
     let mut b = g.borrow_mut();
-    let i = b.marks.iter().position(|m| m.obj == obj).ok_or(-ENOENT)?;
+    let m = b.marks.get_mut(&obj).ok_or(-ENOENT)?;
     let mask = mask & !umask;
-    let m = &mut b.marks[i];
     let before = calc_mask(m);
     if flags & IGNORE_BITS == 0 {
         m.mask &= !mask;
@@ -785,7 +790,7 @@ fn remove(g: &GroupRef, obj: Obj, mask: u32, flags: u32, umask: u32) -> Result<i
     // のこりが ONDIR だけでも印はのこす (あとで足せるように)。umask のものだけになったら消す
     let destroy = (m.mask | m.ignore) & !umask == 0;
     if destroy {
-        b.marks.remove(i);
+        b.marks.remove(&obj);
         mark_count(b.class, false);
     } else {
         count(after, true);
@@ -799,9 +804,9 @@ fn remove(g: &GroupRef, obj: Obj, mask: u32, flags: u32, umask: u32) -> Result<i
 fn flush(g: &GroupRef, mtype: u32) {
     let mut b = g.borrow_mut();
     let class = b.class;
-    b.marks.retain(|m| {
+    b.marks.retain(|obj, m| {
         let keep = !matches!(
-            (mtype, m.obj),
+            (mtype, *obj),
             (0, Obj::Inode(_)) | (FAN_MARK_MOUNT, Obj::Mount(_)) | (FAN_MARK_FILESYSTEM, Obj::Sb(_)) | (FAN_MARK_MNTNS, Obj::MntNs(_))
         );
         if !keep {
@@ -810,6 +815,11 @@ fn flush(g: &GroupRef, mtype: u32) {
         }
         keep
     });
+}
+
+/// どのグループかが obj に置いた印の、待つもののまとめ (Linux の i_fsnotify_mask など)
+fn waits(all: &[GroupRef], obj: Obj) -> u32 {
+    all.iter().fold(0, |a, g| a | g.borrow().marks.get(&obj).map_or(0, calc_mask))
 }
 
 /// 置いた印が待つもの (Linux の fsnotify_mask_applicable): ディレクトリのできごとには ONDIR、子のできごとには EVENT_ON_CHILD
@@ -863,44 +873,33 @@ impl Place {
     fn of(path: Option<&str>, ino: &InodeRef, ev: u32, all: &[GroupRef]) -> Place {
         let id = ino.id();
         let mnt = path.map(|p| vfs::mount_of(p).0);
-        // 親 (子を見ている印のあるディレクトリ): ほかのものを見ている inode の印が、子を見ていそうなときだけ探す
-        let maybe_parent =
-            all.iter().any(|g| g.borrow().marks.iter().any(|m| matches!(m.obj, Obj::Inode(o) if o != id) && calc_mask(m) & FAN_EVENT_ON_CHILD != 0));
+        // 親 (子を見ている印のあるディレクトリ): 子を見る印があるときだけ探す
         let parent = match path {
-            Some(p) if maybe_parent => vfs::notify::parent(p).map(|(d, _)| d.id()),
+            Some(p) if CHILD.load(Relaxed) != 0 => vfs::notify::parent(p).map(|(d, _)| d.id()),
             _ => None,
         };
         let parent = parent.filter(|pid| {
-            let pm = all.iter().fold(0, |a, g| g.borrow().marks.iter().filter(|m| m.obj == Obj::Inode(*pid)).fold(a, |a, m| a | calc_mask(m)));
+            let pm = waits(all, Obj::Inode(*pid));
             pm & FAN_EVENT_ON_CHILD != 0 && pm & ev != 0
         });
         Place { id, is_dir: ino.meta().is_dir(), mnt, parent }
     }
 
-    /// グループの印のうち、このできごとに当たるもの (何番めの印と、どこに置いたものか)
-    fn hits(&self, b: &Group) -> Vec<(usize, Ty)> {
-        let mut hit = Vec::new();
-        for (i, m) in b.marks.iter().enumerate() {
-            let ty = match m.obj {
-                Obj::Inode(o) if o == self.id => Ty::Inode,
-                Obj::Inode(o) if Some(o) == self.parent && (m.mask & FAN_EVENT_ON_CHILD != 0 || ignore_flags(m) & FAN_EVENT_ON_CHILD != 0) => Ty::Parent,
-                Obj::Mount(n) if Some(n) == self.mnt => Ty::Other,
-                Obj::Sb(fs) if fs == self.id.0 => Ty::Other,
-                _ => continue,
-            };
-            hit.push((i, ty));
-        }
-        hit
+    /// グループの印のうち、このできごとに当たるもの (どこに置いた印か。Linux の FSNOTIFY_ITER_TYPE_* の順)
+    fn hits(&self, b: &Group) -> Vec<(Obj, Ty)> {
+        let on = [Some((Obj::Inode(self.id), Ty::Inode)), self.mnt.map(|n| (Obj::Mount(n), Ty::Other)), Some((Obj::Sb(self.id.0), Ty::Other)), self.parent.filter(|p| *p != self.id).map(|p| (Obj::Inode(p), Ty::Parent))];
+        let there = |(o, ty): &(Obj, Ty)| b.marks.get(o).is_some_and(|m| *ty != Ty::Parent || (m.mask | ignore_flags(m)) & FAN_EVENT_ON_CHILD != 0);
+        on.into_iter().flatten().filter(there).collect()
     }
 
     /// 当たった印のまとめと無視の印から、このグループに知らせるもの (fd で知らせるので ONDIR と EVENT_ON_CHILD は出さない。
     /// Linux の fanotify_group_event_mask)
-    fn mask_for(&self, b: &Group, hit: &[(usize, Ty)], ev: u32) -> u32 {
+    fn mask_for(&self, b: &Group, hit: &[(Obj, Ty)], ev: u32) -> u32 {
         let child = self.parent.is_some();
         let event = ev | if self.is_dir { FAN_ONDIR } else { 0 } | if child { FAN_EVENT_ON_CHILD } else { 0 };
         let (mut marks, mut ignored) = (0, 0);
-        for &(i, ty) in hit {
-            let m = &b.marks[i];
+        for &(o, ty) in hit {
+            let m = &b.marks[&o];
             ignored |= effective_ignore(m, self.is_dir, ty == Ty::Parent);
             if applicable(m.mask, self.is_dir, ty == Ty::Parent) {
                 marks |= m.mask;
@@ -932,7 +931,7 @@ fn dispatch(path: Option<&str>, ino: &InodeRef, mask: u32, deliver: bool) {
             continue;
         }
         if ev & FAN_MODIFY != 0 {
-            modified(&mut b, hit.iter().map(|&(i, _)| i));
+            modified(&mut b, hit.iter().map(|&(o, _)| o));
         }
         if !deliver || b.flags & FID_BITS != 0 {
             continue;
@@ -1082,9 +1081,9 @@ fn same(o: &Event, e: &Event) -> bool {
 }
 
 /// 書いた: 当たった印のうち、SURV_MODIFY のない無視の印は消える (Linux の send_to_group)
-fn modified(b: &mut Group, hit: impl Iterator<Item = usize>) {
-    for i in hit {
-        let m = &mut b.marks[i];
+fn modified(b: &mut Group, hit: impl Iterator<Item = Obj>) {
+    for o in hit {
+        let Some(m) = b.marks.get_mut(&o) else { continue };
         if m.flags & M_SURV == 0 && m.ignore != 0 {
             let before = calc_mask(m);
             m.ignore = 0;
@@ -1161,8 +1160,7 @@ fn fid_event(s: Src) {
     let main2 = s.new.map(|(d, _)| d.id());
     let fs = s.ino.id().0;
     let mnt = s.path.map(|p| vfs::mount_of(p.trim_start_matches('/')).0);
-    // その inode (マウント、ファイルシステム) に置いた印の待つもののまとめ (Linux の i_fsnotify_mask など)
-    let objmask = |o: Obj| all.iter().fold(0, |a, g| g.borrow().marks.iter().filter(|m| m.obj == o).fold(a, |a, m| a | calc_mask(m)));
+    let objmask = |o: Obj| waits(&all, o);
     // 子のこのできごとを待っている親 (Linux の __fsnotify_parent の parent_interested)
     let parent = if s.dirent { None } else { s.dir.map(|(d, _)| d.id()) };
     let interested = parent.is_some_and(|p| {
@@ -1181,30 +1179,13 @@ fn fid_event(s: Src) {
     let mut woke = Vec::new();
     for g in all.iter().filter(|g| g.borrow().flags & FID_BITS != 0) {
         let mut b = g.borrow_mut();
-        let mut hit: Vec<(usize, u32)> = Vec::new();
-        for (i, m) in b.marks.iter().enumerate() {
-            match m.obj {
-                Obj::Inode(o) => {
-                    if Some(o) == main {
-                        hit.push((i, T_INODE));
-                    }
-                    if Some(o) == main2 {
-                        hit.push((i, T_INODE2));
-                    }
-                    if interested && Some(o) == parent {
-                        hit.push((i, T_PARENT));
-                    }
-                }
-                Obj::Mount(n) if Some(n) == mnt => hit.push((i, T_MOUNT)),
-                Obj::Sb(f) if f == fs => hit.push((i, T_SB)),
-                _ => {}
-            }
-        }
+        let on = [(main.map(Obj::Inode), T_INODE), (mnt.map(Obj::Mount), T_MOUNT), (Some(Obj::Sb(fs)), T_SB), (parent.filter(|_| interested).map(Obj::Inode), T_PARENT), (main2.map(Obj::Inode), T_INODE2)];
+        let hit: Vec<(Obj, u32)> = on.into_iter().filter_map(|(o, ty)| Some((o.filter(|o| b.marks.contains_key(o))?, ty))).collect();
         if hit.is_empty() {
             continue;
         }
         if ev & FAN_MODIFY != 0 {
-            modified(&mut b, hit.iter().map(|&(i, _)| i));
+            modified(&mut b, hit.iter().map(|&(o, _)| o));
         }
         let fid_mode = b.flags & FID_BITS;
         // 親の FID だけを知らせるグループには、知らせるディレクトリがいる
@@ -1212,8 +1193,8 @@ fn fid_event(s: Src) {
             continue;
         }
         let (mut marks, mut ignored, mut matched) = (0, 0, 0);
-        for &(i, ty) in &hit {
-            let m = &b.marks[i];
+        for &(o, ty) in &hit {
+            let m = &b.marks[&o];
             ignored |= effective_ignore(m, ondir, ty == T_PARENT);
             if applicable(m.mask, ondir, ty == T_PARENT) {
                 marks |= m.mask;
@@ -1226,7 +1207,7 @@ fn fid_event(s: Src) {
             continue;
         }
         let out = test & OUTGOING;
-        let fsid = b.marks[hit[0].0].fsid;
+        let fsid = b.marks[&hit[0].0].fsid;
         let info = fid_info(fid_mode, out, &s, dir, matched);
         let who = if b.flags & FAN_REPORT_TID != 0 { tid } else { pid };
         if push(&mut b, Event { mask: out, pid: who, obj: None, mnt: 0, perm: None, fid: Some(Fid { fsid, info }) }) {
@@ -1428,14 +1409,11 @@ pub fn gone(ino: &InodeRef) {
     let id = ino.id();
     for g in groups() {
         let class = g.borrow().class;
-        g.borrow_mut().marks.retain(|m| {
-            let keep = m.obj != Obj::Inode(id);
-            if !keep {
-                count(calc_mask(m), false);
-                mark_count(class, false);
-            }
-            keep
-        });
+        let m = g.borrow_mut().marks.remove(&Obj::Inode(id));
+        if let Some(m) = m {
+            count(calc_mask(&m), false);
+            mark_count(class, false);
+        }
     }
 }
 
@@ -1689,9 +1667,11 @@ pub fn write(g: &GroupRef, src: &[u8]) -> Result<usize, i64> {
 pub fn fdinfo(g: &GroupRef) -> String {
     let b = g.borrow();
     let mut s = alloc::format!("fanotify flags:{:x} event-flags:{:x}\n", b.flags & INIT_FLAGS, b.f_flags);
-    for m in &b.marks {
+    let mut marks: Vec<(&Obj, &Mark)> = b.marks.iter().collect();
+    marks.sort_unstable_by_key(|(_, m)| core::cmp::Reverse(m.seq));
+    for (obj, m) in marks {
         let mf = user_flags(m);
-        match m.obj {
+        match *obj {
             Obj::Inode(_) => {
                 s.push_str(&alloc::format!("fanotify ino:{:x} sdev:{:x} mflags:{:x} mask:{:x} ignored_mask:{:x} ", m.stat.0, m.stat.1, mf, m.mask, m.ignore));
                 // ファイルの handle (Linux の show_mark_fhandle: exportfs_encode_fid。ファイルシステムのものがなければ、番号と
@@ -1741,7 +1721,7 @@ fn mnt_event(ns: u64, id: u64, mask: u32) {
     let mut woke = Vec::new();
     for g in groups() {
         let mut b = g.borrow_mut();
-        let Some(m) = b.marks.iter().find(|m| m.obj == Obj::MntNs(ns)) else { continue };
+        let Some(m) = b.marks.get(&Obj::MntNs(ns)) else { continue };
         let out = mask & m.mask & !m.ignore;
         if out == 0 {
             continue;
@@ -1855,6 +1835,12 @@ impl crate::vfs::notify::Notify for Ops {
     }
     fn gone(&self, ino: &InodeRef) {
         gone(ino);
+    }
+    fn wants_gone(&self, id: (usize, u64)) -> bool {
+        MARKS.load(Relaxed) != 0 && {
+            let all = groups();
+            all.iter().any(|g| g.borrow().marks.contains_key(&Obj::Inode(id))) || waits(&all, Obj::Sb(id.0)) & FAN_DELETE_SELF != 0
+        }
     }
     fn modify_watched(&self) -> bool {
         MODIFY.load(Relaxed) != 0

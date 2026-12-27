@@ -6068,6 +6068,10 @@ pub mod notify {
         }
         /// inode がなくなった
         fn gone(&self, _ino: &InodeRef) {}
+        /// inode id がなくなったのを待つ人がいるか
+        fn wants_gone(&self, _id: (usize, u64)) -> bool {
+            false
+        }
         /// rename の MOVED_FROM と MOVED_TO をつなぐ番号
         fn cookie(&self) -> u32 {
             0
@@ -6183,32 +6187,52 @@ pub mod notify {
     /// ときに gone (DELETE_SELF と IGNORED: Linux は file が dentry を持つあいだ d_delete が inode を外さず、最後の
     /// dput の dentry_unlink_inode で fsnotify_inoderemove)。写し (mmap) と cwd は数えない。大きなロックなしの open
     /// (file::fast_open) も見るので、自分のロックで守る。持ったまま gone は呼ばない
-    struct Later(alloc::vec::Vec<(InodeRef, usize)>);
+    struct Later(alloc::collections::BTreeMap<(usize, u64), (InodeRef, usize)>);
     // 入れるのと取りだすのは大きなロックの中だけで、ロックなしの側は id を見て数を足すだけ (Rc の数は変えない)
     unsafe impl Send for Later {}
-    static GONE_LATER: crate::spinlock::SpinLock<Later> = crate::spinlock::SpinLock::new(Later(alloc::vec::Vec::new()));
+    static GONE_LATER: crate::spinlock::SpinLock<Later> = crate::spinlock::SpinLock::new(Later(alloc::collections::BTreeMap::new()));
     /// GONE_LATER の長さ (0 なら開く・閉じるで見ない)
     static GONE_PENDING: AtomicUsize = AtomicUsize::new(0);
 
-    /// ファイルが消えた (リンクが 0): 開いている口がなければいま gone、あれば最後の口を閉じたとき (closed)。見張りが
-    /// なければ何もしない
+    /// ファイルが消えた (リンクが 0): 開いている口がなければいま gone、あれば最後の口を閉じたとき (node_closed)。その inode を見張る人が
+    /// いなければ、開いているもの (機械じゅうの) を見て回らない: あとから見張ったら watched
     pub fn gone_when_closed(ino: &InodeRef) {
-        if !active() {
-            return;
+        if wants_gone(ino.id()) && !gone_at_close(ino) {
+            gone(ino);
         }
+    }
+
+    fn wants_gone(id: (usize, u64)) -> bool {
+        NOTIFY.val().wants_gone(id) || FAN.val().wants_gone(id)
+    }
+
+    /// inode を見張りはじめた: もう名前がなければ (/proc/PID/fd から見張った)、最後の口を閉じたときに gone
+    pub fn watched(ino: &InodeRef) {
+        let m = ino.meta();
+        if m.nlink == 0 && !m.is_dir() && !GONE_LATER.lock().0.contains_key(&ino.id()) {
+            gone_at_close(ino);
+        }
+    }
+
+    /// 開いている口があれば、最後のものを閉じたときに gone (なければ false)
+    fn gone_at_close(ino: &InodeRef) -> bool {
         let id = ino.id();
         // 開いたファイル (dup や fork で同じものがいくつもの fd にあっても 1 つ)
         let mut seen: alloc::vec::Vec<*const crate::file::OpenFile> = alloc::vec::Vec::new();
         crate::proc::each_open_file(|of| {
-            if of.node().is_some_and(|(i, _)| i.id() == id) && !seen.contains(&(of as *const _)) {
+            if of.node().is_some_and(|(i, _)| i.id() == id) {
                 seen.push(of);
             }
         });
+        seen.sort_unstable();
+        seen.dedup();
         if seen.is_empty() {
-            return gone(ino);
+            return false;
         }
-        GONE_LATER.lock().0.push((ino.clone(), seen.len()));
-        GONE_PENDING.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if GONE_LATER.lock().0.insert(id, (ino.clone(), seen.len())).is_none() {
+            GONE_PENDING.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        true
     }
 
     /// 消えるのを待っている inode を開いた (/proc/PID/fd からなど)
@@ -6216,7 +6240,7 @@ pub mod notify {
         if GONE_PENDING.load(core::sync::atomic::Ordering::Relaxed) == 0 {
             return;
         }
-        if let Some(e) = GONE_LATER.lock().0.iter_mut().find(|(i, _)| i.id() == ino.id()) {
+        if let Some(e) = GONE_LATER.lock().0.get_mut(&ino.id()) {
             e.1 += 1;
         }
     }
@@ -6227,14 +6251,18 @@ pub mod notify {
             return;
         }
         let mut later = GONE_LATER.lock();
-        let list = &mut later.0;
-        let Some(k) = list.iter().position(|(i, _)| i.id() == ino.id()) else { return };
-        list[k].1 -= 1;
-        if list[k].1 == 0 {
-            let (i, _) = list.swap_remove(k);
+        let id = ino.id();
+        let Some(e) = later.0.get_mut(&id) else { return };
+        e.1 -= 1;
+        if e.1 == 0
+            && let Some((i, _)) = later.0.remove(&id)
+        {
             GONE_PENDING.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
             drop(later);
-            gone(&i);
+            // (O_TMPFILE のものは、あとから名前がついたかもしれない)
+            if i.meta().nlink == 0 {
+                gone(&i);
+            }
         }
     }
 

@@ -181,6 +181,7 @@ fn release_file(f: &OpenFile) {
             leases().remove(&key);
         }
         lease_count();
+        crate::fasync::gone(lease_fasync(file));
         proc::wakeup(lease_chan(key));
     }
 }
@@ -569,7 +570,8 @@ fn lease_fasync(ptr: usize) -> usize {
 }
 
 fn lease_count() {
-    crate::file::set_leases(leases().values().map(|v| v.len()).sum());
+    // (見るのは、あるかないかだけ: ファイルの数で)
+    crate::file::set_leases(leases().len());
 }
 
 /// 外す (Linux の lease_modify の F_UNLCK): 持ち主と F_SETSIG を消し、シグナルの表から外す
@@ -625,24 +627,13 @@ fn target(l: &Lease) -> i16 {
     }
 }
 
-/// 開いたものと開いている途中のもののうち、key のファイルの (読むだけの口の数, 書く口の数)。me (リースを置く口) はのぞく (Linux の
+/// 開いたものと開いている途中のものに、key のファイルの書く口 (readers なら読む口も) があるか。me (リースを置く口) はのぞく (Linux の
 /// i_readcount と i_writecount)
-fn open_counts(key: Key, me: usize) -> (usize, usize) {
-    let mut seen: Vec<usize> = Vec::new();
-    let (mut r, mut w) = crate::file::Opening::counts(key);
-    proc::each_open_file(|f| {
-        let p = ptr_of(f);
-        if p == me || seen.contains(&p) || self::key(f) != Some(key) || !matches!(f.kind, Kind::Inode(..)) {
-            return;
-        }
-        seen.push(p);
-        if f.writable() {
-            w += 1;
-        } else if f.readable() {
-            r += 1;
-        }
-    });
-    (r, w)
+fn opened_elsewhere(key: Key, me: usize, readers: bool) -> bool {
+    let (r, w) = crate::file::Opening::counts(key);
+    w > 0
+        || readers && r > 0
+        || proc::any_open_file(|f| ptr_of(f) != me && (f.writable() || readers && f.readable()) && matches!(f.kind, Kind::Inode(..)) && self::key(f) == Some(key))
 }
 
 /// F_GETLEASE / F_GETDELEG (Linux の __fcntl_getlease)
@@ -704,11 +695,7 @@ fn setlease(fd: i32, f: &FileRef, arg: i64, deleg: bool) -> Result<i64, i64> {
     let _quiet = crate::file::Quiet::new();
     time_out_leases(k);
     // ほかに開いている口 (Linux の lease_open_conflict)
-    let (r, w) = open_counts(k, me);
-    if arg == F_RDLCK && (w > 0 || writable) {
-        return Err(-EAGAIN);
-    }
-    if arg == F_WRLCK && (w > 0 || r > 0) {
+    if arg == F_RDLCK && writable || opened_elsewhere(k, me, arg == F_WRLCK) {
         return Err(-EAGAIN);
     }
     let v = leases().entry(k).or_default();

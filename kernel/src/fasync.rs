@@ -185,8 +185,17 @@ struct Entry {
 #[derive(Default)]
 struct List {
     entries: Vec<Entry>,
+    /// entries のうち、もう閉じたもの (gone)
+    dead: usize,
     /// 書けなくなった (Linux の SOCKWQ_ASYNC_NOSPACE): 書けるようになったら 1 度だけ POLL_OUT
     nospace: bool,
+}
+
+impl List {
+    fn sweep(&mut self) {
+        self.entries.retain(|e| e.file.strong_count() > 0);
+        self.dead = 0;
+    }
 }
 
 static LISTS: Bkl<BTreeMap<usize, List>> = Bkl::new(BTreeMap::new());
@@ -201,9 +210,48 @@ fn remember_owner(f: &FileRef) {
         _ => None,
     };
     if let Some(k) = key {
-        let owners = OWNERS.get();
-        owners.retain(|_, w| w.strong_count() > 0);
-        owners.insert(k, Rc::downgrade(f));
+        OWNERS.get().insert(k, Rc::downgrade(f));
+    }
+}
+
+/// 開いたファイルが入る表の鍵 (f_op->fasync のあるもの。なければ None)
+fn keys_of(k: &crate::file::Kind) -> Option<Vec<usize>> {
+    use crate::file::Kind;
+    Some(match k {
+        Kind::PipeRead(p) => alloc::vec![pipe_keys(p).0],
+        Kind::PipeWrite(p) => alloc::vec![pipe_keys(p).1],
+        Kind::PipeRw(p) => alloc::vec![pipe_keys(p).0, pipe_keys(p).1],
+        Kind::Random => alloc::vec![&RANDOM_KEY as *const u8 as usize],
+        Kind::Tty(t) => alloc::vec![crate::tty::fasync_key(t, false)],
+        Kind::PtyMaster(t) => alloc::vec![crate::tty::fasync_key(t, true)],
+        Kind::Ops(o) => alloc::vec![o.fasync_key()?],
+        _ => return None,
+    })
+}
+
+/// O_ASYNC か持ち主のある f の、最後の口が閉じた (Linux の __fput の fasync(-1, file, 0))。表にのこすと、弱い参照が OpenFile のメモリを
+/// つかんだままになる
+pub fn closed(f: &OpenFile) {
+    for k in keys_of(&f.kind).into_iter().flatten() {
+        if f.flags & FASYNC != 0 {
+            gone(k);
+        }
+        if OWNERS.get().get(&k).is_some_and(|w| w.strong_count() == 0) {
+            OWNERS.get().remove(&k);
+        }
+    }
+}
+
+/// 鍵の表の 1 つが閉じた。半分をこえたら掃く (同じ鍵にたくさんいても、1 つ閉じるのにみなを見ないように)
+pub fn gone(key: usize) {
+    let lists = LISTS.get();
+    let Some(l) = lists.get_mut(&key) else { return };
+    l.dead += 1;
+    if l.dead * 2 > l.entries.len() {
+        l.sweep();
+        if l.entries.is_empty() {
+            lists.remove(&key);
+        }
     }
 }
 
@@ -223,7 +271,6 @@ pub fn helper(key: usize, fd: i32, f: &FileRef, on: bool) -> bool {
         return true;
     }
     let l = lists.entry(key).or_default();
-    l.entries.retain(|e| e.file.strong_count() > 0);
     if let Some(e) = l.entries.iter_mut().find(|e| core::ptr::eq(e.file.as_ptr(), me)) {
         e.fd = fd;
         return false;
@@ -245,7 +292,7 @@ pub fn kill(key: usize, sig: i32, band: i32) {
         return;
     }
     let Some(l) = lists.get_mut(&key) else { return };
-    l.entries.retain(|e| e.file.strong_count() > 0);
+    l.sweep();
     let to: Vec<(Rc<Fown>, i32)> = l.entries.iter().filter_map(|e| e.file.upgrade().and_then(|f| fown_get(&f)).map(|o| (o, e.fd))).collect();
     if l.entries.is_empty() {
         lists.remove(&key);
@@ -415,35 +462,14 @@ pub fn toggle(fd: i32, f: &FileRef, on: bool) -> Option<()> {
     let mut pipe = None;
     let mut ops = None;
     let mut tty: Option<u32> = None;
-    let keys: Vec<usize> = match &f.borrow().kind {
-        Kind::PipeRead(p) => {
-            pipe = Some(p.clone());
-            alloc::vec![pipe_keys(p).0]
-        }
-        Kind::PipeWrite(p) => {
-            pipe = Some(p.clone());
-            alloc::vec![pipe_keys(p).1]
-        }
-        Kind::PipeRw(p) => {
-            pipe = Some(p.clone());
-            let (r, w) = pipe_keys(p);
-            alloc::vec![r, w]
-        }
-        Kind::Random => alloc::vec![&RANDOM_KEY as *const u8 as usize],
-        Kind::Tty(t) => {
-            tty = Some(t.borrow().pgrp);
-            alloc::vec![crate::tty::fasync_key(t, false)]
-        }
-        Kind::PtyMaster(t) => {
-            tty = Some(0);
-            alloc::vec![crate::tty::fasync_key(t, true)]
-        }
-        Kind::Ops(o) => {
-            ops = Some(o.clone());
-            alloc::vec![o.fasync_key()?]
-        }
-        _ => return None,
-    };
+    let keys = keys_of(&f.borrow().kind)?;
+    match &f.borrow().kind {
+        Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => pipe = Some(p.clone()),
+        Kind::Tty(t) => tty = Some(t.borrow().pgrp),
+        Kind::PtyMaster(_) => tty = Some(0),
+        Kind::Ops(o) => ops = Some(o.clone()),
+        _ => {}
+    }
     let mut added = false;
     for &k in &keys {
         added |= helper(k, fd, f, on) && on;
@@ -458,7 +484,6 @@ pub fn toggle(fd: i32, f: &FileRef, on: bool) -> Option<()> {
             set(f, proc::current().tgid, PidType::Tgid, false);
         }
     }
-    remember_owner(f);
     if let Some(o) = ops {
         o.fasync_changed(listed(keys[0]));
     }
