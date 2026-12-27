@@ -264,25 +264,35 @@ class Peer:
         acks = sorted({g[4] for g in self.got if g[2] == sport and not g[5] & SYN})
         return None if acks == [1005] else "acknowledged up to %s" % acks
 
-    def far_get(self, sport, path, lose=(), rtt=RTT, stall=0):
+    def far_get(self, sport, path, lose=(), rtt=RTT, stall=0, late=None):
         """rtt 秒はなれた相手として aios の httpd から落とす (aios が送る側): 届いたものを rtt 秒あとに見て、2 つに 1 つ
         ACK を返す (穴があれば、すぐに SACK をつけて)。窓は 8 MiB (wscale 7)。lose 番目の新しいセグメントは、はじめの
-        1 度は落とす。stall があれば、30 このセグメントを見たあとに 1 度だけ、その秒数だけ止まる。(中身、かかった秒、もう見た番号でまた来たセグメントの数、1 秒ごとに受けた KiB)"""
+        1 度は落とす。late(n) は、n 番目の新しいセグメントがおくれて着く秒数。もう持つものがまた来たら、そう言う (D-SACK)。stall があれば、
+        30 このセグメントを見たあとに 1 度だけ、その秒数だけ止まる。新しいセグメントの数は self.segs。(中身、かかった秒、もう見た番号でまた来たセグメントの数、1 秒ごとに受けた KiB)"""
         self.tcp(sport, 80, 1000, 0, SYN, opt=b"\x02\x04\x05\xb4\x01\x03\x03\x07\x01\x01\x04\x02")
         a = self.wait(sport, lambda g: g[5] & SYN, 5)
         if not a:
             return None, 0, 0, []
         req, base = b"GET " + path + b" HTTP/1.0\r\n\r\n", a[3] + 1
         me = 1001 + len(req)
+        # 入れかわりを待つ長さは、いちばん短い往復で決まるので、はじめから遠く
+        time.sleep(rtt if late else 0)
         self.tcp(sport, 80, 1001, base, ACK)
         t0 = time.time()
         self.tcp(sport, 80, 1001, base, ACK | PSH, req)
         data, rng, seen, pend, dup, fin, owed, owed_at, i, end = {}, [], set(), [], 0, None, 0, 0, 0, time.time() + 60
-        steps = []
+        steps, came = [], {}
 
-        def ack(last=None):
+        def delay(g):
+            if not late or g[3] in came:
+                return 0
+            came[g[3]] = len(came)
+            return late(came[g[3]])
+
+        def ack(last=None, twice=None):
             nxt = rng[0][1] if rng and rng[0][0] == 0 else 0
             blocks = sorted((r for r in rng if r[0] > 0), key=lambda r: not (last is not None and r[0] <= last < r[1]))[:3]
+            blocks = [twice][:twice is not None] + blocks
             opt = b"\x01\x01\x05" + bytes([2 + 8 * len(blocks)]) + b"".join(struct.pack("!II", (base + x) & 0xffffffff, (base + y) & 0xffffffff) for x, y in blocks) if blocks else b""
             self.tcp(sport, 80, me, base + nxt, ACK, opt=opt)
 
@@ -291,7 +301,9 @@ class Peer:
                 if i >= len(self.got):
                     self.cv.wait(0.002)
                 new, i = self.got[i:], len(self.got)
-            pend += [(g[0] + rtt, g) for g in new if g[2] == sport and not g[5] & SYN and (g[6] or g[5] & FIN)]
+            pend += [(g[0] + rtt + delay(g), g) for g in new if g[2] == sport and not g[5] & SYN and (g[6] or g[5] & FIN)]
+            if late:
+                pend.sort(key=lambda p: p[0])
             now = time.time()
             k = next((k for k, p in enumerate(pend) if p[0] > now), len(pend))
             due, pend = pend[:k], pend[k:]
@@ -305,6 +317,8 @@ class Peer:
                     continue
                 dup += seq in seen
                 seen.add(seq)
+                self.segs = len(seen)
+                twice = (seq, seq + len(g[6])) if g[6] and any(r[0] <= seq and seq + len(g[6]) <= r[1] for r in rng) else None
                 old = rng[0][1] if rng and rng[0][0] == 0 else 0
                 data[seq] = g[6]
                 if g[5] & FIN:
@@ -330,7 +344,7 @@ class Peer:
                 # 穴があるか、穴がうまったら、すぐ。ほかは 2 つに 1 つ (Linux の __tcp_ack_snd_check)
                 owed += 1
                 if seq != old or len(rng) > 1 or nxt - old > len(g[6]) or owed >= 2:
-                    ack(seq)
+                    ack(seq, twice)
                     owed = 0
                 elif owed == 1:
                     owed_at = now
@@ -411,6 +425,7 @@ def make(busybox):
     shutil.copy(busybox, os.path.join(root, "bin", "busybox"))
     open(os.path.join(root, "init"), "w").write(INIT)
     open(os.path.join(root, "www", "hello"), "w").write("hello")
+    open(os.path.join(root, "www", "page"), "w").write("p" * 13000)
     for f in ("init", "bin/busybox"):
         os.chmod(os.path.join(root, f), 0o755)
     mke2fs = shutil.which("mke2fs") or shutil.which("mke2fs", path="/usr/sbin:/sbin:/opt/homebrew/opt/e2fsprogs/sbin:/usr/local/opt/e2fsprogs/sbin") or sys.exit("x86-net: no mke2fs")
@@ -482,14 +497,23 @@ def main():
         # 32 KB の箱のままなら、1 往復 0.2 秒に 32 KB なので 77 秒かかる
         sum_out = next((l.split()[1] for l in text().split("\n") if l.startswith("out: ")), None)
         # はじめの時間切れは、握手の往復 + 200 ms。250 ms の相手や、1 秒止まる相手では、落ちたものがないのに鳴る。まちがいだったと
-        # わからなければ (F-RTO)、窓が 1 からのやりなおしで 12 秒かかる。続けて 100 こ落ちたとき、1 往復に 1 つずつなら 20 秒より長い
-        for name, sport, how, most in (("", 6000, {}, 12), (" that loses some", 6010, {"lose": (300, 302, 304, 306, 308, 310, 312, 900, 2000, 2001, 5000)}, 20), (" that loses 100 in a row", 6040, {"lose": range(300, 400)}, 12), (" that stands still for a second", 6020, {"stall": 1.0}, 8), (" and 50 more", 6030, {"rtt": 0.25}, 8)):
+        # わからなければ (F-RTO)、窓が 1 からのやりなおしで 12 秒かかる。順番が入れかわっただけのものを落ちたと思いつづけると、1 分より長い。続けて 100 こ落ちたとき、1 往復に 1 つずつなら 20 秒より長い
+        for name, sport, how, most in (("", 6000, {}, 12), (" that loses some", 6010, {"lose": (300, 302, 304, 306, 308, 310, 312, 900, 2000, 2001, 5000)}, 20), (" that loses 100 in a row", 6040, {"lose": range(300, 400)}, 12), (" that stands still for a second", 6020, {"stall": 1.0}, 8), (" and 50 more", 6030, {"rtt": 0.25}, 8), (" where one in 50 comes 20 ms late", 6050, {"late": lambda n: 0.02 if n % 50 == 49 else 0}, 12)):
             drops = udp_drops()
             body, took, dup, steps = peer.far_get(sport, b"/out", **how)
             drops = udp_drops() - drops
             whole = body is not None and hashlib.md5(body).hexdigest() == sum_out
             check("12 MiB to a peer 200 ms away%s, in less than %d s" % (name, most), whole and took < most, (whole, took, dup))
             print("   to%s: %s s, %d segments again, %d frames dropped here; KiB by the second: %s" % (name, round(took, 1), dup, drops, " ".join(map(str, steps))))
+        # 短い返事の終わりの 2 つが落ちる: 時間切れ (往復 + 200 ms) より早く、終わりの 1 つでさぐる (TLP: 往復 2 つ + 10 ms)
+        peer.far_get(6060, b"/page", rtt=0.04)
+        n, took = peer.segs, []
+        for i in range(5):
+            body, secs, dup, _ = peer.far_get(6061 + i, b"/page", rtt=0.04, lose=(n - 2, n - 1))
+            took.append(secs if body == b"p" * 13000 else 99)
+        took.sort()
+        check("the end of a short answer is lost: less than 260 ms", took[2] < 0.26, took)
+        print("   the end lost: %s ms" % [round(t * 1000) for t in took])
         for k, late in enumerate((0, 0.02, 0.3)):
             r = [peer.fetch(2000 + k * 10 + i, late) for i in range(3)]
             check("a connection whose ACK comes %d ms after the SYN-ACK" % (late * 1000), r == ["hello"] * 3, r)

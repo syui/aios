@@ -148,6 +148,9 @@ impl fmt::Display for State {
 const RTTE_INITIAL_RTO: u32 = 1000;
 const RTTE_MIN_MARGIN: u32 = 200;
 const RTTE_MAX_RTO: u32 = 120_000;
+/// aios: the least margin of a loss probe over two round trips, with more than one segment out (Linux's TCP_TIMEOUT_MIN: 2
+/// ticks at 1000 a second. The host looks at its sockets 100 times a second.)
+const PROBE_MIN_MARGIN: u32 = 10;
 
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -193,8 +196,9 @@ pub struct AiosStats {
     pub bytes_received: u64,
     /// Octets acknowledged (the SYN and FIN too: Linux's bytes_acked)
     pub bytes_acked: u64,
-    /// Segments sent again
+    /// Segments sent again, and those that the peer says it had already (Linux's dsack_dups)
     pub total_retrans: u32,
+    pub dsack_dups: u32,
     /// The receiver's guess of the sender's MSS (Linux's icsk_ack.rcv_mss: the largest segment so far)
     pub rcv_mss: u32,
     /// The MSS sent in our SYN
@@ -231,6 +235,33 @@ enum Frto {
     New(TcpSeqNumber),
 }
 
+/// aios: what the window was before a fast recovery, to go back to if nothing was lost but only came late (Linux's
+/// undo_marker, undo_retrans and retrans_stamp)
+#[derive(Debug, Clone, Copy)]
+struct Cut {
+    cwnd: u32,
+    ssthresh: u32,
+    /// The first hole began here
+    from: TcpSeqNumber,
+    /// How many segments went again that the peer does not say it had (None: none went yet)
+    again: Option<u32>,
+    /// When the first of them went, and our timestamp then: an ACK that echoes an older one, or that comes sooner than
+    /// any round trip took, answers the original
+    at: Option<Instant>,
+    stamp: Option<u32>,
+    /// The recovery is over: once this is acknowledged, no ACK is about it any more
+    until: Option<TcpSeqNumber>,
+}
+
+/// aios: a loss probe is out (Linux's tlp_high_seq and tlp_retrans)
+#[derive(Debug, Clone, Copy)]
+struct Probe {
+    /// The highest sequence number sent then
+    high: TcpSeqNumber,
+    /// It was the last segment once more, not new data
+    again: bool,
+}
+
 /// aios: the state of a connection, for TCP_INFO
 #[derive(Debug, Clone, Copy)]
 pub struct AiosInfo {
@@ -264,6 +295,8 @@ pub struct AiosInfo {
     /// The congestion window and the slow start threshold (segments; Linux's snd_cwnd and snd_ssthresh)
     pub cwnd: u32,
     pub ssthresh: u32,
+    /// How often what had only come late was taken for lost (Linux's reord_seen)
+    pub overtaken: u32,
     /// The FIN arrived (it counts in Linux's bytes_received)
     pub fin_received: bool,
 }
@@ -622,6 +655,17 @@ pub struct Socket<'a> {
     piece: Option<usize>,
     /// aios: a hole that few segments passed is a loss from then on (Linux's ICSK_TIME_REO_TIMEOUT)
     reorder_at: Option<Instant>,
+    /// aios: no ACK until then: send the last segment again, to see what is lost before the timer runs out (Linux's
+    /// ICSK_TIME_LOSS_PROBE, RFC 8985 7)
+    probe_at: Option<Instant>,
+    probe: Option<Probe>,
+    cut: Option<Cut>,
+    /// aios: how often a recovery was undone, as segments overtake one another on this path: from then on it is the time
+    /// that says what is lost, not how many came past the hole (Linux's reord_seen and reo_wnd_steps)
+    overtaken: u32,
+    /// aios: what just came, though we had it: the next ACK says so (a D-SACK, RFC 2883), so that the peer sees that it was
+    /// wrong to send it again
+    twice: Option<(TcpSeqNumber, TcpSeqNumber)>,
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -804,6 +848,11 @@ impl<'a> Socket<'a> {
             board: sack::Board::new(),
             piece: None,
             reorder_at: None,
+            probe_at: None,
+            probe: None,
+            cut: None,
+            overtaken: 0,
+            twice: None,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -1231,6 +1280,7 @@ impl<'a> Socket<'a> {
             again: self.board.again(),
             cwnd: if self.congestion_controller.unlimited() { u32::MAX } else { self.cwnd.cwnd },
             ssthresh: self.cwnd.ssthresh,
+            overtaken: self.overtaken,
             fin_received: self.rx_fin_received,
         }
     }
@@ -1400,6 +1450,11 @@ impl<'a> Socket<'a> {
         self.board.clear();
         self.piece = None;
         self.reorder_at = None;
+        self.probe_at = None;
+        self.probe = None;
+        self.cut = None;
+        self.overtaken = 0;
+        self.twice = None;
         self.undo = None;
         self.cwnd = congestion::Window::new();
         self.congestion_controller.inner_mut().reset();
@@ -2103,6 +2158,7 @@ impl<'a> Socket<'a> {
 
         // If the remote supports selective acknowledgement, add the option to the outgoing
         // segment.
+        let twice = self.twice.take();
         if self.remote_has_sack {
             net_debug!("sending sACK option with current assembler ranges");
 
@@ -2145,6 +2201,11 @@ impl<'a> Socket<'a> {
                 .filter(|r| Some(*r) != first);
             reply_repr.sack_ranges[1] = others.next();
             reply_repr.sack_ranges[2] = others.next();
+            // aios: what came twice goes first, before the range that it is in, if any
+            if let Some((from, to)) = twice {
+                let [a, b, _] = reply_repr.sack_ranges;
+                reply_repr.sack_ranges = [Some((from.0 as u32, to.0 as u32)), a, b];
+            }
         }
 
         // Since the sACK option may have changed the length of the payload, update that.
@@ -2413,6 +2474,13 @@ impl<'a> Socket<'a> {
                     // the remote end may not have realized we've closed the connection.
                     if self.state == State::TimeWait {
                         self.timer.set_for_close(cx.now());
+                    } else if segment_start < segment_end && !matches!(repr.control, TcpControl::Syn | TcpControl::Rst) {
+                        // aios: data that we had: an ACK each time (Linux's tcp_send_dupack; only what has no data
+                        // can go back and forth for ever), and it says so
+                        if segment_end <= window_start {
+                            self.twice = Some((segment_start, segment_end));
+                        }
+                        return Some(self.ack_reply(ip_repr, repr));
                     }
 
                     return self.challenge_ack_reply(cx, ip_repr, repr);
@@ -2813,12 +2881,19 @@ impl<'a> Socket<'a> {
             }
             self.process_loss(prior, advanced, duplicate, repr.timestamp.map(|t| t.tsecr), mss);
             self.rearm_retransmit(cx.now(), ack_number, advanced);
+            // (nothing in it but that ACK: Linux's FLAG_NOT_DUP)
+            let bare = !advanced && repr.payload.is_empty() && !is_window_update;
+            self.probe_answered(ack_number, bare, repr.sack_ranges[0]);
+            self.undo_cut(cx.now(), advanced, repr.timestamp.map(|t| t.tsecr), &repr.sack_ranges, mss);
             if self.remote_has_sack {
                 if self.board.is_empty() || advanced {
                     self.reorder_at = None;
                 }
                 self.find_loss(cx.now(), mss);
                 self.on_sack_cwnd(cx.now(), delivered, mss, advanced, more_lost, was_recovering);
+                if advanced {
+                    self.schedule_probe(cx.now(), mss);
+                }
             } else if advanced {
                 self.on_ack_cwnd(cx.now(), ack_len, mss, prior_sacked, was_recovering);
             }
@@ -2841,6 +2916,10 @@ impl<'a> Socket<'a> {
         }
 
         let assembler_was_empty = self.assembler.is_empty();
+        // aios: past a hole, and we had it (Linux's tcp_data_queue_ofo)
+        if self.assembler.iter_data(0).any(|(from, to)| from <= payload_offset && payload_offset + payload_len <= to) {
+            self.twice = Some((window_start + payload_offset, window_start + payload_offset + payload_len));
+        }
 
         // Try adding payload octets to the assembler.
         let Ok(contig_len) = self
@@ -2953,9 +3032,15 @@ impl<'a> Socket<'a> {
         if self.recovering || self.board.is_empty() || self.recover.map_or(false, |r| self.local_seq_no < r) {
             return;
         }
-        let late = self.reorder_at.map_or(false, |t| now >= t);
-        if self.board.hole(self.local_seq_no, mss, late).is_none() {
-            let wait = if self.rtte.sampled { self.rtte.min / 4 } else { 0 };
+        // (a loss probe goes out so late that what it finds missing does not come any more)
+        let late = self.reorder_at.map_or(false, |t| now >= t)
+            || self.probe.map_or(false, |p| self.board.end_of(p.high - 1).is_some());
+        let hole = self.board.hole(self.local_seq_no, mss, late).filter(|_| late || self.overtaken == 0);
+        if hole.is_none() {
+            let wait = match self.rtte.sampled {
+                true => (self.rtte.min.max(1).saturating_mul(self.overtaken.max(1)) / 4).min(self.rtte.rtt),
+                false => 0,
+            };
             self.reorder_at.get_or_insert(now + Duration::from_millis(wait.max(1) as u64));
             return;
         }
@@ -2968,9 +3053,125 @@ impl<'a> Socket<'a> {
         self.recover = self.rtte.max_seq_sent;
         self.recovering = true;
         self.reorder_at = None;
+        self.probe_at = None;
+        self.probe = None;
         self.undo = None;
+        self.cut = Some(Cut {
+            cwnd: self.cwnd.cwnd,
+            ssthresh: self.cwnd.current_ssthresh(),
+            from: self.local_seq_no,
+            again: None,
+            at: None,
+            stamp: None,
+            until: None,
+        });
         let ssthresh = self.congestion_controller.inner_mut().ssthresh(&self.cwnd);
         self.cwnd.cut(ssthresh, spare);
+    }
+
+    /// aios: may a loss probe go out? One at a time, when all that was sent is out and nothing shows a loss (Linux's
+    /// TCP_CA_Open)
+    fn may_probe(&self, now: Instant) -> bool {
+        self.remote_has_sack
+            && self.probe.is_none()
+            && !self.recovering
+            && self.board.is_empty()
+            && self.recover.map_or(true, |r| self.local_seq_no >= r)
+            && self.remote_last_seq > self.local_seq_no
+            && self.rtte.max_seq_sent.map_or(false, |m| self.remote_last_seq == m)
+            && !matches!(self.state, State::SynSent | State::SynReceived | State::Closed)
+            && !self.timed_out(now)
+    }
+
+    /// aios: all that may go out went out, or something was acknowledged: if nothing is heard for two round trips, a
+    /// probe goes out, at the latest when the timer runs out, which then starts again (Linux's tcp_schedule_loss_probe).
+    /// If only one segment is out, the peer may delay its ACK.
+    fn schedule_probe(&mut self, now: Instant, mss: usize) {
+        self.probe_at = match self.timer {
+            Timer::Retransmit { expires_at, .. } if self.may_probe(now) => {
+                let one = self.remote_last_seq - self.local_seq_no <= mss;
+                let wait = match self.rtte.sampled {
+                    true => 2 * self.rtte.rtt + if one { RTTE_MIN_MARGIN } else { PROBE_MIN_MARGIN },
+                    false => RTTE_INITIAL_RTO,
+                };
+                Some(expires_at.min(now + Duration::from_millis(wait as u64)))
+            }
+            _ => None,
+        };
+    }
+
+    /// aios: what a loss probe sends: a segment of new data, whatever the congestion window says, or the last one again
+    /// (Linux's tcp_send_loss_probe). Where it starts, its length, and whether it goes again.
+    fn probe_segment(&self, mss: usize) -> Option<(TcpSeqNumber, usize, bool)> {
+        let (next, end) = (self.remote_last_seq, self.local_seq_no + self.tx_buffer.len());
+        let edge = self.local_seq_no + self.remote_win_len;
+        if next < end {
+            let n = (end - next).min(mss);
+            if next + n <= edge {
+                return Some((next, n, false));
+            }
+        }
+        // (the FIN goes with the data before it)
+        let last = if next < end { next } else { end };
+        let n = (last - self.local_seq_no).min(mss);
+        (last <= edge).then(|| (last - n, n, true))
+    }
+
+    /// aios: an ACK, maybe for the loss probe (Linux's tcp_process_tlp_ack). If the peer had all but the probe's segment,
+    /// it says nothing about a loss: when nothing says that it had that one too, the window is cut for it.
+    fn probe_answered(&mut self, ack_number: TcpSeqNumber, bare: bool, first: Option<(u32, u32)>) {
+        let Some(p) = self.probe.filter(|p| ack_number >= p.high) else {
+            return;
+        };
+        // It came twice (a D-SACK, or an ACK with nothing new)
+        let twice = first.map_or(false, |f| TcpSeqNumber(f.1 as i32) == p.high) || (bare && ack_number == p.high);
+        if p.again && ack_number > p.high && !twice {
+            let w = &mut self.cwnd;
+            w.ssthresh = self.congestion_controller.inner_mut().ssthresh(w);
+            w.cwnd = w.ssthresh;
+            w.cnt = 0;
+        } else if p.again && !twice {
+            return;
+        }
+        self.probe = None;
+    }
+
+    /// aios: an ACK during a fast recovery or soon after it: if the peer had all that went again (it says so with
+    /// D-SACKs), or this answers something older, nothing was lost but only came late: back to the window before
+    /// (Linux's tcp_check_dsack, tcp_try_undo_dsack and tcp_try_undo_partial)
+    fn undo_cut(&mut self, now: Instant, advanced: bool, tsecr: Option<u32>, blocks: &[Option<(u32, u32)>; 3], mss: usize) {
+        let una = self.local_seq_no;
+        let block = |i: usize| blocks[i].map(|(a, b)| (TcpSeqNumber(a as i32), TcpSeqNumber(b as i32)));
+        // Below what is acknowledged, or in the second block
+        let twice = block(0).filter(|f| f.0 < f.1 && (f.0 < una || block(1).map_or(false, |s| s.0 <= f.0 && f.1 <= s.1)));
+        let dups = twice.map_or(0, |(a, b)| (b - a).div_ceil(mss) as u32);
+        self.aios.dsack_dups = self.aios.dsack_dups.saturating_add(dups);
+        let Some(mut c) = self.cut else { return };
+        if twice.map_or(false, |t| t.1 > c.from) {
+            c.again = c.again.map(|n| n.saturating_sub(dups));
+        }
+        let least = if self.rtte.sampled { (self.rtte.min - self.rtte.min / 4) as u64 } else { 0 };
+        let older = match (tsecr, c.stamp) {
+            (Some(echo), Some(stamp)) => echo != 0 && (echo.wrapping_sub(stamp) as i32) < 0,
+            // (nothing went again yet: then too)
+            _ => c.at.map_or(true, |at| (now - at).total_millis() < least),
+        };
+        if c.again == Some(0) || (advanced && older) {
+            net_debug!("nothing was lost: back to a window of {} segments", c.cwnd);
+            let w = &mut self.cwnd;
+            w.cwnd = w.cwnd.max(c.cwnd);
+            w.ssthresh = w.ssthresh.max(c.ssthresh);
+            w.prior = 0;
+            self.recovering = false;
+            self.recover = None;
+            self.overtaken = self.overtaken.saturating_add(1);
+            self.cut = None;
+            return;
+        }
+        if !self.recovering && c.until.is_none() {
+            c.until = self.rtte.max_seq_sent;
+        }
+        self.cut = Some(c).filter(|c| c.until.map_or(true, |u| una <= u));
     }
 
     /// aios: with SACK: `delivered` segments more arrived. In the recovery the window goes down in step with them, else
@@ -2985,12 +3186,13 @@ impl<'a> Socket<'a> {
             self.cwnd.reduce(in_flight, delivered, advanced && !more_lost);
             return;
         }
-        // Linux's tcp_end_cwnd_reduction
-        if was_recovering {
+        // Linux's tcp_end_cwnd_reduction (not if undo_cut took the cut back)
+        if was_recovering && self.cwnd.prior > 0 {
             self.cwnd.cwnd = self.cwnd.ssthresh;
             self.cwnd.prior = 0;
         }
-        if advanced && delivered > 0 && self.cwnd.is_limited() {
+        // (where segments overtake one another, also for what came past a hole: Linux's tcp_may_raise_cwnd)
+        if (advanced || self.overtaken > 0) && delivered > 0 && self.cwnd.is_limited() {
             self.congestion_controller
                 .inner_mut()
                 .cong_avoid(&mut self.cwnd, congestion::ms(now), delivered);
@@ -3270,6 +3472,24 @@ impl<'a> Socket<'a> {
             }
             from = self.remote_last_seq;
         }
+        // aios: or a loss probe. The timer may be due as well: it starts again after the probe.
+        let mut probe = None;
+        if self.probe_at.map_or(false, |t| cx.now() >= t) {
+            let mss = self.effective_mss(cx);
+            let segment = if self.may_probe(cx.now()) { self.probe_segment(mss) } else { None };
+            if let Some((seq, n, again)) = segment {
+                probe = Some((again, self.timer));
+                self.timer.set_for_idle(cx.now(), None);
+                self.piece = Some(n);
+                if again {
+                    self.resume = Some(self.remote_last_seq);
+                    self.remote_last_seq = seq;
+                }
+                from = seq;
+            } else {
+                self.probe_at = None;
+            }
+        }
         let result = self.dispatch_one(cx, emit);
         // aios: the lost segment is out: go on from where we were (or try again, if the device did not take it).
         if let Some(seq) = self.resume.take() {
@@ -3281,6 +3501,13 @@ impl<'a> Socket<'a> {
                 if let (true, Some(max)) = (to > from, self.rtte.max_seq_sent) {
                     self.board.sent_again(from, to, max);
                     self.rtte.on_retransmit();
+                    if let Some(c) = &mut self.cut {
+                        c.again = Some(c.again.unwrap_or(0) + 1);
+                        if c.at.is_none() {
+                            c.at = Some(cx.now());
+                            c.stamp = self.tsval_generator.map(|now| now());
+                        }
+                    }
                     // The timer is about the first one
                     if from == self.local_seq_no {
                         self.timer.set_for_idle(cx.now(), None);
@@ -3293,6 +3520,20 @@ impl<'a> Socket<'a> {
             } else {
                 self.timer
                     .set_for_retransmit(cx.now(), self.answer_wait(cx.now()));
+            }
+        }
+        if let Some((again, timer)) = probe {
+            self.piece = None;
+            match self.rtte.max_seq_sent {
+                Some(high) if result.is_ok() => {
+                    net_debug!("sent a loss probe at {}", from);
+                    self.probe = Some(Probe { high, again });
+                    self.probe_at = None;
+                    self.timer
+                        .set_for_retransmit(cx.now(), self.answer_wait(cx.now()));
+                }
+                // (the device did not take it)
+                _ => self.timer = timer,
             }
         }
         result
@@ -3372,6 +3613,9 @@ impl<'a> Socket<'a> {
                 // The duplicate ACKs that this causes are no new loss.
                 self.recover = self.rtte.max_seq_sent;
                 self.recovering = false;
+                self.probe_at = None;
+                self.probe = None;
+                self.cut = None;
                 self.timeouts = self.timeouts.saturating_add(1);
                 if self.state == State::SynSent && self.timeouts <= SYN_LINEAR {
                     self.rtte.on_retransmit();
@@ -3728,6 +3972,7 @@ impl<'a> Socket<'a> {
             // data or flag, to transmit, not just an ACK), wind up the retransmit timer.
             self.timer
                 .set_for_retransmit(cx.now(), self.answer_wait(cx.now()));
+            self.schedule_probe(cx.now(), mss);
         }
 
         if self.state == State::Closed {
@@ -3789,9 +4034,10 @@ impl<'a> Socket<'a> {
             };
 
             let reorder_poll_at = self.reorder_at.map_or(PollAt::Ingress, PollAt::Time);
+            let probe_poll_at = self.probe_at.map_or(PollAt::Ingress, PollAt::Time);
 
             // We wait for the earliest of our timers to fire.
-            *[self.timer.poll_at(), timeout_poll_at, delayed_ack_poll_at, keep_poll_at, reorder_poll_at]
+            *[self.timer.poll_at(), timeout_poll_at, delayed_ack_poll_at, keep_poll_at, reorder_poll_at, probe_poll_at]
                 .iter()
                 .min()
                 .unwrap_or(&PollAt::Ingress)
@@ -8909,11 +9155,27 @@ mod test {
             (0, ())
         })
         .unwrap();
+        // aios: not the next octet: the real peer is asked (RFC 5961 3.2)
         send!(
             s,
             TcpRepr {
                 control: TcpControl::Rst,
                 seq_number: REMOTE_SEQ + 1 + 9,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 3),
+                window_len: 64,
+                ..RECV_TEMPL
+            })
+        );
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: REMOTE_SEQ + 1 + 3,
                 ack_number: Some(LOCAL_SEQ + 1),
                 ..SEND_TEMPL
             }
@@ -8979,11 +9241,27 @@ mod test {
                 ..RECV_TEMPL
             })
         );
+        // aios: not the next octet: the real peer is asked (RFC 5961 3.2)
         send!(
             s,
             TcpRepr {
                 control: TcpControl::Rst,
                 seq_number: REMOTE_SEQ + 1 + 9,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 3),
+                window_len: 61,
+                ..RECV_TEMPL
+            })
+        );
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: REMOTE_SEQ + 1 + 3,
                 ack_number: Some(LOCAL_SEQ + 1),
                 ..SEND_TEMPL
             }
@@ -9594,6 +9872,267 @@ mod test {
         assert_eq!((late.cwnd.cwnd, late.cwnd.ssthresh, late.cwnd.loss), (2, 7, true));
     }
 
+    /// The peer knows SACK and is 100 ms away. At 100, segments 1 to `n` went out.
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn before_a_probe(n: usize) -> TestSocket {
+        let mut s = socket_established_with_buffer_sizes(256, 64);
+        s.set_congestion_control(CongestionControl::Cubic);
+        s.remote_mss = 6;
+        s.remote_has_sack = true;
+        s.send_slice(&[b'x'; 6]).unwrap();
+        recv!(s, time 0, Ok(seg(0)));
+        send!(s, time 100, ack(1));
+        s.cwnd.cwnd = 10;
+        s.send_slice(&vec![b'x'; 6 * n]).unwrap();
+        for i in 1..=n.min(10) {
+            recv!(s, time 100, Ok(seg(i)));
+        }
+        recv_nothing!(s, time 100);
+        s
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn test_loss_probe() {
+        // Two round trips and a little later the last one goes again, once
+        let probed = || {
+            let mut s = before_a_probe(3);
+            recv_nothing!(s, time 309);
+            assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Time(Instant::from_millis(310)));
+            recv!(s, time 310, Ok(seg(3)));
+            recv_nothing!(s, time 310);
+            s
+        };
+        // No answer to that either: the timer, counted from the probe
+        let mut s = probed();
+        recv_nothing!(s, time 609);
+        assert_eq!(s.cwnd.cwnd, 10);
+        recv!(s, time 610, Ok(seg(1)));
+        recv_nothing!(s, time 610);
+        assert_eq!((s.cwnd.cwnd, s.cwnd.ssthresh, s.probe.is_none()), (1, 7, true));
+        // The peer had all but the last: that was a loss, as it does not say that it had it already
+        let mut s = probed();
+        send!(s, time 410, ack(4));
+        assert_eq!((s.cwnd.cwnd, s.cwnd.ssthresh), (10, congestion::INFINITE_SSTHRESH));
+        s.send_slice(&[b'x'; 12]).unwrap();
+        recv!(s, time 500, Ok(seg(4)));
+        recv!(s, time 500, Ok(seg(5)));
+        // (one probe at a time)
+        recv_nothing!(s, time 750);
+        send!(s, time 751, ack(6));
+        assert_eq!((s.cwnd.cwnd, s.cwnd.ssthresh, s.probe.is_none()), (7, 7, true));
+        // It says so with an ACK that has nothing new, or with a D-SACK: no loss
+        let twice = TcpRepr {
+            sack_ranges: [Some(((LOCAL_SEQ + 1 + 18).0 as u32, (LOCAL_SEQ + 1 + 24).0 as u32)), None, None],
+            ..ack(4)
+        };
+        for (first, second) in [(ack(4), Some(ack(4))), (ack(3), Some(twice)), (twice, None)] {
+            let mut s = probed();
+            send!(s, time 410, first);
+            if let Some(second) = second {
+                send!(s, time 411, second);
+            }
+            assert!(s.probe.is_none());
+            s.send_slice(&[b'x'; 6]).unwrap();
+            recv!(s, time 500, Ok(seg(4)));
+            send!(s, time 600, ack(5));
+            assert_eq!((s.cwnd.cwnd, s.cwnd.ssthresh), (10, congestion::INFINITE_SSTHRESH));
+        }
+        // It lacks more than that: they go again at once
+        let mut s = probed();
+        send!(s, time 410, TcpRepr { ack_number: Some(LOCAL_SEQ + 1 + 6), ..twice });
+        assert!(s.recovering);
+        recv!(s, time 410, Ok(seg(1)));
+        send!(s, time 510, TcpRepr { ack_number: Some(LOCAL_SEQ + 1 + 12), ..twice });
+        recv!(s, time 510, Ok(seg(2)));
+        send!(s, time 610, ack(4));
+        recv_nothing!(s, time 5000);
+        assert_eq!((s.cwnd.cwnd, s.cwnd.ssthresh), (7, 7));
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn test_loss_probe_of_what() {
+        // One segment out: the peer may delay its ACK. So no sooner than the timer, but the window stays
+        let mut s = before_a_probe(1);
+        recv_nothing!(s, time 399);
+        recv!(s, time 400, Ok(seg(1)));
+        assert_eq!(s.cwnd.cwnd, 10);
+        recv_nothing!(s, time 699);
+        recv!(s, time 700, Ok(seg(1)));
+        assert_eq!(s.cwnd.cwnd, 1);
+        // New data, if there is any, though the window is full
+        let mut s = before_a_probe(12);
+        recv!(s, time 310, Ok(seg(11)));
+        recv_nothing!(s, time 609);
+        send!(s, time 609, ack(12));
+        assert!(s.probe.is_none() && s.cwnd.ssthresh == congestion::INFINITE_SSTHRESH);
+        recv!(s, time 609, Ok(seg(12)));
+        // Also what Nagle held back
+        let mut s = before_a_probe(2);
+        s.send_slice(b"xxx").unwrap();
+        recv_nothing!(s, time 309);
+        recv!(s, time 310, Ok(TcpRepr { payload: &b"xxx"[..], ..seg(3) }));
+        // But only what the peer's window takes
+        let mut s = before_a_probe(12);
+        s.remote_win_len = 60;
+        recv!(s, time 310, Ok(seg(10)));
+        let mut s = before_a_probe(3);
+        s.remote_win_len = 12;
+        recv_nothing!(s, time 399);
+        recv!(s, time 400, Ok(seg(1)));
+        // The FIN goes with the data before it, or alone
+        let mut s = before_a_probe(2);
+        s.close();
+        let fin = |i, n| TcpRepr { control: TcpControl::Fin, payload: &b"xxxxxx"[..n], ..seg(i) };
+        recv!(s, time 101, Ok(fin(3, 0)));
+        recv!(s, time 311, Ok(fin(2, 6)));
+        recv_nothing!(s, time 311);
+        let mut s = before_a_probe(1);
+        s.close();
+        recv!(s, time 101, Ok(fin(2, 0)));
+        send!(s, time 200, ack(2));
+        recv_nothing!(s, time 499);
+        recv!(s, time 500, Ok(fin(2, 0)));
+        assert!(s.probe.is_some() && s.cwnd.cwnd == 10);
+        // Not to a peer without SACK
+        let mut s = before_a_probe(3);
+        s.remote_has_sack = false;
+        recv_nothing!(s, time 399);
+        recv!(s, time 400, Ok(seg(1)));
+        // The device does not take it: again the next time
+        let mut s = before_a_probe(3);
+        for _ in 0..2 {
+            s.cx.set_now(Instant::from_millis(400));
+            let TestSocket { socket, cx } = &mut s;
+            assert_eq!(socket.dispatch(cx, |_, (_, r)| Err(r.seq_number)), Err(seg(3).seq_number));
+            assert!(socket.poll_at(cx) <= PollAt::Time(Instant::from_millis(400)));
+            assert_eq!(socket.remote_last_seq, seg(4).seq_number);
+        }
+        recv!(s, time 401, Ok(seg(3)));
+        recv_nothing!(s, time 700);
+        recv!(s, time 701, Ok(seg(1)));
+    }
+
+    /// Segments 1 to 10 went out at 100. At 200 the peer has 2 to 4, not 1: that goes again
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn in_a_recovery() -> TestSocket {
+        let mut s = before_a_probe(30);
+        send!(s, time 200, sacked(1, &[(2, 5)]));
+        assert!(s.recovering && s.cwnd.ssthresh == 7);
+        recv!(s, time 200, Ok(seg(1)));
+        s
+    }
+
+    /// An ACK of `n` segments, with these ranges of segments as its SACK
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn sacked(n: usize, has: &[(usize, usize)]) -> TcpRepr<'static> {
+        let mut sack_ranges = [None; 3];
+        for (r, h) in sack_ranges.iter_mut().zip(has) {
+            *r = Some((seg(h.0).seq_number.0 as u32, seg(h.1).seq_number.0 as u32));
+        }
+        TcpRepr { sack_ranges, ..ack(n) }
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn test_undo_when_nothing_was_lost() {
+        let undone = |s: &TestSocket| !s.recovering && s.cwnd.cwnd >= 10 && s.cwnd.ssthresh == congestion::INFINITE_SSTHRESH && s.overtaken == 1;
+        // The first came late: the ACK is there sooner than the segment that went again can be
+        let mut s = in_a_recovery();
+        send!(s, time 274, ack(5));
+        assert!(undone(&s) && s.cwnd.cwnd < 20, "{:?}", s.cwnd);
+        // It takes longer, and then the first comes once more: the peer says so, during the recovery or after it
+        let mut s = in_a_recovery();
+        send!(s, time 275, ack(5));
+        assert!(s.recovering);
+        send!(s, time 300, sacked(5, &[(1, 2)]));
+        assert!(undone(&s) && s.cwnd.cwnd < 20, "{:?}", s.cwnd);
+        let mut s = in_a_recovery();
+        send!(s, time 275, ack(11));
+        assert_eq!((s.recovering, s.cwnd.cwnd, s.cwnd.ssthresh), (false, 8, 7));
+        send!(s, time 300, sacked(11, &[(1, 2)]));
+        assert!(undone(&s) && s.cwnd.cwnd < 20, "{:?}", s.cwnd);
+        // From then on, three segments past a hole are not enough: it is lost a quarter of the round trip later
+        s.send_slice(&[b'x'; 60]).unwrap();
+        while s.remote_last_seq < seg(21).seq_number {
+            recv(&mut s, Instant::from_millis(300), |r| assert!(r.is_ok()));
+        }
+        send!(s, time 400, sacked(11, &[(12, 17)]));
+        assert!(!s.recovering && s.reorder_at == Some(Instant::from_millis(425)));
+        s.cx.set_now(Instant::from_millis(425));
+        let TestSocket { socket, cx } = &mut s;
+        socket.dispatch(cx, |_, (_, r)| Ok::<_, ()>(assert_eq!(r.seq_number, seg(11).seq_number))).unwrap();
+        assert!(s.recovering);
+        // A D-SACK of something else, or one for only a part of what went again
+        let mut s = in_a_recovery();
+        send!(s, time 201, sacked(1, &[(0, 1), (2, 5)]));
+        send!(s, time 202, sacked(1, &[(2, 5), (6, 9)]));
+        assert!(s.recovering);
+        recv!(s, time 202, Ok(seg(5)));
+        send!(s, time 300, sacked(9, &[(5, 6)]));
+        assert!(s.recovering && s.cut.unwrap().again == Some(1));
+        send!(s, time 301, sacked(9, &[(1, 2)]));
+        assert!(undone(&s));
+        // Long after the recovery a D-SACK says nothing about it
+        let mut s = in_a_recovery();
+        send!(s, time 300, ack(11));
+        for i in 11..18 {
+            recv!(s, time 300, Ok(seg(i)));
+        }
+        send!(s, time 400, ack(12));
+        assert!(s.cut.is_none());
+        send!(s, time 401, sacked(12, &[(1, 2)]));
+        assert!(!undone(&s));
+        // An ACK of the original, by its timestamp
+        for (echo, undo) in [(199, true), (200, false), (0, false)] {
+            let mut s = in_a_recovery();
+            s.cut.as_mut().unwrap().stamp = Some(200);
+            send!(s, time 299, TcpRepr { timestamp: Some(TcpTimestampRepr::new(1, echo)), ..ack(5) });
+            assert_eq!(undone(&s), undo);
+        }
+    }
+
+    #[test]
+    fn test_says_what_came_twice() {
+        let mut s = socket_established();
+        s.remote_has_sack = true;
+        let data = |at: usize, payload| TcpRepr {
+            seq_number: REMOTE_SEQ + 1 + at,
+            ack_number: Some(LOCAL_SEQ + 1),
+            payload,
+            ..SEND_TEMPL
+        };
+        let block = |a: usize, b: usize| Some(((REMOTE_SEQ + 1 + a).0 as u32, (REMOTE_SEQ + 1 + b).0 as u32));
+        let answer = |n: usize, win, sack_ranges| {
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + n),
+                window_len: win,
+                sack_ranges,
+                ..RECV_TEMPL
+            })
+        };
+        send!(s, data(0, b"abcdef"));
+        recv!(s, Ok(answer(6, 58, [None; 3]).unwrap()));
+        // Each time, not once a second: the peer waits for it
+        for _ in 0..3 {
+            send!(s, data(0, b"abcdef"), answer(6, 58, [block(0, 6), None, None]));
+        }
+        // Past a hole
+        send!(s, data(9, b"jkl"), answer(6, 58, [block(9, 12), None, None]));
+        send!(s, data(9, b"jk"), answer(6, 58, [block(9, 11), block(9, 12), None]));
+        send!(s, data(15, b"p"), answer(6, 58, [block(15, 16), block(9, 12), None]));
+        send!(s, data(2, b"cd"), answer(6, 58, [block(2, 4), block(15, 16), block(9, 12)]));
+        send!(s, data(6, b"ghi"), answer(12, 52, [block(15, 16), None, None]));
+        // (not to a peer that does not know SACK)
+        s.remote_has_sack = false;
+        send!(s, data(0, b"abcdef"), answer(12, 52, [None; 3]));
+        // What has no data still gets one answer in a second
+        send!(s, data(0, b""), answer(12, 52, [None; 3]));
+        send!(s, data(0, b""));
+    }
+
     #[test]
     #[cfg(feature = "socket-tcp-cubic")]
     fn test_cwnd_fast_recovery() {
@@ -9633,6 +10172,12 @@ mod test {
     /// segments sent and those that the receiver had already.
     #[cfg(feature = "socket-tcp-cubic")]
     fn far_receiver(total: usize, rtt: i64, sack: bool, lose: impl Fn(usize, usize) -> bool) -> (i64, usize, usize) {
+        far_path(total, rtt, sack, |n, a| if lose(n, a) { None } else { Some(0) })
+    }
+
+    /// The same, but `late` says how much later than the others a segment arrives (None: never)
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn far_path(total: usize, rtt: i64, sack: bool, late: impl Fn(usize, usize) -> Option<i64>) -> (i64, usize, usize) {
         const MSS: usize = 1000;
         let mut s = socket_established_with_buffer_sizes(4 << 20, 64);
         s.set_congestion_control(CongestionControl::Cubic);
@@ -9678,14 +10223,17 @@ mod test {
                 assert!(data.iter().enumerate().all(|(i, b)| *b == byte(at + i)));
                 sent += 1;
                 let n = tries.entry(at).or_insert(0);
-                if !lose(at / MSS, *n) {
-                    wire.push_back((now + rtt / 2, at, at + data.len()));
+                if let Some(late) = late(at / MSS, *n) {
+                    let then = now + rtt / 2 + late;
+                    let i = wire.iter().take_while(|w: &&(i64, usize, usize)| w.0 <= then).count();
+                    wire.insert(i, (then, at, at + data.len()));
                 }
                 *n += 1;
             }
             while wire.front().map_or(false, |w: &(i64, usize, usize)| w.0 <= now) {
                 let (_, from, to) = wire.pop_front().unwrap();
-                wasted += have.iter().any(|h| h.0 <= from && to <= h.1) as usize;
+                let twice = have.iter().any(|h| h.0 <= from && to <= h.1);
+                wasted += twice as usize;
                 let (mut r, old) = ((from, to), have.len());
                 have.retain(|h| {
                     let apart = h.1 < r.0 || r.1 < h.0;
@@ -9698,11 +10246,13 @@ mod test {
                 let next = have.iter().find(|h| h.0 == 0).map_or(0, |h| h.1);
                 owed += 1;
                 owed_at = now;
-                if have.len() > 1 || old > 1 || owed > 1 || next == total {
+                if twice || have.len() > 1 || have[0].0 > 0 || old > 1 || owed > 1 || next == total {
                     let mut ranges = [None; 3];
                     if sack {
                         let seq = |at: usize| (LOCAL_SEQ + 1 + at).0 as u32;
-                        have.iter().filter(|h| h.0 != 0).zip(ranges.iter_mut()).for_each(|(h, r)| *r = Some((seq(h.0), seq(h.1))));
+                        let block = (from, to);
+                        let blocks = twice.then_some(&block).into_iter().chain(have.iter().filter(|h| h.0 != 0));
+                        blocks.zip(ranges.iter_mut()).for_each(|(h, r)| *r = Some((seq(h.0), seq(h.1))));
                     }
                     acks.push_back((now + rtt - rtt / 2, next, ranges));
                     owed = 0;
@@ -9806,8 +10356,23 @@ mod test {
         // Only what was lost goes again, also when it is every 20th
         let (_, sent, wasted) = took(true, &|n, a| (n * 7919 + a * 104729) % 20 == 3);
         assert_eq!((sent, wasted), (4200, 0));
+        // The last segments are lost: a probe after two round trips shows it, long before the timer would (320, 380 and
+        // 420 ms with the timer only, 700 when the last is lost twice)
+        assert_eq!(far_receiver(5000, 20, true, |n, a| n >= 2 && a == 0), (130, 8, 0));
+        assert_eq!(far_receiver(100_000, 20, true, |n, a| n >= 98 && a == 0), (170, 102, 0));
+        assert_eq!(far_receiver(100_000, 20, true, |n, a| n >= 90 && a == 0), (230, 110, 0));
+        assert_eq!(far_receiver(5000, 20, true, |n, a| n == 4 && a < 2), (480, 7, 0));
         // Two segments past the hole: the recovery begins after a quarter of the round trip (1000 without SACK)
         assert_eq!(far_receiver(5000, 200, true, |n, a| n == 2 && a == 0), (450, 6, 0));
+        // Nothing is lost, but some come late, after others: once that was seen, nothing goes again for it (38 and 13 s
+        // when each of them was taken for a loss)
+        let (ms, sent, _) = far_path(4_000_000, 100, true, |n, a| Some(if n % 50 == 49 && a == 0 { 10 } else { 0 }));
+        assert!(ms < 1500 && sent <= 4001, "{} ms, {}", ms, sent);
+        let (ms, sent, _) = far_path(4_000_000, 20, true, |n, a| Some(if n % 20 == 3 && a == 0 { 5 } else { 0 }));
+        assert!(ms < 500 && sent <= 4001, "{} ms, {}", ms, sent);
+        // And what is lost there is still found
+        let (ms, sent, _) = far_path(400_000, 20, true, |n, a| if n % 100 == 77 && a == 0 { None } else { Some(if n % 20 == 3 && a == 0 { 5 } else { 0 }) });
+        assert!(ms < 400 && sent < 430, "{} ms, {}", ms, sent);
         // More holes than we note: some goes again that the peer has
         let (ms, _, wasted) = took(true, &|n, a| (300..700).contains(&n) && n % 2 == 0 && a == 0);
         assert!(ms < 10_000 && wasted < 100, "{} ms, {}", ms, wasted);

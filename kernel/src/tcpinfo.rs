@@ -494,6 +494,8 @@ pub struct Info {
     pub delivered: u32,
     pub bytes_sent: u64,
     pub bytes_retrans: u64,
+    pub dsack_dups: u32,
+    pub reord_seen: u32,
     pub snd_wnd: u32,
     pub rcv_wnd: u32,
 }
@@ -574,9 +576,9 @@ impl Info {
         w(&mut b, 0);
         q(&mut b, self.bytes_sent);
         q(&mut b, self.bytes_retrans);
-        // dsack_dups、reord_seen、rcv_ooopack
-        for _ in 0..3 {
-            w(&mut b, 0);
+        // つぎの 0 は rcv_ooopack
+        for v in [self.dsack_dups, self.reord_seen, 0] {
+            w(&mut b, v);
         }
         w(&mut b, self.snd_wnd);
         w(&mut b, self.rcv_wnd);

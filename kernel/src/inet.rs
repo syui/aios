@@ -8787,7 +8787,7 @@ fn ext_tcp_info(s: &Inet, h: SocketHandle) -> crate::tcpinfo::Info {
     t.unacked = (i.in_flight as u32).div_ceil(mss);
     t.sacked = (i.sacked as u32).div_ceil(mss);
     // Linux の lost_out と retrans_out: 送りなおして返事を待つものは、両方に入る
-    t.lost = if i.loss { t.unacked - t.sacked.min(t.unacked) } else { ((i.lost + i.again) as u32).div_ceil(mss) };
+    t.lost = if i.loss { t.unacked - t.sacked.min(t.unacked) } else { ((i.lost + if i.recovering { i.again } else { 0 }) as u32).div_ceil(mss) };
     t.retrans = (i.again as u32).div_ceil(mss);
     let now = net::now();
     let ack = a.last_ack_in;
@@ -8820,6 +8820,8 @@ fn ext_tcp_info(s: &Inet, h: SocketHandle) -> crate::tcpinfo::Info {
     t.notsent_bytes = i.not_sent as u32 + s.cork_buf.len() as u32;
     t.bytes_sent = a.bytes_sent;
     t.bytes_retrans = a.bytes_retrans;
+    t.dsack_dups = a.dsack_dups;
+    t.reord_seen = i.overtaken;
     t.delivered = (a.data_segs_out.saturating_sub(a.total_retrans)).saturating_sub(t.unacked) + 1;
     if t.rtt != 0 {
         t.pacing_rate = crate::tcpinfo::pacing_rate(mss, t.snd_cwnd, t.unacked, t.rtt << 3);

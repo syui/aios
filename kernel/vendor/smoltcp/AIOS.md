@@ -162,8 +162,21 @@ heapless は 0.8 でなく 0.9.4 から (0.8 には RUSTSEC-2026-0574〜0582)。
   ものは窓のゆるすだけまとめて送り、窓は届いた数に合わせて ssthresh へ下げる (PRR、RFC 6937)。smoltcp は届いた ACK をみな読んで
   から送るので、読んだ ACK がゆるした分は次に送るまでためておく。時間切れのあとは、相手が持つところをとばす。SACK で持つと
   言ったところの途中までの ACK が来たら (reneging)、言ったことをみな忘れる。`aios_info` の `sacked`、`lost`、`again`。
-  D-SACK (むだに送りなおしたとわかる) はまだ見ない。テストは `sack` と `congestion` の中のもの、`test_far_receiver` (200 ms はなれて、
+  テストは `sack` と `congestion` の中のもの、`test_far_receiver` (200 ms はなれて、
   いろいろに落とす相手)、test/x86-net.py
+- 終わりのほうが落ちたかをさぐる (TLP: `src/socket/tcp.rs` の `Probe`、`probe_at`、`may_probe`、`schedule_probe`、`probe_segment`、
+  `probe_answered`): 足したもの。Linux の tcp_schedule_loss_probe、tcp_send_loss_probe、tcp_process_tlp_ack と同じ。相手が SACK を
+  知り、落ちたとみているものがないときだけ、一度に 1 つ。時間切れと同じときなら、さぐるほうが先で、時間切れはそこから数えなおす。
+  さぐった 1 つだけが落ちていたとわかったら (2 度来たと言わずに、その先まで ACK が来た)、窓は落ちたときのように下げる。
+  `test_loss_probe*`
+- 落ちたのでなく遅れただけなら、窓を元に (`src/socket/tcp.rs` の `Cut`、`undo_cut`、`overtaken`): 足したもの。送りなおしたものを
+  みな相手がもう持っていた (D-SACK)、送りなおしたときより古い時刻印の ACK、いちばん短い往復の 4 分の 3 より早い ACK (Linux は見ない:
+  時刻印のない相手のため) のどれか。そのつながりは、それからは届いた数でなく時間で落ちを決め (`reorder_at`。戻すたびに 4 分の 1 ずつ
+  長く、往復 1 つまで。Linux は 16 回の落ちのあとに短くもどすが、しない)、穴のうしろに届いたものでも窓を増やす (tcp_may_raise_cwnd)。
+  `test_undo_when_nothing_was_lost`、`test_far_receiver`
+- 受ける側の D-SACK (`src/socket/tcp.rs` の `twice`、`ack_reply`): 足したもの。もう持つデータがまた来たら、その範囲を SACK のはじめに
+  入れて答える (RFC 2883、Linux の tcp_dsack_set)。データのあるものには、いつも (もとは 1 秒に 1 度まで。データのないものは
+  いまも)。持つものと新しいものにまたがるときは言わない。`test_says_what_came_twice`
 
 - TCP のソケットの数 (`src/socket/tcp.rs` の `AiosStats`、`AiosInfo`、`aios_info`、`RttEstimator` の `min`): 足したもの。送った・
   受けたセグメントとデータのセグメント、送った・送りなおした・受けた・確かめられたバイト、送りなおしの数、受けたいちばん大きい
