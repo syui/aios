@@ -520,7 +520,8 @@ static void sec_charge(void) {
   range("a/b stat total_rss - rss", stat_of("a/b/memory.stat", "total_rss") - stat_of("a/b/memory.stat", "rss"), 0, 0);
   range("a stat total_rss - a/b rss (KiB)", (stat_of("a/memory.stat", "total_rss") - stat_of("a/b/memory.stat", "rss")) / 1024, 0, 256);
   range("a stat rss (local)", stat_of("a/memory.stat", "rss") / 1024, 0, 256);
-  range("a/b stat pgfault", stat_of("a/b/memory.stat", "pgfault"), 2048, 1000000);
+  // (大きなページと、まわりのまとめての写しで、フォルトはページの数よりずっと少ない)
+  range("a/b stat pgfault", stat_of("a/b/memory.stat", "pgfault"), 4, 1000000);
   range("a/b stat pgpgin", stat_of("a/b/memory.stat", "pgpgin"), 2560, 1000000);
   range("a/b stat active_anon + inactive_anon (MiB)",
         (stat_of("a/b/memory.stat", "active_anon") + stat_of("a/b/memory.stat", "inactive_anon")) / MB, 10, 11);

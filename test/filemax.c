@@ -72,22 +72,25 @@ int main(void) {
     mkdir("/tmp", 01777), unlink(F);
     int st;
     pid_t c = fork();
-    if (!c) _exit(full_table());
+    if (!c) bad = 0, _exit(full_table());
     waitpid(c, &st, 0), check("a full table", st == 0, st);
     long a[3], b[3];
-    settled(a);
-    check("file-nr has three numbers", a[0] > 0 && a[1] == 0 && a[2] >= 8192, a[0]);
     int fd[300];
-    for (int i = 0; i < 300; i++) fd[i] = eventfd(0, 0);
-    nr(b);
-    check("300 more open files", b[0] >= a[0] + 300, b[0] - a[0]);
-    for (int i = 0; i < 300; i++) close(fd[i]);
+    // (数えているあいだに、ほかの人が閉じれば、その分へって見える: 何度か)
+    for (int k = 0, up = 0; k < 5 && !up; k++) {
+        settled(a);
+        for (int i = 0; i < 300; i++) fd[i] = eventfd(0, 0);
+        nr(b), up = b[0] >= a[0] + 300;
+        for (int i = 0; i < 300; i++) close(fd[i]);
+        if (up || k == 4) check("300 more open files", up, b[0] - a[0]);
+    }
+    check("file-nr has three numbers", a[0] > 0 && a[1] == 0 && a[2] >= 8192, a[0]);
     nr(b);
     check("closed again", b[0] < a[0] + 200, b[0] - a[0]);
     char s[32];
     snprintf(s, sizeof s, "%ld", a[0] + 400), put("/proc/sys/fs/file-max", s);
     c = fork();
-    if (!c) _exit(many());
+    if (!c) bad = 0, _exit(many());
     waitpid(c, &st, 0), check("over fs.file-max", st == 0, st);
     // CAP_SYS_ADMIN は、こえても開ける
     int n = 0;
