@@ -1378,6 +1378,11 @@ impl Inode for TmpInode {
         Ok(Some(frame))
     }
 
+    fn size_held(&self, f: &mut dyn FnMut(usize)) {
+        let i = self.0.see();
+        f(i.bytes().map_or(0, Data::len))
+    }
+
     /// 写しで書いた: 中身はもうページにある。更新時刻をいまに
     fn page_written(&self, _foff: usize, touch: bool) -> Result<(), i64> {
         if touch {

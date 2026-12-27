@@ -9248,6 +9248,12 @@ impl Inode for ExtInode {
         })
     }
 
+    /// 書きたし (fast_append) は ext4 のロックをいっしょに持つ
+    fn size_held(&self, f: &mut dyn FnMut(usize)) {
+        let _e = fs_lock();
+        f(self.meta().size as usize)
+    }
+
     /// 写しで foff のページに書いた: そのブロックに書き出す印 (ディスクへは flush で直接)。touch なら更新時刻もいまに。
     /// flush の中 (vm::sync_shared) からも呼ばれるので、ここでは flush しない
     fn page_written(&self, foff: usize, touch: bool) -> Result<(), i64> {

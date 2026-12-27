@@ -172,15 +172,18 @@ impl WriteJob {
     fn run(&self, sleep: bool) -> Result<(), i64> {
         let off = self.key.2 * PGSIZE;
         let write = || {
-            let n = (self.ino.meta().size as usize).saturating_sub(off).min(PGSIZE);
+            let mut n = 0;
+            self.ino.size_held(&mut |size| {
+                n = size.saturating_sub(off).min(PGSIZE);
+                if !self.own && n > 0 && n < PGSIZE {
+                    unsafe { core::ptr::write_bytes(self.page.add(n), 0, PGSIZE - n) };
+                }
+            });
             if n == 0 {
                 return Ok(());
             }
             if self.own {
                 return crate::blkcg::paid(|| self.ino.write_page(off, unsafe { core::slice::from_raw_parts(self.page, n) }));
-            }
-            if n < PGSIZE {
-                unsafe { core::ptr::write_bytes(self.page.add(n), 0, PGSIZE - n) };
             }
             self.ino.page_written(off, false)
         };
@@ -466,8 +469,15 @@ pub fn zero_eof_tail(ino: &InodeRef, off: usize, len: usize) {
     if size % PGSIZE == 0 || size < off || size >= off.saturating_add(len) {
         return;
     }
-    let n = size % PGSIZE;
-    let zero = |page: *mut u8| unsafe { core::ptr::write_bytes(page.add(n), 0, PGSIZE - n) };
+    // 大きさは、0 にするところで読みなおす (いまもこのページが終わりのときだけ)
+    let zero = |page: *mut u8| {
+        ino.size_held(&mut |now| {
+            if pg_down(now) == pg_down(size) {
+                let n = now % PGSIZE;
+                unsafe { core::ptr::write_bytes(page.add(n), 0, PGSIZE - n) };
+            }
+        })
+    };
     if !ino.mapped_writeback() {
         // 共有メモリ (tmpfs) は写しの表を通らない (Vma::shmem): ファイルのページがあれば、それ
         if let Ok(Some(page)) = crate::proc::noio(|| ino.page_frame(pg_down(size), false, &FaultRa::NONE)) {

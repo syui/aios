@@ -475,6 +475,8 @@ file::fast_pwrite から ExtFs::fast_append)。ext4 のロックをいっしょ�
   で、extent をその場で伸ばす (ext_extend_leaf) のと中身を写すのは、ほかのファイルの書きたしといっしょに進む
 - 使えるもの: fd の表と開いたファイルが自分だけ、1 回 1 MiB まで (ExtFs::FAST_APPEND_MAX)、O_DSYNC / O_DIRECT でない、
   LSM のラベルがない、IN_MODIFY の見張りがない。O_APPEND のファイルへの pwrite は off を見ずに終わりに書く
+- 大きなロックを持っていても、ファイルの大きさは止まっていない。終わりの先を 0 にするもの (mmap、写しの書き出し) は、
+  Inode::size_held の中で大きさを読んで 0 にする。読んだあとで伸びると、足したばかりの中身が 0 になる (test/eofzero.c)
 
 ### tmpfs (/tmp、/run、/dev/shm、memfd)
 

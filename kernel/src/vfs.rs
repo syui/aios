@@ -281,6 +281,11 @@ pub trait Inode {
     fn page_frame(&self, _foff: usize, _alloc: bool, _ra: &FaultRa) -> Result<Option<*mut u8>, i64> {
         Err(-ENODEV)
     }
+    /// いまの大きさを f に。f が終わるまで、だれもこのファイルを伸ばさない (大きなロックなしの書きたし (fast_append) も): 終わりの
+    /// 先を 0 にするものは、読んだ大きさのあとに伸びると、足したばかりの中身を消す。f は眠らない
+    fn size_held(&self, f: &mut dyn FnMut(usize)) {
+        f(self.meta().size as usize)
+    }
     /// 写し (MAP_SHARED) で foff のページに書いた (書いていた): ディスクに書き出す印をつけ、touch なら更新時刻をいまに
     /// (はじめて書いたとき。Linux の page_mkwrite の file_update_time)
     fn page_written(&self, _foff: usize, _touch: bool) -> Result<(), i64> {
