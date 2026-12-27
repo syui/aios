@@ -1872,6 +1872,10 @@ pub fn new_mnt_ns(id: u64, own: crate::ns::Own, empty: bool) -> Result<Rc<MountN
                 crate::proc::give_way();
                 room(i, all.len() - i)?;
             }
+            // マウントの namespace の口は写さない (loops: 新しい namespace は、どの口のものよりもあと)。それにかぶせたものも
+            if !m.is_top() && (!new.contains_key(&m.parent) || crate::ns::mnt_ns_of(&m.root).is_some()) {
+                continue;
+            }
             let id = new_mnt_id();
             new.insert(m.id, id);
             put(Mount { id, parent: new.get(&m.parent).copied().unwrap_or(id), origin: m.id, _one: One::new(id), ..Mount::clone(m) });
@@ -2060,12 +2064,12 @@ fn not_revealing(m: &Mount) -> Result<u32, i64> {
 /// recursive (MS_REC) なら、src の下のマウントも写して、path の下の同じところへ (写すのは置く前: path が src の下でも、置いたものは
 /// 写さない)
 pub fn mount_bind(path: &str, root: InodeRef, src: &str, ro: bool, attrs: u32, recursive: bool) -> Result<(), i64> {
-    // もとは、いまの namespace のものか、はなれたマウント (Linux の may_copy_tree)
-    if detached_id(src).is_none() {
-        check_mnt(src)?;
-    }
+    may_copy(src, &root)?;
     check_mnt(path)?;
     let mut v = copy_tree(src, root, recursive)?;
+    if v.iter().any(|m| loops(m)) {
+        return Err(crate::why::inval());
+    }
     let top = Rc::make_mut(&mut v[0]);
     top.ro |= ro;
     top.attrs |= attrs;
@@ -2074,10 +2078,29 @@ pub fn mount_bind(path: &str, root: InodeRef, src: &str, ro: bool, attrs: u32, r
     attach(v, &target, dir)
 }
 
+/// m が、いまの namespace か、それより前に作られたマウントの namespace の口 (/proc/PID/ns/mnt) か (Linux の mnt_ns_loop)。置けるのは
+/// あとのものだけ: でないと、namespace どうしが持ちあって輪になり、だれも使わなくなっても、中のマウントごと消えない
+fn loops(m: &Mount) -> bool {
+    use crate::ns::{mnt_ns_of, ns_id};
+    mnt_ns_of(&m.root).is_some_and(|n| ns_id(n.id) <= ns_id(current_mnt().id))
+}
+
+/// 写せるもとか (Linux の may_copy_tree): いまの namespace のものか、はなれたマウントか、nsfs の口
+fn may_copy(src: &str, root: &InodeRef) -> Result<(), i64> {
+    if detached_id(src).is_some() || crate::ns::bare(root, src).is_some() { Ok(()) } else { check_mnt(src) }
+}
+
 /// src (たどったあと。そこの inode は root) から下の写し (Linux の copy_tree と clone_mnt): 印と、外せない印は、もとのマウントのものを
 /// 受けつぐ。recursive なら、その下にかぶせたものも。でなければ、外せないものが下にかぶさっていれば EINVAL (has_locked_children:
 /// その下にかくれているものが、写しでは見えてしまう)
 fn copy_tree(src: &str, root: InodeRef, recursive: bool) -> Result<Vec<Rc<Mount>>, i64> {
+    if let Some(name) = crate::ns::bare(&root, src) {
+        // どこにもマウントしていない nsfs (Linux のカーネルの中のマウント: 印はない) から
+        room(0, 1)?;
+        let mut m = Mount::new(root, "nsfs", "nsfs", false, ATTR_STRICTATIME);
+        m.root_path = Rc::new(name.into());
+        return Ok(alloc::vec![Rc::new(m)]);
+    }
     // 表の並びだけを先に写す (マウントは分けあう): たくさんあれば、作るあいだに大きなロックをゆずるので
     let (all, rel) = at(src, false, |l, i, rel| {
         let below_it = |m: &Mount| !m.is_top() && m.parent == l[i].id && under(&m.point, rel);
@@ -3543,9 +3566,7 @@ pub fn detached_file(id: u32, f: &crate::file::FileRef) {
 /// path (たどったあと) とその inode を写した、はなれたマウント (open_tree の OPEN_TREE_CLONE: Linux の open_detached_copy。
 /// bind と同じく、もと・種類・印・読むだけはふくむマウントのもの)。recursive (AT_RECURSIVE) なら下のマウントも
 pub fn detached_clone(path: &str, ino: InodeRef, recursive: bool) -> Result<u32, i64> {
-    if detached_id(path).is_none() {
-        check_mnt(path)?;
-    }
+    may_copy(path, &ino)?;
     Ok(detach(copy_tree(path, ino, recursive)?))
 }
 
@@ -3563,6 +3584,9 @@ pub fn detached_attach(id: u32, to: &str) -> Result<(), i64> {
         return Err(crate::why::inval());
     }
     let v = DETACHED.get().get(&id).ok_or_else(crate::why::inval)?.mounts.all.clone();
+    if v.iter().any(|m| loops(m)) {
+        return Err(-ELOOP);
+    }
     attach(v, to, dir)?;
     DETACHED.get().remove(&id);
     Ok(())

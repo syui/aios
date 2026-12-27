@@ -152,6 +152,17 @@ static void ring(int i) {
 }
 static void turn(int i) { turned = 1, ring(i); }
 
+// マウントの namespace の口を、その namespace の中に置く (断る: nsloop.c)
+static void self(int i) {
+    pid_t p = fork();
+    if (!p) {
+        unshare(CLONE_NEWNS), mount(0, "/", 0, MS_REC | MS_PRIVATE, 0), mount("t", "/tmp", "tmpfs", 0, 0);
+        close(open("/tmp/n", O_CREAT | O_WRONLY, 0600)), mount("/proc/self/ns/mnt", "/tmp/n", 0, MS_BIND, 0);
+        _exit(0);
+    }
+    waitpid(p, 0, 0);
+}
+
 static void many(void (*f)(int), int n, const char *what) {
     long a, b;
     for (int i = 0; i < n / 5 + 1; i++) // 表や覚えが、いつもの大きさになるまで
@@ -176,6 +187,7 @@ int main(void) {
     many(undo, 3000, "connect AF_UNSPEC, listen again, close");
     many(ring, 60, "a FUSE directory inside itself, then umount");
     many(turn, 60, "the same, and the number turns into a file");
+    many(self, 400, "a mount namespace bound inside itself");
     printf("leaks: %d bad\n", bad);
     return bad != 0;
 }
