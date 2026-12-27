@@ -926,7 +926,7 @@ fn scsi_under(u: crate::sysusb::U) -> Vec<(String, crate::sysscsi::S)> {
     crate::sysusb::intf_of(u).map_or(Vec::new(), |(b, d, i)| crate::sysscsi::usb_children(b, d, i))
 }
 
-/// /sys/class の SCSI のもの (モジュール usb_storage か ahci を読みこんでから)
+/// /sys/class の SCSI のもの (usb_storage か ahci が起きてから: sysscsi.rs の present)
 fn scsi_classes() -> Vec<(String, crate::sysscsi::S)> {
     if !crate::sysscsi::present() {
         return Vec::new();

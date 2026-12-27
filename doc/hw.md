@@ -355,6 +355,11 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   数えるときに UAS で (5 秒) 答えなければ、Bulk-Only にもどす。Linux のように既定にしないのは、UAS はこわれた装置が多く
   (Linux は 1 つずつ外してきた)、ほんものではまだ動かしていないから。起動しなくなったら、引数を消せばよい。
   SSD かどうか (queue/rotational) も、ディスクに聞く (VPD の B1)
+- USB のディスクで捨てる (fstrim と BLKDISCARD: usbstor.rs の discard、Linux の sd.c): UNMAP で。捨てられるかを聞くのは UAS だけ (READ
+  CAPACITY(16) の LBPME と、VPD の B0 と B2)。Bulk-Only には聞かない (聞かれると止まるものがある: Linux の skip_vpd_pages) が、
+  捨てられると分かっている SSD のケースなら、Linux と同じく `echo unmap > /sys/class/scsi_disk/H:0:0:0/provisioning_mode` で捨てられる
+  (`full` か `disabled` でやめる。CAP_SYS_ADMIN。queue/discard_* も変わる)。UNMAP を知らないと言われたら、そのあとは出さない。まだ: WRITE SAME
+  で捨てる装置
 - USB のストレージを root に: `root=/dev/sda2`、`root=PARTUUID=...`、`root=UUID=...` (はじめのディスクになければ、usb_storage を
   起こして 10 秒まで待つ)。ESP も同じディスクから /boot に。SCSI のコマンドは 1 つずつ、CBW、中身、CSW と進める機械にして、
   眠れるもの (大きなロックを放す) も眠れないものも、割り込みも、だれでも先へ進められる。中身は写さずに、ページの
@@ -388,7 +393,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
 - ディスクの形: virtio-blk は Linux と同じく GEOMETRY、BLK_SIZE、TOPOLOGY、DISCARD、WRITE_ZEROES も話しあい、設定から
   形を読む (block.rs の Limits)。ioctl の BLKSSZGET、BLKPBSZGET、BLKIOMIN、BLKIOOPT、BLKALIGNOFF、BLKBSZGET、
   BLKRAGET、HDIO_GETGEO (virtio-blk は GEOMETRY、NVMe は 64 と 32、SD は 4 と 16) と、捨てる BLKDISCARD (T_DISCARD、
-  NVMe は Dataset Management の deallocate、SATA は TRIM)、0 にする BLKZEROOUT (T_WRITE_ZEROES、NVMe は Write Zeroes、できなければ
+  NVMe は Dataset Management の deallocate、SATA は TRIM、USB は UNMAP)、0 にする BLKZEROOUT (T_WRITE_ZEROES、NVMe は Write Zeroes、できなければ
   0 を書く)。使っている区画 (マウント、根、スワップ) にかかれば EBUSY (Linux はキャッシュのページを捨てられるかで
   決める: doc/better.json の blkdiscard-busy)。ext4 の fstrim (FITRIM) も DISCARD と deallocate で捨てる (doc/fs.md の
   「fstrim」)。NVMe の上限と捨てるかたまりは Linux の nvme_update_disk_info と同じ決めかた (ONCS、DMRL、DMRSL、WZSL、

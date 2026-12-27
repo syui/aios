@@ -572,6 +572,14 @@ pub fn rotational(key: u64) -> Option<bool> {
     KNOBS.get().get(&key).map(|k| k.rotational)
 }
 
+/// ドライバの、捨てる上限とかたまりが変わった
+pub fn discard_changed(key: u64, hw: &Hw) {
+    if let Some(k) = KNOBS.get().get_mut(&key) {
+        k.discard_gran = hw.discard_gran;
+        k.commit(hw);
+    }
+}
+
 /// 捨てる上限 (セクタ) と捨てるかたまり (バイト)。まだ書きかえていなければ None
 pub fn discard(key: u64, hw: &Hw) -> Option<(u32, u32)> {
     KNOBS.get().get(&key).map(|k| (k.discard_max(hw), k.discard_gran))

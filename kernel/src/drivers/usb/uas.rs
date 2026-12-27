@@ -14,7 +14,7 @@
 // 人のコマンドを終わらせて、札を空けられるように。
 //
 // こわれたものの多い決まりなので (Linux も、長いあいだ 1 つずつ外してきた)、aios.uas=1 と言ったときだけ。だめなら Bulk-Only にもどる。
-use super::usbstor::{Done, NEXT, READ, READ_16, SYNC_CACHE, alloc_pages, chan, copy, is_write, layout, now_ns, places, stor_mut, timeout};
+use super::usbstor::{Done, NEXT, READ, READ_16, SYNC_CACHE, UNMAP, alloc_pages, chan, copy, is_write, layout, now_ns, places, stor_mut, timeout};
 use crate::blkq::{BlkQ, Span};
 use crate::usb::{self, Seg, Urb, UsbDev};
 use alloc::vec::Vec;
@@ -492,12 +492,17 @@ fn start(k: usize, t: usize, cdb: &[u8], segs: &[Seg], mut c: Tag) -> Result<(),
     r
 }
 
-/// コマンドの触るところ (READ と WRITE の、(10) と (16))
-fn span(cdb: &[u8]) -> Span {
-    let be = |r: core::ops::Range<usize>| cdb[r].iter().fold(0u64, |v, &b| v << 8 | b as u64);
+/// コマンドの触るところ (READ と WRITE の、(10) と (16) と、1 つの範囲の UNMAP: 範囲は data の中)
+fn span(cdb: &[u8], data: &[(*mut u8, usize)]) -> Span {
+    let be = |b: &[u8], r: core::ops::Range<usize>| b[r].iter().fold(0u64, |v, &b| v << 8 | b as u64);
     match cdb[0] {
-        READ_16 | 0x8a => Span::new(be(2..10), be(10..14), is_write(cdb[0])),
-        READ | 0x2a => Span::new(be(2..6), be(7..9), is_write(cdb[0])),
+        READ_16 | 0x8a => Span::new(be(cdb, 2..10), be(cdb, 10..14), is_write(cdb[0])),
+        READ | 0x2a => Span::new(be(cdb, 2..6), be(cdb, 7..9), is_write(cdb[0])),
+        UNMAP => {
+            // SAFETY: usbstor.rs の discard の 24 バイト
+            let list = unsafe { core::slice::from_raw_parts(data[0].0, data[0].1) };
+            Span::new(be(list, 8..16), be(list, 16..20), true)
+        }
         _ => Span::NONE,
     }
 }
@@ -526,7 +531,7 @@ pub(super) fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)],
     };
     let mut out: Option<Result<Done, i64>> = None;
     let on = &raw mut out;
-    let at = span(cdb);
+    let at = span(cdb, data);
     let queue = || mine().and_then(|s| s.uas.as_mut()).filter(|u| u.state != State::Dead);
     let turn = if sleep { Some(queue().ok_or(-ENODEV)?.q.line_up(at)) } else { None };
     let pick = || Some(queue()?).map(|u| if u.open(straight) { u.q.pick(at, on, turn) } else { None });

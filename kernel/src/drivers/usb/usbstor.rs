@@ -44,6 +44,7 @@ const EIO: i64 = 5;
 const ENOMEM: i64 = 12;
 const ENODEV: i64 = 19;
 const EPIPE: i64 = 32;
+const EOPNOTSUPP: i64 = 95;
 const ETIMEDOUT: i64 = 110;
 
 const PAGE: usize = crate::memlayout::PGSIZE;
@@ -127,12 +128,34 @@ pub struct Stor {
     /// か (power_lost: 次の flush はしくじる)
     pub(super) cached: bool,
     lost: bool,
+    /// 捨てられるか
+    pub thin: Thin,
     /// 順番を待っている読みの数と、終わりの読みが終わったとき (uptime_ns)
     readers: u32,
     read_at: u64,
     /// 前の書きの 1 回の長さ (ns) と、書きの速さ (1 セクタの ns。大きな書きから。0 はまだ)
     write_cost: u64,
     sector_ns: u64,
+}
+
+/// 捨てること (Linux の sd_read_block_limits と sd_read_block_provisioning): 装置が捨てられると言ったか (READ CAPACITY(16) の LBPME)、
+/// 捨てかた (言われていなくても、provisioning_mode に unmap と書けば捨てる)、1 回のブロック数の上限とかたまり
+/// (言われていなければ 0)
+#[derive(Clone, Copy, Default)]
+pub struct Thin {
+    pub told: bool,
+    pub mode: Lbp,
+    max: u32,
+    gran: u32,
+}
+
+/// Linux の SD_LBP_*
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Lbp {
+    #[default]
+    Full,
+    Unmap,
+    Disabled,
 }
 
 /// コマンドのどこか (Linux の usb_stor_Bulk_transport の順)
@@ -165,9 +188,10 @@ const WRITE: u8 = 0x2a;
 pub(super) const READ_16: u8 = 0x88;
 const WRITE_16: u8 = 0x8a;
 pub(super) const SYNC_CACHE: u8 = 0x35;
+pub(super) const UNMAP: u8 = 0x42;
 
 pub(super) fn is_write(op: u8) -> bool {
-    matches!(op, WRITE | WRITE_16)
+    matches!(op, WRITE | WRITE_16 | UNMAP)
 }
 
 /// もどすもの: 端点の番地。RESET は Bulk-Only Mass Storage Reset (端点 0 への class の要求)
@@ -307,12 +331,16 @@ fn release(key: usize) {
     }
 }
 
-/// モジュール usb_storage を読みこんだか
+/// 起きたか (init)
 static ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
 
 /// あとからつないだ装置 (usb.rs の usb-hub が数えたあと。Linux の usb_stor_probe1): mass storage の口ならつかむ
 pub fn added(b: u8, d: u8) {
-    if ACTIVE.load(Ordering::Relaxed) {
+    if active() {
         scan(b, d);
     }
 }
@@ -972,6 +1000,49 @@ fn flush(key: usize, sleep: bool) -> Result<(), i64> {
     crate::block::flush_cache(|| Ok(&mut disk_mut(key)?.unflushed), sleep, issue).map(|_| ())
 }
 
+/// sector から count セクタを捨てる (UNMAP。1 回に 1 つの範囲: Linux の sd_setup_unmap_cmnd)。1 回は max セクタまでで、切れ目は gran
+/// セクタにそろえる (nvme.rs の discard と同じ)。眠って待つ。出したコマンドの数を返す
+fn discard(key: usize, sector: u64, count: u64, max: u64, gran: u64) -> Result<u64, i64> {
+    let (mut s, end, mut cmds, gran) = (sector, sector + count, 0, gran.max(1));
+    while s < end {
+        let mut n = (end - s).min(max);
+        if s + n < end && n > (s + n) % gran {
+            n -= (s + n) % gran;
+        }
+        let mut list = [0u8; 24];
+        list[..4].copy_from_slice(&[0, 22, 0, 16]);
+        list[8..16].copy_from_slice(&s.to_be_bytes());
+        list[16..20].copy_from_slice(&(n as u32).to_be_bytes());
+        let r = retry(key, list.len(), || scsi(key, &[UNMAP, 0, 0, 0, 0, 0, 0, 0, 24, 0], false, &mut { list }, true));
+        disk_mut(key)?.unflushed.wrote();
+        match r {
+            Ok(Ok(_)) => {}
+            // このコマンドか、その中身を知らない: もう出さない (Linux の sd_disable_discard)
+            Ok(Err((5, 0x20 | 0x24, _))) => {
+                set_mode(key as u8, Lbp::Disabled);
+                return Err(-EOPNOTSUPP);
+            }
+            r => {
+                println!("usb-storage: unmap of sector {} + {} failed ({:?})", s, n, r);
+                return Err(-EIO);
+            }
+        }
+        (s, cmds) = (s + n, cmds + 1);
+    }
+    Ok(cmds)
+}
+
+/// 捨てかたを決める (Linux の sd_config_discard): queue/ に見せる上限とかたまりも
+pub fn set_mode(k: u8, mode: Lbp) {
+    const MOST: u32 = 0x7f_ffff;
+    let Ok(s) = stor_mut(k as usize) else { return };
+    s.thin.mode = mode;
+    let Some(g) = block::gendisk(s.disk) else { return };
+    let max = if s.thin.max == 0 { MOST } else { s.thin.max.min(MOST) };
+    (g.hw.discard_max, g.hw.discard_gran) = if mode == Lbp::Unmap { (max, s.thin.gran.saturating_mul(s.bsize).max(g.hw.physical)) } else { (0, 0) };
+    crate::blkqueue::discard_changed(g.seq, &g.hw);
+}
+
 /// mass storage の Bulk-Only の口: (口の番号, bulk IN, bulk OUT)
 fn find_iface(cd: &[u8]) -> Option<(u8, (u8, (u8, u16, u8)), (u8, (u8, u16, u8)))> {
     let (mut o, mut cur, mut found) = (0, None, None);
@@ -1042,6 +1113,7 @@ fn attach(b: u8, d: u8) {
         unflushed: Unflushed::new(),
         cached: false,
         lost: false,
+        thin: Thin::default(),
         readers: 0,
         read_at: 0,
         write_cost: 0,
@@ -1116,16 +1188,38 @@ fn to_bot(k: usize) {
     let _ = control(b, d, usb::set_interface(iface, 0), &[], 0);
 }
 
-/// 回らないディスクか (SSD): VPD の B1 (Block Device Characteristics) の回る速さが 1 (Linux の sd_read_block_characteristics。
-/// usb-storage は VPD を読まない: 答えられずに止まるものがある)
-fn solid(k: usize) -> bool {
-    if !stor_mut(k).is_ok_and(|s| s.uas.is_some()) {
-        return false;
+/// 回らないディスクか (SSD) と、捨てられるか: VPD の B1 (Block Device Characteristics) の回る速さが 1、READ CAPACITY(16) の LBPME と、
+/// VPD の B0 (Block Limits) と B2 (Logical Block Provisioning)。捨てるのは UNMAP だけ (Linux の sd_discard_mode の SD_LBP_UNMAP。WRITE SAME
+/// だけのものは、まだ)。UAS だけ: usb-storage では読まない (Linux の skip_vpd_pages と try_rc_10_first。答えられずに止まるものがある)
+fn traits(k: usize) -> (bool, Thin) {
+    let mut thin = Thin::default();
+    let Some(s) = stor_mut(k).ok().filter(|s| s.uas.is_some()) else { return (false, thin) };
+    let new = s.inquiry[2] & 7 >= 5;
+    let page = |p: u8| {
+        let mut v = [0u8; 64];
+        let n = scsi_retry(k, &[0x12, 1, p, 0, 64, 0], true, &mut v, true).ok()?.ok()?.min(4 + v[3] as usize);
+        (n > 4 && v[1] == p).then_some((v, n))
+    };
+    let Some((list, n)) = page(0) else { return (false, thin) };
+    let page = |p: u8| if list[4..n].contains(&p) { page(p) } else { None };
+    let ssd = page(0xb1).is_some_and(|(v, n)| n >= 6 && v[4..6] == [0, 1]);
+    let mut c16 = [0u8; 32];
+    thin.told = new && matches!(read_capacity_16(k, &mut c16), Some(n) if n >= 15) && c16[14] & 0x80 != 0;
+    if thin.told {
+        let be = |v: &[u8], o: usize| u32::from_be_bytes(v[o..o + 4].try_into().unwrap());
+        // 1 回のブロックの数、範囲の数の上限と、かたまり
+        if let Some((v, 64)) = page(0xb0) {
+            (thin.max, thin.gran) = (if be(&v, 24) != 0 { be(&v, 20) } else { 0 }, be(&v, 28));
+        }
+        let can = thin.max != 0 && page(0xb2).is_none_or(|(v, n)| n < 8 || v[5] & 0x80 != 0);
+        thin.mode = if can { Lbp::Unmap } else { Lbp::Disabled };
     }
-    let mut v = [0u8; 64];
-    let page = |p: u8, v: &mut [u8; 64]| matches!(scsi_retry(k, &[0x12, 1, p, 0, 64, 0], true, v, true), Ok(Ok(n)) if n >= 6 && v[1] == p);
-    let listed = page(0, &mut v) && v[4..(4 + v[3] as usize).min(64)].contains(&0xb1);
-    listed && page(0xb1, &mut v) && v[4..6] == [0, 1]
+    (ssd, thin)
+}
+
+/// READ CAPACITY(16) (SERVICE ACTION IN 0x10)。答えのバイト数
+fn read_capacity_16(k: usize, c: &mut [u8; 32]) -> Option<usize> {
+    scsi_retry(k, &[0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0], true, c, true).ok()?.ok()
 }
 
 /// 用意ができるまで待つ (Linux の sd_spinup_disk): 止まっている HDD は START STOP UNIT で回しはじめ、1 秒ごとに見る。取りかえた
@@ -1182,11 +1276,8 @@ fn probe(k: usize) -> Result<(), i64> {
         _ => return Err(-EIO),
     };
     if blocks == 1 << 32 {
-        // READ CAPACITY(16) (SERVICE ACTION IN 0x10)
         let mut c16 = [0u8; 32];
-        if let Ok(Ok(n)) = scsi_retry(k, &[0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0], true, &mut c16, true)
-            && n >= 12
-        {
+        if matches!(read_capacity_16(k, &mut c16), Some(n) if n >= 12) {
             blocks = u64::from_be_bytes(c16[0..8].try_into().unwrap()) + 1;
             bsize = u32::from_be_bytes(c16[8..12].try_into().unwrap());
         }
@@ -1213,10 +1304,10 @@ fn probe(k: usize) -> Result<(), i64> {
         println!("usb-storage: host{}: {} byte sectors (not yet)", STORS.get()[k].as_ref().map_or(0, |s| s.host), bsize);
         return Err(-EIO);
     }
-    let ssd = solid(k);
+    let (ssd, thin) = traits(k);
     let index = block::next_sd();
     let s = STORS.get()[k].as_mut().ok_or(-ENODEV)?;
-    (s.blocks, s.bsize, s.ro, s.index, s.wce, s.fua) = (blocks, bsize, ro, index, wce, fua);
+    (s.blocks, s.bsize, s.ro, s.index, s.wce, s.fua, s.thin) = (blocks, bsize, ro, index, wce, fua, thin);
     let name = block::disk_letters("sd", index);
     // queue/ に見せるもの (Linux の sd: 回るディスク、add_random、1 つの要求は max_sectors まで、タグは can_queue の 1 (UAS は札の数)、
     // タイムアウトは SD_TIMEOUT の 30 秒)。先読みは blkqueue.rs が blk_apply_bdi_limits で (max_sectors の 2 倍、
@@ -1248,7 +1339,7 @@ fn probe(k: usize) -> Result<(), i64> {
         write,
         pages: rw_pages,
         flush,
-        discard: None,
+        discard: Some(discard),
         ro_set: 0,
         wce,
         info: Vec::new(),
@@ -1265,6 +1356,7 @@ fn probe(k: usize) -> Result<(), i64> {
     if let Some(s) = STORS.get()[k].as_mut() {
         s.disk = disk;
     }
+    set_mode(k as u8, thin.mode);
     println!("sd {}:0:0:0: [{}] {} 512-byte logical blocks{}", STORS.get()[k].as_ref().map_or(0, |s| s.host), name, blocks, if ro { " (ro)" } else { "" });
     Ok(())
 }

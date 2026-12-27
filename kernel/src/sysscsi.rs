@@ -14,9 +14,10 @@
 //   /sys/class/{scsi_host,scsi_device,scsi_disk,bsg}、/sys/block/sdX、/sys/class/block/sdX(N)、/sys/dev/block/8:N と
 //   /sys/dev/char/252:N はそこへのリンク
 // SCSI でない足したディスク (2 台めからの virtio-blk と NVMe) は、/sys/block/vdb にじかに (中は sdX と同じ。device はない)
-// どれもモジュール usb_storage か ahci を読みこんでから (Linux は SCSI がカーネルに入っていればいつも)。リンクは Linux の
+// どれも usb_storage か ahci が起きてから (モジュールか、起動のときに root を探して。Linux は SCSI がカーネルに入っていればいつも)。リンクは Linux の
 // sysfs_create_link と同じに、リンクのあるディレクトリと先の親の、いちばん近い共通の祖先から。まだ: ディスクの bdi
 // (/sys/devices/virtual/bdi)、/dev/bsg、書いて変えるもの (EOPNOTSUPP)
+use crate::usbstor::Lbp;
 use crate::vfs::*;
 use alloc::format;
 use alloc::string::String;
@@ -48,6 +49,8 @@ struct Dev {
     cnt: [u32; 4],
     /// UAS なら、一度に出せるコマンドの数
     uas: Option<usize>,
+    /// 捨てられるか (USB のもの)
+    thin: crate::usbstor::Thin,
     at: At,
 }
 
@@ -72,6 +75,7 @@ impl Dev {
             max_sectors: s.max_sectors,
             cnt: s.cnt,
             uas: s.uas.as_ref().map(|u| u.depth()),
+            thin: s.thin,
             at: At::Usb(s.b, s.d, s.iface),
         }
     }
@@ -87,13 +91,14 @@ impl Dev {
             max_sectors: 0,
             cnt: [p.cnt[0], p.cnt[1], p.cnt[2], 0],
             uas: None,
+            thin: Default::default(),
             at: At::Ata(p),
         }
     }
 
     fn bare(disk: u8) -> Option<Dev> {
         crate::block::gendisk(disk).filter(|g| g.major != crate::block::SD_MAJOR && g.hidden.is_none())?;
-        Some(Dev { host: 0, inquiry: &[0; 36], sdev: false, disk, wce: false, fua: false, max_sectors: 0, cnt: [0; 4], uas: None, at: At::Bare })
+        Some(Dev { host: 0, inquiry: &[0; 36], sdev: false, disk, wce: false, fua: false, max_sectors: 0, cnt: [0; 4], uas: None, thin: Default::default(), at: At::Bare })
     }
 
     fn port(&self) -> Option<&'static crate::ahci::Port> {
@@ -473,9 +478,10 @@ fn path(n: S) -> Option<String> {
 
 use crate::sysfs::rel;
 
-/// モジュール usb_storage か ahci を読みこんだか (/sys/bus/scsi や /sys/class/scsi_host を見せるか)
+/// usb_storage か ahci がいるか (/sys/bus/scsi や /sys/class/scsi_host を見せるか)。モジュールとして読みこんでいなくても、root が USB の
+/// ディスクなら、起動のときに起きている (block.rs の added_root)
 pub fn present() -> bool {
-    crate::module::loaded("usb_storage") || crate::ahci::ports().next().is_some()
+    crate::usbstor::active() || crate::ahci::ports().next().is_some()
 }
 
 pub fn is_dir(n: S) -> bool {
@@ -1000,6 +1006,9 @@ fn ata_file(i: &crate::ahci::Ident, f: &str) -> Option<Vec<u8>> {
     })
 }
 
+/// provisioning_mode に読み書きする字 (Linux の lbp_mode。番号は Lbp)
+const LBP_MODES: [(&str, Lbp); 3] = [("full", Lbp::Full), ("unmap", Lbp::Unmap), ("disabled", Lbp::Disabled)];
+
 /// scsi_disk/H:0:0:0 (Linux の sd.c の sd_disk_attrs)
 fn sdisk_file(s: &Dev, f: &str) -> Result<String, i64> {
     // SATA のもの: 電源を切る前に止め (ata_scsi_dev_config)、TRIM は WRITE SAME(16) から
@@ -1018,7 +1027,8 @@ fn sdisk_file(s: &Dev, f: &str) -> Result<String, i64> {
         "max_medium_access_timeouts" => "2\n".into(),
         "max_retries" => "5\n".into(),
         "protection_mode" | "zoned_cap" => "none\n".into(),
-        "provisioning_mode" => "full\n".into(),
+        "provisioning_mode" => format!("{}\n", LBP_MODES[s.thin.mode as usize].0),
+        "thin_provisioning" => format!("{}\n", s.thin.told as u8),
         "uevent" => String::new(),
         "zeroing_mode" => "write\n".into(),
         _ => "0\n".into(),
@@ -1064,6 +1074,17 @@ pub fn write(n: S, b: &[u8]) -> Result<usize, i64> {
         S::SdevFile(_, f) if SDEV_FILES[f as usize].0 == "uevent" => Ok(b.len()),
         S::ClsFile(_, 1, 1) | S::ClsFile(_, 2, _) => Ok(b.len()),
         S::ClsFile(_, 3, f) if SDISK_FILES[f as usize].0 == "uevent" => Ok(b.len()),
+        // Linux の provisioning_mode_store: 捨てられると言わない USB のケースでも、unmap と書けば UNMAP で捨てる (WRITE SAME はまだ)
+        S::ClsFile(k, 3, f) if SDISK_FILES[f as usize].0 == "provisioning_mode" && k < ATA => {
+            if !crate::cred::current().capable(crate::cred::CAP_SYS_ADMIN) {
+                return Err(-EACCES);
+            }
+            match b.strip_suffix(b"\n").unwrap_or(b) {
+                b"writesame_16" | b"writesame_10" | b"writesame_zero" => return Err(-EOPNOTSUPP),
+                m => crate::usbstor::set_mode(k, LBP_MODES.iter().find(|x| x.0.as_bytes() == m).ok_or(-EINVAL)?.1),
+            }
+            Ok(b.len())
+        }
         S::DiskFile(_, f) if matches!(DISK_FILES[f as usize].0, "uevent" | "events_poll_msecs") => Ok(b.len()),
         S::PartFile(_, _, 9) => Ok(b.len()),
         // queue/ のつまみと、エレベーターのつまみ (blkqueue.rs)

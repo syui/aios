@@ -314,7 +314,7 @@ fn intf_driver(x: D) -> Option<u8> {
 fn drivers() -> impl Iterator<Item = u8> {
     (0..DRIVERS.len() as u8).filter(|&k| match k {
         3 => crate::module::loaded("usbhid"),
-        4 => crate::module::loaded("usb_storage"),
+        4 => crate::usbstor::active(),
         5 => crate::module::loaded("asix"),
         6 => crate::usbstor::stors().any(|s| !s.gone && s.uas.is_some()),
         _ => true,

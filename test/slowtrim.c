@@ -99,7 +99,7 @@ static int edges(uint64_t *trimmed) {
       if (!k) continue;
       during += waitpid(t, 0, WNOHANG) == 0;
       waitpid(t, 0, 0);
-      if (shared->err) die("FITRIM");
+      if ((errno = shared->err)) die("FITRIM");
       *trimmed += shared->len;
     }
   }

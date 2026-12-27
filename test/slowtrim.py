@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # fstrim が、捨てるのに時間のかかるディスクを待つあいだ、ほかの人は止まらず、書いたものもそのまま残るか (test/slowtrim.c)。x86_64 の
-# カーネルを QEMU で、TRIM だけがわざと遅いディスク (この中の小さな NBD のサーバー) につないで: virtio-blk、NVMe、SATA
-#   python3 test/slowtrim.py [virtio] [nvme] [sata]     先に python3 test/x86-vm.py build (busybox)
+# カーネルを QEMU で、TRIM だけがわざと遅いディスク (この中の小さな NBD のサーバー) につないで: virtio-blk、NVMe、SATA、
+# USB の UAS (UNMAP) と、Bulk-Only (捨てられると言わないので、provisioning_mode に unmap と書いて)
+#   python3 test/slowtrim.py [virtio] [nvme] [sata] [uas] [usb]     先に python3 test/x86-vm.py build (busybox)
 #     AIOS_KERNEL に ELF があればそれを。しくじった数を終了コードで
 # ディスクは、TRIM を受けとって MS ミリ秒あとに、そこをごみで埋めてから答える: 捨てているとちゅうのところに書いた人がいれば、その中身は
 # こわれる (ドライバが、重なる要求を順に出すので、たいていは、書く人が捨て終わるまで待つだけ)。前は、大きなロックを持ったまま、みな捨て終わるまで回って待った (そのあいだ機械じゅうが止まった)。終わったら e2fsck も
@@ -27,16 +28,30 @@ INIT = """#!/bin/sh
 export PATH=/bin
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t tmpfs tmpfs /tmp
 mkdir -p /w; sync
-# (SATA の TRIM は、ほかの命令と並べて出せない)
-[ -e /sys/block/sda ] && n=0 || n=6
-/t/slowtrim /w %d $n
+# (SATA の TRIM は、ほかの命令と並べて出せない。Bulk-Only は、どの命令も 1 つずつ)
+grep -q alone /proc/cmdline && n=0 || n=6
+# provisioning_mode と thin_provisioning と、queue/ の捨てる上限とかたまり
+P=/sys/class/scsi_disk/0:0:0:0/provisioning_mode
+modes() {
+  got=$(for m in "" $1; do
+    [ -z "$m" ] || echo $m > $P || echo no
+    echo $(cat $P ${P%/*}/thin_provisioning; cd /sys/block/sda/queue; cat discard_max_bytes discard_granularity)
+  done 2> /dev/null | tr '\n' '|')
+  [ "$got" = "$2" ] && echo "ok $P" || echo "FAIL $P: $got"
+}
+U="4294966784 512"
+grep -q usb /proc/cmdline && modes "unmap what disabled full unmap" "full 0 0 0|unmap 0 $U|no|unmap 0 $U|disabled 0 0 0|full 0 0 0|unmap 0 $U|"
+grep -q uas=1 /proc/cmdline && modes "full unmap" "unmap 1 1073741824 4096|full 1 0 0|unmap 1 1073741824 4096|"
+/t/slowtrim /w WAIT $n
 echo "slowtrim: end"
 poweroff -f
-""" % (300 if kvm else 1000)
+""".replace("WAIT", "300" if kvm else "1000")
 DEVS = {
     "virtio": (["-device", "virtio-blk-pci,drive=d"], "/dev/vda"),
     "nvme": (["-device", "nvme,serial=1,drive=d"], "/dev/nvme0n1"),
-    "sata": (["-device", "ide-hd,drive=d,bus=ide.0"], "/dev/sda rd.modules_load=ahci"),
+    "sata": (["-device", "ide-hd,drive=d,bus=ide.0"], "/dev/sda rd.modules_load=ahci alone"),
+    "uas": (["-device", "qemu-xhci", "-device", "usb-uas,id=u", "-device", "scsi-hd,drive=d,bus=u.0"], "/dev/sda aios.uas=1"),
+    "usb": (["-device", "qemu-xhci", "-device", "usb-storage,drive=d"], "/dev/sda alone usb"),
 }
 
 
@@ -122,7 +137,7 @@ def main():
         os.unlink(sock)
         open(os.path.join(out, n + ".log"), "w").write(text)
         lines = re.findall(r"^(?:ok|FAIL|slowtrim: \w+:).*", text, re.M)
-        ok = "slowtrim: 0 failed" in text and len(trims) > 20
+        ok = "slowtrim: 0 failed" in text and len(trims) > 20 and not re.search("^FAIL", text, re.M)
         fsck = lc.fsck(disk, "-fy")
         print("%s %s: %d TRIMs of %d ms, %s\n  %s" % ("ok" if ok and not fsck else "FAIL", n, len(trims), MS, fsck or "e2fsck clean", "\n  ".join(lines or [lc.last_words(text)])), flush=True)
         bad += not ok or bool(fsck)
