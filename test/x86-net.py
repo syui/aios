@@ -275,8 +275,8 @@ class Peer:
             return None, 0, 0, []
         req, base = b"GET " + path + b" HTTP/1.0\r\n\r\n", a[3] + 1
         me = 1001 + len(req)
-        # 入れかわりを待つ長さは、いちばん短い往復で決まるので、はじめから遠く
-        time.sleep(rtt if late else 0)
+        # 入れかわりを待つ長さと、slow start の終わり (HyStart) は、いちばん短い往復で決まるので、はじめから遠く
+        time.sleep(rtt)
         self.tcp(sport, 80, 1001, base, ACK)
         t0 = time.time()
         self.tcp(sport, 80, 1001, base, ACK | PSH, req)

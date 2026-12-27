@@ -1,9 +1,11 @@
 //! aios: Linux's CUBIC (net/ipv4/tcp_cubic.c, RFC 9438), in integers as Linux computes it, with HZ 1000. After a loss
 //! the window grows back along a cubic curve: slowly near the window where the loss was (`last_max_cwnd`), fast away
-//! from it; never slower than Reno would (TCP friendliness). HyStart is not done (smoltcp measures the RTT once a round
-//! trip, in ms): slow start ends at the first loss.
+//! from it; never slower than Reno would (TCP friendliness). HyStart ends slow start before the first loss: when the ACKs
+//! of one round come for longer than half the round trip (as much is out as the path holds), or the round trip grows (a
+//! queue builds up).
 
-use super::{Controller, Window};
+use super::{Controller, Sample, Window};
+use crate::wire::TcpSeqNumber;
 
 const BICTCP_BETA_SCALE: u32 = 1024;
 /// BIC HZ: time is counted in 1/1024 s
@@ -15,6 +17,15 @@ const BIC_SCALE: u64 = 41;
 /// Linux's cubictcp_register
 const BETA_SCALE: u32 = 8 * (BICTCP_BETA_SCALE + BETA) / 3 / (BICTCP_BETA_SCALE - BETA);
 const CUBE_RTT_SCALE: u64 = BIC_SCALE * 10;
+/// HyStart: from this window on; the ACKs of a train come at most this far apart (µs); as many samples of a round trip in
+/// each round; and how much longer the round trip may get, an eighth of it but within these (µs)
+const HYSTART_LOW_WINDOW: u32 = 16;
+const HYSTART_ACK_DELTA: u64 = 2000;
+const HYSTART_MIN_SAMPLES: u8 = 8;
+const HYSTART_DELAY_MIN: u32 = 4000;
+const HYSTART_DELAY_MAX: u32 = 16000;
+/// Linux's sk_gso_max_size
+const GSO_MAX_SIZE: u64 = 65536;
 const CUBE_FACTOR: u64 = (1u64 << (10 + 3 * BICTCP_HZ)) / CUBE_RTT_SCALE;
 
 /// Linux's struct bictcp
@@ -31,13 +42,21 @@ pub struct Cubic {
     /// The top of the curve, and the time to reach it (1/1024 s)
     bic_origin_point: u32,
     bic_k: u32,
-    /// The least RTT (ms; Linux: µs)
+    /// The least RTT (µs)
     delay_min: u32,
     /// When this curve began (ms; 0: not yet)
     epoch_start: u64,
     /// ACKed segments, and the window Reno would have
     ack_cnt: u32,
     tcp_cwnd: u32,
+    /// HyStart: when this round began and its last ACK came (µs), where it ends, the least RTT in it (µs) of how many
+    /// samples, and whether slow start should end
+    round_start: u64,
+    last_ack: u64,
+    end_seq: Option<TcpSeqNumber>,
+    curr_rtt: u32,
+    sample_cnt: u8,
+    found: bool,
 }
 
 impl Cubic {
@@ -75,7 +94,7 @@ impl Cubic {
 
             // c/rtt * (t - K)^3, t in 1/1024 s
             let mut t = now.wrapping_sub(self.epoch_start) as u32 as u64;
-            t += self.delay_min as u64;
+            t += self.delay_min.div_ceil(1000) as u64;
             t <<= BICTCP_HZ;
             t /= HZ;
 
@@ -118,6 +137,44 @@ impl Cubic {
 
         // At most 1 segment for 2 ACKed: 1.5 times each RTT
         self.cnt = self.cnt.max(2);
+    }
+
+    /// Linux's hystart_update
+    fn hystart(&mut self, w: &mut Window, s: &Sample) {
+        if self.end_seq.map_or(true, |e| s.una > e) {
+            self.round_start = s.now;
+            self.last_ack = s.now;
+            self.end_seq = Some(s.nxt);
+            self.curr_rtt = u32::MAX;
+            self.sample_cnt = 0;
+        }
+        if w.cwnd < HYSTART_LOW_WINDOW {
+            return;
+        }
+        // The train of ACKs
+        if s.now.wrapping_sub(self.last_ack) <= HYSTART_ACK_DELTA {
+            self.last_ack = s.now;
+            // Linux's hystart_ack_delay: the segments and ACKs may come in lumps (the rate is what Linux would pace at,
+            // twice the window in each round trip)
+            let rate = (2 * s.mss as u64 * w.cwnd as u64 * 1_000_000 / s.srtt.max(1) as u64).max(1);
+            let lump = (GSO_MAX_SIZE * 4 * 1_000_000 / rate).min(1000);
+            // (half: nothing is paced here)
+            if s.now.wrapping_sub(self.round_start) > (self.delay_min as u64 + lump) / 2 {
+                self.found = true;
+            }
+        }
+        // The round trip grows
+        if let Some(delay) = s.rtt.or(s.echo) {
+            self.curr_rtt = self.curr_rtt.min(delay);
+            if self.sample_cnt < HYSTART_MIN_SAMPLES {
+                self.sample_cnt += 1;
+            } else if self.curr_rtt > self.delay_min + (self.delay_min >> 3).clamp(HYSTART_DELAY_MIN, HYSTART_DELAY_MAX) {
+                self.found = true;
+            }
+        }
+        if self.found {
+            w.ssthresh = w.cwnd;
+        }
     }
 }
 
@@ -167,15 +224,19 @@ impl Controller for Cubic {
         w.cong_avoid_ai(cnt, acked);
     }
 
-    /// Linux's cubictcp_acked (without HyStart)
-    fn acked(&mut self, _w: &Window, now: u64, rtt: u32) {
+    /// Linux's cubictcp_acked
+    fn acked(&mut self, w: &mut Window, s: &Sample) {
         // Not right after a cut
-        if self.epoch_start != 0 && now.wrapping_sub(self.epoch_start) < HZ {
+        if self.epoch_start != 0 && (s.now / 1000).wrapping_sub(self.epoch_start) < HZ {
             return;
         }
-        let delay = rtt.max(1);
-        if self.delay_min == 0 || self.delay_min > delay {
-            self.delay_min = delay;
+        if let Some(delay) = s.rtt.map(|r| r.max(1)) {
+            if self.delay_min == 0 || self.delay_min > delay {
+                self.delay_min = delay;
+            }
+        }
+        if !self.found && w.in_slow_start() && self.delay_min != 0 {
+            self.hystart(w, s);
         }
     }
 
@@ -216,11 +277,69 @@ mod test {
         }
     }
 
+    fn sample(now: u64, rtt: Option<u32>, una: i32, nxt: i32) -> Sample {
+        Sample { now, rtt, echo: None, srtt: 100_000, mss: 1000, una: TcpSeqNumber(una), nxt: TcpSeqNumber(nxt) }
+    }
+
+    #[test]
+    fn hystart_sees_a_long_train() {
+        // 100 ms away, 40 segments out: an ACK each ms, from 1 s on
+        let (mut c, mut w) = (Cubic::new(), Window::new());
+        c.acked(&mut w, &sample(900_000, Some(100_000), 0, 1));
+        w.cwnd = 40;
+        let end = |c: &mut Cubic, w: &mut Window, n: u64, gap: u64| {
+            for i in 0..n {
+                c.acked(w, &sample(1_000_000 + i * gap, None, 2 + i as i32, 1000));
+                if c.found {
+                    return Some(i * gap);
+                }
+            }
+            None
+        };
+        assert_eq!(end(&mut c, &mut w, 40, 1000), None);
+        // 60 of them take more than half the round trip (and half of the 1 ms for lumps): slow start is over
+        let (mut c, mut w) = (Cubic::new(), Window::new());
+        c.acked(&mut w, &sample(900_000, Some(100_000), 0, 1));
+        w.cwnd = 60;
+        assert_eq!(end(&mut c, &mut w, 60, 1000), Some(51_000));
+        assert_eq!((w.ssthresh, w.in_slow_start()), (60, false));
+        // Not a train: more than 2 ms apart
+        let (mut c, mut w) = (Cubic::new(), Window::new());
+        c.acked(&mut w, &sample(900_000, Some(100_000), 0, 1));
+        w.cwnd = 60;
+        assert_eq!(end(&mut c, &mut w, 60, 3000), None);
+    }
+
+    #[test]
+    fn hystart_sees_a_queue() {
+        let (mut c, mut w) = (Cubic::new(), Window::new());
+        c.acked(&mut w, &sample(900_000, Some(40_000), 0, 1));
+        w.cwnd = 30;
+        // All of a round come at once: 5 ms later than the first round trip is fine, 6 not (an eighth of 40 ms), and it
+        // takes 8 samples
+        let round = |c: &mut Cubic, w: &mut Window, at: u64, una: i32, echo: u32| {
+            for i in 0..9 {
+                c.acked(w, &Sample { echo: Some(echo), ..sample(at, None, una + i, una + 9) });
+                assert!(!c.found || i == 8);
+            }
+        };
+        round(&mut c, &mut w, 1_000_000, 2, 45_000);
+        assert!(!c.found && w.in_slow_start());
+        round(&mut c, &mut w, 1_050_000, 12, 46_000);
+        assert!(c.found && w.ssthresh == 30);
+        // A small window goes on
+        let (mut c, mut w) = (Cubic::new(), Window::new());
+        c.acked(&mut w, &sample(900_000, Some(40_000), 0, 1));
+        w.cwnd = 15;
+        round(&mut c, &mut w, 1_000_000, 2, 90_000);
+        assert!(!c.found);
+    }
+
     #[test]
     fn slow_start_then_cut() {
         let mut c = Cubic::new();
         let mut w = Window::new();
-        c.acked(&w, 1, 100);
+        c.acked(&mut w, &sample(1_000, Some(100_000), 1, 2));
         c.cong_avoid(&mut w, 100, 10);
         assert_eq!(w.cwnd, 20);
         // A loss at 100 segments: 70, and the curve aims back at 100
@@ -238,7 +357,7 @@ mod test {
     fn grows_back_along_the_curve() {
         let mut c = Cubic::new();
         let mut w = Window::new();
-        c.acked(&w, 1, 100);
+        c.acked(&mut w, &sample(1_000, Some(100_000), 1, 2));
         w.cwnd = 100;
         w.ssthresh = c.ssthresh(&w);
         w.cwnd = w.ssthresh;

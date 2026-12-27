@@ -151,6 +151,24 @@ impl Window {
     }
 }
 
+/// What an ACK that acknowledged something new says (Linux's struct ack_sample and what cubictcp_acked reads from the
+/// socket). Times are in microseconds.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Sample {
+    /// The clock
+    pub now: u64,
+    /// The round trip of the segment that is timed (one in each round trip), measured to the microsecond
+    pub rtt: Option<u32>,
+    /// The round trip of what was acknowledged, as the peer's echo of our timestamp tells it (to the millisecond)
+    pub echo: Option<u32>,
+    /// The smoothed round trip
+    pub srtt: u32,
+    pub mss: u32,
+    /// Linux's snd_una, with this ACK, and snd_nxt
+    pub una: TcpSeqNumber,
+    pub nxt: TcpSeqNumber,
+}
+
 /// An algorithm (Linux's tcp_congestion_ops). Times are in milliseconds (Linux's jiffies with HZ 1000).
 #[allow(unused_variables)]
 pub(super) trait Controller {
@@ -172,8 +190,8 @@ pub(super) trait Controller {
         w.cong_avoid_ai(cwnd, acked);
     }
 
-    /// Linux's pkts_acked: an RTT sample (ms)
-    fn acked(&mut self, w: &Window, now: u64, rtt: u32) {}
+    /// Linux's pkts_acked
+    fn acked(&mut self, w: &mut Window, s: &Sample) {}
 
     /// Linux's CA_EVENT_TX_START: data goes out with nothing in flight, `idle` ms after the last data
     fn tx_start(&mut self, now: u64, idle: u64) {}

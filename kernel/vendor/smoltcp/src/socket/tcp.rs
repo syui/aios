@@ -166,6 +166,8 @@ struct RttEstimator {
     rto_count: u8,
     /// aios: the least RTT sample (ms; u32::MAX before any)
     min: u32,
+    /// aios: rtt, in µs (for HyStart, which looks at paths shorter than a millisecond too)
+    fine: u32,
 }
 
 impl Default for RttEstimator {
@@ -178,6 +180,7 @@ impl Default for RttEstimator {
             sampled: false,
             rto_count: 0,
             min: u32::MAX,
+            fine: 0,
         }
     }
 }
@@ -389,14 +392,16 @@ impl RttEstimator {
         }
     }
 
-    /// aios: returns the sample (ms), for the congestion control
+    /// aios: returns the sample (µs), for the congestion control
     fn on_ack(&mut self, timestamp: Instant, seq: TcpSeqNumber) -> Option<u32> {
         if let Some((sent_timestamp, sent_seq)) = self.timestamp {
             if seq >= sent_seq {
-                let rtt = (timestamp - sent_timestamp).total_millis() as u32;
-                self.sample(rtt);
+                let took = timestamp - sent_timestamp;
+                let us = took.total_micros().min(u32::MAX as u64) as u32;
+                self.fine = if self.sampled { (self.fine as u64 * 7 + us as u64).div_ceil(8) as u32 } else { us };
+                self.sample(took.total_millis() as u32);
                 self.timestamp = None;
-                return Some(rtt);
+                return Some(us);
             }
         }
         None
@@ -2529,10 +2534,20 @@ impl<'a> Socket<'a> {
                     ack_all = self.remote_last_seq <= ack_number
                 }
 
-                if let Some(rtt) = self.rtte.on_ack(cx.now(), ack_number) {
-                    self.congestion_controller
-                        .inner_mut()
-                        .acked(&self.cwnd, congestion::ms(cx.now()), rtt);
+                let rtt = self.rtte.on_ack(cx.now(), ack_number);
+                if ack_len > 0 || rtt.is_some() {
+                    let echo = repr.timestamp.zip(self.tsval_generator).map(|(t, now)| now().wrapping_sub(t.tsecr));
+                    let sample = congestion::Sample {
+                        now: cx.now().total_micros().max(0) as u64,
+                        rtt,
+                        // (an answer to something older than an hour is none)
+                        echo: echo.filter(|&ms| ms < 3_600_000).map(|ms| ms * 1000),
+                        srtt: self.rtte.fine,
+                        mss: self.effective_mss(cx) as u32,
+                        una: ack_number,
+                        nxt: self.remote_last_seq.max(ack_number),
+                    };
+                    self.congestion_controller.inner_mut().acked(&mut self.cwnd, &sample);
                 }
             }
         }
@@ -10178,32 +10193,45 @@ mod test {
     /// The same, but `late` says how much later than the others a segment arrives (None: never)
     #[cfg(feature = "socket-tcp-cubic")]
     fn far_path(total: usize, rtt: i64, sack: bool, late: impl Fn(usize, usize) -> Option<i64>) -> (i64, usize, usize) {
+        far_link(total, rtt, sack, (0, 0), late)
+    }
+
+    /// The same, through a line that takes `line.0` segments each ms (0: any number) and lets `line.1` wait
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn far_link(total: usize, rtt: i64, sack: bool, line: (i64, i64), late: impl Fn(usize, usize) -> Option<i64>) -> (i64, usize, usize) {
+        std::thread_local!(static CLOCK: core::cell::Cell<u32> = const { core::cell::Cell::new(0) });
         const MSS: usize = 1000;
         let mut s = socket_established_with_buffer_sizes(4 << 20, 64);
         s.set_congestion_control(CongestionControl::Cubic);
-        s.remote_mss = MSS;
         s.remote_win_scale = Some(8);
         s.remote_win_len = 4 << 20;
         s.remote_has_sack = sack;
+        s.set_tsval_generator(Some(|| CLOCK.with(|c| c.get())));
+        // (with room for the timestamp)
+        s.remote_mss = MSS + 12;
         let byte = |i: usize| (i * 7 / 3) as u8;
         let (mut wire, mut acks) = (std::collections::VecDeque::new(), std::collections::VecDeque::new());
+        // When the line is free again (in the times that it takes for a segment), and the timestamp to echo
+        let (mut free, mut echo, mut last) = (0i64, None, 0);
         let (mut given, mut sent, mut wasted, mut owed, mut owed_at) = (0, 0, 0, 0, 0);
         let mut tries = std::collections::HashMap::new();
         // What the receiver has: (from, to), the newest first
         let mut have: Vec<(usize, usize)> = vec![];
         for now in 0..600_000 {
             s.cx.set_now(Instant::from_millis(now));
+            CLOCK.with(|c| c.set(now as u32));
             while given < total && s.can_send() {
                 let more: Vec<u8> = (given..total.min(given + 65536)).map(byte).collect();
                 given += s.send_slice(&more).unwrap();
             }
-            while acks.front().map_or(false, |a: &(i64, usize, [Option<(u32, u32)>; 3])| a.0 <= now) {
-                let (_, to, ranges) = acks.pop_front().unwrap();
+            while acks.front().map_or(false, |a: &(i64, usize, [Option<(u32, u32)>; 3], u32)| a.0 <= now) {
+                let (_, to, ranges, tsecr) = acks.pop_front().unwrap();
                 let ack = TcpRepr {
                     seq_number: REMOTE_SEQ + 1,
                     ack_number: Some(LOCAL_SEQ + 1 + to),
                     window_len: 16384,
                     sack_ranges: ranges,
+                    timestamp: Some(TcpTimestampRepr::new(1, tsecr)),
                     ..SEND_TEMPL
                 };
                 send(&mut s, Instant::from_millis(now), &ack);
@@ -10223,16 +10251,24 @@ mod test {
                 assert!(data.iter().enumerate().all(|(i, b)| *b == byte(at + i)));
                 sent += 1;
                 let n = tries.entry(at).or_insert(0);
-                if let Some(late) = late(at / MSS, *n) {
-                    let then = now + rtt / 2 + late;
-                    let i = wire.iter().take_while(|w: &&(i64, usize, usize)| w.0 <= then).count();
-                    wire.insert(i, (then, at, at + data.len()));
+                free = free.max(now * line.0);
+                let full = free - now * line.0 >= line.1 && line.0 > 0;
+                if let (Some(late), false) = (late(at / MSS, *n), full) {
+                    free += 1;
+                    let leaves = if line.0 > 0 { (free + line.0 - 1) / line.0 } else { now };
+                    let then = leaves + rtt / 2 + late;
+                    let i = wire.iter().take_while(|w: &&(i64, usize, usize, u32)| w.0 <= then).count();
+                    wire.insert(i, (then, at, at + data.len(), now as u32));
                 }
                 *n += 1;
             }
-            while wire.front().map_or(false, |w: &(i64, usize, usize)| w.0 <= now) {
-                let (_, from, to) = wire.pop_front().unwrap();
+            while wire.front().map_or(false, |w: &(i64, usize, usize, u32)| w.0 <= now) {
+                let (_, from, to, stamp) = wire.pop_front().unwrap();
                 let twice = have.iter().any(|h| h.0 <= from && to <= h.1);
+                // (RFC 7323 4.3: the oldest that is not answered yet, and the last in order before a hole)
+                if have.iter().find(|h| h.0 == 0).map_or(0, |h| h.1) >= from {
+                    echo = echo.or(Some(stamp));
+                }
                 wasted += twice as usize;
                 let (mut r, old) = ((from, to), have.len());
                 have.retain(|h| {
@@ -10254,12 +10290,14 @@ mod test {
                         let blocks = twice.then_some(&block).into_iter().chain(have.iter().filter(|h| h.0 != 0));
                         blocks.zip(ranges.iter_mut()).for_each(|(h, r)| *r = Some((seq(h.0), seq(h.1))));
                     }
-                    acks.push_back((now + rtt - rtt / 2, next, ranges));
+                    acks.push_back((now + rtt - rtt / 2, next, ranges, echo.unwrap_or(last)));
+                    last = echo.take().unwrap_or(last);
                     owed = 0;
                 }
             }
             if owed > 0 && now >= owed_at + 40 {
-                acks.push_back((now + rtt - rtt / 2, have.iter().find(|h| h.0 == 0).map_or(0, |h| h.1), [None; 3]));
+                acks.push_back((now + rtt - rtt / 2, have.iter().find(|h| h.0 == 0).map_or(0, |h| h.1), [None; 3], echo.unwrap_or(last)));
+                last = echo.take().unwrap_or(last);
                 owed = 0;
             }
             if s.send_queue() == 0 && given == total {
@@ -10373,6 +10411,17 @@ mod test {
         // And what is lost there is still found
         let (ms, sent, _) = far_path(400_000, 20, true, |n, a| if n % 100 == 77 && a == 0 { None } else { Some(if n % 20 == 3 && a == 0 { 5 } else { 0 }) });
         assert!(ms < 400 && sent < 430, "{} ms, {}", ms, sent);
+        // A line of 80 Mbit/s, 40 ms away, with room for 400 segments (as much as is on its way): slow start ends before it
+        // overflows (HyStart; without it 1938 go again, and 130 of them twice)
+        let line = |per_ms, room| far_link(20_000_000, 40, true, (per_ms, room), |_, _| Some(0));
+        let (ms, sent, wasted) = line(10, 400);
+        assert!(ms < 2400 && sent < 20_100 && wasted == 0, "{} ms, {}, {}", ms, sent, wasted);
+        // 16 Mbit/s (258 and 26 without)
+        let (ms, sent, wasted) = line(2, 80);
+        assert!(ms < 10_400 && sent < 20_050 && wasted == 0, "{} ms, {}, {}", ms, sent, wasted);
+        // Too little room for what goes out at once
+        let (ms, sent, _) = line(10, 100);
+        assert!(ms < 2600 && sent < 20_300, "{} ms, {}", ms, sent);
         // More holes than we note: some goes again that the peer has
         let (ms, _, wasted) = took(true, &|n, a| (300..700).contains(&n) && n % 2 == 0 && a == 0);
         assert!(ms < 10_000 && wasted < 100, "{} ms, {}", ms, wasted);
