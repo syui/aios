@@ -136,7 +136,7 @@ fn boot(wait: Duration, guard: bool) -> i32 {
             continue;
         }
         let _ = std::fs::create_dir_all(&e.dir);
-        while !mounts::ready(&e) && Instant::now() < end {
+        while mounts::device(&e) && !mounts::ready(&e) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(50));
         }
         if !mounts::ready(&e) && e.has("nofail") {
