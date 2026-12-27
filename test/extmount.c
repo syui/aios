@@ -640,11 +640,12 @@ static void twins(void) {
         close(l[i].fd);
 }
 
-/* 作る・開く・消すのとちゅうに外す: 外せたなら、もうだれも使っていない (すぐ O_EXCL で開ける、きれいに止めた印)。外せないなら EBUSY */
-static void comego(void) {
+/* 作る・開く・消すのとちゅうに外す: 外せたなら、もうだれも使っていない (すぐ O_EXCL で開ける、きれいに止めた印)。外せないなら EBUSY。
+   像は in_dir に (tmpfs なら、マウントも外すのも速いので、開いているとちゅうの人にあたりやすい) */
+static void comego_in(const char *in_dir) {
     char img[300], b[16];
     long miss = 0, out = 0, busy_n = 0, odd = 0, dirty = 0;
-    snprintf(img, sizeof img, "%s/c0.img", dir), mkfs(img, 4, 8192);
+    snprintf(img, sizeof img, "%s/c0.img", in_dir), mkfs(img, 4, 8192);
     struct loop l = attach(img, 0);
     struct statfs s, e;
     yes(mount(l.dev, mnt, "ext4", 0, NULL), "mount to come and go");
@@ -702,6 +703,11 @@ static void comego(void) {
     sync(), statfs(mnt, &e);
     ck(s.f_bfree == e.f_bfree && s.f_ffree == e.f_ffree, "%s", "nothing leaked", s.f_bfree - e.f_bfree);
     yes(umount(mnt), "umount for good"), close(l.fd);
+}
+
+static void comego(void) {
+    comego_in(dir);
+    yes(mount("t", mnt2, "tmpfs", 0, NULL), "a tmpfs for the image"), comego_in(mnt2), yes(umount(mnt2), "umount the tmpfs");
 }
 
 /* loop がひとつも残っていない (この像を指すもの) */
