@@ -28,13 +28,17 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <sys/ipc.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/msg.h>
 #include <sys/fanotify.h>
 #include <sys/ptrace.h>
 #include <sys/reboot.h>
 #include <sys/resource.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1078,6 +1082,43 @@ static void swapping(void) {
     munmap(p, 1 << 20), close(f); // (消すのは fresh_net: スワップに使っているものを消すと、外せなくなる)
 }
 
+// System V の IPC: みなで同じ 3 つの鍵のものを
+static void sysv(void) {
+    int key = 1 + R(3), fl = IPC_CREAT | 0666, st;
+    int s = semget(key, R(6) ? 4 : 1 + R(400), fl), q = msgget(key, fl), m = shmget(key, R(6) ? 16384 : 1ul << R(44), fl | (R(2) ? 0 : 010000));
+    if (s < 0) s = semget(key, 0, 0);
+    if (m < 0) m = shmget(key, 0, 0);
+    char *p = shmat(m, 0, R(4) ? 0 : SHM_RDONLY), f[24];
+    for (int k = 3 + R(14); k; k--) switch (R(12)) {
+        case 0: case 1: case 2: case 3: {
+            struct sembuf o[8];
+            for (int i = 0; i < 8; i++) o[i] = (struct sembuf){ R(R(9) ? 4 : 500), R(5) - 2, (R(3) ? 0 : IPC_NOWAIT) | (R(2) ? SEM_UNDO : 0) };
+            struct timespec t = { 0, R(3000000) };
+            int kid = !R(4) && !syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);
+            syscall(SYS_semtimedop, s, o, 1 + R(R(4) ? 2 : 8), R(4) ? &t : 0);
+            if (kid) _exit(0);
+            break;
+        }
+        case 4: *(long *)buf = 1 + R(4), msgsnd(q, buf, R(R(4) ? 64 : 8300), R(2) ? 0 : IPC_NOWAIT); break;
+        case 5: case 6: msgrcv(q, buf, R(R(2) ? 64 : 8300), R(9) - 4, (R(2) ? 0 : IPC_NOWAIT) | (R(2) ? 0 : MSG_NOERROR) | (R(4) ? 0 : 020000)); break;
+        case 7: semctl(s, R(5), 11 + R(10), R(2) ? (long)R(4) : (long)buf); break;
+        case 8: munmap(p + R(5) * 4096, (1 + R(5)) * 4096), shmdt(p + (R(4) ? 0 : 4096)), p = shmat(m, R(3) ? 0 : p, R(3) ? 0 : SHM_REMAP); break;
+        case 9: if (p != (void *)-1) p[R(4) * 4096] ^= p[R(4) * 4096]; break;
+        case 10: snprintf(f, sizeof f, "/proc/sysvipc/%s", R(3) ? R(2) ? "shm" : "sem" : "msg"), st = open(f, O_RDONLY), (void)!read(st, buf, R(5000)), close(st); break;
+        case 11: switch (R(9)) {
+            case 0: shmctl(m, IPC_RMID, 0); break;
+            case 1: semctl(s, 0, IPC_RMID); break;
+            case 2: msgctl(q, IPC_RMID, 0); break;
+            case 3: msgctl(q, IPC_STAT, (void *)buf), ((struct msqid_ds *)buf)->msg_qbytes = R(20000), msgctl(q, IPC_SET, (void *)buf); break;
+            case 4: unshare(R(2) ? CLONE_NEWIPC : CLONE_SYSVSEM); break;
+            case 5: st = open("/proc/1/ns/ipc", O_RDONLY), setns(st, 0), close(st); break;
+            case 6: shmctl(m, R(16), (void *)buf); break;
+            default: while (waitpid(-1, &st, WNOHANG) > 0);
+        }
+    }
+    if (p != (void *)-1) shmdt(p);
+}
+
 // 手順のいるもの (箱の中の人にも、root にも届く面)
 static void craft(void) {
     switch (R(12)) {
@@ -1085,7 +1126,7 @@ static void craft(void) {
     case 3: case 4: case 5: nets(); break;
     case 6: case 7: mounts(); break;
     case 8: traced(); break;
-    case 9: watch(); break;
+    case 9: R(2) ? watch() : sysv(); break;
     case 10: counts(); break;
     case 11: real_root ? swapping() : watch(); break;
     }
@@ -1178,6 +1219,7 @@ static void one(uint64_t seed, const struct prog *p, int verbose, int calm) {
         if (!R(12)) shaped();
         if (!R(12)) deed();
         if (!R(40)) craft();
+        if (!R(20)) sysv();
         call(only, verbose, i, 0);
     }
 }
