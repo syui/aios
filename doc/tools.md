@@ -431,7 +431,7 @@ Linux と同じ場所と形。書けるのは root。値の表は kernel/src/sys
 | `kernel.dmesg_restrict` | 1 (既定) なら、カーネルのメッセージを読めるのは root と wheel だけ |
 | `net.ipv4.tcp_syncookies` | 外からの TCP のつながりかけがいっぱいになったら、何も覚えずに答える (SYN cookies: doc/net.md)。1 (既定) はいっぱいのときだけ、2 はいつも、0 は使わない (SYN を捨てる) |
 | `net.core.somaxconn` `net.unix.max_dgram_qlen` | listen の待ち行列の上限 (既定 4096。Go はこれを読んで backlog にする) と、UNIX のデータグラムの行列の長さ (10) |
-| `net.ipv4.ip_local_port_range` `net.ipv4.ip_unprivileged_port_start` | ポート 0 のときに選ぶところ (既定 32768 60999。ソケットごとなら IP_LOCAL_PORT_RANGE) と、だれでも bind できるはじめのポート (1024。上の下の端はこれより下にできない) |
+| `net.ipv4.ip_local_port_range` `net.ipv4.ip_unprivileged_port_start` | ポート 0 のときに選ぶところ (既定 32768 60999。ソケットごとなら IP_LOCAL_PORT_RANGE。connect が自分で取るポートは、つなぐ先がちがえば分け合える) と、だれでも bind できるはじめのポート (1024。上の下の端はこれより下にできない) |
 | `net.ipv4.tcp_keepalive_time` `_intvl` `_probes` `net.ipv4.tcp_congestion_control` | TCP_KEEPIDLE、TCP_KEEPINTVL、TCP_KEEPCNT (7200 75 9) と TCP_CONGESTION (cubic か reno) の既定。この 8 つは NET の namespace ごと (netconf.rs) で、その中の CAP_NET_ADMIN を持つ人も書ける |
 | `net.core.rmem_max` `net.core.rmem_default` ほか、`net.ipv4.tcp_rmem` `tcp_wmem` `tcp_fin_timeout` `tcp_retries2` `tcp_syn_retries` `ip_default_ttl` `ip_forward` | 読むだけ (いま使っている値) |
 | `vm.memfd_noexec` | memfd_create で MFD_EXEC とも MFD_NOEXEC_SEAL とも言わないもの: 0 (既定) は実行できる、1 は実行できない。2 なら MFD_EXEC も断る (EACCES) |

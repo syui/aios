@@ -153,7 +153,10 @@ pub struct Netlink {
     dst_pid: u32,
     dst_groups: u32,
     /// 受ける行列 (データグラムごとに、送ったもののポート (カーネルは 0) と multicast の組のビット (組あてでなければ 0))
-    rq: VecDeque<(u32, u32, Vec<u8>)>,
+    /// 中身は、組のみなで 1 つを持つ (Linux の skb_clone)
+    rq: VecDeque<(u32, u32, Rc<Vec<u8>>)>,
+    /// rq の中身の長さを足したもの
+    used: usize,
     rcvbuf: usize,
     sndbuf: usize,
     /// NETLINK_* のフラグのオプション (opt の番号のビット)
@@ -174,6 +177,8 @@ pub type NetlinkRef = Rc<RefCell<Netlink>>;
 
 /// 使っているポート ((protocol, portid) → ソケット)
 static PORTS: Bkl<BTreeMap<(u32, u32), Weak<RefCell<Netlink>>>> = Bkl::new(BTreeMap::new());
+/// 組に入っているもの: (protocol, NET, 組の番号) → portid → ソケット。だれもいない組の行はない
+static MEMBERS: Bkl<BTreeMap<(u32, u64, u32), BTreeMap<u32, Weak<RefCell<Netlink>>>>> = Bkl::new(BTreeMap::new());
 /// ほかのプロセスのポートとぶつかったときの次の候補 (Linux の rover)
 static ROVER: Bkl<i32> = Bkl::new(-4097);
 
@@ -212,9 +217,34 @@ pub fn of_fd(fd: u64) -> Option<(FileRef, NetlinkRef)> {
     Some((f, n))
 }
 
-/// 閉じたら、ポートを返す
+/// ポートのあるソケット n の組を groups に
+fn set_groups(n: &NetlinkRef, groups: u64) {
+    let (key, portid, old) = {
+        let mut s = n.borrow_mut();
+        let old = core::mem::replace(&mut s.groups, groups);
+        ((s.protocol, s.net), s.portid, old)
+    };
+    for g in (1..=64).filter(|g| groups & !old & 1 << (g - 1) != 0) {
+        MEMBERS.get().entry((key.0, key.1, g)).or_default().insert(portid, Rc::downgrade(n));
+    }
+    leave_groups(key, portid, old & !groups);
+}
+
+fn leave_groups((protocol, net): (u32, u64), portid: u32, groups: u64) {
+    let all = MEMBERS.get();
+    for g in (1..=64).filter(|g| groups & 1 << (g - 1) != 0) {
+        let Some(m) = all.get_mut(&(protocol, net, g)) else { continue };
+        m.remove(&portid);
+        if m.is_empty() {
+            all.remove(&(protocol, net, g));
+        }
+    }
+}
+
+/// 閉じたら、組を出て、ポートを返す
 impl Drop for Netlink {
     fn drop(&mut self) {
+        leave_groups((self.protocol, self.net), self.portid, self.groups);
         if self.bound {
             PORTS.get().remove(&(self.protocol, self.portid));
             // 持ち主の表を消す (NETLINK_URELEASE)
@@ -312,10 +342,8 @@ pub fn bind(n: &NetlinkRef, a: &[u8]) -> R {
         }
         insert(n, pid);
     }
-    {
-        let mut s = n.borrow_mut();
-        s.groups = (s.groups & !0xffff_ffff) | groups as u64;
-    }
+    let high = n.borrow().groups & !0xffff_ffff;
+    set_groups(n, high | groups as u64);
     if audit {
         for g in (0..32).filter(|g| groups & 1 << g != 0) {
             crate::audit::multicast(g + 1, "connect", true);
@@ -416,8 +444,7 @@ pub fn has_listeners(protocol: u32, group: u32) -> bool {
 
 /// has_listeners のネームスペース net のもの (sock_diag_has_destroy_listeners)
 pub fn has_listeners_in(protocol: u32, group: u32, net: u64) -> bool {
-    let bit = 1u64 << (group - 1);
-    ports().iter().filter(|(k, _)| k.0 == protocol).filter_map(|(_, w)| w.upgrade()).any(|n| n.borrow().groups & bit != 0 && n.borrow().net == net)
+    MEMBERS.get().contains_key(&(protocol, net, group))
 }
 
 /// notify のほかの protocol のもの (NETLINK_NETFILTER の ctnetlink の知らせ)
@@ -427,15 +454,11 @@ pub fn notify_proto(protocol: u32, group: u32, msg: Vec<u8>) {
 
 /// notify_proto のネームスペース net のもの (NETLINK_SOCK_DIAG のソケットが消えた知らせ: そのソケットのネームスペース)
 pub fn notify_in(protocol: u32, group: u32, net: u64, msg: Vec<u8>) {
-    let bit = 1u64 << (group - 1);
-    let members: Vec<NetlinkRef> = ports()
-        .iter()
-        .filter(|(k, _)| k.0 == protocol)
-        .filter_map(|(_, w)| w.upgrade())
-        .filter(|n| n.borrow().groups & bit != 0 && n.borrow().net == net)
-        .collect();
+    let Some(m) = MEMBERS.get().get(&(protocol, net, group)) else { return };
+    let members: Vec<NetlinkRef> = m.values().filter_map(|w| w.upgrade()).collect();
+    let msg = Rc::new(msg);
     for n in members {
-        deliver(&n, 0, if group <= 32 { bit as u32 } else { 0 }, msg.clone());
+        put(&n, 0, if group <= 32 { 1 << (group - 1) } else { 0 }, msg.clone());
     }
 }
 
@@ -450,19 +473,23 @@ pub fn unicast(protocol: u32, portid: u32, msg: Vec<u8>) -> bool {
 /// 次に返す)。group は multicast の組のビット (recvmsg の nl_groups)。先にフィルター (netlink_unicast、
 /// do_one_broadcast、netlink_dump の sk_filter: 答え、ACK、dump、組の知らせ、ほかのソケットからのもの、みな) で
 /// 捨てるか切る
-pub fn deliver(n: &NetlinkRef, from: u32, group: u32, mut d: Vec<u8>) {
+pub fn deliver(n: &NetlinkRef, from: u32, group: u32, d: Vec<u8>) {
+    put(n, from, group, Rc::new(d));
+}
+
+fn put(n: &NetlinkRef, from: u32, group: u32, mut d: Rc<Vec<u8>>) {
     let f = n.borrow().filter.clone();
     match f.map(|f| crate::sockfilter::trim(&f, &crate::sockfilter::Skb::plain(&d), 1)) {
         Some(None) => return,
-        Some(Some(k)) => d.truncate(k),
-        None => {}
+        Some(Some(k)) if k < d.len() => d = Rc::new(d[..k].to_vec()),
+        _ => {}
     }
     {
         let mut s = n.borrow_mut();
-        let used: usize = s.rq.iter().map(|x| x.2.len()).sum();
-        if used > 0 && used + d.len() > s.rcvbuf {
+        if s.used > 0 && s.used + d.len() > s.rcvbuf {
             return;
         }
+        s.used += d.len();
         s.rq.push_back((from, group, d));
         s.generation += 1;
     }
@@ -492,6 +519,7 @@ pub fn recv(n: &NetlinkRef, room: usize, flags: u64, nonblock: bool) -> Result<R
                 let from = sockaddr_of(*from, *group);
                 if flags & MSG_PEEK == 0 {
                     s.rq.pop_front();
+                    s.used -= len;
                     s.generation += 1;
                 }
                 let tflag = if k < len { MSG_TRUNC as u32 } else { 0 };
@@ -601,14 +629,8 @@ pub fn setsockopt(n: &NetlinkRef, level: u64, opt: u64, val: &[u8]) -> R {
                         return Err(-EPERM);
                     }
                     autobind(n);
-                    {
-                        let mut s = n.borrow_mut();
-                        if opt == NETLINK_ADD_MEMBERSHIP {
-                            s.groups |= 1 << (v - 1);
-                        } else {
-                            s.groups &= !(1 << (v - 1));
-                        }
-                    }
+                    let (old, bit) = (n.borrow().groups, 1 << (v - 1));
+                    set_groups(n, if opt == NETLINK_ADD_MEMBERSHIP { old | bit } else { old & !bit });
                     if audit {
                         crate::audit::multicast(v, if opt == NETLINK_ADD_MEMBERSHIP { "connect" } else { "disconnect" }, true);
                     }
@@ -1428,8 +1450,10 @@ pub fn eth_macs() -> Vec<([u8; 6], u32)> {
         gs.push((seq, [0x33, 0x33, b[12], b[13], b[14], b[15]]));
     }
     gs.sort_by_key(|x| x.0);
+    let mut place: BTreeMap<[u8; 6], usize> = v.iter().enumerate().map(|(i, x)| (x.0, i)).collect();
     for (_, m) in gs {
-        match v.iter_mut().find(|x| x.0 == m) {
+        let i = *place.entry(m).or_insert(v.len());
+        match v.get_mut(i) {
             Some(x) => x.1 += 1,
             None => v.push((m, 1)),
         }
@@ -1439,8 +1463,9 @@ pub fn eth_macs() -> Vec<([u8; 6], u32)> {
 
 /// IPv6 の組の知らせ: いまの口ごとの組を前のものとくらべて、なくなったものは RTM_DELMULTICAST (users 0)、できたものは
 /// RTM_NEWMULTICAST と、MLDv2 の報告 (mld::changed)。はじめは覚えるだけ
-static MC6_SNAP: Bkl<Option<Vec<(i32, u128)>>> = Bkl::new(None);
+static MC6_SNAP: Bkl<Option<alloc::collections::BTreeSet<(i32, u128)>>> = Bkl::new(None);
 
+/// 口の番地が変わったとき: 組をみなくらべる
 pub fn mc6_sync() {
     let mut now: Vec<(i32, u128, u32)> = Vec::new();
     for l in links() {
@@ -1448,21 +1473,48 @@ pub fn mc6_sync() {
             now.push((l.index, g, n));
         }
     }
-    let keys: Vec<(i32, u128)> = now.iter().map(|x| (x.0, x.1)).collect();
-    let Some(old) = MC6_SNAP.get().replace(keys.clone()) else { return };
-    for &(i, g) in old.iter().filter(|x| !keys.contains(x)) {
-        let mut d = Vec::new();
-        put_mcast(&mut d, (AF_INET6, i, RTM_DELMULTICAST, 0, 0, 0), &g.to_be_bytes(), 0);
-        notify(RTNLGRP_IPV6_MCADDR, d);
-        crate::mld::changed(i, g, false);
+    let keys: alloc::collections::BTreeSet<(i32, u128)> = now.iter().map(|x| (x.0, x.1)).collect();
+    let snap = MC6_SNAP.get();
+    let Some(old) = snap.take() else {
+        *snap = Some(keys);
+        return;
+    };
+    for &(i, g) in old.difference(&keys) {
+        mc6_event(i, g, 0);
     }
     for &(i, g, n) in now.iter().filter(|x| !old.contains(&(x.0, x.1))) {
-        let mut d = Vec::new();
-        put_mcast(&mut d, (AF_INET6, i, RTM_NEWMULTICAST, 0, 0, 0), &g.to_be_bytes(), n);
-        notify(RTNLGRP_IPV6_MCADDR, d);
-        crate::mld::changed(i, g, true);
+        mc6_event(i, g, n);
     }
+    *snap = Some(keys);
     crate::net::rx_mode_sync();
+}
+
+/// 組ができた (users n)・なくなった (0)
+fn mc6_event(i: i32, g: u128, n: u32) {
+    let mut d = Vec::new();
+    put_mcast(&mut d, (AF_INET6, i, if n > 0 { RTM_NEWMULTICAST } else { RTM_DELMULTICAST }, 0, 0, 0), &g.to_be_bytes(), n);
+    notify(RTNLGRP_IPV6_MCADDR, d);
+    crate::mld::changed(i, g, n > 0);
+}
+
+/// ソケットが口 i の組 g に入る・出る (f): その組だけを見る (組がいくつあっても、手間は変わらない)
+pub fn mc6_with(i: i32, g: u128, f: impl FnOnce()) {
+    if MC6_SNAP.get().is_none() {
+        mc6_sync();
+    }
+    f();
+    let Some(snap) = MC6_SNAP.get() else { return };
+    let is = crate::addrconf::mc_has(i, g);
+    if is && snap.insert((i, g)) {
+        mc6_event(i, g, 1);
+    } else if !is && snap.remove(&(i, g)) {
+        mc6_event(i, g, 0);
+    } else {
+        return;
+    }
+    if i == ETH_INDEX {
+        crate::net::rx_mode_sync();
+    }
 }
 
 /// RTM_GETMULTICAST の dump (AF_INET、AF_INET6、AF_PACKET。中身と NLMSG_DONE は 1 つのデータグラム)。ifaddrmsg の

@@ -21,6 +21,7 @@
 // MODE_IS_EXCLUDE (2)、なければ MODE_IS_INCLUDE (1) で答える。送り元つきのものは INCLUDE の組ならたずねられた
 // 送り元のうち受けるものだけ、EXCLUDE の組はみなしぼっていれば答えない (mld_marksources)
 use crate::cell::Bkl;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 /// MCAST_EXCLUDE と MCAST_INCLUDE (sfcount と送り元の count の番号)
@@ -91,12 +92,17 @@ impl Mc {
     }
 }
 
-static MC: Bkl<Vec<Mc>> = Bkl::new(Vec::new());
+/// 口 (lo と eth0) ごとの組。番地で引く: だれかが何万こ入っても、入る・出る・受けるかを見る手間は変わらない
+static MC: Bkl<[BTreeMap<u128, Mc>; 2]> = Bkl::new([BTreeMap::new(), BTreeMap::new()]);
 
 /// 口ごとの報告 (idev の mc_tomb、mc_ifc_count とそのタイマー) と問い合わせで覚えたもの
 struct Ifc {
-    /// なくなった組 (新しいものが先)
-    tomb: Vec<Mc>,
+    /// なくなった組 (seq はなくなった順)
+    tomb: BTreeMap<u128, Mc>,
+    /// 変わりの報告がのこっているかもしれない組
+    dirty: BTreeSet<u128>,
+    /// 組のタイマーのうち、いちばん早いもの (これより前には、組を見て回らない)
+    soon: Option<u64>,
     count: u8,
     timer: Option<u64>,
     /// mc_qrv と、ミリ秒の mc_qi、mc_qri、mc_maxdelay
@@ -112,7 +118,7 @@ struct Ifc {
     now: Vec<(u8, u128)>,
 }
 
-const IFC: Ifc = Ifc { tomb: Vec::new(), count: 0, timer: None, qrv: QRV, qi: QI_MS, qri: QRI_MS, maxdelay: URI_MS, v1_seen: 0, gq: None, now: Vec::new() };
+const IFC: Ifc = Ifc { tomb: BTreeMap::new(), dirty: BTreeSet::new(), soon: None, count: 0, timer: None, qrv: QRV, qi: QI_MS, qri: QRI_MS, maxdelay: URI_MS, v1_seen: 0, gq: None, now: Vec::new() };
 
 impl Ifc {
     /// MLDv1 のルーターがいるか (mld_in_v1_mode)
@@ -123,6 +129,11 @@ impl Ifc {
     /// unsolicited_report_interval
     fn uri(&self, now: u64) -> u64 {
         if self.v1(now) { V1_URI_MS } else { URI_MS }
+    }
+
+    /// t に組のタイマーがある
+    fn due(&mut self, t: u64) {
+        self.soon = Some(self.soon.map_or(t, |s| s.min(t)));
     }
 }
 
@@ -170,30 +181,41 @@ fn live(m: &Mc) -> bool {
     m.users > 0 || crate::addrconf::auto_users(m.ifindex, m.group) > 0
 }
 
+/// 口の組の表
+#[track_caller]
+fn at(ifindex: i32) -> &'static mut BTreeMap<u128, Mc> {
+    &mut MC.get()[(ifindex != crate::netlink::LO_INDEX) as usize]
+}
+
 /// 口の組 (新しいものが先)
-fn groups(mc: &mut [Mc], ifindex: i32) -> Vec<&mut Mc> {
-    let mut v: Vec<&mut Mc> = mc.iter_mut().filter(|x| x.ifindex == ifindex && live(x)).collect();
+fn groups(ifindex: i32) -> Vec<&'static mut Mc> {
+    let mut v: Vec<&'static mut Mc> = at(ifindex).values_mut().filter(|x| live(x)).collect();
     v.sort_by_key(|x| core::cmp::Reverse(x.seq));
     v
 }
 
-fn find(mc: &mut [Mc], ifindex: i32, g: u128) -> Option<&mut Mc> {
-    mc.iter_mut().find(|x| x.ifindex == ifindex && x.group == g)
+fn find(ifindex: i32, g: u128) -> Option<&'static mut Mc> {
+    at(ifindex).get_mut(&g)
+}
+
+/// 口の組の数
+pub fn count(ifindex: i32) -> usize {
+    at(ifindex).len()
 }
 
 /// ソケットが入れた組: (入った順、組、ソケットの数) (addrconf の mc_list に)
 pub fn list(ifindex: i32) -> Vec<(u64, u128, u32)> {
-    MC.get().iter().filter(|x| x.ifindex == ifindex && x.users > 0).map(|x| (x.seq, x.group, x.users)).collect()
+    at(ifindex).values().filter(|x| x.users > 0).map(|x| (x.seq, x.group, x.users)).collect()
 }
 
 /// ソケットがその組に入れたか
 pub fn has(ifindex: i32, g: u128) -> bool {
-    MC.get().iter().any(|x| x.ifindex == ifindex && x.group == g && x.users > 0)
+    find(ifindex, g).is_some_and(|x| x.users > 0)
 }
 
 /// 口の組の送り元 (/proc/net/mcfilter6: 組 (新しいものが先)、送り元、EXCLUDE と INCLUDE の数)
 pub fn sources(ifindex: i32) -> Vec<(u128, u128, [u32; 2])> {
-    groups(MC.get(), ifindex).iter().flat_map(|m| m.sources.iter().map(|s| (m.group, s.addr, s.count))).collect()
+    groups(ifindex).iter().flat_map(|m| m.sources.iter().map(|s| (m.group, s.addr, s.count))).collect()
 }
 
 /// 口がその組の、その送り元からのものを受けるか (ipv6_chk_mcast_addr: 送り元が :: なら入っていればよい)
@@ -201,7 +223,7 @@ pub fn accepts(ifindex: i32, g: u128, src: u128) -> bool {
     if !crate::addrconf::mc_has(ifindex, g) {
         return false;
     }
-    let Some(m) = MC.get().iter().find(|x| x.ifindex == ifindex && x.group == g) else { return true };
+    let Some(m) = find(ifindex, g) else { return true };
     if src == 0 {
         return true;
     }
@@ -215,7 +237,7 @@ pub fn accepts(ifindex: i32, g: u128, src: u128) -> bool {
 /// ソケットが組に入る (__ipv6_dev_mc_inc): あればソケットのモードを足し、なければ組を作る (いつもある組なら
 /// EXCLUDE)。口に組ができたときの報告は changed で
 pub fn inc(ifindex: i32, g: u128, mode: usize) {
-    if let Some(m) = find(MC.get(), ifindex, g) {
+    if let Some(m) = find(ifindex, g) {
         m.users += 1;
         let _ = add_src(ifindex, g, mode, &[], false);
         return;
@@ -224,7 +246,7 @@ pub fn inc(ifindex: i32, g: u128, mode: usize) {
     let seq = crate::addrconf::next_seq();
     let mut m = Mc::new(ifindex, g, 1, seq, sfmode);
     m.sfcount[mode] = 1;
-    MC.get().push(m);
+    at(ifindex).insert(g, m);
 }
 
 /// 報告するものも問い合わせの答えも覚えていない (いつもある組の Mc はいらない)
@@ -235,13 +257,11 @@ fn quiet(m: &Mc) -> bool {
 /// ソケットが組を出る (__ipv6_dev_mc_dec): 送り元は先に del_src で外してある。口から組がなくなれば、changed が報告の
 /// 記録を残すまでとっておく
 pub fn dec(ifindex: i32, g: u128) {
-    let mc = MC.get();
-    let Some(i) = mc.iter().position(|x| x.ifindex == ifindex && x.group == g && x.users > 0) else { return };
-    mc[i].users -= 1;
+    let Some(m) = find(ifindex, g).filter(|x| x.users > 0) else { return };
+    m.users -= 1;
     // いつもある組のままで、報告するものがのこっていなければいらない
-    let m = &mc[i];
     if m.users == 0 && crate::addrconf::auto_users(ifindex, g) > 0 && quiet(m) {
-        mc.remove(i);
+        at(ifindex).remove(&g);
     }
 }
 
@@ -250,11 +270,11 @@ pub fn dec(ifindex: i32, g: u128) {
 /// 変わりを報告する。なくなった組は記録を残す (INCLUDE なら送り元と tomb も)。MLDv1 のルーターがいるあいだは、できた
 /// 組は MLDv1 の報告をすぐと 10 秒までにもう 1 度 (igmp6_join_group)、なくなった組は最後に報告していれば離れる知らせ
 pub fn changed(ifindex: i32, g: u128, joined: bool) {
-    let mc = MC.get();
+    let mc = at(ifindex);
     let k = ifc_of(ifindex).filter(|_| reportable(g) && (ifindex != crate::netlink::ETH_INDEX || crate::addrconf::mld_src().is_some()));
     let now = ms();
     if !joined {
-        let old = mc.iter().position(|x| x.ifindex == ifindex && x.group == g && x.users == 0).map(|i| mc.remove(i));
+        let old = if mc.get(&g).is_some_and(|x| x.users == 0) { mc.remove(&g) } else { None };
         let Some(k) = k else { return };
         let f = &mut MLD.get().ifc[k];
         let m = old.unwrap_or(Mc::new(ifindex, g, 0, 0, EXCLUDE));
@@ -264,7 +284,7 @@ pub fn changed(ifindex: i32, g: u128, joined: bool) {
             }
             return;
         }
-        let mut d = Mc::new(ifindex, g, 0, m.seq, m.sfmode);
+        let mut d = Mc::new(ifindex, g, 0, crate::addrconf::next_seq(), m.sfmode);
         d.crcount = f.qrv;
         if d.sfmode == INCLUDE {
             d.tomb = m.tomb;
@@ -273,20 +293,16 @@ pub fn changed(ifindex: i32, g: u128, joined: bool) {
                 s.crcount = f.qrv;
             }
         }
-        f.tomb.insert(0, d);
-        ifc_event(k);
+        f.tomb.insert(g, d);
+        ifc_event(k, g);
         return;
     }
     let Some(k) = k else { return };
-    if find(mc, ifindex, g).is_none() {
-        let seq = crate::addrconf::next_seq();
-        mc.push(Mc::new(ifindex, g, 0, seq, EXCLUDE));
-    }
-    let m = find(mc, ifindex, g).unwrap();
+    let m = mc.entry(g).or_insert_with(|| Mc::new(ifindex, g, 0, crate::addrconf::next_seq(), EXCLUDE));
     let f = &mut MLD.get().ifc[k];
-    if let Some(p) = f.tomb.iter().position(|x| x.group == g) {
-        let mut old = f.tomb.remove(p);
+    if let Some(mut old) = f.tomb.remove(&g) {
         if m.sfmode == INCLUDE {
+            f.dirty.insert(g);
             core::mem::swap(&mut m.tomb, &mut old.tomb);
             core::mem::swap(&mut m.sources, &mut old.sources);
             for s in m.sources.iter_mut() {
@@ -301,6 +317,7 @@ pub fn changed(ifindex: i32, g: u128, joined: bool) {
             delay = below(V1_URI_MS);
         }
         m.timer = Some(now + delay);
+        f.due(now + delay);
         m.reporter = true;
         return;
     }
@@ -308,7 +325,7 @@ pub fn changed(ifindex: i32, g: u128, joined: bool) {
     if m.sfmode == EXCLUDE {
         m.crcount = f.qrv;
     }
-    ifc_event(k);
+    ifc_event(k, g);
 }
 
 /// 送り元をいまの状態で受けているか (sf_markstate / sf_setstate の new_in)
@@ -358,7 +375,7 @@ fn mode_changed(m: &mut Mc, qrv: u8) {
 /// 変わったら報告。口に組がなければ ESRCH
 pub fn add_src(ifindex: i32, g: u128, mode: usize, srcs: &[u128], delta: bool) -> Result<(), i64> {
     let qrv = qrv(ifindex);
-    let Some(m) = find(MC.get(), ifindex, g).filter(|m| live(m)) else { return Err(-3) };
+    let Some(m) = find(ifindex, g).filter(|m| live(m)) else { return Err(-3) };
     mark_state(m);
     let isexclude = m.sfmode == EXCLUDE;
     if !delta {
@@ -387,7 +404,7 @@ pub fn add_src(ifindex: i32, g: u128, mode: usize, srcs: &[u128], delta: bool) -
         set_state(m, qrv) > 0
     };
     if event && let Some(i) = ifc_of(ifindex) {
-        ifc_event(i);
+        ifc_event(i, g);
     }
     Ok(())
 }
@@ -396,7 +413,7 @@ pub fn add_src(ifindex: i32, g: u128, mode: usize, srcs: &[u128], delta: bool) -
 /// 受けていたなら tomb へ (BLOCK の報告)。EXCLUDE のソケットがいなくなれば INCLUDE に
 pub fn del_src(ifindex: i32, g: u128, mode: usize, srcs: &[u128], delta: bool) -> Result<(), i64> {
     let qrv = qrv(ifindex);
-    let Some(m) = find(MC.get(), ifindex, g).filter(|m| live(m)) else { return Err(-3) };
+    let Some(m) = find(ifindex, g).filter(|m| live(m)) else { return Err(-3) };
     mark_state(m);
     if !delta {
         if m.sfcount[mode] == 0 {
@@ -426,14 +443,16 @@ pub fn del_src(ifindex: i32, g: u128, mode: usize, srcs: &[u128], delta: bool) -
         set_state(m, qrv) > 0 || changerec
     };
     if event && let Some(i) = ifc_of(ifindex) {
-        ifc_event(i);
+        ifc_event(i, g);
     }
     Ok(())
 }
 
-/// 報告を始める (mld_ifc_event): robustness の回数と、8 ms のタイマー。MLDv1 のルーターがいるあいだはしない
-fn ifc_event(i: usize) {
+/// 組 g が変わったので報告を始める (mld_ifc_event): robustness の回数と、8 ms のタイマー。MLDv1 のルーターがいるあいだは
+/// しない
+fn ifc_event(i: usize, g: u128) {
     let f = &mut MLD.get().ifc[i];
+    f.dirty.insert(g);
     let now = ms();
     if f.v1(now) {
         return;
@@ -515,12 +534,13 @@ fn add_grec(out: &mut Vec<Rec>, m: &mut Mc, typ: u8, gdel: bool, sdel: bool) {
 }
 
 /// 変わったものの報告の記録 (mld_send_cr): なくなった組 (INCLUDE なら送り元の BLOCK、EXCLUDE なら TO_IN) と、口の組の
-/// 送り元の変わり (ALLOW と BLOCK) とモードの変わり (TO_EX / TO_IN)
+/// 送り元の変わり (ALLOW と BLOCK) とモードの変わり (TO_EX / TO_IN)。どちらも新しいものから。口の組は、変わったものだけを見る
 fn send_cr(ifindex: i32, f: &mut Ifc) -> Vec<Rec> {
     let mut out = Vec::new();
-    let mut k = 0;
-    while k < f.tomb.len() {
-        let m = &mut f.tomb[k];
+    let mut gone: Vec<(core::cmp::Reverse<u64>, u128)> = f.tomb.iter().map(|(&g, m)| (core::cmp::Reverse(m.seq), g)).collect();
+    gone.sort_unstable();
+    for (_, g) in gone {
+        let Some(m) = f.tomb.get_mut(&g) else { continue };
         if m.sfmode == INCLUDE {
             add_grec(&mut out, m, BLOCK, true, false);
             add_grec(&mut out, m, BLOCK, true, true);
@@ -536,12 +556,14 @@ fn send_cr(ifindex: i32, f: &mut Ifc) -> Vec<Rec> {
             }
         }
         if m.crcount == 0 && m.tomb.is_empty() && m.sources.is_empty() {
-            f.tomb.remove(k);
-        } else {
-            k += 1;
+            f.tomb.remove(&g);
         }
     }
-    for m in groups(MC.get(), ifindex) {
+    let dirty = core::mem::take(&mut f.dirty);
+    let mut v: Vec<&'static mut Mc> = dirty.iter().filter_map(|&g| at(ifindex).get_mut(&g)).filter(|m| live(m)).collect();
+    v.sort_by_key(|m| core::cmp::Reverse(m.seq));
+    let mut done = Vec::new();
+    for m in v {
         let (t, dt) = if counts(m)[EXCLUDE] != 0 { (BLOCK, ALLOW) } else { (ALLOW, BLOCK) };
         add_grec(&mut out, m, t, false, false);
         add_grec(&mut out, m, dt, false, true);
@@ -549,9 +571,16 @@ fn send_cr(ifindex: i32, f: &mut Ifc) -> Vec<Rec> {
             add_grec(&mut out, m, if m.sfmode == EXCLUDE { TO_EX } else { TO_IN }, false, false);
             m.crcount -= 1;
         }
+        if m.crcount != 0 || m.sources.iter().chain(&m.tomb).any(|s| s.crcount != 0) {
+            f.dirty.insert(m.group);
+        } else if m.users == 0 && quiet(m) {
+            done.push(m.group);
+        }
     }
     // いつもある組のための、報告し終わって問い合わせの答えも覚えていないものはいらない
-    MC.get().retain(|m| m.users > 0 || !quiet(m) || !live(m));
+    for g in done {
+        at(ifindex).remove(&g);
+    }
     out
 }
 
@@ -652,12 +681,11 @@ pub fn tick(lo: bool) -> Vec<Vec<u8>> {
     if f.gq.is_some_and(|t| now >= t) {
         f.gq = None;
         let mut recs = Vec::new();
-        let mc = MC.get();
         for (_, grp, _) in crate::addrconf::mc_list_seq(ifindex).into_iter().rev() {
             if !reportable(grp) {
                 continue;
             }
-            match find(mc, ifindex, grp) {
+            match find(ifindex, grp) {
                 Some(m) => {
                     let t = if counts(m)[EXCLUDE] != 0 { IS_EX } else { IS_IN };
                     add_grec(&mut recs, m, t, false, false);
@@ -668,8 +696,14 @@ pub fn tick(lo: bool) -> Vec<Vec<u8>> {
         out.extend(frames(mac, src, recs, mtu));
     }
     // mld_mca_work: 組のタイマー。MLDv1 のルーターがいれば MLDv1 の報告を、いなければ MLDv2 の組の答えを
-    for m in MC.get().iter_mut().filter(|m| m.ifindex == ifindex) {
-        if !m.timer.is_some_and(|t| now >= t) || !live(m) {
+    if f.soon.is_none_or(|t| now < t) {
+        return out;
+    }
+    f.soon = None;
+    for m in at(ifindex).values_mut() {
+        let Some(t) = m.timer else { continue };
+        if now < t || !live(m) {
+            f.due(t);
             continue;
         }
         m.timer = None;
@@ -690,7 +724,7 @@ pub fn tick(lo: bool) -> Vec<Vec<u8>> {
 /// と、タイマーののこり (ミリ秒)
 pub fn proc_flags(ifindex: i32, g: u128) -> (u32, u64) {
     let now = ms();
-    match MC.get().iter().find(|x| x.ifindex == ifindex && x.group == g && live(x)) {
+    match find(ifindex, g).filter(|x| live(x)) {
         Some(m) => {
             let fl = m.timer.is_some() as u32 | (m.reporter as u32) << 1 | (m.gsquery as u32) << 4;
             (fl, m.timer.map_or(0, |t| t.saturating_sub(now)))
@@ -737,7 +771,7 @@ fn mark_sources(m: &mut Mc, srcs: &[u128]) -> bool {
 
 /// 組への問い合わせ (igmp6_group_queried): 答えのタイマーを resp までのでたらめな時刻に (動いていて、それより早く
 /// 終わるならそのまま)。ff02::1 と link-local より狭いものは答えない
-fn queried(m: &mut Mc, now: u64, resp: u64) {
+fn queried(f: &mut Ifc, m: &mut Mc, now: u64, resp: u64) {
     if !reportable(m.group) {
         return;
     }
@@ -746,6 +780,7 @@ fn queried(m: &mut Mc, now: u64, resp: u64) {
         delay = below(resp);
     }
     m.timer = Some(now + delay);
+    f.due(now + delay);
 }
 
 /// MLD の問い合わせ (IPv6 の頭から。eth0 から来たものと、自分で送って折りかえしたもの: __mld_query_work)。
@@ -808,7 +843,7 @@ pub fn query(ip: &[u8]) {
         f.count = 0;
         f.timer = None;
         f.tomb.clear();
-        for m in MC.get().iter_mut().filter(|m| m.ifindex == ifindex) {
+        for m in at(ifindex).values_mut() {
             m.tomb.clear();
         }
     } else if len >= 28 {
@@ -840,23 +875,19 @@ pub fn query(ip: &[u8]) {
     } else {
         return;
     }
-    let mc = MC.get();
     for (seq, g, _) in crate::addrconf::mc_list_seq(ifindex) {
         if (group != 0 && g != group) || !reportable(g) {
             continue;
         }
         // いつもある組 (solicited-node) は答えを覚えるために Mc を作る
-        if find(mc, ifindex, g).is_none() {
-            mc.push(Mc::new(ifindex, g, 0, seq, EXCLUDE));
-        }
-        let m = find(mc, ifindex, g).unwrap();
+        let m = at(ifindex).entry(g).or_insert_with(|| Mc::new(ifindex, g, 0, seq, EXCLUDE));
         if group == 0 {
-            queried(m, now, max);
+            queried(f, m, now, max);
             continue;
         }
         m.gsquery = if m.timer.is_some() { m.gsquery && mark } else { mark };
         if !m.gsquery || mark_sources(m, &srcs) {
-            queried(m, now, max);
+            queried(f, m, now, max);
         }
     }
 }

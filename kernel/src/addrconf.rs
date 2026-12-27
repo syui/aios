@@ -262,22 +262,20 @@ pub fn mc_list(ifindex: i32) -> Vec<(u128, u32)> {
 
 /// mc_list と、それぞれの入った順
 pub fn mc_list_seq(ifindex: i32) -> Vec<(u64, u128, u32)> {
-    let mut v: Vec<(u64, u128, u32)> = alloc::vec![(0, ALL_NODES_IF, 1), (0, ALL_NODES, 1)];
-    let add = |v: &mut Vec<(u64, u128, u32)>, seq: u64, g: u128, n: u32| match v.iter_mut().find(|x| x.1 == g) {
-        Some(x) => {
-            x.0 = x.0.min(seq);
-            x.2 += n;
-        }
-        None => v.push((seq, g, n)),
+    let mut m = alloc::collections::BTreeMap::from([(ALL_NODES_IF, (0, 1)), (ALL_NODES, (0, 1))]);
+    let mut add = |seq: u64, g: u128, n: u32| {
+        let x = m.entry(g).or_insert((seq, 0));
+        *x = (x.0.min(seq), x.1 + n);
     };
     if ifindex == crate::netlink::ETH_INDEX {
         for a in addrs() {
-            add(&mut v, a.seq, solicited(a.addr), 1);
+            add(a.seq, solicited(a.addr), 1);
         }
     }
     for (seq, g, n) in crate::mld::list(ifindex) {
-        add(&mut v, seq, g, n);
+        add(seq, g, n);
     }
+    let mut v: Vec<(u64, u128, u32)> = m.into_iter().map(|(g, (seq, n))| (seq, g, n)).collect();
     v.sort_by_key(|x| x.0);
     v
 }

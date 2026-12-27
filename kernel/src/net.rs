@@ -32,6 +32,42 @@ struct Orphan {
     until: u64,
     /// 閉じた人の NET の番号
     net: u64,
+    /// 自分のポート、相手のポートと番地
+    ends: Option<(u16, u16, smoltcp::wire::IpAddress)>,
+}
+
+/// 閉じたあとの、外とのつながり
+#[derive(Default)]
+struct Orphans {
+    of: BTreeMap<SocketHandle, Orphan>,
+    /// ends の順
+    ends: alloc::collections::BTreeSet<(u16, u16, smoltcp::wire::IpAddress, SocketHandle)>,
+    /// NET ごとの数
+    nets: BTreeMap<u64, usize>,
+}
+
+impl Orphans {
+    fn insert(&mut self, h: SocketHandle, o: Orphan) {
+        self.remove(h);
+        *self.nets.entry(o.net).or_insert(0) += 1;
+        if let Some((port, dport, addr)) = o.ends {
+            self.ends.insert((port, dport, addr, h));
+        }
+        self.of.insert(h, o);
+    }
+
+    fn remove(&mut self, h: SocketHandle) {
+        let Some(o) = self.of.remove(&h) else { return };
+        if let Some((port, dport, addr)) = o.ends {
+            self.ends.remove(&(port, dport, addr, h));
+        }
+        if let Some(n) = self.nets.get_mut(&o.net) {
+            *n -= 1;
+            if *n == 0 {
+                self.nets.remove(&o.net);
+            }
+        }
+    }
 }
 
 pub struct Net {
@@ -39,7 +75,7 @@ pub struct Net {
     pub sockets: SocketSet<'static>,
     dev: NetDev,
     /// close されたが、まだ FIN のやりとりが残っている TCP
-    orphans: BTreeMap<SocketHandle, Orphan>,
+    orphans: Orphans,
     /// DHCP のソケット (アドレスを手で決めたら None)
     dhcp: Option<SocketHandle>,
     /// DHCP でもらったもの、または手で決めたもの (dns は DHCP でもらっていたもの)
@@ -1079,7 +1115,7 @@ pub fn init() {
     iface.set_random(crate::rand::u32, crate::inet::tcp_isn);
     set_addrs(&mut iface, None);
     let sockets = SocketSet::new(Vec::new());
-    *NET.get() = Some(Net { iface, sockets, dev, orphans: BTreeMap::new(), dhcp: None, lease: None, v6gen: crate::addrconf::generation() });
+    *NET.get() = Some(Net { iface, sockets, dev, orphans: Orphans::default(), dhcp: None, lease: None, v6gen: crate::addrconf::generation() });
     // ときどき (5 tick ごと) 回すもの: smoltcp の poll (TCP の再送など) と、inet の SYN のやりなおし・FIN_WAIT2 /
     // TIME_WAIT の終わり (Linux では TCP がそれぞれ回す timer_list)
     crate::timer::every(5, poll);
@@ -1155,7 +1191,8 @@ pub fn carrier() -> Option<(bool, u32, u32)> {
 
 /// 受けるフレームの選びかたを装置に (Linux の dev_set_rx_mode → virtnet_set_rx_mode): promisc と allmulti はなしで、
 /// MAC の表はマルチキャストの番地 (netlink の eth_macs: ip maddr の dev->mc)。表が前と同じなら送らない。番地や組が
-/// 変わったとき (sync6、netlink の mc6_sync) に
+/// 変わったとき (sync6、netlink の mc6_sync) に。組が多ければ (装置の表も、virtio と NIC のどれも 64 か、それより小さい) allmulti:
+/// 入るたびに表を作りなおさない
 pub fn rx_mode_sync() {
     if let Some(n) = get() {
         rx_mode(n);
@@ -1164,11 +1201,13 @@ pub fn rx_mode_sync() {
 
 fn rx_mode(n: &mut Net) {
     let Some(nic) = n.dev.nic.as_mut() else { return };
-    let mc: Vec<[u8; 6]> = crate::netlink::eth_macs().into_iter().map(|x| x.0).collect();
+    let eth = crate::netlink::ETH_INDEX;
+    let all = crate::mld::count(eth) + crate::igmp::count(eth) > 256;
+    let mc: Vec<[u8; 6]> = if all { Vec::new() } else { crate::netlink::eth_macs().into_iter().map(|x| x.0).collect() };
     if n.dev.mc_sent.as_ref() == Some(&mc) {
         return;
     }
-    nic.set_rx_mode(false, false, &mc);
+    nic.set_rx_mode(false, all, &mc);
     n.dev.mc_sent = Some(mc);
 }
 
@@ -1646,9 +1685,9 @@ pub fn poll() {
     // 変わったソケットを待つ人だけを起こす。終わった孤児は片づける
     for h in n.sockets.take_touched() {
         use smoltcp::socket::tcp::State;
-        if let Some(o) = n.orphans.get_mut(&h) {
+        if let Some(o) = n.orphans.of.get_mut(&h) {
             if orphan_done(&n.sockets, h, &mut o.until) {
-                n.orphans.remove(&h);
+                n.orphans.remove(h);
                 n.sockets.remove(h);
             }
         } else if let Some(w) = WAKES.get().get(h.index()).cloned().flatten()
@@ -1681,14 +1720,11 @@ fn orphan_done(sockets: &SocketSet<'_>, h: SocketHandle, until: &mut u64) -> boo
 /// 1 秒ごと: 時刻の来た孤児を片づける
 pub fn reap() {
     let Some(n) = get() else { return };
-    let sockets = &mut n.sockets;
-    n.orphans.retain(|&h, o| {
-        let done = orphan_done(sockets, h, &mut o.until);
-        if done {
-            sockets.remove(h);
-        }
-        !done
-    });
+    let done: Vec<SocketHandle> = n.orphans.of.iter_mut().filter_map(|(&h, o)| orphan_done(&n.sockets, h, &mut o.until).then_some(h)).collect();
+    for h in done {
+        n.orphans.remove(h);
+        n.sockets.remove(h);
+    }
 }
 
 /// smoltcp の poll のあいだにたまったもの (ICMP のエラー、組あての UDP、送った時刻) を、受けるソケットに (smoltcp の poll の
@@ -1738,27 +1774,26 @@ pub fn intr() {
 pub fn orphan_counts() -> (usize, usize) {
     use smoltcp::socket::tcp::State;
     let Some(n) = get() else { return (0, 0) };
-    let tw = n.orphans.keys().filter(|&&h| matches!(n.sockets.tcp_state(h), Some(State::FinWait2 | State::TimeWait | State::Closed))).count();
-    (n.orphans.len() - tw, tw)
+    let tw = n.orphans.of.keys().filter(|&&h| matches!(n.sockets.tcp_state(h), Some(State::FinWait2 | State::TimeWait | State::Closed))).count();
+    (n.orphans.of.len() - tw, tw)
 }
 
 /// 分けた NET の中のものが閉じて、送り終わりを待っているものの数: net のものと、分けた NET みなのもの
 pub fn orphans_of(net: u64) -> (usize, usize) {
     get().map_or((0, 0), |n| {
-        n.orphans.values().filter(|o| o.net != 0).fold((0, 0), |(mine, all), o| (mine + (o.net == net) as usize, all + 1))
+        let count = |net| n.orphans.nets.get(&net).copied().unwrap_or(0);
+        (if net != 0 { count(net) } else { 0 }, n.orphans.of.len() - count(0))
     })
 }
 
 /// 閉じたあとの外とのつながりが、まだ自分のポート port と相手 (addr と dport) の組を使っているか: 同じ組でつなぎなおすと、
 /// 相手の答えがのこりのほうに届く (addr と dport は None ならどれでも)
 pub fn closing(port: u16, addr: Option<smoltcp::wire::IpAddress>, dport: Option<u16>) -> bool {
-    use smoltcp::socket::tcp::Socket;
+    use smoltcp::wire::{IpAddress, Ipv4Address};
+    let first = (port, dport.unwrap_or(0), IpAddress::Ipv4(Ipv4Address::UNSPECIFIED), SocketHandle::default());
     get().is_some_and(|n| {
-        n.orphans.keys().any(|&h| {
-            let t = n.sockets.get::<Socket>(h);
-            t.local_endpoint().is_some_and(|l| l.port == port)
-                && t.remote_endpoint().is_some_and(|r| addr.is_none_or(|a| a == r.addr) && dport.is_none_or(|p| p == r.port))
-        })
+        let mut v = n.orphans.ends.range(first..).take_while(|e| e.0 == port && dport.is_none_or(|p| p == e.1));
+        v.any(|e| addr.is_none_or(|a| a == e.2))
     })
 }
 
@@ -1773,16 +1808,17 @@ pub fn orphan(h: SocketHandle, net: u64) {
             n.sockets.remove(h);
             return;
         }
+        let ends = t.local_endpoint().zip(t.remote_endpoint()).map(|(l, r)| (l.port, r.port, r.addr));
         let (user_timeout, keepalive) = t.give_up().map_or((None, None), |g| (g.user_timeout, g.keepalive));
         t.set_give_up(Some(smoltcp::socket::tcp::AiosGiveUp { syn_retries: 0, retries: 8, orphan: true, user_timeout, keepalive }));
         let most = (crate::kalloc::npages() * crate::memlayout::PGSIZE / 16 / (96 << 10)).max(64);
         let (mine, boxes) = orphans_of(net);
-        if n.orphans.len() >= most || net != 0 && (mine >= most / 4 || boxes >= most / 4 * 3) {
+        if n.orphans.of.len() >= most || net != 0 && (mine >= most / 4 || boxes >= most / 4 * 3) {
             t.abort();
         } else {
             t.close();
         }
         belongs(h, None);
-        n.orphans.insert(h, Orphan { until: 0, net });
+        n.orphans.insert(h, Orphan { until: 0, net, ends });
     }
 }

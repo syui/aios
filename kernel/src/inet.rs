@@ -326,6 +326,9 @@ pub struct Inet {
     /// ポートの表にいる。pseq はそこでの番号 (bind した順)
     hashed: bool,
     pseq: u64,
+    /// ポートは connect が自分で取った (bind したものでも、listen しているものの子でもない): 相手のちがう connect と分け合える
+    /// (Linux の inet_bind_bucket の fastreuse が -1)
+    picked: bool,
     /// 時刻の表にいるときの時刻 (0 ならいない)
     tkey: u64,
     // SOL_SOCKET
@@ -742,6 +745,7 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         frag_size: 0,
         lock_addr: false,
         lock_port: false,
+        picked: false,
         lock_sndbuf: false,
         lock_rcvbuf: false,
         hashed: false,
@@ -1215,6 +1219,24 @@ fn owners(netns: u64, tcp: bool, port: u16) -> Vec<InetRef> {
     out
 }
 
+/// connect が、つなぐ先を決めたソケット u の自分のポートに port を使えるか (Linux の __inet_hash_connect): だれもいないか、いるのが
+/// connect で取ったもの (picked) だけで、4 つ組がほかと同じでない (tuple_used)。相手がちがえば、同じポートからいくつでもつなげる
+fn port_shares(u: &InetRef, port: u16) -> bool {
+    let (netns, saddr, daddr, dport) = {
+        let s = u.borrow();
+        (s.net, s.saddr, s.daddr, s.dport)
+    };
+    if netns == 0 && out_busy(true, port) {
+        return false;
+    }
+    if let Some(v) = ports().get(&(netns, true, port))
+        && v.values().filter_map(|w| w.upgrade()).any(|o| !o.borrow().picked)
+    {
+        return false;
+    }
+    !tuple_used(u, saddr, port, daddr, dport)
+}
+
 /// そのポートにだれもいないか (空いているポートを探すとき: 中身は写さない)
 fn port_free(netns: u64, tcp: bool, port: u16) -> bool {
     if netns == 0 && out_busy(tcp, port) {
@@ -1406,6 +1428,7 @@ fn hash_port(u: &InetRef, port: u16) {
         s.num = port;
         s.sport = port;
         s.hashed = true;
+        s.picked = false;
         s.pseq = q;
         ((s.net, s.tcp, port), q)
     };
@@ -1819,8 +1842,10 @@ fn get_port_for(u: &InetRef, snum: u16, connect: Option<u16>) -> Result<(), i64>
         // はじめの偶奇 (connect は下の端と同じ、bind はちがうほう) の半分、それからもう一方。数が奇数でも、どれも見る (7.5 の
         // c7d11f97e8。7.4 までは、さいごの 1 つが空いていても EADDRINUSE になった)。IP_LOCAL_PORT_RANGE を決めたものの
         // connect は、偶奇を見ないで順に
-        // (外とのつながりを閉じたのこりが、同じ相手のポートへ使っているものも選ばない)
-        let free = |p: u16| Some(p) != connect && port_free(me.net, true, p) && !(me.net == 0 && net::closing(p, None, connect));
+        let free = |p: u16| match connect {
+            Some(d) => p != d && port_shares(u, p),
+            None => port_free(me.net, true, p) && !(me.net == 0 && net::closing(p, None, None)),
+        };
         // connect は、つぎに同じ相手へつなぐときは、選んだところの先から (少しだけでたらめに飛ばす)
         let went = |i: u32, step: u32| {
             if let Some((k, _)) = next {
@@ -1847,6 +1872,7 @@ fn get_port_for(u: &InetRef, snum: u16, connect: Option<u16>) -> Result<(), i64>
     match found {
         Some(p) => {
             hash_port(u, p);
+            u.borrow_mut().picked = connect.is_some();
             Ok(())
         }
         None => Err(-EADDRINUSE),
@@ -3310,9 +3336,10 @@ fn time_wait(u: &InetRef) {
         }
         tw
     };
-    let port = u.borrow().num;
+    let (port, picked) = (u.borrow().num, u.borrow().picked);
     if port != 0 {
         hash_port(&tw, port);
+        tw.borrow_mut().picked = picked;
     }
     keep_orphan(&tw);
     arm(&tw);
@@ -5008,9 +5035,7 @@ fn mc6_join(u: &InetRef, ifindex: i32, g: u128, mode: usize) -> Result<(), i64> 
     if u.borrow().mc6.len() >= (128 << 10) / 64 {
         return Err(-ENOBUFS);
     }
-    crate::netlink::mc6_sync();
-    crate::mld::inc(dev, g, mode);
-    crate::netlink::mc6_sync();
+    crate::netlink::mc6_with(dev, g, || crate::mld::inc(dev, g, mode));
     u.borrow_mut().mc6.insert(0, Mc6 { g, dev, mode, sl: None });
     Ok(())
 }
@@ -5032,10 +5057,10 @@ fn mc6_drop(u: &InetRef, ifindex: i32, g: u128) -> Result<(), i64> {
 }
 
 fn mc6_leave(m: &Mc6) {
-    crate::netlink::mc6_sync();
-    mc6_leave_src(m);
-    crate::mld::dec(m.dev, m.g);
-    crate::netlink::mc6_sync();
+    crate::netlink::mc6_with(m.dev, m.g, || {
+        mc6_leave_src(m);
+        crate::mld::dec(m.dev, m.g);
+    });
 }
 
 /// 閉じるときに入っていた組をみな出る (ipv6_sock_mc_close: 新しいものから)
