@@ -241,6 +241,9 @@ static void tests(void) {
   ok = copy_self(t) && run(t, "plain");
   check("exec a copy", ok);
   check("exec after the file changed", ok && edit(t, patch, 0, 8) && run(t, "patch"));
+  // 大きさも時刻の tick も同じうちに、何度も書きかえて
+  for (int i = 0; i < 20; i++) ok = ok && edit(t, patch, 0, i & 1 ? 8 : -8) && run(t, i & 1 ? "patch" : "plain");
+  check("exec right after each of 20 changes", ok);
   check("a relocation at an odd address", ok && edit(t, spare, 4, 0) && run(t, "spare"));
   S(UNLINKAT, -100, t, 0, 0);
   check("a relocation in .bss", copy_self(t) && edit(t, spare, (u8 *)&bss_[2047] - (u8 *)spare, 0) && run(t, "bss"));

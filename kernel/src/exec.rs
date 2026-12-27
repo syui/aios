@@ -629,7 +629,7 @@ fn load_elf(
     }
     // static-PIE の再配置は、ふれたページだけ、フォルトのときに (reloc.rs)
     if let (Some(d), None, true, true, ET_DYN) = (dynamic, &interp, head.is_some(), whole, etype) {
-        crate::reloc::attach(pt, ino, ver, &loads, d, bias);
+        crate::reloc::attach(pt, ino, &loads, d, bias);
     }
     Ok(Loaded { entry: u64_at(elf, 24) + bias, bias, phdr_va, phentsize, phnum, end, interp, prop })
 }
