@@ -172,6 +172,19 @@ VM で走らせても見つからなかった穴 (closewatch) が、すぐ出る
 切りつめ・書く・読む、書きたし、作る・名前を変える・消す、並べるの競争は test/tmprace.c (`tmprace [-s 秒] [DIR...]`) が、1 バイトずつ見分けられる
 中身で見る。
 
+### どこを通ったかを見て育てる (AIOS_COV=1)
+
+でたらめな呼び出しだけでは、分かれ道の 14% にしか届かない。LLVM の SanitizerCoverage で、分かれ道ごとに 1 バイトの数を入れたカーネルを
+建てると (使いかたは test/fuzz.py のはじめに)、同時の数を 0 にした test/fuzz.py は、新しいところに届いた呼び出しの列 (30 こまで) をのこし、
+1 つ変える、足す、消す、入れかえる、ほかの列とつなぐ、をくりかえす (Linux の KCOV と syzkaller の考え)。数え (kernel/src/cov.rs) は
+ふつうのカーネルには入らない。
+
+    python3 test/fuzz.py KERNEL 300 1 0                          # のこした列は build/fuzz/1/corpus に
+    python3 test/fuzz.py KERNEL 300 2 8 --corpus=FILE            # それを 8 人でいっしょに (競争。AIOS_YIELD=1 のカーネルで)
+    python3 test/fuzz.py KERNEL 20 3 0 --prog=build/fuzz/1/prog  # 倒れたときに動かしていた列だけを、ふつうのカーネルで
+
+VM のメモリはファイルに置くので、倒れても、そのとき動かしていた列と、それまでにのこした列が拾える。
+
 ## メモリこわれを調べる道具 (heap / page poison、とりおき)
 
 カーネルのヒープや物理ページが、返したあとに書かれていないかを見る。ふだんは切ってあり、/proc/ai/ctl に書くと入る

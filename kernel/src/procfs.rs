@@ -898,6 +898,9 @@ impl ProcInode {
             Node::AiBkl => crate::lockstat::json(),
             Node::AiHeap => crate::aiproc::heap_json(),
             Node::AiProf => crate::prof::json(),
+            #[cfg(aios_cov)]
+            Node::AiCtl => crate::cov::take(),
+            #[cfg(not(aios_cov))]
             Node::AiCtl => crate::aiproc::CTL_HELP.into(),
             Node::AiKernel => include_str!("../kernel.json").into(),
             Node::AiMem => crate::aiproc::mem_json(),

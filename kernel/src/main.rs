@@ -42,6 +42,8 @@ mod devpts;
 mod blkq;
 #[cfg(aios_yield)]
 mod borrows;
+#[cfg(aios_cov)]
+mod cov;
 mod block;
 mod blkqueue;
 mod cred;
