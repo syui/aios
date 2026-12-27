@@ -891,6 +891,20 @@ impl Cache {
         }
     }
 
+    /// freed_wb の放したことがコミットされた: また取ってよい。ジャーナルに残っているもの (logged) は、まだ取らない (再生が、新しい
+    /// 持ち主の中身の上に書く)。放したものは、本当の場所へも、もう書かなくてよい
+    fn committed(&mut self, first: u64, bpg: u32) {
+        self.untrim(true, first, bpg);
+        let mut held = Ranges::default();
+        if !self.logged.is_empty() {
+            for (&s, &e) in &self.freed_wb.0 {
+                self.ckpt.extract_if(s..e, |_, _| true).for_each(drop);
+                self.logged.range(s..e).for_each(|(&b, _)| held.insert(b));
+            }
+        }
+        self.freed_wb = held;
+    }
+
     /// [start, end) を眠って読みはじめる。番号を返す
     fn read_begin(&mut self, start: u64, end: u64) -> u64 {
         let id = self.reading.iter().map(|r| r.id).max().unwrap_or(0) + 1;
@@ -1025,10 +1039,11 @@ impl Cache {
         }
     }
 
-    /// まだディスクに書いていない (dirty、data) か、いま書いている (writeback) ブロック: 捨てない
+    /// まだディスクに書いていない (dirty、data) か、いま書いている (writeback) か、コミットしただけで本当の場所にない (ckpt)
+    /// ブロック: 捨てない
     // [lockless]
     fn busy(&self, b: u64) -> bool {
-        self.dirty.contains(&b) || self.data.contains(&b) || self.writeback.contains(b)
+        self.dirty.contains(&b) || self.data.contains(&b) || self.writeback.contains(b) || self.ckpt.contains_key(&b)
     }
 
     /// 印をつける (Mark)
@@ -1273,8 +1288,14 @@ struct Cache {
     /// 書き出しはファイルの中身をコミットより先に書くので、放してすぐ別のファイルの中身に使うと、コミットの前に
     /// こわれたとき、ディスクではまだそれを指している古いファイルや extent の葉に、その中身が入る)
     freed: Ranges,
-    /// 眠って書く書き出しがいまコミットしている、その写しの前に放したブロック (書き終わったら取れる)
+    /// 眠って書く書き出しがいまコミットしている、その写しの前に放したブロック (書き終わったら取れる)。コミットしても、ジャーナルに
+    /// 残っているもの (logged) は、ジャーナルの後ろがそこを過ぎるまで、ここに (committed)
     freed_wb: Ranges,
+    /// コミットして、まだ本当の場所へ書いていないメタデータ: ブロック → (トランザクションの通し番号, 中身)。いちばん新しいものだけ
+    /// (jbd2.rs の ckpt_later)
+    ckpt: BTreeMap<u64, (u64, alloc::sync::Arc<Vec<u8>>)>,
+    /// ジャーナルに残っているブロック → さいごに入れたトランザクションの通し番号
+    logged: BTreeMap<u64, u64>,
     /// FITRIM で空きをみな捨てたグループ (Linux の EXT4_MB_GRP_WAS_TRIMMED)。放したことがコミットされたら外す (untrim)
     trimmed: BTreeSet<u32>,
     /// 前の FITRIM の minlen (ブロック。Linux の s_last_trim_minblks): これより小さい minlen なら、捨てたグループも
@@ -2045,6 +2066,8 @@ impl ExtFs {
                 skipped_flushes: 0,
                 freed: Ranges::default(),
                 freed_wb: Ranges::default(),
+                ckpt: BTreeMap::new(),
+                logged: BTreeMap::new(),
                 trimmed: BTreeSet::new(),
                 last_trim_min: 0,
                 fresh: Ranges::default(),
@@ -2298,7 +2321,7 @@ impl ExtFs {
         let sb = self.sb.borrow();
         let since = crate::timer::coarse_ticks().saturating_sub(self.last_flush.get()) / crate::timer::HZ;
         alloc::format!(
-            "{{\"block_size\":{},\"ro\":{},\"cache\":{{\"blocks\":{},\"limit\":{},\"dirty_meta\":{},\"dirty_data\":{},\"hits\":{},\"misses\":{},\"readahead\":{},\"evictions\":{},\"flushes\":{},\"written_meta\":{},\"written_data\":{},\"commits\":{},\"slept_flushes\":{},\"skipped_flushes\":{},\"data_rounds\":{},\"yields\":{},\"late_commits\":{},\"late_blocks\":{},\"writeback\":{},\"last_flush_s\":{}}},\"journal\":{},\"metas\":{{\"entries\":{},\"max\":{}}},\"names\":{{\"entries\":{},\"max\":{}}},\"inodes_in_use\":{},\"orphans\":{},\"blocks\":{{\"total\":{},\"free\":{}}},\"inodes\":{{\"total\":{},\"free\":{}}}}}",
+            "{{\"block_size\":{},\"ro\":{},\"cache\":{{\"blocks\":{},\"limit\":{},\"dirty_meta\":{},\"dirty_data\":{},\"hits\":{},\"misses\":{},\"readahead\":{},\"evictions\":{},\"flushes\":{},\"written_meta\":{},\"written_data\":{},\"commits\":{},\"slept_flushes\":{},\"skipped_flushes\":{},\"data_rounds\":{},\"yields\":{},\"late_commits\":{},\"late_blocks\":{},\"writeback\":{},\"unplaced_meta\":{},\"last_flush_s\":{}}},\"journal\":{},\"metas\":{{\"entries\":{},\"max\":{}}},\"names\":{{\"entries\":{},\"max\":{}}},\"inodes_in_use\":{},\"orphans\":{},\"blocks\":{{\"total\":{},\"free\":{}}},\"inodes\":{{\"total\":{},\"free\":{}}}}}",
             self.bsize,
             self.ro,
             c.map.len(),
@@ -2320,6 +2343,7 @@ impl ExtFs {
             c.late_commits,
             c.late_blocks,
             c.writeback.blocks(),
+            c.ckpt.len(),
             since,
             journal,
             self.metas.borrow().len(),
@@ -4935,13 +4959,20 @@ impl ExtFs {
     /// 足りないなら、先にコミットする (Linux の ext4_should_retry_alloc)
     fn commit_freed(&self, n: u64) {
         let _e = fs_lock();
-        let held = {
-            let c = self.cache.borrow();
-            c.freed.0.iter().chain(&c.freed_wb.0).map(|(s, e)| e - s).sum::<u64>()
-        };
+        let held = self.held_count();
         if held > 0 && self.free_count().saturating_sub(held) < n && !self.ro && crate::proc::may_throttle() {
             let _ = crate::proc::flush_sleepable(|| self.flush());
+            // コミットしても、ジャーナルに残っているので取れないものが
+            if !self.cache.borrow().freed_wb.is_empty() && self.free_count().saturating_sub(self.held_count()) < n {
+                let _ = self.ckpt_now();
+            }
         }
+    }
+
+    /// 空きのうち、まだ取らないブロックの数 (freed と freed_wb)
+    fn held_count(&self) -> u64 {
+        let c = self.cache.borrow();
+        c.freed.0.iter().chain(&c.freed_wb.0).map(|(s, e)| e - s).sum()
     }
 
     /// 書いていないものの、たまりぐあい: (メタデータが、書き出しを頼む数の何倍か, 中身のブロックの数, その頼む数)。メタデータは、
@@ -5084,7 +5115,8 @@ impl ExtFs {
                     crate::vfs::kick_flusher_lockless();
                 }
             }
-            return r;
+            // コミットだけして、まだ本当の場所へ書いていないものを
+            return r.and_then(|x| self.ckpt_pass().map(|_| x));
         }
         // sync: みな。1 つのコミットを大きくしない (写しをとるあいだ、ほかが止まる)
         let mut t = Times { max: TIMES_PASS, ..Times::all() };
@@ -5224,7 +5256,9 @@ impl ExtFs {
         if meta.is_empty() {
             let mut c = self.cache.borrow_mut();
             c.untrim(false, self.first_data_block, self.bpg);
-            c.freed.clear();
+            let mut freed = core::mem::take(&mut c.freed);
+            c.freed_wb.take_from(&mut freed);
+            c.committed(self.first_data_block, self.bpg);
             return Ok(false);
         }
         let committed = self.flush_meta(&meta)?;
@@ -5237,7 +5271,9 @@ impl ExtFs {
         c.written_meta += meta.len() as u64;
         // 放したことはディスクに行った: また取ってよい
         c.untrim(false, self.first_data_block, self.bpg);
-        c.freed.clear();
+        let mut freed = core::mem::take(&mut c.freed);
+        c.freed_wb.take_from(&mut freed);
+        c.committed(self.first_data_block, self.bpg);
         Ok(committed)
     }
 
@@ -5273,6 +5309,8 @@ impl ExtFs {
     fn flush_meta(&self, meta: &[u64]) -> Result<bool, i64> {
         let mut j = self.journal.borrow_mut();
         if let Some(jr) = j.as_mut() {
+            // ここは、コミットしてすぐ本当の場所へも書く: 前のものを、先に
+            self.ckpt_all(jr, false)?;
             if self.journal_commit(jr, meta)? {
                 self.cache.borrow_mut().commits += 1;
                 self.write_blocks(meta)?;
@@ -5424,7 +5462,7 @@ impl ExtFs {
         self.flushing.set(1);
         self.flush_seq.inc();
         let t0 = crate::timer::uptime_ns();
-        let r = self.flush_sleeping_io(jr.as_mut(), commit, &pages, &snap).map(|_| commit && !snap.is_empty());
+        let r = self.flush_sleeping_io(jr.as_mut(), commit, &pages, snap).map(|_| commit && !meta.is_empty());
         *self.journal.borrow_mut() = jr;
         self.flushing.set(0);
         self.commit_done(t0);
@@ -5442,8 +5480,7 @@ impl ExtFs {
                 c.written_data += data.len() as u64;
                 c.written_meta += meta.len() as u64;
                 c.commits += (r == Ok(true)) as u64;
-                c.untrim(true, self.first_data_block, self.bpg);
-                c.freed_wb.clear();
+                c.committed(self.first_data_block, self.bpg);
             } else {
                 // コミットできなかった: 放したものは次の書き出しまで取らない
                 let mut wb = core::mem::take(&mut c.freed_wb);
@@ -5482,8 +5519,9 @@ impl ExtFs {
         }
     }
 
-    /// flush_sleeping の、眠って書くところ (data=ordered の順に)。commit でなければ、メタデータはジャーナルを通さない
-    fn flush_sleeping_io(&self, mut jr: Option<&mut jbd2::Journal>, commit: bool, pages: &[(u64, *mut u8)], snap: &[(u64, Vec<u8>)]) -> Result<(), i64> {
+    /// flush_sleeping の、眠って書くところ (data=ordered の順に)。コミットしたメタデータを本当の場所へ書くのは、あとで (jbd2.rs の
+    /// checkpoint)。commit でなければ、メタデータはジャーナルを通さずに、ここで
+    fn flush_sleeping_io(&self, mut jr: Option<&mut jbd2::Journal>, commit: bool, pages: &[(u64, *mut u8)], snap: Vec<(u64, Vec<u8>)>) -> Result<(), i64> {
         let spb = (self.bsize / crate::block::SECTOR) as u64;
         let (lanes, most) = self.lanes();
         // 1. 中身を本当の場所へ。となりあうものは 1 MiB まで 1 回で、キャッシュのページから写さずに (block::write_pages_wait。
@@ -5500,13 +5538,16 @@ impl ExtFs {
         }
         // 2. メタデータをジャーナルへ (コミットする)。入りきることは確かめてある
         if let Some(jr) = jr.as_deref_mut() {
-            if !commit {
-                self.journal_bypass(jr, true)?;
-            } else if !self.journal_commit_snap(jr, snap, true)? {
-                return Err(-EIO);
+            if commit {
+                if !self.journal_commit_snap(jr, &snap, true)? {
+                    return Err(-EIO);
+                }
+                self.ckpt_later(jr, snap);
+                return Ok(());
             }
+            self.journal_bypass(jr, true)?;
         }
-        // 3. メタデータを本当の場所へ (写しから)。写しのスーパーブロックには回復の印がある (journal_mark)
+        // 3. ジャーナルを通さないなら、メタデータを本当の場所へ (写しから)。写しのスーパーブロックには回復の印がある (journal_mark)
         let v = crate::blkq::runs(snap.len(), most, |k| snap[k].0);
         crate::blkq::many(v.len(), lanes, &|r| {
             let run = &snap[v[r].clone()];
@@ -5517,14 +5558,10 @@ impl ExtFs {
             }
             run.iter().try_for_each(|(b, d)| self.disk.write(b * spb, d, true))
         })?;
-        for (b, d) in snap {
+        for (b, d) in &snap {
             self.sb_written(*b, d);
         }
-        // 4. ジャーナルの頭を次へ
-        match jr {
-            Some(jr) if commit => self.journal_done(jr, true),
-            _ => Ok(()),
-        }
+        Ok(())
     }
 
     /// ブロックをディスクの本当の場所へ。となりあうものは 1 回の要求にまとめる

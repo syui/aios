@@ -110,6 +110,10 @@ jobs:
           AIOS_ACCEL=kvm python3 test/latecut.py 8
           # どこで電源が切れても、e2fsck が直すものはないか (書いた順のどこでも、ディスクのキャッシュが順を入れかえても)
           AIOS_ACCEL=kvm python3 test/everycut.py 600
+          # ジャーナルに残っているブロックが、ほかのファイルのものになったあとで落ちても
+          AIOS_ACCEL=kvm python3 test/logreuse.py
+          # 書きの 1 回に 0.2 秒かかる USB のメモリでの、小さな fsync
+          AIOS_ACCEL=kvm python3 test/flashsync.py
           # ほかの人の FLUSH が出ているあいだの fsync も、自分の分が着くのを待つか
           AIOS_ACCEL=kvm python3 test/flushwait.py
           # 離れたところへの書きは並べて出し、みな終わる前に FLUSH を出さないか

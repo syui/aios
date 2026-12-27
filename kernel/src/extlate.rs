@@ -619,6 +619,11 @@ impl ExtFs {
         self.late.writers.get() > 0
     }
 
+    /// コミットしようとして待っている人がいるか
+    pub(super) fn late_waiting(&self) -> bool {
+        self.late.waiters.get() > 0
+    }
+
     /// todo のはじめから ROUND ブロックまでの、まだ書いていない中身を、眠って書く。コミットはしない。書いたものは todo から外す。
     /// コミットを待っている人がいれば、State::until でやめてゆずる
     fn data_round(&self, todo: &mut Ranges) -> Result<(), i64> {
