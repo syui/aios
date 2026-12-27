@@ -111,6 +111,7 @@ pub fn base_ino(dirfd: i64, path: &str) -> Result<Option<(InodeRef, String)>, i6
         return Ok(None);
     }
     let f = file_of(dirfd as u64)?;
+    file::refresh(&f);
     let f = f.borrow();
     match &f.kind {
         Kind::Inode(i, p) if i.meta().is_dir() => Ok(Some((i.clone(), p.here().into_owned()))),
@@ -135,6 +136,7 @@ fn at_path(dirfd: i64, path: &str, flags: u64) -> Result<InodeRef, i64> {
     // 覚えになければ、たどるのは借りを返してから)。まちがい (EBADF、ENOTDIR) の順は base_ino と同じ
     if !path.starts_with('/') && dirfd != AT_FDCWD {
         let f = file_of(dirfd as u64)?;
+        file::refresh(&f);
         let hit = match &f.borrow().kind {
             Kind::Inode(i, p) if i.meta().is_dir() => vfs::cached_ino_at(i, &p.here(), path, follow),
             _ => return Err(-ENOTDIR),
@@ -2045,6 +2047,7 @@ fn start_dir(dirfd: i64) -> Result<(InodeRef, String), i64> {
         return Ok((vfs::cwd_inode(&cwd)?, cwd));
     }
     let f = file_of(dirfd as u64)?;
+    file::refresh(&f);
     let f = f.borrow();
     match &f.kind {
         Kind::Inode(i, p) if i.meta().is_dir() => Ok((i.clone(), p.here().into_owned())),
@@ -2362,10 +2365,11 @@ fn fd_link(dirfd: i64, path: &str) -> Option<file::FileRef> {
     }
     let files = proc::current().files();
     if dirfd == AT_FDCWD {
-        return if near(files.cwd_spot().text()) { fd_link_at(files.cwd_spot().text(), path) } else { None };
+        let cwd = files.cwd_spot().now();
+        return if near(cwd.text()) { fd_link_at(cwd.text(), path) } else { None };
     }
     let dir = match &files.get(dirfd as u64)?.borrow().kind {
-        Kind::Inode(_, p) if near(p.text()) => String::from(p.text()),
+        Kind::Inode(_, p) if near(p.now().text()) => String::from(p.now().text()),
         _ => return None,
     };
     fd_link_at(&dir, path)
@@ -2858,7 +2862,7 @@ pub fn unlinkat(dirfd: i64, pathp: usize, flags: u64) -> R {
     // 消したファイルをまだ使われているものとして orphan のリストに入れ、手を放したときに片づけることになる)
     let dir = flags & AT_REMOVEDIR != 0;
     // cwd にしている人のいるディレクトリも (vfs::removed)
-    let here = dir && proc::cwd_named(&name);
+    let here = dir && parent.lookup(&name).is_ok_and(|i| proc::seated(i.id()));
     let victim = if here || inotify::active() { parent.lookup(&name).ok() } else { None };
     let held = vfs::forget_path(&full);
     parent.unlink(&name, flags & AT_REMOVEDIR != 0)?;
@@ -2870,7 +2874,7 @@ pub fn unlinkat(dirfd: i64, pathp: usize, flags: u64) -> R {
         vfs::dir_gone();
     }
     if here && let Some(v) = &victim {
-        vfs::removed(&full, v);
+        vfs::removed(v);
     }
     // Linux と同じ順: 消えたもの (リンクの数が変わった IN_ATTRIB、なくなれば DELETE_SELF と IGNORED)、それから親に DELETE
     if let Some(v) = victim {
@@ -2961,6 +2965,7 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     // 最後が . .. / なら EBUSY (新しいほうは NOREPLACE なら EEXIST)、読むだけのマウントなら EROFS、それから名前を
     // 引く (消したディレクトリの中は ENOENT、元がなければ ENOENT)
     let (opath, npath) = (user_str(oldp)?, user_str(newp)?);
+    vfs::renames_ready()?;
     let o = last_at_dead(olddir, &opath)?;
     let n = last_at_dead(newdir, &npath)?;
     if o.dir.id().0 != n.dir.id().0 || vfs::mount_of(&o.home()).0 != vfs::mount_of(&n.home()).0 {
@@ -3070,10 +3075,12 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     let known = |i: &InodeRef, mounted: bool| mounted || i.meta().is_dir() || i.others(alloc::rc::Rc::strong_count(i));
     if known(&moving, !above.is_empty()) {
         vfs::may_move(&ofull, &nfull)?;
+        vfs::renaming(&moving);
     }
     if flags & RENAME_EXCHANGE != 0 {
         if known(target.as_ref().unwrap(), !mounts.is_empty()) {
             vfs::may_move(&nfull, &ofull)?;
+            vfs::renaming(target.as_ref().unwrap());
         }
         op.exchange(oname, np, nname)?;
         // 2 つの名前の覚えも捨てる (ふつうの rename と同じ。残すと、入れかえる前の inode を持ったままになり、
@@ -3110,9 +3117,9 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     vfs::detach_mounts(&mounts);
     if let Some(r) = &replaced
         && r.meta().is_dir()
-        && proc::cwd_named(nname)
+        && proc::seated(r.id())
     {
-        vfs::removed(&nfull, r);
+        vfs::removed(r);
     }
     if known(&moving, !above.is_empty()) {
         vfs::renamed(&[vfs::Moved { from: &ofull, to: &nfull, ino: &moving }]);

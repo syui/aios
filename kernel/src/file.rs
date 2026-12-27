@@ -619,6 +619,7 @@ impl Kind {
     pub fn class(&self) -> usize {
         match self {
             Kind::Inode(_, p) => {
+                // (覚えている名前で足りる: 数えるだけ)
                 let p = p.text().trim_start_matches('/');
                 let top = p.split('/').next().unwrap_or("");
                 if top == "proc" || top == "sys" { 1 } else { 0 }
@@ -860,6 +861,7 @@ pub fn new(mut kind: Kind, flags: u32) -> FileRef {
         if ino.as_any().is::<crate::ns::NsInode>() {
             *path = Spot::nowhere(String::from(path.text()));
         }
+        path.mine(ino.id());
         ino.opened();
         vfs::notify::node_opened(ino);
         hsm = flags & O_PATH == 0 && crate::vfs::notify::pre_watched(path, ino);
@@ -957,21 +959,31 @@ fn place_locked(fds: &mut [Option<proc::Fd>], shelf: &Shelf, slot: Slot, file: F
     fd
 }
 
-/// 開いたものの、開いたときのところを、map で書きかえる (proc::turn)。変わる (apply なら変えた) なら true。使っている途中 (借りて
-/// いる) のものはそのまま
-pub fn turn(f: &FileRef, map: &dyn Fn(&Spot, (usize, u64)) -> Option<Spot>, apply: bool) -> bool {
-    let Ok(of) = f.try_borrow() else { return false };
-    let Some(new) = of.node().and_then(|(i, s)| map(s, i.id())) else { return false };
-    drop(of);
+/// 開いたものの覚えている名前が古ければ r.0 を true に。apply なら直す (membarrier::stopped の中で)。使っている途中 (借りている) で
+/// 直せなければ、r.1 を false に
+pub fn settle(f: &FileRef, apply: bool, r: &mut (bool, bool)) {
+    // だれが借りていても、読むのはよい (名前を変えるのは、ここだけ)
+    if !unsafe { &*f.as_ptr() }.node().is_some_and(|(_, s)| s.stale()) {
+        return;
+    }
+    r.0 = true;
     if !apply {
-        return true;
+        return;
     }
-    let Ok(mut of) = f.try_borrow_mut() else { return false };
+    let Ok(mut of) = f.try_borrow_mut() else { return r.1 = false };
     let of = &mut *of;
-    if let (Kind::Inode(_, p), _) | (_, Some((_, p))) = (&mut of.kind, &mut of.fifo) {
-        *p = new;
+    if let (Kind::Inode(_, s), _) | (_, Some((_, s))) = (&mut of.kind, &mut of.fifo) {
+        s.settle();
     }
-    true
+}
+
+/// 開いているディレクトリ f からたどる前に: 名前が変わっていれば、覚えも直す (つぎからは、大きなロックなしの道でも引ける)
+pub fn refresh(f: &FileRef) {
+    let mut r = (false, true);
+    settle(f, false, &mut r);
+    if r.0 {
+        crate::membarrier::stopped(|| settle(f, true, &mut r));
+    }
 }
 
 /// 門に入る (ほかのスレッドと表を分けているとき)。表を変えている人 (大きなロックの中の close、dup2 など。すぐ終わる) が
@@ -1147,7 +1159,7 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
     // fd の表はほかのスレッドと分けていてもよい: 表と cwd を見るところ (statc と、fd をとっておく・置くところ) は門の中で
     let files = me.files.as_ref()?;
     let mut norm = [0u8; crate::statc::PATH];
-    let epoch = crate::statc::epoch();
+    let (epoch, ver) = (crate::statc::epoch(), vfs::mounts_ver());
     let Some((ans, len)) = crate::statc::open_lookup(me, dirfd, pathp, !nofollow, &mut norm) else {
         note(3);
         return None;
@@ -1199,7 +1211,7 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
     // 書く口は棚を見ない (棚は読むだけの口のもの)。stat が古いとき (inode を書いたあと) も: 棚から出すときの許しは、この
     // stat で確かめたもの。どちらもふつうの道は覚えなおしてよいので、seen_set はしない。ディレクトリも (棚はふつうのファイルのもの)
     if acc != O_RDONLY as u64 || !fresh || dir {
-        if plain && let Some(fd) = crate::fastdir::fast_open(me, slot, key, (st.dev, st.ino), flags, base, mnt, epoch) {
+        if plain && let Some(fd) = crate::fastdir::fast_open(me, slot, key, (st.dev, st.ino), flags, base, mnt, (epoch, ver)) {
             note(7);
             return Some(fd);
         }
@@ -1217,7 +1229,6 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
         drop(gate);
         return pass(5);
     }
-    let ver = vfs::mounts_ver();
     let i = shelf.iter().position(|s| {
         let of = unsafe { &*s.file.as_ptr() };
         s.epoch == epoch && of.flags == want && matches!(&of.kind, Kind::Inode(ino, path) if ino.id().1 == st.ino && path.text().as_bytes() == key && path.clear(vfs::mnt_tag(me), ver))
@@ -1226,7 +1237,7 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
         drop(shelf);
         drop(gate);
         // 棚になければ、ext4 の名前と inode から新しく (Linux の open と同じく。パスは表の鍵: リンクをたどらずに着いたもの)
-        if plain && let Some(fd) = crate::fastdir::fast_open(me, slot, key, (st.dev, st.ino), flags, base, mnt, epoch) {
+        if plain && let Some(fd) = crate::fastdir::fast_open(me, slot, key, (st.dev, st.ino), flags, base, mnt, (epoch, ver)) {
             note(7);
             return Some(fd);
         }
@@ -2372,7 +2383,7 @@ impl OpenFile {
     /// 何を開いているか (/proc/PID/fd/N の readlink)
     pub fn describe(&self) -> String {
         if let Some((_, path)) = &self.fifo {
-            return alloc::format!("/{}", crate::home::plain(path.text()));
+            return alloc::format!("/{}", path.name());
         }
         match &self.kind {
             Kind::Tty(t) => tty::name(t, false),
@@ -2382,7 +2393,7 @@ impl OpenFile {
             Kind::Random => "/dev/urandom".into(),
             // nsfs の口は "uts:[N]" (Linux の ns_dname)
             Kind::Inode(ino, path) if ino.as_any().is::<crate::ns::NsInode>() => path.text().into(),
-            Kind::Inode(_, path) => alloc::format!("/{}", crate::home::plain(path.text())),
+            Kind::Inode(_, path) => alloc::format!("/{}", path.name()),
             Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => alloc::format!("pipe:[{}]", p.ino),
             Kind::Ops(o) => o.describe(),
             Kind::PidFd(_) => "anon_inode:[pidfd]".into(),
@@ -3158,7 +3169,7 @@ pub fn fast_getcwd(me: &proc::Proc, buf: usize, len: usize) -> Option<i64> {
     let t = files.get();
     // chroot の中と、たしかめてからディレクトリが消えたときは大きなロックの道で (sysfile::getcwd)
     // (名前で見えないディレクトリ (home.rs) も)
-    if !t.at_root() || t.cwd_seen.get() != crate::vfs::dirs_gone() || !t.cwd_spot().clear(crate::vfs::mnt_tag(me), crate::vfs::mounts_ver()) {
+    if !t.at_root() || t.cwd_seen.get() != crate::vfs::dirs_gone() || !t.cwd_spot().clear(crate::vfs::mnt_tag(me), crate::vfs::dirs_ver()) {
         return None;
     }
     let cwd = t.cwd_spot().text().as_bytes();

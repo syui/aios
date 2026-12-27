@@ -105,6 +105,12 @@ static void put(const char *path, const char *text) {
     close(f);
 }
 
+// ディレクトリを作って、名前を変えて、消す (前は、名前を変えるたびに、みなの覚えている名前を見て直し、消すたびに、そこにいる人をさがした)
+static void dirs(void) {
+    if (mkdir("crowd.a", 0755) || rename("crowd.a", "crowd.b") || rmdir("crowd.b"))
+        exit(2);
+}
+
 static const struct {
     const char *what;
     void (*f)(void);
@@ -112,6 +118,7 @@ static const struct {
     {"write to a pipe", pipes}, {"connect over TCP", tcp}, {"fork, exit and wait", forks}, {"signal a process group", group},
     {"waitpid without a child", waits}, {"getrusage", usage}, {"read /proc/self/stat", proc}, {"send a signal", signals},
     {"cut a mapped file", cuts}, {"mount and unmount", mounts},
+    {"rename a directory", dirs},
 };
 enum { OPS = sizeof ops / sizeof *ops };
 

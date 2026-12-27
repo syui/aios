@@ -135,15 +135,17 @@ fanotify の FID も同じハンドル。test/fhandle.c は ext4 と tmpfs で L
   (file::fast_getcwd) は、ディレクトリが消えていなければ (vfs::dirs_gone) そのまま。aish の pwd も bash と同じく、消された
   ディレクトリでは -P がしくじり、-L (既定) は $PWD。test/getcwd.c は root で ext4 と tmpfs で Linux と 18 行同じ
 - 名前を変えたとき: Linux は cwd、開いたもの、写したもの、マウント先を dentry で持つので、上のディレクトリの名前が変わっても
-  ついていく。aios は (マウントの番号、マウントの根からのパス) で覚えているので、rename のあとで、そのファイルシステムの同じところを
-  覚えている人のパスをみな書きかえる (vfs::renamed): プロセスの cwd と root、開いたファイル、ソケットで送っている途中の fd、maps の
-  名前、動かしているプログラム (proc::turn)、マウント先と bind のもと。どの namespace のものも、はなれたマウントのものも。大きな
-  ロックなしの道が読んでいる途中で変わらないように、変わるものがあるときだけ、ほかの CPU を安全なところに止めてから
-  (membarrier::stopped: Linux の stop_machine)。ディレクトリでないものは、だれかが持っているときだけ見る (Inode::others)。
-  写したものは、上のディレクトリのまとめ (PageTable の name_dirs) で、かかわりのない表を飛ばす。pivot_root と move_mount も
-  同じ書きかえ (マウントの番号は変わらないので、名前の覚えだけ)
+  ついていく。aios は (マウントの番号、マウントの根からのパス) で覚えている (home::Spot)。みなの覚えを直して回ると、持つ人の数だけ
+  かかり、直せないもの (ソケットで送っている途中、ほかのスレッドが使っている途中) がのこる。なので直して回らずに、**変えたことを控えて
+  おき** (vfs::Renames)、名前が要るときに、たしかめた版 (Spot の word) よりあとの控えを当てて読む (Spot の now、here、name)。マウント先と
+  bind のもとだけは、その場で直す (vfs::refit。かかわりのない表は、通るディレクトリの印で飛ばす: Table::touched)。大きなロックなしの
+  道は、変える前に進める版 (vfs::renaming) で、前の名前で引いた答えを捨てる。開いたままのファイルの名前を変えるだけの人がいても、
+  cwd と開いたディレクトリからの速い道は止めない (vfs::dirs_ver)
+- 控えが 512 たまるたびに、みなの覚えをすこしずつ、ゆずりながら直して (vfs::settle_names)、前に見て回ったときより前の控えを捨てる。
+  変わるものがあるときだけ、ほかの CPU を安全なところに止めて (membarrier::stopped: Linux の stop_machine)。文字が 4 MiB を
+  こえたら、名前を変える人が、片づくまで先へ進まない (vfs::renames_ready)。test/sentdir.c
 - cwd が消されたとき (rmdir、rename の上書き): 文字のままだと、同じ名前で作りなおしたほかのディレクトリの中を見て、そこに書く。
-  そこを cwd にしている人がいれば (proc::cwd_named)、文字に " (deleted)" をつけ、inode を持たせる (vfs::removed)。相対のパスは
+  そこを cwd か根にしている人がいれば (proc::seated: inode ごとに数えておく)、文字に " (deleted)" をつける (vfs::removed)。相対のパスは
   その inode からたどる (vfs::dead_cwd): stat(".") と open(".") はでき、中に作るのは ENOENT、.. は上のディレクトリ。/proc/PID/cwd も
   " (deleted)" つき。大きなロックなしの道は、この印のある cwd では、ふつうの道へ
 - /proc の fd、cwd、root、exe、maps の名前は、読む人の根 (chroot) から (vfs::seen: Linux の d_path)。根の外のものは、はじめの根から

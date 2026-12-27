@@ -180,7 +180,7 @@ pub fn fast_create(me: &Proc, dirfd: i64, pathp: usize, flags: u64, mode: u64) -
         return None;
     };
     let mut norm = [0u8; crate::statc::PATH];
-    let epoch = crate::statc::epoch();
+    let (epoch, seen) = (crate::statc::epoch(), crate::vfs::mounts_ver());
     let Some((dir, klen, mnt)) = crate::statc::dir_lookup(me, dirfd, &buf[..dlen], &mut norm) else {
         note(3);
         return None;
@@ -193,8 +193,8 @@ pub fn fast_create(me: &Proc, dirfd: i64, pathp: usize, flags: u64, mode: u64) -
     // 作る前の (親, 名前) の箱の版 (作ったあとに statc::learn_new で、新しい名前を表に書くかどうか)
     let before = crate::statc::box_ver(crate::statc::name_box(dir, crate::vfs::name_hash(name)));
     let guard = crate::smp::fs_lock_shared();
-    let seen = crate::vfs::mounts_ver();
-    let made = if still(epoch) { find(&guard, dir.0).and_then(|fs| fs.fast_create(dir.1 as u32, name, mode, &me.cred)) } else { None };
+    // 引いてから、だれも名前を変えはじめていないか (vfs::renaming): 引いたパスが、この親の名前のままなら、作ったものの名前にしてよい
+    let made = if still(epoch) && crate::vfs::mounts_ver() == seen { find(&guard, dir.0).and_then(|fs| fs.fast_create(dir.1 as u32, name, mode, &me.cred)) } else { None };
     let Some((ino, st, ver)) = made else {
         drop(guard);
         note(4);
@@ -221,10 +221,10 @@ pub fn fast_create(me: &Proc, dirfd: i64, pathp: usize, flags: u64, mode: u64) -
 /// の中で、名前がいまも ino をさして呼んだ人が読めれば (書く口なら書けて、動かしているプログラムでもなければ:
 /// ExtFs::fast_open)、ふつうの道の open_found と同じ OpenFile (パスは key。読むだけの口なら、閉じたら棚にしまってよい印
 /// つき) を fd に置く。Linux の open が dcache と inode だけで開くのと同じ。だめなら None (ふつうの道へ)。base は開いている
-/// ディレクトリから引いたときのそのディレクトリ (statc::parent_dir)、mnt は表の答えのマウントの語、epoch は表を引く前に
-/// 読んだ全体の版
+/// ディレクトリから引いたときのそのディレクトリ (statc::parent_dir)、mnt は表の答えのマウントの語、epoch と seen は表を引く前に
+/// 読んだ statc の全体の版と、名前の版 (vfs::mounts_ver)
 #[allow(clippy::too_many_arguments)]
-pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], at: (u64, u64), flags: u64, base: Option<(usize, Id)>, mnt: u64, epoch: u64) -> Option<i64> {
+pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], at: (u64, u64), flags: u64, base: Option<(usize, Id)>, mnt: u64, (epoch, seen): (u64, u64)) -> Option<i64> {
     if !usable_any(me) {
         return None;
     }
@@ -252,14 +252,13 @@ pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], at: (u64, u64), flags:
     // 印を落とす: file::shelf_forget)。fd を置くときに通る門は、ext4 のロックより先に (順は proc::Gate)
     let _gate = file::gate_wait(me.files.as_ref()?);
     let e = crate::smp::fs_lock_shared();
-    let ver = crate::vfs::mounts_ver();
-    if !still(epoch) {
+    if !still(epoch) || crate::vfs::mounts_ver() != seen {
         return None;
     }
     // O_DIRECTORY (opendir) はディレクトリを (呼ぶ側の file::fast_open が、表でディレクトリと確かめたもの)
     let want_dir = flags & crate::arch::abi::O_DIRECTORY as u64 != 0;
     let ino = find(&e, id.0)?.fast_open(dir.1 as u32, name, id.1 as u32, perm, want_dir, &me.cred)?;
-    let f = file::new(Kind::Inode(ino, crate::home::Spot::fast(alloc::string::String::from(path), mnt, crate::vfs::mnt_tag(me), ver)), crate::sysfile::file_flags(flags));
+    let f = file::new(Kind::Inode(ino, crate::home::Spot::fast(alloc::string::String::from(path), mnt, crate::vfs::mnt_tag(me), seen)), crate::sysfile::file_flags(flags));
     // 閉じたら棚にしまってよいのは、読むだけの口のふつうのファイル (ふつうの道の open_found と同じ)
     if !write && !want_dir {
         file::reuse_on(&f);

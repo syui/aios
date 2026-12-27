@@ -946,7 +946,7 @@ fn dispatch(path: Option<&str>, ino: &InodeRef, mask: u32, deliver: bool) {
             continue;
         }
         let who = if b.flags & FAN_REPORT_TID != 0 { tid } else { pid };
-        if push(&mut b, Event { mask: out, pid: who, obj: Some((ino.clone(), path.map_or_else(|| Spot::nowhere(String::new()), |p| Spot::new(p.into())))), mnt: at.mnt.unwrap_or(0), perm: None, fid: None }) {
+        if push(&mut b, Event { mask: out, pid: who, obj: Some((ino.clone(), path.map_or_else(|| Spot::nowhere(String::new()), |p| Spot::of(p.into(), ino)))), mnt: at.mnt.unwrap_or(0), perm: None, fid: None }) {
             woke.push(g.clone());
         }
     }
@@ -990,7 +990,7 @@ pub fn perm(path: &str, ino: &InodeRef, mask: u32, range: Option<(u64, u64)>) ->
             }
             let full = b.queue.len() >= b.max_events;
             let who = if b.flags & FAN_REPORT_TID != 0 { tid } else { pid };
-            let e = Event { mask: out, pid: who, obj: Some((ino.clone(), Spot::new(path.into()))), mnt: at.mnt.unwrap_or(0), perm: Some(p.clone()), fid: None };
+            let e = Event { mask: out, pid: who, obj: Some((ino.clone(), Spot::of(path.into(), ino))), mnt: at.mnt.unwrap_or(0), perm: Some(p.clone()), fid: None };
             (full, push(&mut b, e))
         };
         if woke {
@@ -1075,7 +1075,7 @@ fn push(b: &mut Group, e: Event) -> bool {
 /// ものは同じ中身で、ディレクトリのものかどうかと FAN_RENAME かどうかも同じもの
 fn same(o: &Event, e: &Event) -> bool {
     match (&o.obj, &e.obj, &o.fid, &e.fid) {
-        (Some((i, p)), Some((j, q)), _, _) => o.mnt == e.mnt && i.id() == j.id() && p.text() == q.text(),
+        (Some((i, p)), Some((j, q)), _, _) => o.mnt == e.mnt && i.id() == j.id() && p.same(q),
         (None, None, Some(a), Some(b)) => (o.mask ^ e.mask) & (FAN_ONDIR | FAN_RENAME) == 0 && a == b,
         _ => false,
     }

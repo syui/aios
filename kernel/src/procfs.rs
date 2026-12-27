@@ -2828,7 +2828,7 @@ fn stacks_text(tgid: u32) -> alloc::string::String {
                 return None;
             }
             let (f, off) = pt.name_at(va as usize)?;
-            Some(alloc::format!("{}+{:#x}", f.text().rsplit('/').next().unwrap_or(""), off))
+            Some(alloc::format!("{}+{:#x}", f.name().rsplit('/').next().unwrap_or(""), off))
         };
         // futex で待っているなら、そのアドレスと、待つときの値と、いまの値
         if p.last_sys.0 == crate::syscall::nr::FUTEX && p.state == State::Sleeping {

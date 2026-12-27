@@ -357,7 +357,7 @@ fn usable(p: &Proc) -> Option<Cwd<'_>> {
     if !f.at_root() {
         return None;
     }
-    Some(Cwd { cwd: f.cwd_spot(), tag: crate::vfs::mnt_tag(p), ver: crate::vfs::mounts_ver(), _gate: gate })
+    Some(Cwd { cwd: f.cwd_spot(), tag: crate::vfs::mnt_tag(p), ver: crate::vfs::dirs_ver(), _gate: gate })
 }
 
 /// いまのディレクトリと、それを読んでいるあいだの門 (usable)
@@ -923,7 +923,7 @@ fn find(p: &Proc, dirfd: i64, pathp: usize, follow: bool, ino: bool, norm: &mut 
     // 表になければ (古ければ)、親のディレクトリから名前を 1 つ引いて (learn_lookup)
     let a = check(p, &norm[..len], follow, ino).or_else(|| learn_lookup(p, &norm[..len], follow, base))?;
     // ディレクトリからの相対なら、引くあいだにマウントの表が変わっていないか (変わると、その名前は、かぶせたものを指すかもしれない)
-    if path[0] != b'/' && crate::vfs::mounts_ver() != ver {
+    if path[0] != b'/' && crate::vfs::dirs_ver() != ver {
         return None;
     }
     // name/ と . は、ディレクトリでなければふつうの道 (ENOTDIR) へ。. は、呼んだ人がそこを通れるときだけ (でなければ
@@ -952,7 +952,7 @@ fn dir_base(p: &Proc, dirfd: i64, out: &mut [u8; PATH]) -> Option<(usize, Id)> {
     let crate::file::Kind::Inode(ino, path) = &of.kind else { return None };
     let key = path.text().as_bytes();
     // 名前で見えないもの (ほかのマウントの namespace で開いたもの、かくれたもの) は、ふつうの道で
-    if !ino.fast_stat() || key.len() > PATH || !path.clear(crate::vfs::mnt_tag(p), crate::vfs::mounts_ver()) {
+    if !ino.fast_stat() || key.len() > PATH || !path.clear(crate::vfs::mnt_tag(p), crate::vfs::dirs_ver()) {
         return None;
     }
     if dir_of(p, key)? != ino.id() {
@@ -979,7 +979,7 @@ pub fn dir_lookup(p: &Proc, dirfd: i64, dpath: &[u8], norm: &mut [u8; PATH]) -> 
     drop(cwd);
     let a = check(p, &norm[..len], true, false)?;
     // find と同じ
-    if dpath.first() != Some(&b'/') && crate::vfs::mounts_ver() != ver {
+    if dpath.first() != Some(&b'/') && crate::vfs::dirs_ver() != ver {
         return None;
     }
     match a {

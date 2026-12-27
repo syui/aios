@@ -1560,7 +1560,7 @@ pub fn fast_mmap_file(me: &crate::proc::Proc, fd: u64, len: usize, prot: u64, of
         return None;
     }
     // 名前で見えないもの (home.rs) は、写しに開いたものを持たせる (Vma::file): ふつうの道
-    if !path.clear(crate::vfs::mnt_tag(me), crate::vfs::mounts_ver()) || path.text().len() > crate::home::LONG {
+    if !path.clear(crate::vfs::mnt_tag(me), crate::vfs::dirs_ver()) || path.text().len() > crate::home::LONG {
         return None;
     }
     // 実行できるように写すなら、noexec のマウントのものか (EPERM) はふつうの道で
@@ -2048,7 +2048,7 @@ struct Counted(Option<u16>);
 impl Counted {
     // [lockless]
     fn slot(id: (usize, u64)) -> usize {
-        (crate::vfs::ino_hash(id) >> 52) as usize
+        (crate::vfs::ino_hash(crate::vfs::ino_key(id)) >> 52) as usize
     }
 
     // [lockless]
@@ -2395,33 +2395,6 @@ pub struct Prefork {
     areas: Vec<(usize, usize, u8, bool)>,
 }
 
-/// ディレクトリのパス (先頭 / なし) の印 (PageTable の name_dirs の何ビットめか)
-pub fn dir_bit(dir: &str) -> u8 {
-    fold_bit(dir.bytes().fold(DIR_SEED, fold_byte))
-}
-
-/// path の上のディレクトリの dir_bit をみな (根のものも)
-fn each_dir_bit(path: &str, mut f: impl FnMut(u8)) {
-    f(dir_bit(""));
-    let mut h = DIR_SEED;
-    for b in path.bytes() {
-        if b == b'/' {
-            f(fold_bit(h));
-        }
-        h = fold_byte(h, b);
-    }
-}
-
-const DIR_SEED: u64 = 0xcbf2_9ce4_8422_2325;
-
-fn fold_byte(h: u64, b: u8) -> u64 {
-    (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)
-}
-
-fn fold_bit(h: u64) -> u8 {
-    (h ^ h >> 32 ^ h >> 17) as u8
-}
-
 /// ページ表を大きなロックなしで読んでいるしるし (PageTable::reading)
 pub struct Reading<'a>(&'a PageTable);
 
@@ -2444,10 +2417,6 @@ impl Drop for Reading<'_> {
 pub struct PageTable {
     root: *mut u64,
     vmas: BTreeMap<usize, Vma>,
-    /// 名前 (写したファイルのパス) のある領域を足した数と、名前の上のディレクトリのまとめ (名前の数がいくつのときのものか、dir_bit の
-    /// 印): 名前を変えたとき、かかわりのない表の領域をなめない (rename_vmas)
-    named: u64,
-    name_dirs: (u64, [u64; 4]),
     /// 大きなロックなしでこの表を読み書きしている CPU の数 (copy_out_nofault、fast_fault)。
     /// ページを手放す前に 0 になるのを待つ (quiesce)
     fast_users: AtomicUsize,
@@ -3540,7 +3509,7 @@ impl PageTable {
         let root = kalloc::alloc()? as *mut u64;
         init_root(root);
         TABLES.fetch_add(1, Ordering::Relaxed);
-        Some(Self { root, vmas: BTreeMap::new(), named: 0, name_dirs: (0, [0; 4]), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), edits: AtomicUsize::new(0), uneven: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0), commit: 0, guards: 0, files: crate::mappers::Seat::new() })
+        Some(Self { root, vmas: BTreeMap::new(), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), edits: AtomicUsize::new(0), uneven: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0), commit: 0, guards: 0, files: crate::mappers::Seat::new() })
     }
 
     /// exit で (大きなロックを持って、自分だけの表に。このあとすぐ捨てること): ページとテーブルを返すのは、この CPU が
@@ -4408,45 +4377,30 @@ impl PageTable {
         let name = if name.text().len() > crate::home::LONG { same().unwrap_or(name) } else { name };
         if let Some(v) = self.vmas.get_mut(&start) {
             v.name = Some(name);
-            self.named += 1;
         }
     }
 
-    /// 写したもののところを f で書きかえる (proc::turn)。dirs (dir_bit) のどれかの下の名前がなければなめない (空ならいつもなめる)。
-    /// 写しが持っている開いたもの (Vma::file) は open に。変わる (apply なら変えた) ものがあれば true
-    #[allow(clippy::type_complexity)]
-    pub fn turn_vmas(&mut self, dirs: &[u8], f: &dyn Fn(&Spot, (usize, u64)) -> Option<Spot>, open: &mut dyn FnMut(&crate::file::FileRef) -> bool, apply: bool) -> bool {
+    /// 番地 from からの n この領域の、写したものの名前 (と、写しが持っている開いたもの Vma::file) が古ければ r.0 を true に、apply なら直す
+    /// (file::settle と同じ)。つづきがあれば、そのはじめの番地
+    pub fn settle(&mut self, from: usize, n: usize, apply: bool, r: &mut (bool, bool)) -> Option<usize> {
         let _m = self.mutating();
-        if self.name_dirs.0 != self.named {
-            let mut sum = [0u64; 4];
-            for n in self.vmas.values().filter_map(|v| v.name.as_deref()) {
-                each_dir_bit(n.text(), |b| sum[b as usize / 64] |= 1 << (b % 64));
-            }
-            self.name_dirs = (self.named, sum);
-        }
-        if !dirs.is_empty() && !dirs.iter().any(|&b| self.name_dirs.1[b as usize / 64] >> (b % 64) & 1 != 0) {
-            return false;
-        }
-        let mut hit = false;
+        // 続きの領域は、直した名前も分けあう
         let mut last: Option<alloc::rc::Rc<Spot>> = None;
-        for v in self.vmas.values_mut() {
-            let Backing::File { ino, .. } = &v.back else { continue };
-            if let Some(new) = v.name.as_deref().and_then(|n| f(n, ino.id())) {
-                hit = true;
+        let mut rest = self.vmas.range_mut(from..);
+        for (_, v) in rest.by_ref().take(n) {
+            if let Some(name) = v.name.as_mut().filter(|n| n.stale()) {
+                r.0 = true;
                 if apply {
-                    let same = last.take().filter(|l| l.same(&new));
-                    last = Some(same.unwrap_or_else(|| alloc::rc::Rc::new(new)));
-                    v.name = last.clone();
+                    let new = name.now().into_owned();
+                    *name = last.take().filter(|l| l.same(&new)).unwrap_or_else(|| new.into());
+                    last = Some(name.clone());
                 }
             }
-            if let Some(of) = &v.file {
-                hit |= open(of);
+            if let Some(f) = &v.file {
+                crate::file::settle(f, apply, r);
             }
         }
-        if hit && apply {
-            self.named += 1;
-        }
-        hit
+        rest.next().map(|(&at, _)| at)
     }
 
     /// start から始まる、まだふれていないファイルの領域に、再配置 (Vma::fix) をつける
@@ -4523,7 +4477,7 @@ impl PageTable {
                 p(PROT_WRITE, 'w'),
                 p(PROT_EXEC, 'x'),
                 if v.shared { 's' } else { 'p' },
-                v.name.as_deref().map_or("(anon)", |n| crate::home::plain(n.text()))
+                v.name.as_deref().map_or("(anon)".into(), |n| n.name())
             )
         };
         if let Some((s, v)) = self.find(va) {
@@ -4557,7 +4511,7 @@ impl PageTable {
                 Backing::Anon => (s as u64, (0, 0), 0, None),
             };
             let name = match v.name.as_deref() {
-                Some(f) => alloc::format!("/{}", crate::home::plain(f.text())),
+                Some(f) => alloc::format!("/{}", f.name()),
                 None if s < n.brk && v.end > n.start_brk => "[heap]".into(),
                 None if s <= n.start_stack && v.end >= n.start_stack && n.start_stack != 0 => "[stack]".into(),
                 None if s == n.vdso && n.vdso != 0 => "[vdso]".into(),
@@ -4845,7 +4799,6 @@ impl PageTable {
         pte_new();
         self.note(b'm', dst, new.end, new.prot);
         self.last_end = new.end;
-        self.named += new.name.is_some() as u64;
         let acct = new.acct;
         self.vmas.insert(dst, new);
         if acct {
@@ -6271,7 +6224,6 @@ impl PageTable {
                 // 空いているところなので、外すもの (unmap_inner) はない
                 self.note(b'm', va, end, prot);
                 self.last_end = end;
-                self.named += name.is_some() as u64;
                 self.map_file(&back);
                 self.vmas.insert(va, Vma { _seen: Counted::new(&back), end, prot, shared: false, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct, noreserve, shmem: false, ra: 0, fix: None, guard: None, special: Special::No });
                 if acct {
@@ -6435,7 +6387,6 @@ impl PageTable {
         self.files.inherit(&parent.files);
         self.vmas = vmas;
         self.guards = parent.guards;
-        self.named += 1;
         self.charge(pages as isize);
         Some(())
     }
