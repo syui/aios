@@ -29,6 +29,11 @@ SECTIONS
     .data : ALIGN(4096) {
         _sdata = .;
         *(.data .data.*)
+        /* 通ったところの数 (cov.rs。ふだんは空) */
+        __start___sancov_cntrs = .;
+        KEEP(*(__sancov_cntrs))
+        __stop___sancov_cntrs = .;
+        KEEP(*(__sancov_pcs))
         /* ファイル (Image) の終わりを 4 KiB にそろえる (PE の SizeOfRawData) */
         . = ALIGN(4096);
         _edata = .;
@@ -47,5 +52,5 @@ SECTIONS
     . = ALIGN(4096);
     __kernel_end = .;
 
-    /DISCARD/ : { *(.eh_frame*) }
+    /DISCARD/ : { *(.init_array .init_array.*) *(.eh_frame*) }
 }

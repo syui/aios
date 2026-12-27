@@ -30,6 +30,12 @@ fn main() {
         println!("cargo:rustc-cfg=aios_yield");
     }
     println!("cargo::rustc-check-cfg=cfg(aios_yield)");
+    // どこを通ったかを数える (cov.rs。test/fuzz.py --cov。RUSTFLAGS も要る: 使い方は test/fuzz.py)
+    println!("cargo:rerun-if-env-changed=AIOS_COV");
+    if std::env::var("AIOS_COV").is_ok_and(|v| !v.is_empty()) {
+        println!("cargo:rustc-cfg=aios_cov");
+    }
+    println!("cargo::rustc-check-cfg=cfg(aios_cov)");
     println!("cargo:rerun-if-env-changed=AIOS_NVIDIA");
     if let Some(o) = std::env::var("AIOS_NVIDIA").ok().filter(|v| !v.is_empty()) {
         let o = fs::canonicalize(&o).unwrap_or_else(|e| panic!("AIOS_NVIDIA={o}: {e} (kernel/nvidia/build.sh で建てる)"));

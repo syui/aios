@@ -38,7 +38,8 @@ mkdir -p /w
 echo "slowdisk: end"
 poweroff -f
 """ % ("cat /junk > /dev/null\n/t/slowdisk /w %d 1 %d %s /junk" % (secs, 500 if mapped == "msync" else 1000 if kvm else 2000, mapped) if mapped else
-       "/t/slowdisk /w %d %d %d again" % (secs, who, 1000 if kvm else 1500) if again else
+       # (はじめの fsync は、書きなおす人がその前にためたものを待つ。Linux は 4 人で 5.1 秒)
+       "/t/slowdisk /w %d %d 2500 again" % (secs, who) if again else
        "/t/slowdisk /w %d %d %d\nrm -r /w/*\n/t/slowdisk /w %d 4 %d wide" % (secs, who, 1000 if kvm else 5000, secs // 2, 1000 if kvm else 2000))
 
 
@@ -46,7 +47,8 @@ def main():
     os.makedirs(lc.out, exist_ok=True)
     kernel, img = lc.vm.kernel(), lc.build("slowdisk", junk=400 if mapped else 0, mkfs=sys.argv[3:])
     slow = os.environ.get("AIOS_SLOWDISK", "throttling.bps-write=%d,throttling.iops-write=%d" % ((50000000, 1000) if again else (3000000 if mapped else 10000000, 150)))
-    drive = lambda d: ["-drive", "if=none,id=d,format=raw,file=%s,%s" % (d, slow), "-device", "virtio-blk-pci,drive=d", *(["-m", "1G"] if mapped else [])]
+    # cache=unsafe: ディスクの速さは throttling だけで決める (ゲストの flush のたびに、動かしている機械のディスクを待たないように)
+    drive = lambda d: ["-drive", "if=none,id=d,format=raw,cache=unsafe,file=%s,%s" % (d, slow), "-device", "virtio-blk-pci,drive=d", *(["-m", "1G"] if mapped else [])]
     text = lc.boot(kernel, img, drive, lambda b: b"slowdisk: end" in b or b"end Kernel panic" in b, secs + secs // 2 + 300)
     open(os.path.join(lc.out, "run.log"), "w").write(text)
     os.remove(img)

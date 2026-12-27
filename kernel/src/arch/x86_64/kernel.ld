@@ -58,6 +58,11 @@ SECTIONS
     .data : AT(ADDR(.data) - KTEXT) ALIGN(4096) {
         _sdata = .;
         *(.data .data.*)
+        /* 通ったところの数 (cov.rs。ふだんは空) */
+        __start___sancov_cntrs = .;
+        KEEP(*(__sancov_cntrs))
+        __stop___sancov_cntrs = .;
+        KEEP(*(__sancov_pcs))
         . = ALIGN(8);
         _got_start = .;
         *(.got .got.*)
@@ -81,5 +86,5 @@ SECTIONS
     . = ALIGN(4096);
     __kernel_end = .;
 
-    /DISCARD/ : { *(.eh_frame*) }
+    /DISCARD/ : { *(.init_array .init_array.*) *(.eh_frame*) }
 }
