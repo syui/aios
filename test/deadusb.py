@@ -48,6 +48,7 @@ class Disk:
 
     def __init__(self, path, f, rule, stall):
         self.log, self.f, self.rule, self.stall, self.seen = [], f, rule, stall, {}
+        self.late = 0  # 答えなかったもののうち、いちばん遅く答えたのは、stall より何秒あとか (この箱が忙しいと)
         self.cache, self.lock = [], threading.Lock()  # flush していない書き: (番地, 前の中身, 中身)
         self.s = socket.socket(socket.AF_UNIX)
         self.s.bind(path)
@@ -88,7 +89,7 @@ class Disk:
                 self.log.append((time.time(), typ, off))
                 k = (typ, off // MB)
                 self.seen[k] = self.seen.get(k, 0) + 1
-                what = self.rule(self, typ, off // MB, self.seen[k])
+                what, came = self.rule(self, typ, off // MB, self.seen[k]), time.time()
                 if what == "stall":
                     time.sleep(self.stall)
                 with self.lock:
@@ -105,6 +106,8 @@ class Disk:
                 if typ != READ or what == "error":
                     data = b""
                 c.sendall(struct.pack(">IIQ", 0x67446698, 5 if what == "error" else 0, handle) + data)
+                if what == "stall":
+                    self.late = max(self.late, time.time() - came - self.stall)
 
     def power(self, r=None):
         """電気が切れた: flush していない書きは、消えるか (r があれば、ところどころ) 残るか。消えた数"""
@@ -370,8 +373,9 @@ def files(kernel, hc, cut=False):
     if disk.stalls < 4:
         bad.append("only %d %s" % (disk.stalls, "cuts" if cut else "requests got no answer"))
     gap = re.search(r"the others waited (\d+) ms", text)
-    if not gap or int(gap.group(1)) > 2000:
-        bad.append("another process stood still for %s ms" % (gap.group(1) if gap else "?"))
+    # 時間切れから、サーバーが答えるまでは、QEMU が止まっている (このファイルのはじめ)。答えの遅れた分は、カーネルのせいではない
+    if not gap or int(gap.group(1)) > 2000 + disk.late * 1000:
+        bad.append("another process stood still for %s ms (the server was %d ms late)" % (gap.group(1) if gap else "?", disk.late * 1000))
     c = subprocess.run(["e2fsck", "-fn", f], env=ENV, capture_output=True, text=True)
     if c.returncode:
         bad.append("e2fsck: " + c.stdout[-300:])
@@ -381,7 +385,7 @@ def files(kernel, hc, cut=False):
             q = os.path.join(out, "dump-" + hc, *([] if linux else ["w"]), "f%d-%d" % (p, i))
             if not os.path.exists(q) or open(q, "rb").read() != bytes([97 + (p * 40 + i) % 26]) * ((i % 8 + 1) << 13):
                 bad.append("f%d-%d is wrong" % (p, i))
-    return tell("files %s (%d %s)" % (hc, disk.stalls, "cuts" if cut else "requests without an answer"), text, bad[:5])
+    return tell("files %s (%d %s, the others waited %s ms)" % (hc, disk.stalls, "cuts" if cut else "requests without an answer", gap.group(1) if gap else "?"), text, bad[:5])
 
 
 def cable(kernel, hc):
