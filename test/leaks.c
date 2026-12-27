@@ -52,9 +52,21 @@ static int lis(int family, int port, int reuse) {
 }
 static void plain(int i) { close(lis(AF_INET, 0, 0)); }
 static void six(int i) { close(lis(AF_INET6, 0, 0)); }
-static void fixed(int i) { close(lis(AF_INET, 7100 + i % 3, 0)); }
+// k 番めの、だれも使っていないポート (前のテストの受け手がのこっていることがある)
+static int port(int k) {
+    static int p[4], next = 7300;
+    while (!p[k]) {
+        struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(++next)};
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        if (!bind(s, (void *)&a, sizeof a) && !listen(s, 1))
+            p[k] = next;
+        close(s);
+    }
+    return p[k];
+}
+static void fixed(int i) { close(lis(AF_INET, port(i % 3), 0)); }
 static void group(int i) {
-    int a = lis(AF_INET, 7200, 1), b = lis(AF_INET, 7200, 1);
+    int a = lis(AF_INET, port(3), 1), b = lis(AF_INET, port(3), 1);
     close(a), close(b);
 }
 static void shut(int i) {
