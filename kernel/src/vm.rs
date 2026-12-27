@@ -29,6 +29,7 @@
 // スワップ: 自分だけの領域 (MAP_SHARED でない) の、ほかと共有していないページを追い出せる。
 // 選ぶのは clock: AF (アクセスフラグ) を落としておき、次に見たときにまだ落ちていれば追い出す。
 // AF が落ちたページに触れるとアクセスフラグのフォールトになり、fault_page が立てなおす。
+use crate::cell::StoreMb;
 use crate::cell::Bkl;
 use crate::heap::Bag;
 use crate::home::Spot;
@@ -2591,7 +2592,7 @@ impl Drop for Alone {
     fn drop(&mut self) {
         // SAFETY: Mutating と同じく、表はそのあいだ動かない
         let pt = unsafe { &*self.pt };
-        pt.alone.store(0, Ordering::SeqCst);
+        pt.alone.store_mb(0);
         crate::proc::wakeup(&raw const pt.uneven as usize);
     }
 }
@@ -4624,7 +4625,7 @@ impl PageTable {
     fn alone(&mut self) -> Alone {
         let _m = self.mutating();
         self.dropped = Vec::new();
-        self.alone.store(crate::proc::try_current().map_or(0, |p| p.pid), Ordering::SeqCst);
+        self.alone.store_mb(crate::proc::try_current().map_or(0, |p| p.pid));
         Alone { pt: self, _m }
     }
 
@@ -6661,7 +6662,7 @@ impl PageTable {
 
     // [lockless]
     fn write_leave(&self) {
-        self.fwriter.store(0, Ordering::SeqCst);
+        self.fwriter.store(0, Ordering::Release);
         self.fast_users.fetch_sub(1, Ordering::SeqCst);
     }
 
@@ -7472,7 +7473,7 @@ impl PageTable {
 
     pub fn activate(&self) {
         let a = &ACTIVE_ROOT[crate::smp::id()];
-        a.store(SWITCHING, Ordering::SeqCst);
+        a.store_mb(SWITCHING);
         set_user_root(self.root_pa());
         a.store(self.root_pa(), Ordering::Release);
         // ほかのアドレス空間へ: Spectre v2 のファームウェアの手当て (Linux の switch_mm の arm64_apply_bp_hardening)

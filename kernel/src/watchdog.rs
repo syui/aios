@@ -238,6 +238,6 @@ impl FileOps for Dev {
                 ping();
             }
         }
-        OPEN.store(false, Ordering::SeqCst);
+        OPEN.store(false, Ordering::Release);
     }
 }

@@ -9,6 +9,8 @@
 #      行に「lockless-ok: わけ」)。名前だけで引くので、同じ名前の関数がほかにあれば、それも通る (おおまか)
 #   3. 入口 (ROOTS: trap.rs が BKL を取る前と放したあとに呼ぶもの) には印がある
 #   4. 印のあるものは、入口から印のあるものを呼んでたどりつく (古い印をためない)
+#   5. (印のないものも) store に SeqCst を書かない。「自分の印を立ててから、相手の印を見る」なら cell::StoreMb の store_mb で、
+#      おろすだけなら Release: ARM の STLR と LDAR だけの順を QEMU の TCG が守らず、ext4 のロックを 2 人で持って panic した
 # 見ないもの: かくれた drop (Option に None を入れる、Vec を落とすなど)。それは、印のある関数を書くときに見ること。
 #   python3 test/lockless.py        しくじった数を終了コードで (CI の kernel.json のところ)
 import os
@@ -195,6 +197,13 @@ def check(arch):
     for file, r in ROOTS:
         if not any(f["marked"] and f["file"] == file for f in by_name.get(r, [])):
             errs.append("root %s in %s is not marked [lockless]" % (r, file))
+    for path in sorted({f["path"] for f in fns}):
+        # x86 だけのもの (xchg になる) と、store_mb の中はよい
+        if arch != "aarch64" or path.endswith("cell.rs") or os.sep + "gpu" + os.sep in path:
+            continue
+        for i, text in enumerate(open(path, encoding="utf-8"), 1):
+            if re.search(r"\.store\(.*\bSeqCst\)", text.split("//")[0]):
+                errs.append("%s:%d: a SeqCst store does not order the loads after it everywhere (store_mb, or Release)" % (os.path.basename(path), i))
     marked = [f for f in fns if f["marked"]]
     for f in marked:
         # 中の関数 (fn の中の fn) は、それぞれの印で見る: ここでは外の本体だけを行で見る

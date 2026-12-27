@@ -5,6 +5,7 @@
 // ext4 のジャーナル (jbd2) を使う: メタデータはジャーナルに書いてから本当の場所へ
 // (data=ordered: ファイルの中身は先に直接)。マウントのときに残っていれば再生する (jbd2.rs)。
 // htree で索引のついたディレクトリは、索引を保ったまま名前を足す (htree.rs)。
+use crate::cell::StoreMb;
 use crate::kalloc;
 use crate::lastwords::Wait;
 use crate::memlayout::PGSIZE;
@@ -208,7 +209,7 @@ impl Drop for BookGuard {
             } else {
                 let c = crate::smp::id();
                 BOOKS_HELD[c].store(BOOKS_HELD[c].load(Ordering::Relaxed) & !(1 << l.rank), Ordering::Relaxed);
-                l.owner.store(0, Ordering::SeqCst);
+                l.owner.store_mb(0);
                 if l.waiting.load(Ordering::SeqCst) != 0 {
                     crate::smp::sev();
                 }
@@ -237,7 +238,7 @@ static MAP_EDIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool
 /// 印を立ててから、どの CPU も引いていないのを待ち、終わるまで新しく引かせない
 // [lockless]
 fn map_edit<T>(f: impl FnOnce() -> T) -> T {
-    MAP_EDIT.store(true, Ordering::SeqCst);
+    MAP_EDIT.store_mb(true);
     let mut w = Wait::new();
     for r in &MAP_READERS {
         while r.0.load(Ordering::SeqCst) != 0 {
@@ -245,7 +246,7 @@ fn map_edit<T>(f: impl FnOnce() -> T) -> T {
         }
     }
     let r = f();
-    MAP_EDIT.store(false, Ordering::SeqCst);
+    MAP_EDIT.store(false, Ordering::Release);
     r
 }
 
@@ -2758,11 +2759,11 @@ impl ExtFs {
         let me = &MAP_READERS[crate::smp::id()].0;
         let mut w = Wait::new();
         loop {
-            me.store(1, Ordering::SeqCst);
+            me.store_mb(1);
             if !MAP_EDIT.load(Ordering::SeqCst) {
                 break;
             }
-            me.store(0, Ordering::SeqCst);
+            me.store(0, Ordering::Release);
             while MAP_EDIT.load(Ordering::Relaxed) {
                 w.spin();
             }

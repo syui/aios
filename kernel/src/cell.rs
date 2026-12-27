@@ -53,6 +53,30 @@ impl<T> Bkl<T> {
     }
 }
 
+/// 書いたものを、そのあとの読みより先に、ほかの CPU に見せる (Linux の smp_store_mb)。「自分の印を立ててから、相手の印を見る」ところ
+/// (どちらかがかならず気づく) は、store の SeqCst でなく、これで: ARM の STLR と LDAR だけの順は、QEMU の TCG が守らない (書きが CPU の
+/// 中にたまったまま、先に読む。8.2 の x86_64 で、12 回に 1 回ひっくりかえった)。aarch64 のほんものの CPU では、どちらでも同じ
+pub trait StoreMb {
+    type V;
+    fn store_mb(&self, v: Self::V);
+}
+
+macro_rules! store_mb {
+    ($($a:ident $v:ty),*) => {$(
+        impl StoreMb for core::sync::atomic::$a {
+            type V = $v;
+            #[inline(always)]
+            // [lockless]
+            fn store_mb(&self, v: $v) {
+                // lockless-ok: atomic の store
+                self.store(v, core::sync::atomic::Ordering::SeqCst);
+                crate::arch::after_store();
+            }
+        }
+    )*};
+}
+store_mb!(AtomicBool bool, AtomicU32 u32, AtomicUsize usize, AtomicU64 u64);
+
 /// 起動のとき (ほかの CPU を起こす前) にだけ書き、あとは読むだけのもの: DTB の写し、機器の番地、RAM の大きさなど。
 /// 読むのにロックはいらない (もう変わらないので)。ほかの CPU が動きだしてから書けば、Bkl と同じく呼んだ場所を知らせる
 pub struct Early<T>(UnsafeCell<T>);

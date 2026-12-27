@@ -1,4 +1,5 @@
 // 開いたファイル (fd の向こう側)
+use crate::cell::StoreMb;
 use crate::arch::abi;
 use crate::tty::{self, TtyRef};
 use crate::memlayout::PGSIZE;
@@ -140,7 +141,7 @@ static QUIET: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize:
 
 /// リースの数が n になった
 pub fn set_leases(n: usize) {
-    LEASES.store(n + QUIET.load(core::sync::atomic::Ordering::Relaxed), core::sync::atomic::Ordering::SeqCst);
+    LEASES.store_mb(n + QUIET.load(core::sync::atomic::Ordering::Relaxed));
 }
 
 /// 持っているあいだ、大きなロックなしの open (fast_open、fastdir) に、新しく開かせない: 開いている口を数えてから、リースを置く、

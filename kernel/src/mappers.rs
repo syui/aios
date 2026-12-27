@@ -8,6 +8,7 @@
 // 番号の hash で 2 ビット: Bloom filter) を、1 列に並べて持つ。ビットがなければ、写していない。あれば、写しているかもしれないので、その領域を見る。
 // 印は、領域を置く前につける (大きなロックなしの mmap も)。munmap では消さず、見に行ってなかったときに、つけなおす (PageTable::files_again)。
 
+use crate::cell::StoreMb;
 use crate::cell::Bkl;
 use crate::proc::{Mm, Shared};
 use crate::vm::PageTable;
@@ -48,7 +49,7 @@ impl Marks {
     }
 
     fn copy(&self, from: &Marks) {
-        self.0.iter().zip(&from.0).for_each(|(a, b)| a.store(b.load(Ordering::SeqCst), Ordering::SeqCst));
+        self.0.iter().zip(&from.0).for_each(|(a, b)| a.store_mb(b.load(Ordering::SeqCst)));
     }
 }
 

@@ -44,7 +44,7 @@ impl<T> SpinLock<T> {
 
     /// 持っている CPU がもう動かないときに外す (カーネルが落ちたあとの lastwords.rs だけ)
     pub fn force_unlock(&self) {
-        self.locked.store(false, Ordering::SeqCst);
+        self.locked.store(false, Ordering::Release);
     }
 
     /// 取れたら Some (取れなければ待たない。println のように、どこからでも呼ばれるところ用)

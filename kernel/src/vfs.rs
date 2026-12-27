@@ -1,4 +1,5 @@
 // VFS: ファイルシステムの共通の形と、パスの探索、マウント
+use crate::cell::StoreMb;
 use crate::cell::Bkl;
 use crate::home::{self, Spot, Text};
 use alloc::rc::Rc;
@@ -1998,7 +1999,7 @@ fn next_ver(dirs: bool) {
     use core::sync::atomic::Ordering::SeqCst;
     let v = MOUNTS_VER.fetch_add(1, SeqCst) + 1;
     if dirs {
-        DIRS_VER.store(v, SeqCst);
+        DIRS_VER.store_mb(v);
     }
 }
 
@@ -2350,11 +2351,11 @@ impl View {
 
     /// 表 l に合わせる (大きなロックの中で)
     fn refresh(&self, l: &Table) {
-        use core::sync::atomic::Ordering::SeqCst;
+        use core::sync::atomic::Ordering::{Release, SeqCst};
         self.seq.fetch_add(1, SeqCst);
-        self.many.store(l.len() > self.at.len(), SeqCst);
+        self.many.store(l.len() > self.at.len(), Release);
         for (i, slot) in self.at.iter().enumerate() {
-            slot.store(l.get(i).map_or(0, |m| ino_key(m.at)), SeqCst);
+            slot.store(l.get(i).map_or(0, |m| ino_key(m.at)), Release);
         }
         self.seq.fetch_add(1, SeqCst);
     }
@@ -2925,7 +2926,7 @@ fn sweep() {
     let marks = || loose().fold(0, |b, m| b | 1 << (m.id % 64));
     // めじるしを先に: 使っている人を数えるあいだに、大きなロックなしの close が手放したものも、つぎの片づけで見る
     LOOSE.fetch_or(dead.iter().flat_map(|t| t.iter()).fold(marks(), |b, m| b | 1 << (m.id % 64)), SeqCst);
-    SWEEP.store(false, SeqCst);
+    SWEEP.store_mb(false);
     if !dead.is_empty() || !LIMBO.get().is_empty() {
         // 表から引いて開く途中のものが、数えられるまで待つ
         let _quiet = crate::file::Quiet::new();
@@ -2957,7 +2958,7 @@ fn sweep() {
         }
         settle(limbo);
     }
-    LOOSE.store(marks(), SeqCst);
+    LOOSE.store_mb(marks());
     if gone.is_empty() {
         return;
     }
@@ -3957,7 +3958,7 @@ static FLUSH_WANTED_FAST: core::sync::atomic::AtomicBool = core::sync::atomic::A
 /// いれば次の回を始める。書いている途中なら、印を見て、その回のあとに眠らずにもう 1 回)
 // [lockless]
 pub fn kick_flusher_lockless() {
-    FLUSH_WANTED_FAST.store(true, core::sync::atomic::Ordering::SeqCst);
+    FLUSH_WANTED_FAST.store_mb(true);
     crate::smp::defer_wake(flusher_chan());
 }
 
@@ -4229,7 +4230,7 @@ extern "C" fn flusher() -> ! {
     use core::sync::atomic::Ordering::Relaxed;
     loop {
         *FLUSH_WANTED.get() = false;
-        FLUSH_WANTED_FAST.store(false, core::sync::atomic::Ordering::SeqCst);
+        FLUSH_WANTED_FAST.store_mb(false);
         *CLEAN_NOW.get() = CLEAN_WANTED.swap(false, Relaxed);
         FLUSH_PASSES.get().0 += 1;
         counted(|| {

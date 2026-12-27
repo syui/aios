@@ -227,6 +227,9 @@ vm::UNMAPPED から drop_unmapped が。Linux の delayed_fput の考え)。
 - **大きなロックの持ち主の表**: スケジューラと lock は、大きなロックを持つ CPU の使っているページ表 (smp::bkl_pt) と
   fd の表 (smp::bkl_files) を置く。ロックなしで変える側は印 (fwriter、smp::FILES_WRITING) を立ててからそれを見て、自分
   の表なら待つ。大きなロックの側は置いてから印が消えるのを待つ。どちらかがかならず相手を見る
+- 「自分の印を立ててから、相手の印を見る」の印は、store の SeqCst でなく cell::StoreMb の `store_mb` (Linux の smp_store_mb) か、fetch_add
+  などで立てる。QEMU の TCG は、ARM の STLR のあとの LDAR を先に読むことがあり (12 回に 1 回)、ext4 のロックを、ひとりで持つ人といっしょに持つ
+  人が両方取って、rename と open を重ねると数分で panic した (本物の CPU と x86_64 では起きない)。store の SeqCst は test/lockless.py がとめる
 - 相手を待つのは 1 度だけ少し (vm::spin_until、500 µs まで) で、だめならふつうの道へ
 - 起こしは smp::defer_wake (次に大きなロックを放すものが起こす)。大きなロックを放してする仕事は smp::unlocked (中は
   ロックなしの道のものだけ)

@@ -105,6 +105,11 @@ pub fn dma_rmb() {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// SeqCst の store (xchg) は、それだけで、そのあとの読みより先 (cell::StoreMb)
+#[inline(always)]
+// [lockless]
+pub fn after_store() {}
+
 /// ほかの CPU とのあいだで、前の読み書きを後ろのものより先に (Linux の smp_mb)
 #[inline(always)]
 // [lockless]

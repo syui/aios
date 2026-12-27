@@ -16,8 +16,16 @@ pub fn dma_rmb() {
     unsafe { asm!("dmb ld") };
 }
 
+/// SeqCst の store (STLR) を、そのあとの読みより先に (cell::StoreMb)
+#[inline(always)]
+// [lockless]
+pub fn after_store() {
+    smp_mb();
+}
+
 /// ほかの CPU とのあいだで、前の読み書きを後ろのものより先に (Linux の smp_mb)
 #[inline(always)]
+// [lockless]
 pub fn smp_mb() {
     unsafe { asm!("dmb ish") };
 }

@@ -14,6 +14,7 @@
 // たしかめは test/membarrier.c
 //
 // 同じ頼みで、ほかの CPU を安全なところに止めておくこともできる (stopped: Linux の stop_machine)
+use crate::cell::StoreMb;
 use crate::smp::{id, idle, online, target};
 use crate::vm::may_be_loaded;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
@@ -74,7 +75,7 @@ pub fn stopped<R>(f: impl FnOnce() -> R) -> R {
         return f();
     }
     crate::smp::fs_check_released();
-    STOP.store(id() + 1, Ordering::SeqCst);
+    STOP.store_mb(id() + 1);
     everywhere(0, With::Barrier, None);
     let r = f();
     STOP.store(0, Ordering::Release);
@@ -134,10 +135,10 @@ fn everywhere(root: usize, with: With, only: Option<usize>) {
     // 眠っている CPU は、起きるときにバリアを通る (smp::set_idle)
     for c in (0..online()).filter(|&c| c != me && only.is_none_or(|o| o == c) && there(c) && (sync || !idle(c))) {
         if sync {
-            ASK[c].sync.store(true, Ordering::SeqCst);
+            ASK[c].sync.store_mb(true);
         }
         if with == With::Rseq {
-            ASK[c].rseq.store(true, Ordering::SeqCst);
+            ASK[c].rseq.store_mb(true);
         }
         ASK[c].need.fetch_max(e, Ordering::SeqCst);
         wait |= 1 << c;

@@ -22,6 +22,7 @@
 // だれかが開くまで使わない。そばに
 // だれもいないサーバーは、電源を入れなおすまで戻らない。止まった機械の LAN アダプタが PAUSE を出しつづけて、同じスイッチの
 // ほかの機械まで止めることもある
+use crate::cell::StoreMb;
 use crate::spinlock::SpinLock;
 use core::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
@@ -358,7 +359,7 @@ fn stuck(cpu: usize, ns: u64) {
         return;
     }
     // println は、その CPU がロックを持っているかもしれないので、あとで
-    ASKED.store(cpu + 1, Ordering::SeqCst);
+    ASKED.store_mb(cpu + 1);
     crate::irq::send_nmi(cpu);
     spin_ns(2_000_000_000);
     stop_if_dying();
@@ -427,11 +428,11 @@ fn sum(b: &[u8]) -> u64 {
 /// たしかめ用: どの CPU も、割り込みを止めたまま止まる。ここの見張りも動かないので、起こしなおせるのは装置の番犬だけ。ほかの CPU を
 /// 止められない機械では、何もせずにもどる
 pub fn freeze() {
-    BY.store(crate::smp::id() + 1, Ordering::SeqCst);
+    BY.store_mb(crate::smp::id() + 1);
     if crate::irq::stop_others() {
         crate::halt();
     }
-    BY.store(0, Ordering::SeqCst);
+    BY.store_mb(0);
 }
 
 /// 残すところの、頭のうしろ

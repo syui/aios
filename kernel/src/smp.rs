@@ -15,6 +15,7 @@
 // x86_64 では ACPI の MADT にある LAPIC に、INIT と SIPI を送る。
 // 起きた CPU は boot.rs と同じページ表で MMU を入れ、自分のスタックでスケジューラに入る。
 // TPIDR_EL1 (x86_64 は GS の指すところ) に CPU の番号を入れておく。
+use crate::cell::StoreMb;
 use alloc::vec::Vec;
 use crate::cell::Line;
 use crate::lastwords::Wait;
@@ -347,7 +348,7 @@ pub fn files_box(files: usize) -> &'static AtomicUsize {
 /// 大きなロックの持ち主がいまのプロセスの fd の表を使う: BKL_FILES を置いて、その表のロックなしの close を待つ
 fn own_user_files() {
     let f = USER_FILES[id()].load(Ordering::Relaxed);
-    BKL_FILES.store(f, Ordering::SeqCst);
+    BKL_FILES.store_mb(f);
     if f != 0 {
         core::sync::atomic::fence(Ordering::SeqCst);
         let b = files_box(f);
@@ -373,7 +374,7 @@ pub fn bkl_files() -> usize {
 /// 大きなロックの持ち主がいまのプロセスの表を使う: BKL_PT を置いて、その表のロックなしの書き手を待つ
 fn own_user_pt() {
     let pt = USER_PT[id()].load(Ordering::Relaxed);
-    BKL_PT.store(pt, Ordering::SeqCst);
+    BKL_PT.store_mb(pt);
     if pt != 0 {
         core::sync::atomic::fence(Ordering::SeqCst);
         crate::vm::wait_writer(pt);
@@ -459,8 +460,8 @@ fn release(now: u64) {
             longest(s.1.load(Ordering::Relaxed), s.0.load(Ordering::Relaxed), now);
         }
     }
-    BKL_PT.store(0, Ordering::SeqCst);
-    BKL_FILES.store(0, Ordering::SeqCst);
+    BKL_PT.store(0, Ordering::Release);
+    BKL_FILES.store(0, Ordering::Release);
     // 持っているあいだは、ほかのだれも書かないので、読んで書くだけでいい
     BKL.store(turn() + 1 << 8, Ordering::Release);
     // wfe で待っている CPU を起こす
@@ -621,12 +622,12 @@ fn fs_acquire_shared(mine: &AtomicUsize) {
     loop {
         if FS_OWNER.0.load(Ordering::SeqCst) == 0 && FS_WANT.load(Ordering::SeqCst) == 0 {
             // 自分の印を立ててから持ち主を見る (ひとりで持つ人は、持ち主を書いてから印を見る: どちらかがかならず気づく)
-            mine.store(1, Ordering::SeqCst);
+            mine.store_mb(1);
             if FS_OWNER.0.load(Ordering::SeqCst) == 0 {
                 break;
             }
             // ひとりで持とうとするものが先だった
-            mine.store(0, Ordering::SeqCst);
+            mine.store(0, Ordering::Release);
             sev();
         }
         if t0.is_none() {
