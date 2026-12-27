@@ -320,6 +320,11 @@ const PENDING: u8 = 0;
 const SENT: u8 = 1;
 const DONE: u8 = 2;
 
+/// SIGKILL を受けた人が、サーバーがもう読んだ要求の答えを待つ時間 (tick)。aios がえらんだちがい (fuse-killed-wait): Linux は答えまで
+/// ずっと待つので、答えないサーバーが 1 つあると、消せないプロセスと、終わらない PID の namespace (コンテナ) がのこる。待つ人が
+/// /dev/fuse の口を自分でも持っていれば、サーバーが死んでもつながりは切れない
+const KILLED_WAIT: u64 = 5 * crate::timer::HZ;
+
 /// だれの名前で送るか
 #[derive(Clone, Copy, PartialEq)]
 enum How {
@@ -344,6 +349,8 @@ struct Req {
     state: Cell<u8>,
     /// 待っている人がシグナルを受けた (読まれたら INTERRUPT を)
     interrupted: Cell<bool>,
+    /// 待つ人が SIGKILL で手放した。答えが来たら late で片づける
+    left: Cell<bool>,
     answer: RefCell<Option<Result<Vec<u8>, i64>>>,
     /// 待つ人のいない要求 (INIT、RELEASE): 答えたら (切れても) 呼ぶ
     end: End,
@@ -388,6 +395,9 @@ pub struct Conn {
     st: RefCell<St>,
     /// 終わっていない要求の数 (Waiting)
     waiting: Rc<Cell<u64>>,
+    /// SIGKILL された人が待ちきれなかった (KILLED_WAIT)。そのあと答えが来るまで、次の人は待たない (開いた口がいくつもあると、閉じるたびに
+    /// FLUSH を待つので)
+    mute: Cell<bool>,
 }
 
 struct St {
@@ -584,6 +594,7 @@ impl Conn {
             argvar,
             state: Cell::new(PENDING),
             interrupted: Cell::new(false),
+            left: Cell::new(false),
             answer: RefCell::new(None),
             end,
             _waiting: Waiting::new(&self.waiting),
@@ -660,7 +671,7 @@ impl Conn {
     }
 
     /// 答えを待つ: どのシグナルでも起き、サーバーが読んだあとなら INTERRUPT を送る。それからは SIGKILL でだけ起き、
-    /// まだ読まれていなければ取りさげて EINTR。読まれていれば (force の要求も) 答えまで待つ
+    /// まだ読まれていなければ取りさげて EINTR。読まれていれば (force の要求も) 答えまで、SIGKILL されていれば KILLED_WAIT まで待つ
     fn wait(&self, r: &Rc<Req>, force: bool) -> Result<Vec<u8>, i64> {
         let chan = req_chan(r);
         let done = || r.state.get() == DONE;
@@ -679,6 +690,8 @@ impl Conn {
             while !done() {
                 if crate::proc::sleep_killable(chan).is_err() {
                     if r.state.get() == PENDING {
+                        // (サーバーに写しているとちゅうなら、どの列にもいなくて、このあと読まれたことになる)
+                        r.left.set(true);
                         self.st.borrow_mut().pending.retain(|q| !Rc::ptr_eq(q, r));
                         return Err(-EINTR);
                     }
@@ -686,8 +699,20 @@ impl Conn {
                 }
             }
         }
+        let mut until = 0;
         while !done() {
-            crate::proc::sleep_nointr(chan);
+            if crate::proc::sleep_killable(chan).is_ok() {
+                continue;
+            }
+            if until == 0 {
+                until = crate::timer::ticks() + KILLED_WAIT;
+            }
+            if self.mute.get() || (!crate::proc::sleep_nointr_until(chan, until) && !done()) {
+                self.mute.set(true);
+                r.left.set(true);
+                self.st.borrow_mut().pending.retain(|q| !Rc::ptr_eq(q, r));
+                return Err(-EINTR);
+            }
         }
         r.answer.borrow_mut().take().unwrap_or(Err(-EIO))
     }
@@ -701,6 +726,53 @@ impl Conn {
             st.interrupts.push_back(r.clone());
         }
         self.kick();
+    }
+
+    /// 待つ人が手放した要求 (left) に、遅れて来た答え: もらった inode は FORGET で、開いた口は RELEASE で返す
+    fn late(self: &Rc<Self>, r: &Req, a: Result<Vec<u8>, i64>) {
+        let Ok(o) = a else { return };
+        let (op, nodeid, flags) = {
+            let m = r.msg.borrow();
+            (u32_at(&m, 4), u64_at(&m, 16), if m.len() >= IN_HEADER + 4 { u32_at(&m, IN_HEADER) } else { 0 })
+        };
+        let release = |op: u32, nodeid: u64, fh: u64| {
+            let mut a = Vec::with_capacity(24);
+            put64(&mut a, fh);
+            put32(&mut a, flags);
+            a.resize(24, 0);
+            if let Ok(r) = self.make(op, nodeid, &[&a], 0, false, How::NoCreds, Some(ignore_end)) {
+                self.queue(r);
+            }
+        };
+        let forget = |p: usize| {
+            if u64_at(&o, p) != 0 {
+                self.queue_forget(u64_at(&o, p), 1);
+            }
+        };
+        match op {
+            OPEN if o.len() >= 8 => release(RELEASE, nodeid, u64_at(&o, 0)),
+            OPENDIR if o.len() >= 8 => release(RELEASEDIR, nodeid, u64_at(&o, 0)),
+            CREATE if o.len() >= 136 => {
+                release(RELEASE, u64_at(&o, 0), u64_at(&o, 128));
+                forget(0);
+            }
+            LOOKUP | SYMLINK | MKNOD | MKDIR | LINK if o.len() >= 128 => forget(0),
+            READDIRPLUS => {
+                let mut p = 0;
+                while p + 152 <= o.len() {
+                    let nl = u32_at(&o, p + 144) as usize;
+                    // . と .. は、数に入れない
+                    if nl > NAME_MAX || p + 152 + nl > o.len() || nl == 0 {
+                        break;
+                    }
+                    if !matches!(&o[p + 152..p + 152 + nl], b"." | b"..") {
+                        forget(p);
+                    }
+                    p += (152 + nl + 7) & !7;
+                }
+            }
+            _ => {}
+        }
     }
 
     /// inode を忘れたことを知らせる (Linux の fuse_chan_queue_forget: 切れていれば何もしない)
@@ -721,6 +793,7 @@ impl Conn {
         self.st.borrow_mut().interrupts.retain(|q| !Rc::ptr_eq(q, r));
         match r.end {
             Some(f) => f(self, a),
+            None if r.left.get() => self.late(r, a),
             None => {
                 *r.answer.borrow_mut() = Some(a);
                 crate::proc::wakeup(req_chan(r));
@@ -1057,6 +1130,7 @@ fn dev_write(conn: &Rc<Conn>, src: &[u8]) -> Result<usize, i64> {
         return Ok(src.len());
     }
     conn.st.borrow_mut().processing.remove(&r.unique.get());
+    conn.mute.set(false);
     let body = &src[OUT_HEADER..];
     // 形のまちがい: 書いた人に EINVAL、待っている人に EIO
     let (werr, ans) = if error != 0 {
@@ -1594,6 +1668,7 @@ fn new_conn(o: Opts, blk: Option<((u32, u32), Kind, u32)>) -> Result<InodeRef, i
             no_rename2: false,
         }),
         waiting: Rc::new(Cell::new(0)),
+        mute: Cell::new(false),
     });
     // 根は rootmode で、属性はまだ覚えていない (はじめの stat で GETATTR: Linux の fuse_get_root_inode)
     let root = Node::new(&conn, ROOT_ID, Meta { ino: ROOT_ID, mode: rootmode, nlink: 1, ..Meta::default() });
