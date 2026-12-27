@@ -279,6 +279,7 @@ pub extern "C" fn kmain() -> ! {
     syscall::register(newmount::SYSCALLS, newmount::sys);
     syscall::register(sem::SYSCALLS, sem::sys);
     proc::register_exit_hook(sem::exit);
+    ns::register_ipc_gone(ipc::gone);
     ns::register_net_gone(|id| {
         gate::gone(id);
         netconf::gone(id);

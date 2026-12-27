@@ -4,41 +4,30 @@
 // 数を、みなのアドレス空間で数える: fork で増え、shmdt・munmap・exec・終わりで減り、munmap で領域が分かれれば増える
 // (Linux の shm_open / shm_close と同じ)。ちがい: Linux は fork と終わりでも shm_lpid と shm_dtime を変えるが、aios は
 // shmat と shmdt でだけ変える。IPC_RMID のときにつないでいるものがあれば、SHM_DEST の印をつけて鍵を IPC_PRIVATE に
-// (もう shmget で見つからない)、表は弱い参照だけを持ち、さいごの写しが外れたときに中身が消える (表の行は次に表を見る
-// ときに消す)。
+// (もう shmget で見つからない)、表は弱い参照だけを持ち、さいごの写しが外れたときに中身が消える (表の行は、番号で引いたときか、
+// あとで shmget がすこしずつ消す)。
 // PostgreSQL は、いつも小さなかたまりをとる (データのディレクトリの印: 前の postmaster がまだつないでいるかを shm_nattch で
 // 見る)。表は IPC の namespace ごと (CLONE_NEWIPC: 番号も 0 から。namespace がなくなれば、その表のかたまりも消える:
 // つないでいる写しは外れるまで残る。Linux の shm_exit_ns と同じ)
 use crate::cell::Bkl;
-use crate::ipc::Perm;
+use crate::ipc::{IPC_64, IPC_INFO, IPC_RMID, IPC_SET, IPC_STAT, Item, Perm, Tables};
 use crate::proc;
 use crate::vfs::{Inode, InodeRef};
 use alloc::collections::BTreeMap;
 use alloc::rc::{Rc, Weak};
+use core::ops::Bound::{Excluded, Unbounded};
 
 const EPERM: i64 = 1;
-const ENOENT: i64 = 2;
 const EFAULT: i64 = 14;
 const EACCES: i64 = 13;
-const EEXIST: i64 = 17;
 const ENOMEM: i64 = 12;
 const EIDRM: i64 = 43;
-const ENOSPC: i64 = 28;
 
-const IPC_PRIVATE: i32 = 0;
-const IPC_CREAT: u64 = 0o1000;
-const IPC_EXCL: u64 = 0o2000;
-const IPC_RMID: i64 = 0;
-const IPC_SET: i64 = 1;
-const IPC_STAT: i64 = 2;
-const IPC_INFO: i64 = 3;
 const SHM_LOCK: i64 = 11;
 const SHM_UNLOCK: i64 = 12;
 const SHM_STAT: i64 = 13;
 const SHM_INFO: i64 = 14;
 const SHM_STAT_ANY: i64 = 15;
-/// 古い形と分ける印 (musl や glibc が足すことがある。aarch64 はいつも 64 の形)
-const IPC_64: i64 = 0x100;
 
 const SHM_RDONLY: u64 = 0o10000;
 const SHM_RND: u64 = 0o20000;
@@ -58,21 +47,15 @@ const SHMMIN: usize = 1;
 /// arm64 の SHMLBA (asm-generic: ページの大きさ)
 const SHMLBA: usize = 4096;
 const PGSIZE: usize = 4096;
-/// 番号 = seq << 15 | 表の位置 (Linux の IPCMNI_SHIFT)。位置は使ったものの次から回して配る (ipc_idr_alloc の
-/// idr_alloc_cyclic。回る幅は max(使っている数 * 3 / 2, 64))
-const SEQ_SHIFT: u32 = 15;
-const MIN_CYCLE: usize = 64;
-
-enum Hold {
-    Live(InodeRef),
-    /// IPC_RMID したあと: 写しだけが中身を持つ
-    Dest(Weak<dyn Inode>),
-}
+/// 約束 (commit.rs) を数えない
+const SHM_NORESERVE: u64 = 0o10000;
 
 struct Seg {
     perm: Perm,
     size: usize,
-    ino: Hold,
+    /// 中身。IPC_RMID したあとは弱い参照だけ: 写しだけが中身を持つ
+    ino: Weak<dyn Inode>,
+    live: Option<InodeRef>,
     atime: i64,
     dtime: i64,
     ctime: i64,
@@ -81,129 +64,111 @@ struct Seg {
     lpid: u32,
 }
 
+impl Item for Seg {
+    fn perm(&self) -> &Perm {
+        &self.perm
+    }
+
+    fn perm_mut(&mut self) -> &mut Perm {
+        &mut self.perm
+    }
+}
+
 impl Seg {
-    fn inode(&self) -> Option<InodeRef> {
-        match &self.ino {
-            Hold::Live(i) => Some(i.clone()),
-            Hold::Dest(w) => w.upgrade(),
-        }
-    }
-
-    /// つないでいる写しの数
+    /// つないでいる写しの数: ino を写した領域の数 (アドレス空間ごとに 1 度: スレッドは同じ空間を持つ)
     fn nattch(&self) -> usize {
-        self.inode().map_or(0, |i| attaches(&i))
-    }
-
-    fn id(&self, idx: usize) -> i32 {
-        ((self.perm.seq as i32) << SEQ_SHIFT) + idx as i32
+        self.ino.upgrade().map_or(0, |i| crate::vm::file_maps(i.id(), |_| true))
     }
 }
 
-struct Table {
-    segs: BTreeMap<usize, Seg>,
-    last_idx: i64,
-    seq: u16,
-    /// この表の IPC の namespace (はじめからあるものは None)。なくなったら表ごと捨てる
-    ns: Option<Weak<crate::ns::Ipc>>,
+/// かたまりのファイルから: どの表のどこか (shmdt と、消えたものさがし)。つないだまま、ほかの IPC の namespace へ移っても、その
+/// namespace がなくなっても、外せる
+struct Place {
+    ns: u64,
+    idx: usize,
+    size: usize,
+    ino: Weak<dyn Inode>,
 }
 
-/// IPC の namespace の番号ごとの表
-static TABLES: Bkl<BTreeMap<u64, Table>> = Bkl::new(BTreeMap::new());
+type FileId = (usize, u64);
+static PLACES: Bkl<BTreeMap<FileId, Place>> = Bkl::new(BTreeMap::new());
+static TABLES: Bkl<Tables<Seg>> = Bkl::new(BTreeMap::new());
 
 /// いまのプロセスの IPC の namespace の表。眠ったあと (ユーザーのメモリを写したあとも) は取りなおす: そのあいだに、ほかの
 /// namespace ができたり消えたりすると動く
-fn table() -> &'static mut Table {
-    let all = TABLES.get();
-    // なくなった namespace の表 (かたまりの中身は、つないでいる写しが外れたときに消える)
-    all.retain(|_, t| t.ns.as_ref().is_none_or(|w| w.strong_count() > 0));
-    let (id, ns) = crate::ns::ipc();
-    let t = all.entry(id).or_insert_with(|| Table { segs: BTreeMap::new(), last_idx: -1, seq: 0, ns });
-    // IPC_RMID したもので、もうだれもつないでいないもの
-    t.segs.retain(|_, s| !matches!(&s.ino, Hold::Dest(_)) || s.nattch() > 0);
-    t
+fn table() -> &'static mut crate::ipc::Table<Seg> {
+    crate::ipc::Table::here(&TABLES)
 }
 
-/// ino を写した領域の数 (アドレス空間ごとに 1 度: スレッドは同じ空間を持つ)。ファイルの参照の数ではない (触れた
-/// ページもファイルを持つ)
-fn attaches(ino: &InodeRef) -> usize {
-    crate::vm::file_maps(ino.id(), |_| true)
+impl Place {
+    /// 表の行 (まだあれば)
+    fn seg(&self) -> Option<&'static mut Seg> {
+        TABLES.get().get_mut(&self.ns)?.items.get_mut(&self.idx).filter(|s| Weak::ptr_eq(&s.ino, &self.ino))
+    }
+}
+
+/// PLACES の、まわる針のつぎの 2 こを見て、もうないもの (IPC_RMID のあと、さいごの写しが外れた) を、表からも消す。1 つ作るたびに見れば、
+/// のこるのは、いまあるものの数まで
+fn sweep() {
+    static HAND: Bkl<FileId> = Bkl::new((0, 0));
+    for _ in 0..2 {
+        let all = PLACES.get();
+        let Some((&k, p)) = all.range((Excluded(*HAND.get()), Unbounded)).next().or_else(|| all.first_key_value()) else { return };
+        *HAND.get() = k;
+        if p.ino.strong_count() == 0 {
+            if let Some(t) = TABLES.get().get_mut(&p.ns).filter(|_| p.seg().is_some()) {
+                t.take(p.idx);
+            }
+            all.remove(&k);
+        }
+    }
+}
+
+/// 表の、もうないものをみな消す (4096 こまでなので、かるい)
+fn clean(t: &mut crate::ipc::Table<Seg>) {
+    let gone: alloc::vec::Vec<usize> = t.items.iter().filter(|(_, s)| s.ino.strong_count() == 0).map(|x| *x.0).collect();
+    gone.into_iter().for_each(|i| _ = t.take(i));
+}
+
+/// 番号からかたまり (なければ、古い番号なら、もう消えたものなら EINVAL)
+fn find(t: &mut crate::ipc::Table<Seg>, id: i64) -> Result<(usize, &mut Seg), i64> {
+    let idx = t.find(id)?;
+    t.items.get_mut(&idx).filter(|s| s.ino.strong_count() > 0).map(|s| (idx, s)).ok_or_else(crate::why::inval)
 }
 
 fn now() -> i64 {
     (crate::timer::stamp_ns() / 1_000_000_000) as i64
 }
 
-fn same(a: &InodeRef, b: &InodeRef) -> bool {
-    Rc::as_ptr(a) as *const u8 == Rc::as_ptr(b) as *const u8
-}
-
-/// 番号からかたまりの位置 (なければ、または古い番号なら EINVAL)
-fn find(t: &Table, id: i64) -> Result<usize, i64> {
-    if id < 0 {
-        return Err(crate::why::inval());
-    }
-    let idx = (id as usize) & ((1 << SEQ_SHIFT) - 1);
-    match t.segs.get(&idx) {
-        Some(s) if s.id(idx) as i64 == id => Ok(idx),
-        _ => Err(crate::why::inval()),
-    }
-}
-
-/// shmget(key, size, flags)。Linux の ipcget の順: IPC_PRIVATE はいつも新しく、鍵がなければ IPC_CREAT で作る
-/// (なければ ENOENT)、あれば IPC_CREAT | IPC_EXCL で EEXIST、大きさが足りなければ EINVAL、許しがなければ EACCES
+/// shmget(key, size, flags) (Linux の ipcget と newseg)
 fn shmget(key: i32, size: usize, flags: u64) -> Result<i64, i64> {
-    let t = table();
-    if key != IPC_PRIVATE {
-        if let Some((&idx, s)) = t.segs.iter().find(|(_, s)| s.perm.key == key && matches!(s.ino, Hold::Live(_))) {
-            if flags & IPC_CREAT != 0 && flags & IPC_EXCL != 0 {
-                return Err(-EEXIST);
-            }
-            if s.size < size {
-                return Err(crate::why::inval());
-            }
-            s.perm.check((flags & 0o777) as u32)?;
-            return Ok(s.id(idx) as i64);
-        }
-        if flags & IPC_CREAT == 0 {
-            return Err(-ENOENT);
-        }
+    if let Some(id) = table().by_key(key, flags, |s| size <= s.size)? {
+        return Ok(id);
     }
-    Perm::may_create()?;
-    // newseg
     if size < SHMMIN || size as u64 > SHMMAX {
         return Err(crate::why::inval());
     }
-    let pages = size.div_ceil(PGSIZE) as u64;
-    let total: u64 = t.segs.values().map(|s| s.size.div_ceil(PGSIZE) as u64).sum();
-    if total.saturating_add(pages) > SHMALL {
-        return Err(-ENOSPC);
+    sweep();
+    let t = table();
+    if t.items.len() >= SHMMNI {
+        clean(t);
     }
-    if t.segs.len() >= SHMMNI {
-        return Err(-ENOSPC);
-    }
-    // 位置: 前に配ったものの次から、空いているもの (回る幅の終わりまで行ったら 0 から。0 に戻ったら seq を進める)
-    let span = (t.segs.len() * 3 / 2).max(MIN_CYCLE).min(SHMMNI);
-    let start = ((t.last_idx + 1) as usize) % span;
-    let idx = (0..span).map(|i| (start + i) % span).find(|i| !t.segs.contains_key(i)).ok_or(-ENOSPC)?;
-    if idx as i64 <= t.last_idx {
-        t.seq = if (t.seq as u32 + 1) >= (1 << (31 - SEQ_SHIFT)) { 0 } else { t.seq + 1 };
-    }
-    t.last_idx = idx as i64;
-    let c = crate::cred::current();
-    let ino = crate::tmpfs::anon_file(c.euid, c.egid, 0o600, 0);
-    ino.truncate(size).map_err(|_| -ENOMEM)?;
-    let me = proc::current().tgid;
-    t.segs.insert(idx, Seg {
-        perm: Perm::new(key, t.seq, flags),
-        size,
-        ino: Hold::Live(ino),
-        atime: 0,
-        dtime: 0,
-        ctime: now(),
-        cpid: me,
-        lpid: 0,
-    });
-    Ok(t.segs[&idx].id(idx) as i64)
+    t.put(key, flags, SHMMNI, |perm| {
+        // 大きさは、mmap と同じ約束の中で (Linux の shmem_acct_size)
+        let pages = size.div_ceil(PGSIZE);
+        let reserve = flags & SHM_NORESERVE == 0 || !crate::commit::noreserve();
+        if reserve && !proc::current().pt().commit_ok(pages) {
+            return Err(-ENOMEM);
+        }
+        let live = crate::tmpfs::shared_anon(size, reserve);
+        let ino = Rc::downgrade(&live);
+        Ok(Seg { perm, size, ino, live: Some(live), atime: 0, dtime: 0, ctime: now(), cpid: proc::current().tgid, lpid: 0 })
+    })
+    .inspect(|&id| {
+        let idx = t.find(id).unwrap();
+        let s = &t.items[&idx];
+        PLACES.get().insert(s.live.as_ref().unwrap().id(), Place { ns: crate::ns::ipc(), idx, size, ino: s.ino.clone() });
+    })
 }
 
 /// shmat(id, addr, flags): かたまりを写して、その番地を返す (Linux の do_shmat)
@@ -232,10 +197,9 @@ fn shmat(id: i64, addr: usize, flags: u64) -> Result<i64, i64> {
         acc |= 0o111;
     }
     let t = table();
-    let idx = find(t, id)?;
-    let s = t.segs.get_mut(&idx).unwrap();
+    let (_, s) = find(t, id)?;
     s.perm.check(acc)?;
-    let ino = s.inode().ok_or(-EIDRM)?;
+    let ino = s.ino.upgrade().ok_or(-EIDRM)?;
     let len = s.size.div_ceil(PGSIZE) * PGSIZE;
     let name = crate::home::Spot::nowhere(alloc::format!("SYSV{:08x} (deleted)", s.perm.key as u32));
     let m = proc::current().mm();
@@ -270,49 +234,29 @@ fn shmat(id: i64, addr: usize, flags: u64) -> Result<i64, i64> {
     Ok(va as i64)
 }
 
-/// shmdt(addr): addr から写したかたまりを外す (Linux の ksys_shmdt: addr で始まるかたまりの写しを見つけ、その大きさの
-/// うちの同じかたまりの写し (mprotect や munmap で分かれたもの) をみな外す)。なければ EINVAL
+/// shmdt(addr): addr から写したかたまりを外す (Linux の ksys_shmdt: addr からの番地と、ファイルの中の位置が同じ、かたまりの写しを見つけ
+/// (はじめのページだけ外してあってもよい)、その大きさのうちの同じかたまりの写し (mprotect や munmap で分かれたもの) をみな外す)。
+/// なければ EINVAL
 fn shmdt(addr: usize) -> Result<i64, i64> {
     if addr & (PGSIZE - 1) != 0 {
         return Err(crate::why::inval());
     }
-    let t = table();
-    let m = proc::current().mm();
-    // addr から始まり、ファイルの頭 (off 0) を写したもので、かたまりのファイルのもの
-    let first = match m.pt.find(addr) {
-        Some((start, v)) if start == addr => match &v.back {
-            crate::vm::Backing::File { ino, off: 0, .. } => t.segs.iter().find(|(_, s)| s.inode().is_some_and(|i| same(&i, ino))).map(|(&idx, s)| (idx, ino.clone(), s.size)),
-            _ => None,
-        },
+    let pt = proc::current().pt();
+    let hold = pt.hold();
+    let part = |(&start, v): (&usize, &crate::vm::Vma)| match &v.back {
+        crate::vm::Backing::File { ino, off, .. } if start.checked_sub(addr) == Some(*off) => Some((start, v.end, ino.id())),
         _ => None,
     };
-    let Some((idx, ino, size)) = first else { return Err(crate::why::inval()) };
-    let end = addr + size.div_ceil(PGSIZE) * PGSIZE;
-    let mut va = addr;
-    let mut spans = alloc::vec::Vec::new();
-    while va < end {
-        match m.pt.find(va) {
-            Some((start, v)) => {
-                if v.end > end {
-                    break;
-                }
-                if let crate::vm::Backing::File { ino: i, off, .. } = &v.back {
-                    if same(i, &ino) && *off == start - addr {
-                        spans.push((start, v.end));
-                    }
-                }
-                va = v.end;
-            }
-            None => va += PGSIZE,
-        }
-    }
-    drop(ino);
-    for (s, e) in spans {
-        m.pt.unmap(s, e);
-    }
-    if let Some(s) = t.segs.get_mut(&idx) {
+    let Some((id, p)) = pt.vmas_in(addr, usize::MAX).filter_map(part).find_map(|x| Some((x.2, PLACES.get().get(&x.2)?))) else { return Err(crate::why::inval()) };
+    let end = addr.saturating_add(p.size.div_ceil(PGSIZE) * PGSIZE);
+    let spans: alloc::vec::Vec<_> = pt.vmas_in(addr, end).filter_map(part).filter(|x| x.1 <= end && x.2 == id).collect();
+    if let Some(s) = p.seg() {
         s.dtime = now();
         s.lpid = proc::current().tgid;
+    }
+    drop(hold);
+    for (s, e, _) in spans {
+        pt.unmap(s, e);
     }
     Ok(0)
 }
@@ -334,10 +278,6 @@ fn stat_bytes(s: &Seg) -> [u8; 112] {
 }
 
 
-fn max_idx(t: &Table) -> i64 {
-    t.segs.keys().next_back().map_or(0, |&i| i as i64)
-}
-
 /// shmctl(id, cmd, buf) (Linux の ksys_shmctl)
 fn shmctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
     let cmd = cmd & !IPC_64;
@@ -349,38 +289,39 @@ fn shmctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
         IPC_INFO => {
             // struct shminfo64: shmmax、shmmin、shmmni、shmseg、shmall (と 4 つの空き)
             let mut b = [0u8; 72];
+            clean(t);
             for (i, v) in [SHMMAX, SHMMIN as u64, SHMMNI as u64, SHMMNI as u64, SHMALL].iter().enumerate() {
                 b[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
             }
-            let last = max_idx(t);
+            let last = t.top();
             proc::put_user(buf, &b)?;
             Ok(last)
         }
         SHM_INFO => {
             // struct shm_info: used_ids、shm_tot、shm_rss、shm_swp (ページ)、swap_attempts、swap_successes
             let mut b = [0u8; 48];
-            let tot: u64 = t.segs.values().map(|s| s.size.div_ceil(PGSIZE) as u64).sum();
-            let rss: u64 = t.segs.values().filter_map(|s| s.inode()).map(|i| i.meta().blocks * 512 / PGSIZE as u64).sum();
-            b[0..4].copy_from_slice(&(t.segs.len() as i32).to_le_bytes());
+            clean(t);
+            let tot: u64 = t.items.values().map(|s| s.size.div_ceil(PGSIZE) as u64).sum();
+            let rss: u64 = t.items.values().filter_map(|s| s.ino.upgrade()).map(|i| i.meta().blocks * 512 / PGSIZE as u64).sum();
+            b[0..4].copy_from_slice(&(t.items.len() as i32).to_le_bytes());
             b[8..16].copy_from_slice(&tot.to_le_bytes());
             b[16..24].copy_from_slice(&rss.to_le_bytes());
-            let last = max_idx(t);
+            let last = t.top();
             proc::put_user(buf, &b)?;
             Ok(last)
         }
         // 位置で見る (ipcs)。答えは番号
         SHM_STAT | SHM_STAT_ANY => {
-            let s = t.segs.get(&(id as usize)).ok_or_else(crate::why::inval)?;
+            let s = t.items.get(&(id as usize)).filter(|s| s.ino.strong_count() > 0).ok_or_else(crate::why::inval)?;
             if cmd == SHM_STAT {
                 s.perm.check(0o444)?;
             }
-            let at = s.id(id as usize) as i64;
+            let at = s.perm.id(id as usize);
             proc::put_user(buf, &stat_bytes(s))?;
             Ok(at)
         }
         IPC_STAT => {
-            let idx = find(t, id)?;
-            let s = &t.segs[&idx];
+            let (_, s) = find(t, id)?;
             s.perm.check(0o444)?;
             proc::put_user(buf, &stat_bytes(s))?;
             Ok(0)
@@ -389,29 +330,26 @@ fn shmctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
             let mut b = [0u8; 112];
             proc::current().pt().copy_in(&mut b, buf).ok_or(-EFAULT)?;
             let t = table();
-            let idx = find(t, id)?;
-            let s = t.segs.get_mut(&idx).unwrap();
+            let (_, s) = find(t, id)?;
             s.perm.control()?;
             s.perm.update(&b)?;
             s.ctime = now();
             Ok(0)
         }
         IPC_RMID => {
-            let idx = find(t, id)?;
-            let s = t.segs.get_mut(&idx).unwrap();
+            let (idx, s) = find(t, id)?;
             s.perm.control()?;
-            if s.nattch() == 0 {
-                t.segs.remove(&idx);
-            } else if let Hold::Live(i) = &s.ino {
-                s.ino = Hold::Dest(Rc::downgrade(i));
-                s.perm.mode |= SHM_DEST;
-                s.perm.key = IPC_PRIVATE;
+            s.perm.mode |= SHM_DEST;
+            drop(s.live.take());
+            if s.ino.strong_count() == 0 {
+                t.take(idx);
+            } else {
+                t.unkey(idx);
             }
             Ok(0)
         }
         SHM_LOCK | SHM_UNLOCK => {
-            let idx = find(t, id)?;
-            let s = t.segs.get_mut(&idx).unwrap();
+            let (_, s) = find(t, id)?;
             // Linux: CAP_IPC_LOCK がなければ、持ち主で、RLIMIT_MEMLOCK があること (aios は数えないので持ち主なら)
             if !s.perm.mine() && !Perm::capable(CAP_IPC_LOCK) {
                 return Err(-EPERM);
@@ -429,21 +367,39 @@ fn shmctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
 
 /// /proc/sysvipc/shm (Linux の sysvipc_shm_proc_show の形。ipcs が読む)
 pub fn proc_text() -> Result<alloc::string::String, i64> {
+    // つないでいる数は、アドレス空間を 1 度ずつ見て、みなまとめて数える (1 つずつ数えると、かたまりの数 × 領域の数)
+    let ns = crate::ns::ipc();
+    let mut seen = alloc::vec![0u32; SHMMNI];
+    let mut from = 0;
+    while let Some((n, mm)) = crate::mappers::next(from, None) {
+        from = n + 1;
+        let pt = &mm.get().pt;
+        let hold = pt.hold();
+        for (_, v) in pt.vmas_iter() {
+            if let Some(p) = v.file_id().and_then(|id| PLACES.get().get(&id)).filter(|p| p.ns == ns) {
+                seen[p.idx] += 1;
+            }
+        }
+        drop(hold);
+        drop(mm);
+        proc::give_way();
+    }
     let t = table();
     let mut s = alloc::string::String::from(
         "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n",
     );
-    for (&idx, g) in &t.segs {
+    for (&idx, g) in &t.items {
+        let Some(ino) = g.ino.upgrade() else { continue };
         let [uid, gid, cuid, cgid] = g.perm.ids();
-        let rss = g.inode().map_or(0, |i| i.meta().blocks * 512);
+        let rss = ino.meta().blocks * 512;
         crate::heap::line(&mut s, format_args!("{:>10} {:>10}  {:>4o} {:>21} {:>5} {:>5}  {:>5} {:>5} {:>5} {:>5} {:>5} {:>10} {:>10} {:>10} {:>21} {:>21}\n",
             g.perm.key,
-            g.id(idx),
+            g.perm.id(idx),
             g.perm.mode,
             g.size,
             crate::ns::local_or_0(g.cpid),
             crate::ns::local_or_0(g.lpid),
-            g.nattch(),
+            seen[idx],
             uid,
             gid,
             cuid,
@@ -456,6 +412,11 @@ pub fn proc_text() -> Result<alloc::string::String, i64> {
         ))?;
     }
     Ok(s)
+}
+
+/// なくなった IPC の namespace のかたまりを 1 つ捨てる (ipc.rs)。PLACES には、つないでいる写しが外れて、針が来るまでのこる
+pub fn shed_one(ns: u64) -> bool {
+    crate::ipc::Table::shed_one(&TABLES, ns)
 }
 
 /// システムコール (main.rs が syscall::register で置く。Linux の ipc/shm.c、CONFIG_SYSVIPC)

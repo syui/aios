@@ -2214,7 +2214,7 @@ impl Vma {
     }
 
     /// 写しているファイル
-    fn file_id(&self) -> Option<(usize, u64)> {
+    pub fn file_id(&self) -> Option<(usize, u64)> {
         let Backing::File { ino, .. } = &self.back else { return None };
         Some(ino.id())
     }
@@ -4057,7 +4057,7 @@ impl PageTable {
     /// [start, end) にかかる領域。領域は重ならないので、start より前に始まるものは start にかかりうる最後の 1 つだけ
     /// (Linux の vma_find。頭から見ていたら、領域が何千もある Firefox で munmap のたびに 60 µs かかっていた)
     // [lockless]
-    fn vmas_in(&self, start: usize, end: usize) -> impl Iterator<Item = (&usize, &Vma)> {
+    pub fn vmas_in(&self, start: usize, end: usize) -> impl Iterator<Item = (&usize, &Vma)> {
         let from = self.vmas.range(..=start).next_back().filter(|(_, v)| v.end > start).map_or(start, |(&s, _)| s);
         self.vmas.range(from.min(end)..end)
     }
@@ -4248,7 +4248,7 @@ impl PageTable {
     }
 
     /// あと pages ページ約束してよいか (commit::enough)
-    fn commit_ok(&self, pages: usize) -> bool {
+    pub fn commit_ok(&self, pages: usize) -> bool {
         crate::commit::enough(pages, || self.vsize() / PGSIZE)
     }
 
@@ -4806,7 +4806,7 @@ impl PageTable {
         }
     }
 
-    /// 領域を頭の番地の順に (頭と領域)。SysV の共有メモリ (shm.rs) が、かたまりを写した領域を数える (shm_nattch)
+    /// 領域を頭の番地の順に (頭と領域)
     pub fn vmas_iter(&self) -> impl Iterator<Item = (usize, &Vma)> {
         self.vmas.iter().map(|(&s, v)| (s, v))
     }

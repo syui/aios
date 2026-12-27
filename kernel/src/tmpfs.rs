@@ -909,7 +909,7 @@ pub fn shared_anon(len: usize, reserve: bool) -> InodeRef {
     let sb = SB.get().get_or_insert_with(|| Sb::with(0, 0, true));
     let mut pages = Pages::new(sb);
     pages.len = len;
-    pages.paid = reserve.then(|| crate::commit::Shared::new(len / PGSIZE));
+    pages.paid = reserve.then(|| crate::commit::Shared::new(len.div_ceil(PGSIZE)));
     let c = &crate::proc::current().cred;
     new_body(sb, S_IFREG | 0o777, (c.fsuid, c.fsgid), 0, Node::File(Data::Owned(pages))).unwrap_or_else(|_| unreachable!()).ticket()
 }

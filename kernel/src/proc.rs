@@ -3929,6 +3929,15 @@ pub fn register_exit_hook(f: fn(u32)) {
     EXIT_HOOK.set(Some(f));
 }
 
+/// いまのプロセスの SEM_UNDO の戻しを、いま足す: IPC の namespace を移ったときと、unshare の CLONE_SYSVSEM (Linux の exit_sem)。ほかの
+/// スレッドがいれば、戻しは分けて持っているので、プロセスが終わるときに
+pub fn leave_sem() {
+    let p = current();
+    if let Some(f) = EXIT_HOOK.get().filter(|_| p.siblings().next().is_none()) {
+        f(p.tgid);
+    }
+}
+
 /// fork とスレッドを作る前に、子の入る cgroup の pids.max を見るもの (cgroup.rs の can_fork: main.rs が置く。こえれば
 /// EAGAIN。Linux の cgroup_can_fork)
 type ForkHook = fn(u64) -> Result<(), i64>;
@@ -4471,8 +4480,7 @@ const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 
 /// fork / スレッド作成。CLONE_THREAD でない CLONE_VM (vfork) はアドレス空間をコピーする
-/// unshare: 自分のものを分ける。CLONE_NEW* (ns.rs) と CLONE_FILES (ファイルの表)。CLONE_FS、CLONE_SYSVSEM は
-/// もう分かれているので何もしない
+/// unshare: 自分のものを分ける。CLONE_NEW* (ns.rs) と CLONE_FILES (ファイルの表)。CLONE_FS はもう分かれているので何もしない
 pub fn unshare(flags: u64) -> Result<i64, i64> {
     const CLONE_SYSVSEM: u64 = 0x0004_0000;
     /// 根のマウントだけのマウントの namespace に (clone の CLONE_PARENT_SETTID と同じ値)
@@ -4504,6 +4512,9 @@ pub fn unshare(flags: u64) -> Result<i64, i64> {
         && let Some(ns) = &p.cred.ns.mnt
     {
         p.files().follow(ns);
+    }
+    if flags & (CLONE_SYSVSEM | crate::ns::CLONE_NEWIPC) != 0 {
+        leave_sem();
     }
     Ok(0)
 }

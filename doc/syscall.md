@@ -600,7 +600,9 @@ x86_64 は版が `LINUX_2.6` で、`__vdso_clock_gettime` (時計は 0、1、4�
 
 ### System V の IPC の持ち主と許し
 
-ipc.rs (shm.rs、msg.rs、sem.rs がみな使う。Linux の ipc/util.c)。番号は見る人のユーザーの namespace のもの、CAP_IPC_OWNER と
+ipc.rs (shm.rs、msg.rs、sem.rs がみな使う。Linux の ipc/util.c)。番号と鍵の表 (Table) は IPC の namespace ごとで、鍵からも番号からも
+木で引く: 何千こあっても、1 つの操作は遅くならない。namespace がなくなれば、中のものは、手放した人のシステムコールの終わりに返す
+(vfs::later)。待つ人は席 (Seat) で眠り、できるようにした人が代わりにして、その人だけを起こす。番号は見る人のユーザーの namespace のもの、CAP_IPC_OWNER と
 CAP_SYS_ADMIN は、その IPC の namespace を作ったユーザーの namespace のもの (コンテナの root は、中のみなのものを使えて、外のものには
 使えない)。その namespace に写っていない人が作るのと、IPC_SET で持ち主にするのは EOVERFLOW (Linux 7.5 から)。test/ipcuser.c は Linux と同じ
 
@@ -610,7 +612,9 @@ shm.rs (extra)。shmget、shmat、shmdt、shmctl と /proc/sysvipc/shm (ipcs が
 seq << 15 | 位置)。中身は名前のない tmpfs のファイル (memfd と同じ) で、shmat はそれを MAP_SHARED で写す (/proc/PID/maps では
 /SYSV%08x (deleted))。shm_nattch は、そのファイルを写した領域をみなのアドレス空間で数える (Linux の shm_open / shm_close と
 同じ: fork で増え、munmap で領域が分かれれば増える)。ほかのプロセスの領域の木は、hold でロックなしの書き手を止めてから読む。
-つないだまま IPC_RMID すると SHM_DEST がつき、さいごの写しが外れると中身が消える。表は IPC の namespace ごと (CLONE_NEWIPC。
+つないだまま IPC_RMID すると SHM_DEST がつき、さいごの写しが外れると中身が消える。shmdt は、写したファイルから引く (PLACES): ほかの
+namespace へ移っても、その namespace がなくなっても、はじめのページだけ外してあっても外せる。大きさは mmap と同じ約束 (commit.rs)
+の中で、こえれば ENOMEM (SHM_NORESERVE なら数えない)。表は IPC の namespace ごと (CLONE_NEWIPC。
 aibox --image は docker と同じくコンテナごとに分ける)。ちがい: Linux は fork と終わりでも shm_lpid と shm_dtime を変える (aios は
 shmat と shmdt でだけ)。PostgreSQL は前の postmaster がまだつないでいるかを shm_nattch で見る。test/shm.c は手本の Linux
 (SYSVIPC を足した) と 58 行、test/ipcns.c (IPC_NS) は 13 行同じ。
@@ -619,7 +623,9 @@ shmat と shmdt でだけ)。PostgreSQL は前の postmaster がまだつない�
 
 msg.rs と sem.rs。Linux の ipc/msg.c と ipc/sem.c と同じ順と答え (IPC の namespace ごとの表)。msgrcv の型と MSG_EXCEPT、
 MSG_NOERROR、IPC_RMID は待っているものを EIDRM で起こす。semop はみなできるときだけみなする、GETNCNT と GETZCNT、SEM_UNDO は
-プロセスが終わるときに足す (proc::register_exit_hook)。/proc/sysvipc/msg と sem も。MSG_COPY は手本の設定にない (ENOSYS)。
+プロセスが終わるとき (proc::register_exit_hook) と、IPC の namespace を移るとき、unshare の CLONE_SYSVSEM で足す。semop で値が変わると、
+変えた人が、そのセマフォで待つ人のうちできるものを来た順に代わりにする。msgsnd は待っている人へじかに渡す: どちらも、あとから来た人に
+横から取られず、1500 人待っていても semop は 0.3 us のまま、msgsnd は待つ人を見るぶん 2 us (test/semcrowd.c、test/ipccrowd.c)。/proc/sysvipc/msg と sem も。MSG_COPY は手本の設定にない (ENOSYS)。
 test/sysvipc.c は Linux と 21 行同じ。
 
 ### futex2
@@ -636,7 +642,7 @@ Linux 6.7 の futex_wake、futex_wait、futex_requeue。futex.rs の待ち行列
 NSFS_MAGIC)。setns は Linux の nsproxy.c と同じ順: nsfs の口ならその種類、pidfd なら入るものの組 (ユーザー、mnt、uts、ipc、
 pid、net の順)。入るには持ち主のユーザーの namespace の CAP_SYS_ADMIN (aios は uts、ipc、net、pid にも持ち主を持たせた)。mnt は
 CAP_SYS_CHROOT も要り、入ると cwd と root はその /。pid はいまのものか、その下のものだけ。みな入れられたときだけ変える
-(nsset)。まだないもの: ipc に入るときの SEM_UNDO の後始末 (exit_sem)。test/setns.c は Linux と 16 行、root では 19 行同じ。
+(nsset)。test/setns.c は Linux と 16 行、root では 19 行同じ。
 
 ### PID の namespace
 

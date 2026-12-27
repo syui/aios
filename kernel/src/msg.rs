@@ -1,38 +1,27 @@
 // System V のメッセージの列 (msgget、msgsnd、msgrcv、msgctl)。Linux の ipc/msg.c と同じ形と答え (CONFIG_SYSVIPC)。
 // 列は IPC の namespace ごとの表 (shm.rs と同じ: CLONE_NEWIPC で番号も 0 から、namespace がなくなれば表ごと消える)。
 // 送るほうは列がいっぱい (msg_qbytes をこえる) なら待ち (IPC_NOWAIT なら EAGAIN)、受けるほうは合うものがなければ待つ
-// (IPC_NOWAIT なら ENOMSG)。待つのはどちらも列ごとのチャンネルで、列が変わればみな起こす (起きたらもう一度見る)。
-// IPC_RMID は待っているものを EIDRM で起こす。/proc/sysvipc/msg は ipcs が読む
+// (IPC_NOWAIT なら ENOMSG)。送った人が、待っている人のうち合うものへじかに渡し、受けた人が、入るようになった人のものを来た順に列へ
+// 入れて、その人だけを起こす (Linux の pipelined_send と ss_wakeup)。IPC_RMID は待っているものを EIDRM で起こす。
+// /proc/sysvipc/msg は ipcs が読む
 use crate::cell::Bkl;
-use crate::ipc::Perm;
+use crate::ipc::{IPC_64, IPC_INFO, IPC_RMID, IPC_SET, IPC_STAT, Item, Line, Perm, Seat, Tables};
 use crate::proc;
 use alloc::collections::{BTreeMap, VecDeque};
-use alloc::rc::Weak;
+use alloc::rc::Rc;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 const EPERM: i64 = 1;
-const ENOENT: i64 = 2;
-const EINTR: i64 = 4;
 const E2BIG: i64 = 7;
 const EAGAIN: i64 = 11;
 const EFAULT: i64 = 14;
-const EEXIST: i64 = 17;
-const ENOSPC: i64 = 28;
 const ENOMSG: i64 = 42;
-const EIDRM: i64 = 43;
 
-const IPC_PRIVATE: i32 = 0;
-const IPC_CREAT: u64 = 0o1000;
-const IPC_EXCL: u64 = 0o2000;
 const IPC_NOWAIT: u64 = 0o4000;
-const IPC_RMID: i64 = 0;
-const IPC_SET: i64 = 1;
-const IPC_STAT: i64 = 2;
-const IPC_INFO: i64 = 3;
 const MSG_STAT: i64 = 11;
 const MSG_INFO: i64 = 12;
 const MSG_STAT_ANY: i64 = 13;
-const IPC_64: i64 = 0x100;
 const MSG_NOERROR: u64 = 0o10000;
 const MSG_EXCEPT: u64 = 0o20000;
 const MSG_COPY: u64 = 0o40000;
@@ -43,8 +32,6 @@ const CAP_SYS_RESOURCE: u32 = 24;
 pub const MSGMAX: usize = 8192;
 pub const MSGMNB: usize = 16384;
 pub const MSGMNI: usize = 32000;
-const SEQ_SHIFT: u32 = 15;
-const MIN_CYCLE: usize = 64;
 
 struct Msg {
     mtype: i64,
@@ -62,50 +49,77 @@ struct Queue {
     /// さいごに送った / 受けたプロセス (本当の番号)
     lspid: u32,
     lrpid: u32,
-    /// 待つチャンネル (列ごとにちがう番号: IPC_RMID のあとに同じ位置の新しい列ができても、古い列を待つものは起きて
-    /// EIDRM を見る)
-    chan: usize,
+    /// 受けるのを待つ人と、送るのを待つ人 (来た順)
+    takers: Line<usize, Taker>,
+    givers: Line<usize, Giver>,
+}
+
+struct Taker {
+    mtype: i64,
+    flags: u64,
+    /// 受けられる大きさ
+    size: usize,
+    who: u32,
+    seat: Seat<Msg>,
+}
+
+struct Giver {
+    /// 送るもの (代わりに入れる人が取る)
+    m: Cell<Option<Msg>>,
+    size: usize,
+    who: u32,
+    seat: Seat<()>,
+}
+
+impl Item for Queue {
+    fn perm(&self) -> &Perm {
+        &self.perm
+    }
+
+    fn perm_mut(&mut self) -> &mut Perm {
+        &mut self.perm
+    }
 }
 
 impl Queue {
-    fn id(&self, idx: usize) -> i32 {
-        ((self.perm.seq as i32) << SEQ_SHIFT) + idx as i32
+    /// size バイトのものが、いま入るか
+    fn fits(&self, size: usize) -> bool {
+        size + self.cbytes <= self.qbytes && self.msgs.len() < self.qbytes
+    }
+
+    /// who の送る m を、待っている人のうち、はじめの合うものへ。いなければ列へ
+    fn send(&mut self, m: Msg, who: u32) {
+        (self.stime, self.lspid) = (now(), who);
+        while let Some(i) = self.takers.0.iter().position(|(_, t)| wants(t.mtype, t.flags, &m)) {
+            let t = self.takers.0.remove(i).1;
+            if m.data.len() <= t.size || t.flags & MSG_NOERROR != 0 {
+                (self.rtime, self.lrpid) = (self.stime, t.who);
+                return t.seat.answer(Ok(m));
+            }
+            t.seat.answer(Err(-E2BIG));
+        }
+        self.cbytes += m.data.len();
+        self.msgs.push_back(m);
+    }
+
+    /// 空いた: 送るのを待つ人のうち、入るようになったものを、来た順に
+    fn refill(&mut self) {
+        let mut from = 0;
+        while let Some(i) = self.givers.0[from..].iter().position(|(_, g)| self.fits(g.size)) {
+            from += i;
+            let g = self.givers.0.remove(from).1;
+            g.m.take().into_iter().for_each(|m| self.send(m, g.who));
+            g.seat.answer(Ok(()));
+        }
     }
 }
 
-struct Table {
-    queues: BTreeMap<usize, Queue>,
-    last_idx: i64,
-    seq: u16,
-    ns: Option<Weak<crate::ns::Ipc>>,
-}
-
-static TABLES: Bkl<BTreeMap<u64, Table>> = Bkl::new(BTreeMap::new());
-/// 待つチャンネルの番号 (消した列のものは使いまわさない)
-static NEXT_CHAN: Bkl<usize> = Bkl::new(1);
+static TABLES: Bkl<Tables<Queue>> = Bkl::new(BTreeMap::new());
 
 /// いまのプロセスの IPC の namespace の表。眠ったあと (ユーザーのメモリを写したあとも) は取りなおす: そのあいだに、ほかの
 /// namespace ができたり消えたりすると動く
-fn table() -> &'static mut Table {
-    let all = TABLES.get();
-    all.retain(|_, t| t.ns.as_ref().is_none_or(|w| w.strong_count() > 0));
-    let (id, ns) = crate::ns::ipc();
-    all.entry(id).or_insert_with(|| Table { queues: BTreeMap::new(), last_idx: -1, seq: 0, ns })
-}
-
-fn chan_of(c: usize) -> usize {
-    &NEXT_CHAN as *const _ as usize + c * 8
-}
-
-fn find(t: &Table, id: i64) -> Result<usize, i64> {
-    if id < 0 {
-        return Err(crate::why::inval());
-    }
-    let idx = (id as usize) & ((1 << SEQ_SHIFT) - 1);
-    match t.queues.get(&idx) {
-        Some(q) if q.id(idx) as i64 == id => Ok(idx),
-        _ => Err(crate::why::inval()),
-    }
+fn table() -> &'static mut crate::ipc::Table<Queue> {
+    crate::ipc::Table::here(&TABLES)
 }
 
 fn now() -> i64 {
@@ -115,50 +129,13 @@ fn now() -> i64 {
 /// msgget(key, flags) (Linux の ipcget: shmget と同じ順)
 fn msgget(key: i32, flags: u64) -> Result<i64, i64> {
     let t = table();
-    if key != IPC_PRIVATE {
-        if let Some((&idx, q)) = t.queues.iter().find(|(_, q)| q.perm.key == key) {
-            if flags & IPC_CREAT != 0 && flags & IPC_EXCL != 0 {
-                return Err(-EEXIST);
-            }
-            q.perm.check((flags & 0o777) as u32)?;
-            return Ok(q.id(idx) as i64);
-        }
-        if flags & IPC_CREAT == 0 {
-            return Err(-ENOENT);
-        }
+    if let Some(id) = t.by_key(key, flags, |_| true)? {
+        return Ok(id);
     }
-    Perm::may_create()?;
-    if t.queues.len() >= MSGMNI {
-        return Err(-ENOSPC);
-    }
-    crate::heap::keep(core::mem::size_of::<Queue>())?;
-    let span = (t.queues.len() * 3 / 2).max(MIN_CYCLE).min(MSGMNI);
-    let start = ((t.last_idx + 1) as usize) % span;
-    let idx = (0..span).map(|i| (start + i) % span).find(|i| !t.queues.contains_key(i)).ok_or(-ENOSPC)?;
-    if idx as i64 <= t.last_idx {
-        t.seq = if (t.seq as u32 + 1) >= (1 << (31 - SEQ_SHIFT)) { 0 } else { t.seq + 1 };
-    }
-    t.last_idx = idx as i64;
-    let n = NEXT_CHAN.get();
-    *n += 1;
-    t.queues.insert(idx, Queue {
-        perm: Perm::new(key, t.seq, flags),
-        msgs: VecDeque::new(),
-        cbytes: 0,
-        qbytes: MSGMNB,
-        stime: 0,
-        rtime: 0,
-        ctime: now(),
-        lspid: 0,
-        lrpid: 0,
-        chan: *n,
-    });
-    Ok(t.queues[&idx].id(idx) as i64)
-}
-
-/// 待つ。起きたら、列がまだあるか (なければ EIDRM) を呼ぶほうが見る
-fn wait(chan: usize) -> Result<(), i64> {
-    proc::sleep(chan_of(chan)).map_err(|_| -EINTR)
+    t.put(key, flags, MSGMNI, |perm| {
+        crate::heap::keep(core::mem::size_of::<Queue>())?;
+        Ok(Queue { perm, msgs: VecDeque::new(), cbytes: 0, qbytes: MSGMNB, stime: 0, rtime: 0, ctime: now(), lspid: 0, lrpid: 0, takers: Line::new(), givers: Line::new() })
+    })
 }
 
 /// msgsnd(id, msgp, size, flags) (Linux の do_msgsnd: 大きさが MSGMAX をこえるか負なら EINVAL、mtype が 1 より小さければ
@@ -177,50 +154,39 @@ fn msgsnd(id: i64, msgp: usize, size: i64, flags: u64) -> Result<i64, i64> {
     crate::heap::keep(size as usize + core::mem::size_of::<Msg>())?;
     let mut data = alloc::vec![0u8; size as usize];
     pt.copy_in(&mut data, msgp + 8).ok_or(-EFAULT)?;
-    let size = size as usize;
     let t = table();
-    let mut idx = find(t, id)?;
-    t.queues[&idx].perm.check(0o222)?;
-    loop {
-        let q = table().queues.get_mut(&idx).unwrap();
-        if size + q.cbytes <= q.qbytes && 1 + q.msgs.len() <= q.qbytes {
-            q.msgs.push_back(Msg { mtype, data });
-            q.cbytes += size;
-            q.stime = now();
-            q.lspid = proc::current().tgid;
-            proc::wakeup(chan_of(q.chan));
-            return Ok(0);
-        }
-        if flags & IPC_NOWAIT != 0 {
-            return Err(-EAGAIN);
-        }
-        let ch = q.chan;
-        wait(ch)?;
-        // 消されていないか (同じ番号の列が残っているか)
-        idx = match find(table(), id) {
-            Ok(i) if table().queues[&i].chan == ch => i,
-            _ => return Err(-EIDRM),
-        };
+    let idx = t.find(id)?;
+    let q = t.items.get_mut(&idx).unwrap();
+    q.perm.check(0o222)?;
+    let m = Msg { mtype, data };
+    let who = proc::current().tgid;
+    if q.fits(m.data.len()) {
+        q.send(m, who);
+        return Ok(0);
+    }
+    if flags & IPC_NOWAIT != 0 {
+        return Err(-EAGAIN);
+    }
+    let (no, me) = (crate::ipc::turn(), Rc::new(Giver { size: m.data.len(), m: Cell::new(Some(m)), who, seat: Seat::new() }));
+    q.givers.join(no, me.clone());
+    me.seat.wait(None, || _ = table().items.get_mut(&idx).and_then(|q| q.givers.leave(no)))?;
+    Ok(0)
+}
+
+/// 型 mtype と flags で受ける人に、m が合うか (Linux の testmsg)
+fn wants(mtype: i64, flags: u64, m: &Msg) -> bool {
+    match mtype {
+        0 => true,
+        t if t < 0 => m.mtype as u64 <= t.unsigned_abs(),
+        t => (m.mtype == t) != (flags & MSG_EXCEPT != 0),
     }
 }
 
 /// 受けるものを選ぶ (Linux の find_msg): 0 ははじめのもの、正はその型 (MSG_EXCEPT ならその型でないもの)、負はその絶対値
 /// 以下でいちばん小さい型のもの (同じ型ならはじめのもの)
 fn pick(q: &Queue, mtype: i64, flags: u64) -> Option<usize> {
-    if mtype == 0 {
-        return (!q.msgs.is_empty()).then_some(0);
-    }
-    if mtype < 0 {
-        let lim = mtype.unsigned_abs();
-        let mut best: Option<(i64, usize)> = None;
-        for (i, m) in q.msgs.iter().enumerate() {
-            if (m.mtype as u64) <= lim && best.is_none_or(|(t, _)| m.mtype < t) {
-                best = Some((m.mtype, i));
-            }
-        }
-        return best.map(|(_, i)| i);
-    }
-    q.msgs.iter().position(|m| if flags & MSG_EXCEPT != 0 { m.mtype != mtype } else { m.mtype == mtype })
+    let mut fit = q.msgs.iter().enumerate().filter(|(_, m)| wants(mtype, flags, m));
+    if mtype < 0 { fit.min_by_key(|(_, m)| m.mtype) } else { fit.next() }.map(|(i, _)| i)
 }
 
 /// msgrcv(id, msgp, size, mtype, flags) (Linux の do_msgrcv: id が負か大きさが負なら EINVAL、MSG_COPY はない (手本の
@@ -237,35 +203,31 @@ fn msgrcv(id: i64, msgp: usize, size: i64, mtype: i64, flags: u64) -> Result<i64
         return Err(-38);
     }
     let t = table();
-    let mut idx = find(t, id)?;
-    t.queues[&idx].perm.check(0o444)?;
-    loop {
-        let q = table().queues.get_mut(&idx).unwrap();
-        if let Some(i) = pick(q, mtype, flags) {
-            if q.msgs[i].data.len() > size as usize && flags & MSG_NOERROR == 0 {
-                return Err(-E2BIG);
-            }
-            let m = q.msgs.remove(i).unwrap();
-            q.cbytes -= m.data.len();
-            q.rtime = now();
-            q.lrpid = proc::current().tgid;
-            let n = m.data.len().min(size as usize);
-            proc::wakeup(chan_of(q.chan));
-            let pt = proc::current().pt();
-            pt.copy_out(msgp, &m.mtype.to_le_bytes()).ok_or(-EFAULT)?;
-            pt.copy_out(msgp + 8, &m.data[..n]).ok_or(-EFAULT)?;
-            return Ok(n as i64);
+    let idx = t.find(id)?;
+    let q = t.items.get_mut(&idx).unwrap();
+    q.perm.check(0o444)?;
+    let (size, who) = (size as usize, proc::current().tgid);
+    let m = if let Some(i) = pick(q, mtype, flags) {
+        if q.msgs[i].data.len() > size && flags & MSG_NOERROR == 0 {
+            return Err(-E2BIG);
         }
-        if flags & IPC_NOWAIT != 0 {
-            return Err(-ENOMSG);
-        }
-        let ch = q.chan;
-        wait(ch)?;
-        idx = match find(table(), id) {
-            Ok(i) if table().queues[&i].chan == ch => i,
-            _ => return Err(-EIDRM),
-        };
-    }
+        let m = q.msgs.remove(i).unwrap();
+        q.cbytes -= m.data.len();
+        (q.rtime, q.lrpid) = (now(), who);
+        q.refill();
+        m
+    } else if flags & IPC_NOWAIT != 0 {
+        return Err(-ENOMSG);
+    } else {
+        let (no, me) = (crate::ipc::turn(), Rc::new(Taker { mtype, flags, size, who, seat: Seat::new() }));
+        q.takers.join(no, me.clone());
+        me.seat.wait(None, || _ = table().items.get_mut(&idx).and_then(|q| q.takers.leave(no)))?
+    };
+    let n = m.data.len().min(size);
+    let pt = proc::current().pt();
+    pt.copy_out(msgp, &m.mtype.to_le_bytes()).ok_or(-EFAULT)?;
+    pt.copy_out(msgp + 8, &m.data[..n]).ok_or(-EFAULT)?;
+    Ok(n as i64)
 }
 
 /// struct msqid64_ds (120 バイト: ipc64_perm 48、stime、rtime、ctime、cbytes、qnum、qbytes、lspid、lrpid)
@@ -284,10 +246,6 @@ fn stat_bytes(q: &Queue) -> [u8; 120] {
     b
 }
 
-fn max_idx(t: &Table) -> i64 {
-    t.queues.keys().next_back().map_or(0, |&i| i as i64)
-}
-
 /// msgctl(id, cmd, buf) (Linux の ksys_msgctl)
 fn msgctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
     let cmd = cmd & !IPC_64;
@@ -300,7 +258,7 @@ fn msgctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
             // struct msginfo: msgpool、msgmap、msgmax、msgmnb、msgmni、msgssz、msgtql、msgseg (MSG_INFO は使っている列の数、
             // メッセージの数、バイト数)
             let (pool, map, tql) = if cmd == MSG_INFO {
-                (t.queues.len() as i32, t.queues.values().map(|q| q.msgs.len()).sum::<usize>() as i32, t.queues.values().map(|q| q.cbytes).sum::<usize>() as i32)
+                (t.items.len() as i32, t.items.values().map(|q| q.msgs.len()).sum::<usize>() as i32, t.items.values().map(|q| q.cbytes).sum::<usize>() as i32)
             } else {
                 ((MSGMNI * MSGMNB / 1024) as i32, MSGMNB as i32, MSGMNB as i32)
             };
@@ -308,22 +266,22 @@ fn msgctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
             for (i, v) in [pool, map, MSGMAX as i32, MSGMNB as i32, MSGMNI as i32, 16, tql, 0xffff].iter().enumerate() {
                 b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
-            let last = max_idx(t);
+            let last = t.top();
             proc::put_user(buf, &b)?;
             Ok(last)
         }
         MSG_STAT | MSG_STAT_ANY => {
-            let q = t.queues.get(&(id as usize)).ok_or_else(crate::why::inval)?;
+            let q = t.items.get(&(id as usize)).ok_or_else(crate::why::inval)?;
             if cmd == MSG_STAT {
                 q.perm.check(0o444)?;
             }
-            let at = q.id(id as usize) as i64;
+            let at = q.perm.id(id as usize);
             proc::put_user(buf, &stat_bytes(q))?;
             Ok(at)
         }
         IPC_STAT => {
-            let idx = find(t, id)?;
-            let q = &t.queues[&idx];
+            let idx = t.find(id)?;
+            let q = &t.items[&idx];
             q.perm.check(0o444)?;
             proc::put_user(buf, &stat_bytes(q))?;
             Ok(0)
@@ -332,8 +290,8 @@ fn msgctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
             let mut b = [0u8; 120];
             proc::current().pt().copy_in(&mut b, buf).ok_or(-EFAULT)?;
             let t = table();
-            let idx = find(t, id)?;
-            let q = t.queues.get_mut(&idx).unwrap();
+            let idx = t.find(id)?;
+            let q = t.items.get_mut(&idx).unwrap();
             q.perm.control()?;
             let qbytes = u64::from_le_bytes(b[88..96].try_into().unwrap()) as usize;
             if qbytes > MSGMNB && !crate::cred::current().capable(CAP_SYS_RESOURCE) {
@@ -343,14 +301,16 @@ fn msgctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
             q.qbytes = qbytes;
             q.ctime = now();
             // 入るようになったかもしれない
-            proc::wakeup(chan_of(q.chan));
+            q.refill();
             Ok(0)
         }
         IPC_RMID => {
-            let idx = find(t, id)?;
-            t.queues[&idx].perm.control()?;
-            let q = t.queues.remove(&idx).unwrap();
-            proc::wakeup(chan_of(q.chan));
+            let idx = t.find(id)?;
+            t.items[&idx].perm.control()?;
+            if let Some(q) = t.take(idx) {
+                crate::ipc::dismiss(q.takers.0.iter().map(|t| &t.1.seat));
+                crate::ipc::dismiss(q.givers.0.iter().map(|g| &g.1.seat));
+            }
             Ok(0)
         }
         _ => Err(crate::why::inval()),
@@ -361,11 +321,11 @@ fn msgctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
 pub fn proc_text() -> Result<alloc::string::String, i64> {
     let t = table();
     let mut s = alloc::string::String::from("       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n");
-    for (&idx, q) in &t.queues {
+    for (&idx, q) in &t.items {
         let [uid, gid, cuid, cgid] = q.perm.ids();
         crate::heap::line(&mut s, format_args!("{:>10} {:>10}  {:>4o}  {:>10} {:>10} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5} {:>10} {:>10} {:>10}\n",
             q.perm.key,
-            q.id(idx),
+            q.perm.id(idx),
             q.perm.mode,
             q.cbytes,
             q.msgs.len(),
@@ -381,6 +341,11 @@ pub fn proc_text() -> Result<alloc::string::String, i64> {
         ))?;
     }
     Ok(s)
+}
+
+/// なくなった IPC の namespace の列を 1 つ捨てる (ipc.rs)
+pub fn shed_one(ns: u64) -> bool {
+    crate::ipc::Table::shed_one(&TABLES, ns)
 }
 
 /// システムコール (main.rs が syscall::register で置く。Linux の ipc/msg.c、CONFIG_SYSVIPC)

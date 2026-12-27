@@ -57,10 +57,25 @@ pub struct Uts {
     pub uname: core::cell::Cell<Uname>,
 }
 
-/// IPC: 番号だけ (System V の共有メモリ (shm.rs) の表は番号ごと。なくなったら、そこのかたまりも消える)
+/// IPC: 番号だけ (System V の IPC (ipc.rs) の表は番号ごと。なくなったら、そこのものも消える)
 pub struct Ipc {
     pub id: u64,
     pub own: Own,
+}
+
+impl Drop for Ipc {
+    fn drop(&mut self) {
+        if let Some(f) = *IPC_GONE.get() {
+            f(self.id);
+        }
+    }
+}
+
+/// IPC の namespace がなくなったときに呼ぶもの (ipc.rs)
+static IPC_GONE: crate::cell::Early<Option<fn(u64)>> = crate::cell::Early::new(None);
+
+pub fn register_ipc_gone(f: fn(u64)) {
+    IPC_GONE.set(Some(f));
 }
 
 /// NET: 番号 (中のソケットは番号で分ける) と lo の様子 (lo_state)
@@ -377,10 +392,9 @@ impl Ns {
     }
 }
 
-/// いまのプロセスの IPC の namespace (番号と、なくなったかを見るための弱い参照。はじめからあるものは None)
-pub fn ipc() -> (u64, Option<alloc::rc::Weak<Ipc>>) {
-    let n = &crate::proc::current().cred.ns;
-    (n.ipc_id(), n.ipc.as_ref().map(Rc::downgrade))
+/// いまのプロセスの IPC の namespace の番号
+pub fn ipc() -> u64 {
+    crate::proc::current().cred.ns.ipc_id()
 }
 
 /// いまのプロセスが、いる IPC の namespace に cap の力を持つか
@@ -1695,9 +1709,13 @@ pub fn setns(fd: i64, flags: u64) -> Result<i64, i64> {
         _ => return Err(crate::why::inval()),
     }
     drop(b);
+    let ipc = c.ns.ipc_id() != me.cred.ns.ipc_id();
     me.cred = c;
     me.sync_cred_work();
     crate::proc::regroup(me);
+    if ipc {
+        crate::proc::leave_sem();
+    }
     if mnt {
         let files = me.files();
         files.set_root(alloc::string::String::new(), None);
