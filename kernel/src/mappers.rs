@@ -28,11 +28,11 @@ impl Marks {
         Marks([const { AtomicU64::new(0) }; 4])
     }
 
-    /// id の 2 つのビット (語の番号と、その中の印)
+    /// id の 2 つのビット (語の番号と、その中の印)。hash の、vm::mapped が見ないところから: 両方がいっしょに重ならないように
     // [lockless]
     fn bits(id: Id) -> [(usize, u64); 2] {
-        let h = (id.0 as u64 ^ id.1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        [h >> 56, h >> 48 & 0xff].map(|b| ((b >> 6) as usize, 1 << (b & 63)))
+        let h = crate::vfs::ino_hash(id);
+        [h >> 44 & 0xff, h >> 36 & 0xff].map(|b| ((b >> 6) as usize, 1 << (b & 63)))
     }
 
     // [lockless]

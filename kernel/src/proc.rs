@@ -185,8 +185,8 @@ pub struct Mm {
     pub vdso: usize,
     /// 次に mmap で渡す場所
     pub mmap_next: usize,
-    /// /proc/PID/exe
-    pub exe: String,
+    /// 動かしているプログラムのところ (Linux の mm->exe_file)。カーネルのスレッドは空
+    pub exe: Rc<Spot>,
     /// 動かしているプログラム (ELF) の inode (書くために開くと ETXTBSY: executing)
     pub exe_id: (usize, u64),
     /// exec で積んだ auxv (型と値の並び。AT_NULL まで: /proc/PID/auxv。Linux の mm->saved_auxv)
@@ -1760,36 +1760,20 @@ pub fn each_files(mut f: impl FnMut(&mut Files)) {
 }
 
 /// 生きているプロセス (代表スレッド) をみな (Vec を使わない: oom.rs は取れないときに呼ばれる)
-/// プロセスが使っているところ (each_held)
-pub enum Held<'a> {
-    /// 開いたファイル (O_PATH も)、cwd と根
-    Spot(&'a Spot),
-    /// 開いたものを持たない写し (大きなロックなしの mmap): 名前と inode の id
-    Name(&'a str, (usize, u64)),
-}
-
 /// 見て回る人 walk (mm_id の番号) が、分けて持たれているもの (fd の表、アドレス空間) を見るのは、はじめてか。前は、見たものを Vec に
 /// ためて、はじめから探していた (4000 プロセスで umount が 5 ms)
 fn first_seen(walked: &mut u64, walk: u64) -> bool {
     core::mem::replace(walked, walk) != walk
 }
 
-/// 生きているプロセスが使っているところを、みな f に (そのプロセスのマウントの namespace の番号と)。Linux でマウントの数を増やして
-/// いるもの (vfs::users)。/dev/null などの装置と bind したソケットはパスを持たない (名前つきのパイプ (FIFO) は持つ: node)
-pub fn each_held(f: &mut dyn FnMut(u64, Held)) {
+/// 生きているプロセスの開いたもの (O_PATH も)、cwd、根のところを、みな f に。/dev/null などの装置と bind したソケットはパスを持たない
+/// (名前つきのパイプ (FIFO) は持つ: node)
+pub fn each_spot(f: &mut dyn FnMut(&Spot)) {
     let walk = mm_id();
     for p in live() {
         if p.state == State::Zombie {
             continue;
         }
-        let ns = p.cred.ns.mnt_id();
-        let open = |of: &FileRef, f: &mut dyn FnMut(u64, Held)| {
-            if let Ok(of) = of.try_borrow()
-                && let Some((_, spot)) = of.node()
-            {
-                f(ns, Held::Spot(spot));
-            }
-        };
         if let Some(files) = &p.files
             && first_seen(&mut files.get().walked, walk)
         {
@@ -1798,26 +1782,13 @@ pub fn each_held(f: &mut dyn FnMut(u64, Held)) {
             let _w = t.gate.write();
             // 分けていない表の持ち主は、門を通らずに棚のロックの中で置く・外す (file::fast_open、fast_close)
             let _s = t.shelf.hold();
-            f(ns, Held::Spot(&t.cwd));
-            f(ns, Held::Spot(&t.root));
+            f(&t.cwd);
+            f(&t.root);
             for fd in t.fds.iter().flatten() {
-                open(&fd.file, f);
-            }
-        }
-        if let Some(mm) = &p.mm
-            && first_seen(&mut mm.get().walked, walk)
-        {
-            let m = mm.get();
-            for of in &m.files {
-                open(of, f);
-            }
-            // ロックなしの mmap / munmap が領域の木を変えている途中でないように hold で止める
-            let _h = m.pt.hold();
-            for (_, v) in m.pt.vmas_iter() {
-                match (&v.file, &v.back, &v.name) {
-                    (Some(of), ..) => open(of, f),
-                    (_, crate::vm::Backing::File { ino, .. }, Some(n)) => f(ns, Held::Name(n, ino.id())),
-                    _ => {}
+                if let Ok(of) = fd.file.try_borrow()
+                    && let Some((_, spot)) = of.node()
+                {
+                    f(spot);
                 }
             }
         }
@@ -1833,12 +1804,10 @@ pub fn cwd_named(name: &str) -> bool {
 
 /// 覚えているところの書きかえ (vfs の renamed、removed、pivot_root、move_mount)
 pub struct Turn<'a> {
-    /// 開いたもの、cwd、根の、新しいところ (変わらなければ None): (見る人のマウントの namespace, cwd か根か, いまのところ, わかれば inode の id)
+    /// 開いたもの、写したもの、動かしているプログラム、cwd、根の、新しいところ (変わらなければ None): (見る人のマウントの namespace,
+    /// cwd か根か, いまのところ, わかれば inode の id)
     #[allow(clippy::type_complexity)]
     pub spot: &'a dyn Fn(u64, bool, &Spot, Option<(usize, u64)>) -> Option<Spot>,
-    /// 動かしているプログラムと、写したファイルの新しい名前: (そのプロセスのマウントの namespace, いまの名前, inode の id)
-    #[allow(clippy::type_complexity)]
-    pub name: &'a dyn Fn(u64, &str, (usize, u64)) -> Option<String>,
     /// 名前の変わるもののあるディレクトリの印 (vm::dir_bit。空なら写したものはみな見る)
     pub dirs: &'a [u8],
 }
@@ -1895,16 +1864,16 @@ pub fn turn(t: &Turn, apply: Option<&mut Vec<crate::vfs::InodeRef>>) -> bool {
             && first_seen(&mut mm.get().walked, walk)
         {
             let m = mm.get();
-            if let Some(n) = (t.name)(ns, &m.exe, m.exe_id) {
+            if let Some(n) = (t.spot)(ns, false, &m.exe, Some(m.exe_id)) {
                 hit = true;
                 if apply {
-                    m.exe = n;
+                    m.exe = Rc::new(n);
                 }
             }
             for of in &m.files {
                 hit |= open(of);
             }
-            hit |= m.pt.rename_vmas(t.dirs, &|n, id| (t.name)(ns, n, id), &mut open, apply);
+            hit |= m.pt.turn_vmas(t.dirs, &|s, id| (t.spot)(ns, false, s, Some(id)), &mut open, apply);
         }
         if hit && !apply {
             return true;
@@ -1925,7 +1894,7 @@ pub fn each_open_file(mut f: impl FnMut(&crate::file::OpenFile)) {
             && first_seen(&mut files.get().walked, walk)
         {
             let t = files.get();
-            // each_held と同じ
+            // each_spot と同じ
             let _w = t.gate.write();
             let _s = t.shelf.hold();
             for fd in t.fds.iter().flatten() {
@@ -4202,7 +4171,7 @@ fn drop_mm(p: &mut Proc) {
 /// 空のアドレス空間 (カーネルのスレッドと、終わるところで待つもの)
 fn empty_mm() -> Option<Shared<Mm>> {
     let pt = PageTable::new()?;
-    Some(Mm::shared(Mm { walked: 0, id: mm_id(), pt, heap_start: 0, brk: 0, start_stack: 0, vdso: 0, mmap_next: crate::aslr::MMAP, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, user_ns: crate::ns::INIT_USER, auxv: Vec::new(), thp_disable: 0, mdwe: 0, def_lock: 0, membarrier: AtomicU32::new(0), cids: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }))
+    Some(Mm::shared(Mm { walked: 0, id: mm_id(), pt, heap_start: 0, brk: 0, start_stack: 0, vdso: 0, mmap_next: crate::aslr::MMAP, exe: Rc::new(Spot::root()), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, user_ns: crate::ns::INIT_USER, auxv: Vec::new(), thp_disable: 0, mdwe: 0, def_lock: 0, membarrier: AtomicU32::new(0), cids: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }))
 }
 
 /// 空の fd の表

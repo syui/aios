@@ -1173,28 +1173,26 @@ pub struct Mount {
     _one: One,
 }
 
-/// どの表のものも合わせた、マウントの数
-static MOUNTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-/// MOUNTS に 1 つ
-struct One;
+/// Mount があるあいだ、その番号 (new_mnt_id の新しいもの) を、使っている数の表に (mntuse.rs)
+struct One(u32);
 
 impl One {
-    fn new() -> One {
-        MOUNTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        One
+    fn new(id: u32) -> One {
+        crate::mntuse::born(id);
+        One(id)
     }
 }
 
 impl Clone for One {
     fn clone(&self) -> One {
-        One::new()
+        crate::mntuse::again(self.0);
+        One(self.0)
     }
 }
 
 impl Drop for One {
     fn drop(&mut self) {
-        MOUNTS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+        crate::mntuse::gone(self.0);
     }
 }
 
@@ -1205,7 +1203,7 @@ pub static MOUNT_MAX: core::sync::atomic::AtomicUsize = core::sync::atomic::Atom
 /// (aios がえらんだちがい (mount-total): Linux は cgroup の memory.max に数えて止める)
 fn room(n: usize, add: usize) -> Result<(), i64> {
     use core::sync::atomic::Ordering::Relaxed;
-    if n + add > MOUNT_MAX.load(Relaxed) || MOUNTS.load(Relaxed) + add > crate::heap::max_total() / 4096 && !global_admin() {
+    if n + add > MOUNT_MAX.load(Relaxed) || crate::mntuse::all() + add > crate::heap::max_total() / 4096 && !global_admin() {
         return Err(-ENOSPC);
     }
     // 表の索引 (Index、Seen) や知らせの並びは、しくじれないところで、表の長さだけのひとかたまりを取る
@@ -1217,7 +1215,7 @@ impl Mount {
         note_attrs(attrs, &root);
         let id = new_mnt_id();
         let text = |s: &str| Rc::new(Text::from(String::from(s)));
-        Mount { id, parent: id, point: Text::default(), at: (0, 0), on: None, root, root_path: text("/"), source: text(source), target: Text::default(), fstype: text(fstype), ro, attrs, locked: 0, fixed: false, origin: 0, _one: One::new() }
+        Mount { id, parent: id, point: Text::default(), at: (0, 0), on: None, root, root_path: text("/"), source: text(source), target: Text::default(), fstype: text(fstype), ro, attrs, locked: 0, fixed: false, origin: 0, _one: One::new(id) }
     }
 
     fn fs(&self) -> usize {
@@ -1605,6 +1603,7 @@ struct Index {
 static MIXER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 impl Index {
+    // [lockless]
     fn mix(x: u64) -> u64 {
         let m = x as u128 * MIXER.load(core::sync::atomic::Ordering::Relaxed) as u128;
         m as u64 ^ (m >> 64) as u64
@@ -1796,7 +1795,7 @@ pub fn new_mnt_ns(id: u64, own: crate::ns::Own, empty: bool) -> Result<Rc<MountN
             }
             let id = new_mnt_id();
             new.insert(m.id, id);
-            put(Mount { id, parent: new.get(&m.parent).copied().unwrap_or(id), origin: m.id, ..Mount::clone(m) });
+            put(Mount { id, parent: new.get(&m.parent).copied().unwrap_or(id), origin: m.id, _one: One::new(id), ..Mount::clone(m) });
         }
     }
     let view = alloc::boxed::Box::new(View::new());
@@ -2000,14 +1999,16 @@ fn copy_tree(src: &str, root: InodeRef, recursive: bool) -> Result<Vec<Rc<Mount>
     let rp = &from.root_path;
     let root_path = if rel.is_empty() { rp.clone() } else { Rc::new(alloc::format!("{}/{}", rp.trim_end_matches('/'), rel).into()) };
     home::may_hold(&root_path, 1)?;
-    let mut top = Mount { id: new_mnt_id(), root, root_path, ..Mount::clone(from) };
+    let id = new_mnt_id();
+    let mut top = Mount { id, root, root_path, _one: One::new(id), ..Mount::clone(from) };
     top.detach();
     let mut v = alloc::vec![Rc::new(top)];
     for (n, (k, p)) in pick.into_iter().enumerate() {
         now_and_then(n);
         let (m, up) = (&all[k], &v[p]);
         let point = if p == 0 { below(&m.point, rel) } else { &m.point };
-        v.push(Rc::new(Mount { id: new_mnt_id(), parent: up.id, point: String::from(point).into(), target: join_rel(&up.target, point).into(), ..Mount::clone(m) }));
+        let id = new_mnt_id();
+        v.push(Rc::new(Mount { id, parent: up.id, point: String::from(point).into(), target: join_rel(&up.target, point).into(), _one: One::new(id), ..Mount::clone(m) }));
     }
     Ok(v)
 }
@@ -2195,12 +2196,6 @@ pub fn from_ns(ns: &Option<Rc<MountNs>>, path: &str) -> String {
     }
 }
 
-/// from_ns と同じで、ファイルシステム fs のもの。名前のところがほかのファイルシステムなら (かぶせたあと)、マウントはわからない (LOST)
-pub fn from_ns_on(ns: &Option<Rc<MountNs>>, path: &str, fs: usize) -> String {
-    let p = from_ns(ns, path);
-    if at(&p, false, |l, i, _| l[i].fs()) == Some(fs) { p } else { home::mark(u32::MAX, home::plain(&p)) }
-}
-
 /// path (たどったあと) の、マウントの木の根からの名前: 印つきでも、そのまわりのマウントをのぼった名前に (Linux の d_path)
 pub fn full(path: &str) -> String {
     if !path.starts_with('\0') {
@@ -2232,6 +2227,12 @@ static INIT_VIEW: View = View::new();
 // [lockless]
 fn mount_key(id: (usize, u64)) -> u64 {
     id.1 | (id.0 as u64) << 48
+}
+
+/// inode の番号の hash (上のほうのビットを使う)。となりどうしのファイルシステムの、となりどうしの番号も散らばる
+// [lockless]
+pub fn ino_hash(id: (usize, u64)) -> u64 {
+    Index::mix(mount_key(id))
 }
 
 impl View {
@@ -2581,29 +2582,14 @@ pub const MNT_EXPIRE: u64 = 4;
 /// MNT_EXPIRE の印をつけたマウントの番号 (Linux の mnt_expiry_mark)
 static EXPIRING: crate::spinlock::SpinLock<Vec<u32>> = crate::spinlock::SpinLock::new(Vec::new());
 
-/// 使っている人 (開いたもの、写したもの、動かしているプログラム、cwd、根、送っている途中のもの、loop のもと、スワップ) のいるマウントの番号 (Linux の
-/// mnt_count)。/dev/null などの装置と bind したソケットは、aios ではパスを持たないので数えない (名前つきのパイプは数える: node)
-fn users() -> alloc::collections::BTreeSet<u32> {
-    let tables = all_tables();
-    let mut used = alloc::collections::BTreeSet::new();
-    // ns の人の名前 path のあるマウント (fs がわかれば、そのファイルシステムのものだけ)
-    let named = |ns: u64, path: &str, fs: Option<usize>| {
-        let l = tables.iter().find(|t| t.id == ns)?.list.borrow();
-        locate(&l, path, false).map(|(i, _)| &l[i]).filter(|m| fs.is_none_or(|f| f == m.fs())).map(|m| m.id)
-    };
-    crate::proc::each_held(&mut |ns, h| {
-        used.extend(match h {
-            crate::proc::Held::Spot(s) if s.is_root() => named(ns, "", None),
-            crate::proc::Held::Spot(s) => Some(s.mnt()),
-            crate::proc::Held::Name(n, id) => named(ns, n, Some(id.0)),
-        });
-    });
-    crate::file::each_kept(&mut |f| {
-        if let Ok(of) = f.try_borrow() {
-            used.extend(of.node().map(|(_, s)| s.mnt()));
-        }
-    });
-    used
+/// マウント id を使っている人 (開いたもの、写したもの、動かしているプログラム、cwd、根、送っている途中のもの、loop のもと、スワップ) がいるか
+/// (Linux の mnt_count)。閉じたファイルの棚 (file::Shelf) のものは、使っていない。/dev/null などの装置と bind したソケットは、aios では
+/// パスを持たないので数えない (名前つきのパイプは数える: node)
+fn in_use(id: u32) -> bool {
+    crate::mntuse::used(id) && {
+        crate::file::shelf_flush_all();
+        crate::mntuse::used(id)
+    }
 }
 
 /// path (たどったあと) に、あとからかぶせたものがあれば、そのいちばん上の根 (Linux の LOOKUP_MOUNTPOINT の handle_lookup_down):
@@ -2618,7 +2604,7 @@ pub fn topmost(path: String) -> String {
 /// umount2 (Linux の do_umount): path (たどったあと) が、いまの namespace のマウントの根でなければ EINVAL (ルートも。外から
 /// 受けついだもの (Mount::fixed) も)。MNT_EXPIRE は DETACH か FORCE といっしょ、または root (chroot の根) のマウントなら EINVAL、
 /// 使っていれば EBUSY、印がなければ印をつけて EAGAIN、あれば外す。MNT_DETACH は使っていても下のマウントごと外す。ほかは、下に
-/// マウントがあるか、使っている人がいれば (users) EBUSY。MNT_FORCE は、外せるかを見る前にファイルシステムに知らせる (Linux の
+/// マウントがあるか、使っている人がいれば (in_use) EBUSY。MNT_FORCE は、外せるかを見る前にファイルシステムに知らせる (Linux の
 /// umount_begin: Inode::umount_begin。FUSE はつながりを切る。tmpfs と ext4 は何もしない)。
 /// ないもの: Linux はマウントを通ってたどるたび (mntput) に MNT_EXPIRE の印を消すが、aios は消さない (2 回目はいつも外す)
 pub fn umount(path: &str, flags: u64) -> Result<(), i64> {
@@ -2635,7 +2621,7 @@ pub fn umount(path: &str, flags: u64) -> Result<(), i64> {
         let i = locate(&l, path, false).filter(|&(i, rel)| rel.is_empty() && !l[i].is_top() && !l[i].fixed).ok_or_else(crate::why::inval)?.0;
         let id = l[i].id;
         drop(l);
-        let busy = || ns.list.borrow().iter().any(|m| m.parent == id) || users().contains(&id);
+        let busy = || ns.list.borrow().iter().any(|m| m.parent == id) || in_use(id);
         if flags & MNT_EXPIRE != 0 {
             let root = crate::proc::current_root();
             if flags & (MNT_FORCE | MNT_DETACH) != 0 || mount_of(&root).0 == id as u64 {
@@ -2821,9 +2807,14 @@ fn sweep() {
     LOOSE.fetch_or(dead.iter().flat_map(|t| t.iter()).fold(marks(), |b, m| b | 1 << (m.id % 64)), SeqCst);
     SWEEP.store(false, SeqCst);
     if !dead.is_empty() || !LIMBO.get().is_empty() {
-        let used = users();
+        // 表から引いて開く途中のものが、数えられるまで待つ
+        let _quiet = crate::file::Quiet::new();
+        // 閉じたファイルの棚にあるだけのものは、使っていない (in_use)
+        if dead.iter().chain([&*LIMBO.get()]).any(|t| t.iter().any(|m| crate::mntuse::used(m.id))) {
+            crate::file::shelf_flush_all();
+        }
         for mut t in dead {
-            if t.iter().any(|m| used.contains(&m.id)) {
+            if t.iter().any(|m| crate::mntuse::used(m.id)) {
                 shed(t, false);
             } else {
                 gone.append(&mut t);
@@ -2837,7 +2828,7 @@ fn sweep() {
             if !held && !m.is_top() {
                 Rc::make_mut(&mut m).detach();
             }
-            if held || used.contains(&m.id) {
+            if held || crate::mntuse::used(m.id) {
                 kept.insert(m.id);
                 limbo.push(m);
             } else {
@@ -3028,13 +3019,7 @@ fn turn(before: &Before, steps: &[Shift], dirs: &[u8], seat: &dyn Fn(u64, &Spot)
         let (path, base, ns) = named(s.mnt(), s.rel(), id)?;
         (!s.is(&path, base, ns)).then(|| Spot::from_parts(path, s.mnt(), base, ns))
     };
-    let name = |ns: u64, n: &str, id: (usize, u64)| {
-        let l = &before.iter().find(|b| b.0 == ns)?.1;
-        let (i, rel) = locate(l, n, false).filter(|&(i, _)| l[i].fs() == id.0)?;
-        let to = named(l[i].id, rel, Some(id))?.0;
-        (to != n.trim_start_matches('/')).then(|| if n.starts_with('/') { alloc::format!("/{}", to) } else { to })
-    };
-    let t = crate::proc::Turn { spot: &spot, name: &name, dirs };
+    let t = crate::proc::Turn { spot: &spot, dirs };
     if crate::proc::turn(&t, None) {
         let mut old = Vec::new();
         crate::membarrier::stopped(|| crate::proc::turn(&t, Some(&mut old)));
@@ -3054,7 +3039,7 @@ pub fn removed(full: &str, ino: &InodeRef) {
         let gone = here && at(&home::mark(s.mnt(), s.rel()), false, |l, i, rel| l[i].fs() == id.0 && !rel.is_empty() && l[i].place(rel) == from) == Some(true);
         gone.then(|| s.deleted())
     };
-    let t = crate::proc::Turn { spot: &spot, name: &|_, _, _| None, dirs: &[] };
+    let t = crate::proc::Turn { spot: &spot, dirs: &[] };
     if crate::proc::turn(&t, None) {
         crate::membarrier::stopped(|| crate::proc::turn(&t, Some(&mut Vec::new())));
     }
@@ -3111,7 +3096,7 @@ pub fn renamed(moves: &[Moved]) {
             }
             moved
         };
-        // 写したものは、名前の変わるもののある表だけを見る (vm::PageTable::rename_vmas)
+        // 写したものは、名前の変わるもののある表だけを見る (vm::PageTable::turn_vmas)
         for m in was.iter().filter(|m| m.fs() == fs) {
             let rp = m.root_path.trim_matches('/');
             for s in steps.iter().filter(|s| s.inside(rp)) {
@@ -3140,18 +3125,14 @@ pub fn renamed(moves: &[Moved]) {
 pub fn may_move(from: &str, to: &str) -> Result<(), i64> {
     let longer = to.len().saturating_sub(from.len());
     // 開いたもの、マウント、cwd と根のぜんぶでも、たいしたことがなければ、数えない
-    let all = crate::file::opened() + MOUNTS.load(core::sync::atomic::Ordering::Relaxed) + 2 * crate::proc::NPROC;
+    let all = crate::file::opened() + crate::mntuse::all() + 2 * crate::proc::NPROC;
     if longer * all <= crate::heap::max_total() / 64 {
         return Ok(());
     }
     let (fs, from) = (at(from, true, |l, i, _| l[i].fs()), place(from));
     let inside = |l: &Table, i: usize, rel: &str| Some(l[i].fs()) == fs && under(&l[i].place(rel), &from);
     let mut n = 0;
-    crate::proc::each_held(&mut |_, h| {
-        if let crate::proc::Held::Spot(s) = h {
-            n += at(&home::mark(s.mnt(), s.rel()), false, inside).unwrap_or(false) as usize;
-        }
-    });
+    crate::proc::each_spot(&mut |s| n += at(&home::mark(s.mnt(), s.rel()), false, inside).unwrap_or(false) as usize);
     for t in all_tables() {
         let l = t.list.borrow();
         if (0..l.len()).any(|i| l.upper(i).is_some_and(|p| inside(&l, p, &l[i].point))) {

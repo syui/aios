@@ -31,6 +31,7 @@
 // AF が落ちたページに触れるとアクセスフラグのフォールトになり、fault_page が立てなおす。
 use crate::cell::Bkl;
 use crate::heap::Bag;
+use crate::home::Spot;
 use crate::lastwords::Wait;
 use crate::kalloc;
 use crate::smp::MAXCPU;
@@ -1574,8 +1575,8 @@ pub fn fast_mmap_file(me: &crate::proc::Proc, fd: u64, len: usize, prot: u64, of
     if meta.mode & crate::vfs::S_IFMT != crate::vfs::S_IFREG {
         return None;
     }
-    // lockless-ok: 新しい Rc<str> (まだだれも持っていない)
-    let name: alloc::rc::Rc<str> = alloc::rc::Rc::from(path.text());
+    // lockless-ok: 新しい Rc (まだだれも持っていない)
+    let name = alloc::rc::Rc::new(path.clone());
     let len = pg_up(len);
     // ファイルの終わりはふれたときの大きさで見る (sys_mmap と同じく fend は終わりなし)
     let back = Backing::File { ino: dup, off, fend: usize::MAX, ver: meta_ver(&meta) };
@@ -1992,8 +1993,8 @@ pub struct Vma {
     /// MAP_SHARED (fork しても共有のまま)
     pub shared: bool,
     pub back: Backing,
-    /// 写したファイルのパス (/proc/PID/maps と、落ちたときの知らせ)
-    pub name: Option<alloc::rc::Rc<str>>,
+    /// 写したファイルのところ (/proc/PID/maps と、落ちたときの知らせ)。写しがあるあいだ、そのマウントは外せない
+    pub name: Option<alloc::rc::Rc<Spot>>,
     /// 写したときの開いたもの (Linux の vm_file): fd を閉じても、写しがあるあいだは閉じない (CLOSE のできごと、flock と
     /// OFD ロックとリースを外すのは、最後の写しを外したとき)。sys_mmap がふつうのファイルを写したときだけ。大きなロック
     /// なしの mmap (fast_mmap_file) は持たない (Rc の数を変えない): 開く・閉じるの見張りもロックもリースもないときだけ
@@ -2047,7 +2048,7 @@ struct Counted(Option<u16>);
 impl Counted {
     // [lockless]
     fn slot(id: (usize, u64)) -> usize {
-        ((id.0 as u64 ^ id.1).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize
+        (crate::vfs::ino_hash(id) >> 52) as usize
     }
 
     // [lockless]
@@ -4067,7 +4068,7 @@ impl PageTable {
         // 共有の無名は、名前のない tmpfs のファイル (Linux の shmem_zero_setup)。ページは、さわったときに
         let (back, name) = if anon {
             let ino = crate::tmpfs::shared_anon(end - start, !noreserve);
-            (Backing::File { ver: file_ver(&ino), ino, off: 0, fend: usize::MAX }, Some("dev/zero (deleted)".into()))
+            (Backing::File { ver: file_ver(&ino), ino, off: 0, fend: usize::MAX }, Some(Spot::nowhere("dev/zero (deleted)".into()).into()))
         } else {
             (back, None)
         };
@@ -4399,27 +4400,27 @@ impl PageTable {
         Some(())
     }
 
-    /// start から始まる領域に名前 (写したファイルのパス) をつける
-    pub fn set_name(&mut self, start: usize, name: &str) {
+    /// start から始まる領域に名前 (写したファイルのところ) をつける
+    pub fn set_name(&mut self, start: usize, name: alloc::rc::Rc<Spot>) {
         let _m = self.mutating();
         // 長い名前は、同じファイルを写したものと分けあう
-        let same = || self.vmas.values().filter_map(|v| v.name.as_ref()).find(|n| ***n == *name).cloned();
-        let name = Some(name).filter(|n| n.len() > crate::home::LONG).and_then(|_| same()).unwrap_or_else(|| alloc::rc::Rc::from(name));
+        let same = || self.vmas.values().filter_map(|v| v.name.as_ref()).find(|n| n.same(&name)).cloned();
+        let name = if name.text().len() > crate::home::LONG { same().unwrap_or(name) } else { name };
         if let Some(v) = self.vmas.get_mut(&start) {
             v.name = Some(name);
             self.named += 1;
         }
     }
 
-    /// 名前を f で書きかえる (proc::turn)。dirs (dir_bit) のどれかの下の名前がなければなめない (空ならいつもなめる)。
+    /// 写したもののところを f で書きかえる (proc::turn)。dirs (dir_bit) のどれかの下の名前がなければなめない (空ならいつもなめる)。
     /// 写しが持っている開いたもの (Vma::file) は open に。変わる (apply なら変えた) ものがあれば true
     #[allow(clippy::type_complexity)]
-    pub fn rename_vmas(&mut self, dirs: &[u8], f: &dyn Fn(&str, (usize, u64)) -> Option<alloc::string::String>, open: &mut dyn FnMut(&crate::file::FileRef) -> bool, apply: bool) -> bool {
+    pub fn turn_vmas(&mut self, dirs: &[u8], f: &dyn Fn(&Spot, (usize, u64)) -> Option<Spot>, open: &mut dyn FnMut(&crate::file::FileRef) -> bool, apply: bool) -> bool {
         let _m = self.mutating();
         if self.name_dirs.0 != self.named {
             let mut sum = [0u64; 4];
             for n in self.vmas.values().filter_map(|v| v.name.as_deref()) {
-                each_dir_bit(n.trim_start_matches('/'), |b| sum[b as usize / 64] |= 1 << (b % 64));
+                each_dir_bit(n.text(), |b| sum[b as usize / 64] |= 1 << (b % 64));
             }
             self.name_dirs = (self.named, sum);
         }
@@ -4427,16 +4428,15 @@ impl PageTable {
             return false;
         }
         let mut hit = false;
-        let mut last: alloc::rc::Rc<str> = alloc::rc::Rc::from("");
+        let mut last: Option<alloc::rc::Rc<Spot>> = None;
         for v in self.vmas.values_mut() {
             let Backing::File { ino, .. } = &v.back else { continue };
             if let Some(new) = v.name.as_deref().and_then(|n| f(n, ino.id())) {
                 hit = true;
                 if apply {
-                    if *last != *new {
-                        last = alloc::rc::Rc::from(new);
-                    }
-                    v.name = Some(last.clone());
+                    let same = last.take().filter(|l| l.same(&new));
+                    last = Some(same.unwrap_or_else(|| alloc::rc::Rc::new(new)));
+                    v.name = last.clone();
                 }
             }
             if let Some(of) = &v.file {
@@ -4474,7 +4474,7 @@ impl PageTable {
     }
 
     /// va のある領域の (名前, ファイルの中の場所)
-    pub fn name_at(&self, va: usize) -> Option<(alloc::rc::Rc<str>, usize)> {
+    pub fn name_at(&self, va: usize) -> Option<(alloc::rc::Rc<Spot>, usize)> {
         let (s, v) = self.find(va)?;
         let off = match &v.back {
             Backing::File { off, .. } => *off,
@@ -4523,7 +4523,7 @@ impl PageTable {
                 p(PROT_WRITE, 'w'),
                 p(PROT_EXEC, 'x'),
                 if v.shared { 's' } else { 'p' },
-                v.name.as_deref().map_or("(anon)", crate::home::plain)
+                v.name.as_deref().map_or("(anon)", |n| crate::home::plain(n.text()))
             )
         };
         if let Some((s, v)) = self.find(va) {
@@ -4557,7 +4557,7 @@ impl PageTable {
                 Backing::Anon => (s as u64, (0, 0), 0, None),
             };
             let name = match v.name.as_deref() {
-                Some(f) => alloc::format!("/{}", crate::home::plain(f.trim_start_matches('/'))),
+                Some(f) => alloc::format!("/{}", crate::home::plain(f.text())),
                 None if s < n.brk && v.end > n.start_brk => "[heap]".into(),
                 None if s <= n.start_stack && v.end >= n.start_stack && n.start_stack != 0 => "[stack]".into(),
                 None if s == n.vdso && n.vdso != 0 => "[vdso]".into(),
@@ -4583,7 +4583,7 @@ impl PageTable {
         let x = if v.prot & PROT_EXEC != 0 { 'x' } else { '-' };
         let p = if v.shared { 's' } else { 'p' };
         let name = match v.name.as_deref() {
-            Some(f) => crate::vfs::seen(f),
+            Some(f) => crate::vfs::seen(&f.here()),
             None if s < n.brk && v.end > n.start_brk => "[heap]".into(),
             None if s <= n.start_stack && v.end >= n.start_stack && n.start_stack != 0 => "[stack]".into(),
             None if s == n.vdso && n.vdso != 0 => "[vdso]".into(),
@@ -4738,13 +4738,13 @@ impl PageTable {
     }
 
     /// ちょうど s から e の、ファイルを写した領域 (map_files の 1 つ): (読める, 書ける (共有で書ける), いまのプロセスの文字でのパス,
-    /// inode)。ns は写している人のマウントの namespace。領域は番地で引く (1 つ見るたびにみなを並べると、写したものの数の 2 乗かかる)
-    pub fn file_map(&self, ns: &Option<alloc::rc::Rc<crate::vfs::MountNs>>, s: usize, e: usize) -> Option<(bool, bool, alloc::string::String, InodeRef)> {
+    /// inode)。領域は番地で引く (1 つ見るたびにみなを並べると、写したものの数の 2 乗かかる)
+    pub fn file_map(&self, s: usize, e: usize) -> Option<(bool, bool, alloc::string::String, InodeRef)> {
         let v = self.vmas.get(&s).filter(|v| v.end == e)?;
         let Backing::File { ino, .. } = &v.back else { return None };
         let path = match v.file.as_ref().and_then(|f| f.try_borrow().ok()?.node().map(|(_, s)| s.here().into_owned())) {
             Some(p) => p,
-            None => crate::vfs::from_ns_on(ns, v.name.as_deref().map_or("", |n| n.trim_start_matches('/')), ino.id().0),
+            None => v.name.as_ref()?.here().into_owned(),
         };
         Some((v.prot & PROT_READ != 0, v.shared && v.prot & PROT_WRITE != 0, path, ino.clone()))
     }
@@ -6234,7 +6234,7 @@ impl PageTable {
     /// fast_map の、写すもの (back) と名前のあるもの (vm::fast_mmap_file のファイルの写し)。back と name の Rc は、
     /// だれとも分けていない新しいものだけ (動かして領域に入れる)。できなければ返す (呼んだほうが落とす)
     // [lockless]
-    pub fn fast_map_with(&mut self, hint: usize, len: usize, prot: u8, noreserve: bool, back: Backing, name: Option<alloc::rc::Rc<str>>) -> Result<usize, (Backing, Option<alloc::rc::Rc<str>>)> {
+    pub fn fast_map_with(&mut self, hint: usize, len: usize, prot: u8, noreserve: bool, back: Backing, name: Option<alloc::rc::Rc<Spot>>) -> Result<usize, (Backing, Option<alloc::rc::Rc<Spot>>)> {
         if !self.fast_enter() {
             return Err((back, name));
         }
@@ -6262,7 +6262,7 @@ impl PageTable {
     /// hint から空いているところに、len バイトの自分だけの (MAP_PRIVATE の) 領域を作る (fast_map のなかみ。呼ぶほうが
     /// fast_enter か write_enter で入っている)
     // [lockless]
-    fn map_free(&mut self, hint: usize, len: usize, prot: u8, noreserve: bool, back: Backing, name: Option<alloc::rc::Rc<str>>) -> Result<usize, (Backing, Option<alloc::rc::Rc<str>>)> {
+    fn map_free(&mut self, hint: usize, len: usize, prot: u8, noreserve: bool, back: Backing, name: Option<alloc::rc::Rc<Spot>>) -> Result<usize, (Backing, Option<alloc::rc::Rc<Spot>>)> {
         let noreserve = noreserve && crate::commit::noreserve();
         let acct = prot & PROT_WRITE != 0 && !noreserve;
         let va = self.free_area(hint, len);
@@ -6470,12 +6470,11 @@ impl PageTable {
 
     /// /proc/PID/status と statm の数 (Linux の task_mem。ページの数): [RssAnon, RssFile, RssShmem, VmData, VmStk, VmExe,
     /// VmLib, VmPTE, VmSwap, ファイルの写しの (はじめ, 終わり) は別に]。stack をふくむ領域が VmStk、私有で書けるほかの領域が
-    /// VmData、実行できて書けない領域のうち exe (動かしているプログラムのパス) のものが VmExe、ほかが VmLib (vDSO も)。
+    /// VmData、実行できて書けない領域のうち exe (動かしているプログラム) のものが VmExe、ほかが VmLib (vDSO も)。
     /// RssFile はページキャッシュのページを写しているもの、RssShmem は共有メモリ (Vma::shmem)、ほかは RssAnon (数えておいたもの:
     /// recount)。カーネルと装置のページは数えない (Linux の VM_PFNMAP)。VmPTE は根より下のテーブルのページ
-    pub fn status_mem(&self, stack: usize, exe: &str) -> [usize; 9] {
+    pub fn status_mem(&self, stack: usize, exe: &Spot) -> [usize; 9] {
         let mut m = [self.rss_of(RSS_ANON), self.rss_of(RSS_FILE), self.rss_of(RSS_SHMEM), 0, 0, 0, 0, 0, self.rss_of(RSS_SWAP)];
-        let exe = exe.trim_start_matches('/');
         for (&s, v) in &self.vmas {
             let pages = (v.end - s) / PGSIZE;
             let is_stack = s <= stack && stack < v.end;
@@ -6486,7 +6485,7 @@ impl PageTable {
                 m[3] += pages;
             }
             if x && !w && !is_stack {
-                if v.name.as_deref().is_some_and(|n| n.trim_start_matches('/') == exe) {
+                if v.name.as_deref().is_some_and(|n| n.same(exe)) {
                     m[5] += pages;
                 } else {
                     m[6] += pages;
@@ -6512,11 +6511,10 @@ impl PageTable {
 
     /// 動かしているプログラムの写し (Linux の start_code、end_code、start_data、end_data のかわり): exe のパスの領域の
     /// うち、実行できるもののはじめと終わり、書けるもののはじめと終わり
-    pub fn exe_ranges(&self, exe: &str) -> (usize, usize, usize, usize) {
-        let exe = exe.trim_start_matches('/');
+    pub fn exe_ranges(&self, exe: &Spot) -> (usize, usize, usize, usize) {
         let (mut sc, mut ec, mut sd, mut ed) = (usize::MAX, 0, 0, 0);
         for (&s, v) in &self.vmas {
-            if !v.name.as_deref().is_some_and(|n| n.trim_start_matches('/') == exe) {
+            if !v.name.as_deref().is_some_and(|n| n.same(exe)) {
                 continue;
             }
             if v.prot & PROT_EXEC != 0 {

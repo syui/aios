@@ -237,7 +237,7 @@ fn shmat(id: i64, addr: usize, flags: u64) -> Result<i64, i64> {
     s.perm.check(acc)?;
     let ino = s.inode().ok_or(-EIDRM)?;
     let len = s.size.div_ceil(PGSIZE) * PGSIZE;
-    let name = alloc::format!("/SYSV{:08x} (deleted)", s.perm.key as u32);
+    let name = crate::home::Spot::nowhere(alloc::format!("SYSV{:08x} (deleted)", s.perm.key as u32));
     let m = proc::current().mm();
     let wx = m.mdwe_denies(prot);
     let va = if addr != 0 {
@@ -264,7 +264,7 @@ fn shmat(id: i64, addr: usize, flags: u64) -> Result<i64, i64> {
     if flags & SHM_RDONLY != 0 {
         m.pt.set_nowrite(va);
     }
-    m.pt.set_name(va, &name);
+    m.pt.set_name(va, name.into());
     s.atime = now();
     s.lpid = proc::current().tgid;
     Ok(va as i64)

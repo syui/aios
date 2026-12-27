@@ -106,7 +106,6 @@ pub fn plain(path: &str) -> &str {
 
 /// 開いたもののところ。名前 (path) は、マウントが動いたり、上のディレクトリの名前が変わったりすると新しくする覚え (proc::turn) で、
 /// ほんとうは mnt と、path の base から先
-#[derive(Clone)]
 pub struct Spot {
     /// マウントの namespace の根からのパス (先頭 / なし)。はなれたマウントと外したマウントなら、その木の根から
     path: Text,
@@ -128,14 +127,21 @@ impl Spot {
 
     /// 部品から (vfs::spot)
     pub fn from_parts(path: String, mnt: u32, base: usize, ns: u64) -> Spot {
-        Spot { path: path.into(), mnt, base: base as u32, ns, seen: Default::default() }
+        Spot::held(path.into(), mnt, base as u32, ns, Default::default())
+    }
+
+    /// どの Spot も、ここで作る: マウントを使っている数に入れて (mntuse.rs)
+    // [lockless]
+    fn held(path: Text, mnt: u32, base: u32, ns: u64, seen: crate::proc::Seen) -> Spot {
+        crate::mntuse::hold(mnt);
+        Spot { path, mnt, base, ns, seen }
     }
 
     /// マウントの表の版 ver のとき、namespace ns の人に path で見えたもの
     pub fn seen_at(path: String, mnt: u32, base: usize, ns: u64, ver: u64) -> Spot {
         let seen = crate::proc::Seen::default();
         seen.set(ver);
-        Spot { path: path.into(), mnt, base: base as u32, ns, seen }
+        Spot::held(path.into(), mnt, base as u32, ns, seen)
     }
 
     /// seen_at を大きなロックなしの道から。word は vfs::mount_word、ver は引く前に読んだ vfs::mounts_ver
@@ -198,6 +204,11 @@ impl Spot {
         Cow::Owned(crate::vfs::name_of(self.mnt, self.rel()))
     }
 
+    /// 同じところか
+    pub fn same(&self, o: &Spot) -> bool {
+        self.mnt == o.mnt && *self.path == *o.path
+    }
+
     /// もう、この名前と、そのうちマウント先の長さと、マウントの namespace か
     pub fn is(&self, path: &str, base: usize, ns: u64) -> bool {
         *self.path == *path && self.base as usize == base && self.ns == ns
@@ -220,11 +231,21 @@ impl Spot {
     }
 }
 
+impl Clone for Spot {
+    // [lockless]
+    fn clone(&self) -> Spot {
+        // lockless-ok: 文字と版の写し (Rc はない)
+        let (path, seen) = (self.path.clone(), self.seen.clone());
+        Spot::held(path, self.mnt, self.base, self.ns, seen)
+    }
+}
+
 /// 外したマウントと、はなれたマウントは、さいごの 1 つを手放すと片づける
 impl Drop for Spot {
     // [lockless]
     fn drop(&mut self) {
         if self.mnt != 0 {
+            crate::mntuse::free(self.mnt);
             crate::vfs::let_go(self.mnt);
         }
     }
