@@ -5310,7 +5310,7 @@ pub fn crowded() -> bool {
 
 /// CPU ごとの、走っているもののほかに、待つものを見つけた時刻 (ns。0 はいない)
 static WAIT_SEEN: [core::sync::atomic::AtomicU64; MAXCPU] = [const { core::sync::atomic::AtomicU64::new(0) }; MAXCPU];
-/// 待つものを見つけてから、これだけは (ns) ゆずらない
+/// 待つものを見つけてから、これだけは (ns) ゆずらない。起こした CPU がまだ来ていなければ、この 4 倍 (VM の中では、ホストに止められていることがある)
 const PATIENCE: u64 = 1_000_000;
 
 /// 走っているふつうのもの p が、番を使いきったか。番の終わりを決めていなければ (走りはじめたときは、待つものがいなかった)、決める:
@@ -5335,7 +5335,7 @@ fn turn_over(p: &Proc) -> bool {
             false
         }
         // (時計の丸めで、番の終わりがほんの少し早く見えることがある)
-        t => left == 0 && now.saturating_sub(t) >= PATIENCE - PATIENCE / 16,
+        t => left == 0 && now.saturating_sub(t) >= if crate::smp::coming() { 4 * PATIENCE } else { PATIENCE - PATIENCE / 16 },
     }
 }
 

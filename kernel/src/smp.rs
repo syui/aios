@@ -126,14 +126,23 @@ pub fn target(cpu: usize) -> usize {
 
 /// 仕事がなくて眠っている CPU (ビット)。割り込みを送って起こしたものは、もう外れている
 static IDLE: AtomicUsize = AtomicUsize::new(0);
+/// 割り込みを送って起こしたけれど、まだ起きてきていない CPU (ビット)
+static KICKED: AtomicUsize = AtomicUsize::new(0);
+
+/// 起こした CPU が、いま来るところか
+pub fn coming() -> bool {
+    KICKED.load(Ordering::Relaxed) & !(1 << id()) != 0
+}
 
 /// この CPU は眠る / 起きた (スケジューラが、大きなロックを持ったまま呼ぶ)
 pub fn set_idle(on: bool) {
     let bit = 1 << id();
     if on {
+        KICKED.fetch_and(!bit, Ordering::Relaxed);
         IDLE.fetch_or(bit, Ordering::AcqRel);
     } else {
         IDLE.fetch_and(!bit, Ordering::AcqRel);
+        KICKED.fetch_and(!bit, Ordering::Relaxed);
         // membarrier は眠っている CPU を飛ばすので、起きたらユーザーへ戻る前にバリアを通る
         core::sync::atomic::fence(Ordering::SeqCst);
     }
@@ -185,6 +194,7 @@ pub fn roomier(mask: u64) -> usize {
 pub fn wake(cpu: usize) -> bool {
     let sent = cpu != id() && idle(cpu) && IDLE.fetch_and(!(1 << cpu), Ordering::AcqRel) >> cpu & 1 != 0;
     if sent {
+        KICKED.fetch_or(1 << cpu, Ordering::Relaxed);
         crate::irq::send_ipi(target(cpu));
     }
     sent
