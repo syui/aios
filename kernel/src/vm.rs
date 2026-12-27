@@ -3402,12 +3402,16 @@ pub fn unpin(page: *mut u8) {
 /// 7 ファイルから読む新しいページ 8 コピーオンライトで写す 9 (5 のうち) ページキャッシュになくて読んだもの
 /// 10 fault-around でいっしょに写したページ (フォルトではない。ns は 0)
 /// 11 static-PIE の再配置をしたページ (reloc.rs。大きなロックなしのフォルトのものも。ns は 0)
-pub static FAULT_KIND: [(core::sync::atomic::AtomicU64, core::sync::atomic::AtomicU64); 12] =
-    [const { (core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0)) }; 12];
+/// 12 順に触っているので、先に置いた無名のページ (anon_ahead)、13 先に、書けるようにもどしたページ (reuse_ahead)。どちらも ns は 0
+pub static FAULT_KIND: [(core::sync::atomic::AtomicU64, core::sync::atomic::AtomicU64); 14] =
+    [const { (core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0)) }; 14];
 
 /// Linux の fault_around_bytes (64 KiB) のページの数: ファイルを読むフォルトで、まわりのページもキャッシュにあれば
 /// いっしょに写す (ディスクは読まない)。プログラムの起動は写したファイルをつぎつぎにさわるので、フォルトが 1/16 に
 const FAULT_AROUND: usize = 16;
+
+/// 順に触っているとみるページの数と、まとめて置くまど (PageTable::anon_ahead、reuse_ahead)
+const AHEAD: usize = 16;
 
 /// fault-around のまど: page_va をふくむ FAULT_AROUND ページの境目のまど (同じ PTE の表の中) を、領域 [start, end) と、
 /// ファイルのページがまるごと写せるところ (fend の前) に切ったもの。どこかのファイルを切っているとちゅうなら (cuts.rs)、このページだけ
@@ -6131,6 +6135,8 @@ impl PageTable {
             return (false, None);
         }
         let mut around_file = false;
+        // 自分だけのものになったページを、書けるようにもどすだけ
+        let mut reuse = false;
         let (new, fresh, put) = if let (false, Backing::File { ino, off, fend, ver }) = (has_page(e), &v.back) {
             if crate::cuts::any() {
                 return (false, None);
@@ -6167,8 +6173,8 @@ impl PageTable {
             (make_pte(v2p(page as usize) as u64, prot, false), Some(page), None)
         } else if write {
             if writable(e) && e & PTE_AF != 0 {
-                // もう書ける (ほかの CPU が先に片づけた)。TLB が古いだけ
-                flush_va_unlocked(self.root_pa(), page_va);
+                // もう書ける (ほかの CPU が先に片づけた)。この CPU の TLB が古いだけ
+                flush_va_local(page_va);
                 return (true, None);
             }
             let old = page_of(e);
@@ -6178,6 +6184,7 @@ impl PageTable {
                 unsafe { core::ptr::copy_nonoverlapping(old, page, PGSIZE) };
                 (make_pte(v2p(page as usize) as u64, prot, false), Some(page), Some(old))
             } else {
+                reuse = e & PTE_KIND == 0;
                 (make_pte(pte_pa(e), prot, false), None, None)
             }
         } else {
@@ -6201,9 +6208,17 @@ impl PageTable {
         // ファイルを写したところのフォルトが 1 ページ 40 µs だった)
         if around_file {
             self.map_around_fast(start, v, page_va, pte);
+        } else if e == 0 && fresh.is_some() && matches!(v.back, Backing::Anon) {
+            self.anon_ahead(start, v, page_va, pte);
         }
-        if seen {
+        if swap {
             flush_va_unlocked(self.root_pa(), page_va);
+        } else if seen {
+            // 許しがふえるだけ: ほかの CPU は、古い項目でフォルトしたときに自分で消す (Linux の flush_tlb_fix_spurious_fault)
+            flush_va_local(page_va);
+            if reuse {
+                self.reuse_ahead(start, v, page_va, pte);
+            }
         }
         if swap {
             slot.store(new, Ordering::Release);
@@ -6212,6 +6227,72 @@ impl PageTable {
             pte_new();
         }
         (true, put)
+    }
+
+    /// 無名のメモリを下から順に触っているとき (すぐ前の AHEAD ページがみなある)、page_va (いま置いた) のうしろの、AHEAD ページの
+    /// 境目までの空きにも、0 のページを置く: 順に触るものは、つぎの 15 ページのフォルトがいらない。飛び飛びに触るもの、小さいもの、
+    /// 上から下へ触るもの (スタック) は、いままでどおり 1 ページずつ。触らないかもしれないので、空きの少ないときはしない
+    /// (Linux の THP は 2 MiB ずつ。大きなページのない aios の、かわりのもの)
+    // [lockless]
+    fn anon_ahead(&self, start: usize, v: &Vma, page_va: usize, pte: *mut u64) {
+        use core::sync::atomic::AtomicU64;
+        let (i, end) = (index(page_va, 3), ((page_va & !(AHEAD * PGSIZE - 1)) + AHEAD * PGSIZE).min(v.end));
+        let n = (end - page_va) / PGSIZE;
+        if n < 2 || page_va - start < AHEAD * PGSIZE || v.guard.is_some() || kalloc::nfree_near() < kalloc::wmark_high() + AHEAD {
+            return;
+        }
+        // 前の AHEAD ページ (2 MiB の表のはじめのほうなら、前の表のおわりも)
+        let near = i.min(AHEAD);
+        let had = |p: *mut u64, n: usize| (1..=n).all(|k| has_page(unsafe { AtomicU64::from_ptr(p.sub(k)) }.load(Ordering::Relaxed)));
+        if !had(pte, near) {
+            return;
+        }
+        if near < AHEAD {
+            let last = page_va - (near + 1) * PGSIZE;
+            if !self.walk(last, false).is_some_and(|p| had(unsafe { p.add(1) }, AHEAD - near)) {
+                return;
+            }
+        }
+        let mut got = 0;
+        for k in 1..n {
+            let slot = unsafe { AtomicU64::from_ptr(pte.add(k)) };
+            if slot.load(Ordering::Relaxed) != 0 {
+                break;
+            }
+            let Some(page) = alloc_charged_fast() else { break };
+            if slot.compare_exchange(0, make_pte(v2p(page as usize) as u64, v.prot, false), Ordering::AcqRel, Ordering::Relaxed).is_err() {
+                kalloc::free(page);
+                break;
+            }
+            got += 1;
+        }
+        if got > 0 {
+            self.rss[RSS_ANON].fetch_add(got, Ordering::Relaxed);
+            FAULT_KIND[12].0.fetch_add(got as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// fork した子がいなくなって、自分だけのものになったページを、順に書いているとき (となりの前のページはもう書ける)、page_va の
+    /// うしろの、AHEAD ページの境目までのものも、みな書けるようにもどす。写さないので、メモリはふえない
+    // [lockless]
+    fn reuse_ahead(&self, start: usize, v: &Vma, page_va: usize, pte: *mut u64) {
+        use core::sync::atomic::AtomicU64;
+        let end = ((page_va & !(AHEAD * PGSIZE - 1)) + AHEAD * PGSIZE).min(v.end);
+        if page_va == start || index(page_va, 3) == 0 || !writable(unsafe { AtomicU64::from_ptr(pte.sub(1)) }.load(Ordering::Relaxed)) {
+            return;
+        }
+        for k in 1..(end - page_va) / PGSIZE {
+            let slot = unsafe { AtomicU64::from_ptr(pte.add(k)) };
+            let e = slot.load(Ordering::Acquire);
+            if !has_page(e) || writable(e) || e & (PTE_KIND | PTE_DEVICE) != 0 || e & PTE_AF == 0 || sharers(page_of(e)) > 1 {
+                break;
+            }
+            if slot.compare_exchange(e, make_pte(pte_pa(e), v.prot, false), Ordering::AcqRel, Ordering::Relaxed).is_err() {
+                break;
+            }
+            flush_va_local(page_va + k * PGSIZE);
+            FAULT_KIND[13].0.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// fast_fault の fault-around (map_around と同じまど): まだ何もない PTE に、ページキャッシュに同じ版があるページを

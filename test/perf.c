@@ -195,7 +195,8 @@ static void count(void) {
   ioctl(pf, PERF_EVENT_IOC_ENABLE, 0);
   ioctl(pfmin, PERF_EVENT_IOC_ENABLE, 0);
   ioctl(cs, PERF_EVENT_IOC_ENABLE, 0);
-  for (int i = 0; i < 64; i++)
+  // うしろから: 前から順に触ると、aios は先のページもまとめて置く (vm.rs の anon_ahead)
+  for (int i = 63; i >= 0; i--)
     m[i * 4096] = 1;
   for (int i = 0; i < 5; i++)
     usleep(2000);
