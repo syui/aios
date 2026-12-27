@@ -510,7 +510,8 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   いない inode は FORGET で返す)。PRUNE (count と nodeid の並び。使われていない名前の覚えを捨て、inode を FORGET で返す:
   Linux の d_prune_aliases)。名前は 1024 (MAX_PAGES で max_pages が 1 より大きければ 4095) まで (LOOKUP と INVAL_ENTRY /
   DELETE の名前、長ければ ENAMETOOLONG)。INVAL_INODE は写した (mmap) ページは捨てない (Linux は写しを外して捨てる)
-- 待つのは 3 つの段: どのシグナルでも起きて INTERRUPT を送る、SIGKILL でまだ読まれていなければ取りさげて EINTR、あとは答えまで
+- 待つのは 3 つの段: どのシグナルでも起きて INTERRUPT を送る、SIGKILL でまだ読まれていなければ取りさげて EINTR、あとは答えまで。
+  SIGKILL を受けていれば 5 秒まで (aios がえらんだちがい fuse-killed-wait)。遅れて来た答えの inode と開いた口は、サーバーに返す
 - 名前と属性は entry_valid と attr_valid のあいだ覚える (0 は覚えない、nodeid 0 の答えは「ない」を覚える)。READ、READDIR、
   READLINK のあとの stat は GETATTR で聞きなおす (Linux の inval_mask の atime)。期限の切れた名前は LOOKUP で見なおし、同じ
   nodeid ならそのまま、ちがえばそれを FORGET で返して覚えを捨てる (Linux の fuse_dentry_revalidate)。名前を変えたら覚えも動かす

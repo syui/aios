@@ -350,6 +350,7 @@ static const struct {
     {"project-no-feature", "ext4 の project の番号 (i_projid) と割りあては、ファイルシステムに project / quota の機能の印がなくても使えて、印も立てない。Linux は EOPNOTSUPP (番号) と ESRCH (割りあて)。ロボットは project を変えない (test/quota.c がたしかめる)"},
     {"box-disk-reserve", "ext4 で、はじめのでないユーザーの namespace の人 (箱) は、中の root でも、root のためにとってあるブロック (mkfs の -m) を使えず、もう同じだけ残して ENOSPC になる。Linux は、ふつうの人と同じだけ残す。ロボットはディスクを埋めない (test/diskreserve.c がたしかめる)"},
     {"quota-in-memory", "project の割りあての量と上限は、カーネルのメモリの中だけ (マウントしなおすと空)。Linux はかくれた inode にものこす。ロボットは quotactl_fd を root で使わない (test/quota.c がたしかめる)"},
+    {"fuse-killed-wait", "FUSE のサーバーが読んだ要求の答えを待つ人が SIGKILL を受けたら、5 秒まで待って終わる。Linux は答えまでずっと待つ。ロボットは FUSE をマウントしない (test/fusekill.c がたしかめる)"},
 };
 
 // 手本の Linux のまちがい (直るまで、Linux の側でただして答えにする。見つけた版と、どう直るべきかも)
