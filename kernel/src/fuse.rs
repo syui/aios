@@ -320,9 +320,10 @@ const PENDING: u8 = 0;
 const SENT: u8 = 1;
 const DONE: u8 = 2;
 
-/// SIGKILL を受けた人が、サーバーがもう読んだ要求の答えを待つ時間 (tick)。aios がえらんだちがい (fuse-killed-wait): Linux は答えまで
-/// ずっと待つので、答えないサーバーが 1 つあると、消せないプロセスと、終わらない PID の namespace (コンテナ) がのこる。待つ人が
-/// /dev/fuse の口を自分でも持っていれば、サーバーが死んでもつながりは切れない
+/// SIGKILL を受けた人が、サーバーがもう読んだ要求の答えを待つ時間 (tick。SIGKILL からか、サーバーが最後に答えてから: 口がいくつあっても、
+/// 閉じるときの FLUSH で何度も待たない)。aios がえらんだちがい (fuse-killed-wait): Linux は答えまでずっと待つので、答えないサーバーが
+/// 1 つあると、消せないプロセスと、終わらない PID の namespace (コンテナ) がのこる。待つ人が /dev/fuse の口を自分でも持っていれば、
+/// サーバーが死んでもつながりは切れない
 const KILLED_WAIT: u64 = 5 * crate::timer::HZ;
 
 /// だれの名前で送るか
@@ -395,9 +396,8 @@ pub struct Conn {
     st: RefCell<St>,
     /// 終わっていない要求の数 (Waiting)
     waiting: Rc<Cell<u64>>,
-    /// SIGKILL された人が待ちきれなかった (KILLED_WAIT)。そのあと答えが来るまで、次の人は待たない (開いた口がいくつもあると、閉じるたびに
-    /// FLUSH を待つので)
-    mute: Cell<bool>,
+    /// サーバーが最後に答えたとき (tick。KILLED_WAIT)
+    answered: Cell<u64>,
 }
 
 struct St {
@@ -671,7 +671,7 @@ impl Conn {
     }
 
     /// 答えを待つ: どのシグナルでも起き、サーバーが読んだあとなら INTERRUPT を送る。それからは SIGKILL でだけ起き、
-    /// まだ読まれていなければ取りさげて EINTR。読まれていれば (force の要求も) 答えまで、SIGKILL されていれば KILLED_WAIT まで待つ
+    /// まだ読まれていなければ取りさげて EINTR。読まれていれば (force の要求も) 答えまで、SIGKILL されていれば KILLED_WAIT のあいだ待つ
     fn wait(&self, r: &Rc<Req>, force: bool) -> Result<Vec<u8>, i64> {
         let chan = req_chan(r);
         let done = || r.state.get() == DONE;
@@ -699,16 +699,14 @@ impl Conn {
                 }
             }
         }
-        let mut until = 0;
         while !done() {
             if crate::proc::sleep_killable(chan).is_ok() {
                 continue;
             }
-            if until == 0 {
-                until = crate::timer::ticks() + KILLED_WAIT;
-            }
-            if self.mute.get() || (!crate::proc::sleep_nointr_until(chan, until) && !done()) {
-                self.mute.set(true);
+            let until = self.answered.get().max(crate::proc::current().killed_at) + KILLED_WAIT;
+            if crate::timer::ticks() < until {
+                crate::proc::sleep_nointr_until(chan, until);
+            } else {
                 r.left.set(true);
                 self.st.borrow_mut().pending.retain(|q| !Rc::ptr_eq(q, r));
                 return Err(-EINTR);
@@ -1130,7 +1128,7 @@ fn dev_write(conn: &Rc<Conn>, src: &[u8]) -> Result<usize, i64> {
         return Ok(src.len());
     }
     conn.st.borrow_mut().processing.remove(&r.unique.get());
-    conn.mute.set(false);
+    conn.answered.set(crate::timer::ticks());
     let body = &src[OUT_HEADER..];
     // 形のまちがい: 書いた人に EINVAL、待っている人に EIO
     let (werr, ans) = if error != 0 {
@@ -1668,7 +1666,7 @@ fn new_conn(o: Opts, blk: Option<((u32, u32), Kind, u32)>) -> Result<InodeRef, i
             no_rename2: false,
         }),
         waiting: Rc::new(Cell::new(0)),
-        mute: Cell::new(false),
+        answered: Cell::new(0),
     });
     // 根は rootmode で、属性はまだ覚えていない (はじめの stat で GETATTR: Linux の fuse_get_root_inode)
     let root = Node::new(&conn, ROOT_ID, Meta { ino: ROOT_ID, mode: rootmode, nlink: 1, ..Meta::default() });

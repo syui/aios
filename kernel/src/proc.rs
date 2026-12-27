@@ -972,6 +972,8 @@ pub struct Proc {
     pub xstatus: i32,
     /// 終わるように言われた。sleep から戻ったら確かめる
     pub killed: bool,
+    /// それが、いつか (tick)
+    pub killed_at: u64,
     /// スレッドグループ全体の終了 status (代表スレッドに置く)
     group_exit: Option<i32>,
     /// 終わりはじめた (Linux の PF_EXITING)。代表スレッドなら、ほかのスレッドがみな終わるのを待っている (park: Linux の、
@@ -1374,6 +1376,7 @@ impl Proc {
         files: None,
         xstatus: 0,
         killed: false,
+        killed_at: 0,
         group_exit: None,
         exiting: false,
         sigacts: None,
@@ -3772,7 +3775,9 @@ pub fn wake_tid(tid: u32, chan: usize) -> bool {
 }
 
 fn kill_proc(p: &mut Proc) {
-    p.killed = true;
+    if !p.killed {
+        (p.killed, p.killed_at) = (true, crate::timer::ticks());
+    }
     interrupt(p);
 }
 
@@ -4893,7 +4898,7 @@ pub fn execve_target(t: exec::Target, argv: &[Vec<u8>], envp: &[Vec<u8>]) -> Res
             }
             // このスレッドはシステムコールから戻るところ (check_killed) で終わる。ここで exit すると、呼んだ側
             // (sys_execve) がコピーした引数と環境 (zig cc は 1000 を超える) が片づけられずに残る
-            p.killed = true;
+            (p.killed, p.killed_at) = (true, crate::timer::ticks());
             return Ok(());
         }
     }
