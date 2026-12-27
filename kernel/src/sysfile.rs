@@ -274,6 +274,28 @@ fn may_setattr(ino: &InodeRef) -> Result<(), i64> {
     Ok(())
 }
 
+/// 名前を引いて調べてから、変えるまで (Linux のディレクトリの i_rwsem): そのあいだ、大きなロックなしの作る・消す (fastdir.rs) を
+/// 入れない。前は、スティッキーなディレクトリで持ち主を見てから消すまでのあいだに、ほかの人がその名前を作りなおすと、その人の
+/// ファイルを消せた。眠るとロックは手放すので、変えるすぐ前に still を
+struct Names(Option<(crate::smp::FsGuard, u64)>);
+
+impl Names {
+    fn hold(dir: &InodeRef) -> Names {
+        Names(dir.fast_stat().then(|| (crate::smp::fs_lock(), slept())))
+    }
+
+    /// 眠っていなければ Ok。眠ったなら、頭からやりなおす
+    fn still(&self) -> Result<(), i64> {
+        if self.0.as_ref().is_some_and(|h| h.1 != slept()) { Err(-vfs::ERESTART) } else { Ok(()) }
+    }
+}
+
+/// いまのスレッドが CPU を手放した数
+fn slept() -> u64 {
+    let p = proc::current();
+    p.nvcsw + p.nivcsw
+}
+
 /// sticky なディレクトリでは、消す/動かすのは持ち主 (ファイルかディレクトリ) か CAP_FOWNER だけ (Linux の __check_sticky)
 fn sticky_ok(c: &Cred, parent: &InodeRef, name: &str) -> Result<(), i64> {
     let pm = parent.meta();
@@ -2114,7 +2136,12 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
         Err((parent, name, full)) => {
             let at = Spot::new(full.clone());
             let dir = is_mkdir(flags);
-            let (ino, opened) = if dir { (make_dir(&parent, &name, &full, mode)?, None) } else { make_file(&parent, &name, &full, flags, mode)? };
+            let made = if dir { make_dir(&parent, &name, &full, mode).map(|i| (i, None)) } else { make_file(&parent, &name, &full, flags, mode) };
+            let (ino, opened) = match made {
+                // 引いてから作るまでに、大きなロックなしの道が作った: それを開く (Linux はディレクトリのロックの中で引いて作る)
+                Err(e) if e == -EEXIST && flags & O_EXCL == 0 && parent.fast_stat() => return Err(-vfs::ERESTART),
+                r => r?,
+            };
             // 作ったばかりのものは mode に関係なく開ける (DAC)。LSM の開く (security_file_open: landlock の READ_FILE /
             // WRITE_FILE、AppArmor の open) は作ったあとに: だめなら作ったものは残る (Linux と同じ)。返すのは開いたファイルに
             // 覚えるもの (lsm_deny)
@@ -2844,6 +2871,7 @@ pub fn unlinkat(dirfd: i64, pathp: usize, flags: u64) -> R {
     }
     let full = p.full();
     let (parent, name) = (p.dir, p.name);
+    let names = Names::hold(&parent);
     // LSM: landlock の REMOVE_DIR か REMOVE_FILE、AppArmor は消すものの持ち主で (要る LSM だけが引く: common_perm_rm)
     crate::security::path_unlink(&full, &parent, &name, flags & AT_REMOVEDIR != 0)?;
     let c = cred::current();
@@ -2869,8 +2897,10 @@ pub fn unlinkat(dirfd: i64, pathp: usize, flags: u64) -> R {
     // cwd にしている人のいるディレクトリも (vfs::removed)
     let here = dir && parent.lookup(&name).is_ok_and(|i| proc::seated(i.id()));
     let victim = if here || inotify::active() { parent.lookup(&name).ok() } else { None };
+    names.still()?;
     let held = vfs::forget_path(&full);
     parent.unlink(&name, flags & AT_REMOVEDIR != 0)?;
+    drop(names);
     if let Some(id) = held {
         vfs::forget_gone(id);
     }
@@ -3008,6 +3038,7 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
             goes(&n, od.1);
         }
     });
+    let names = Names::hold(&o.dir);
     let moving = o.dir.lookup(&o.name)?;
     n.alive()?;
     n.name_ok()?;
@@ -3097,6 +3128,7 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     // 名前を変えたものを、文字のパスで覚えている人がいるかもしれないか (vfs::renamed): ディレクトリはいつも (中のものも)、ほかは
     // だれかが持っているか、ほかの namespace でのマウント先のときだけ
     let known = |i: &InodeRef, mounted: bool| mounted || i.meta().is_dir() || i.others(alloc::rc::Rc::strong_count(i));
+    names.still()?;
     if known(&moving, !above.is_empty()) {
         vfs::may_move(&ofull, &nfull)?;
         vfs::renaming(&moving);
@@ -3107,6 +3139,7 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
             vfs::renaming(target.as_ref().unwrap());
         }
         op.exchange(oname, np, nname)?;
+        drop(names);
         // 2 つの名前の覚えも捨てる (ふつうの rename と同じ。残すと、入れかえる前の inode を持ったままになり、
         // あとで消しても片づかない: orphan のまま残った)
         let (ofull, nfull) = (o.full(), n.full());
@@ -3135,6 +3168,7 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     } else {
         op.rename(oname, np, nname)?;
     }
+    drop(names);
     let (ofull, nfull) = (o.full(), n.full());
     vfs::forget(&ofull);
     vfs::forget(&nfull);
@@ -3389,12 +3423,15 @@ pub fn truncate(pathp: usize, len: i64) -> R {
 
 /// 名前や属性を変える前に、ino の delegation (F_SETDELEG) をこわし、持ち主が外すまで待つ (Linux の try_break_deleg と
 /// break_deleg_wait: ディレクトリなら中に作る・消す・名前を変える、ファイルなら消す・名前を変える・link・属性)。
-/// リースがどこにもなければ何もしない
+/// リースがどこにもなければ何もしない。待ったなら、そのあいだに名前も持ち主も変わったかもしれないので、頭からやりなおす (Linux の
+/// retry_deleg)
 fn break_deleg(ino: &InodeRef) -> Result<(), i64> {
     if file::LEASES.load(core::sync::atomic::Ordering::Relaxed) == 0 {
         return Ok(());
     }
-    file::locks().break_deleg(ino.id())
+    let n = slept();
+    file::locks().break_deleg(ino.id())?;
+    if slept() == n { Ok(()) } else { Err(-vfs::ERESTART) }
 }
 
 /// 持ち主か root だけ。グループに入っていなければ setgid は落とす
