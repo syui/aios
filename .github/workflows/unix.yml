@@ -112,6 +112,8 @@ jobs:
           AIOS_ACCEL=kvm python3 test/everycut.py 600
           # ほかの人の FLUSH が出ているあいだの fsync も、自分の分が着くのを待つか
           AIOS_ACCEL=kvm python3 test/flushwait.py
+          # 離れたところへの書きは並べて出し、みな終わる前に FLUSH を出さないか
+          AIOS_ACCEL=kvm python3 test/widewrite.py
           # おそいディスクにたくさんの人が書いても、ほかの人は止まらず、機械も落ちないか
           AIOS_ACCEL=kvm python3 test/slowdisk.py
           AIOS_ACCEL=kvm python3 test/slowdisk.py 25 128 -O ^has_journal

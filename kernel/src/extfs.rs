@@ -5328,27 +5328,28 @@ impl ExtFs {
         Some(r)
     }
 
+    /// 眠って書く書き出しの (並べて出す数, 1 つの要求のブロックの数)。1 つずつ出すなら 1 MiB まで、並べて出すなら 256 KiB まで (並べたぶん
+    /// ぜんぶで 2 MiB: あとから来た読みを待たせすぎない)
+    fn lanes(&self) -> (usize, usize) {
+        match self.disk.lanes() {
+            1 => (1, 256),
+            n => (n, 64),
+        }
+    }
+
     /// flush_sleeping の、眠って書くところ (data=ordered の順に)。commit でなければ、メタデータはジャーナルを通さない
     fn flush_sleeping_io(&self, mut jr: Option<&mut jbd2::Journal>, commit: bool, pages: &[(u64, *mut u8)], snap: &[(u64, Vec<u8>)]) -> Result<(), i64> {
-        const RUN: usize = 256;
         let spb = (self.bsize / crate::block::SECTOR) as u64;
-        let run_end = |i: usize, n: usize, at: &dyn Fn(usize) -> u64| {
-            let mut j = i + 1;
-            while j < n && j - i < RUN && at(j) == at(j - 1) + 1 {
-                j += 1;
-            }
-            j
-        };
+        let (lanes, most) = self.lanes();
         // 1. 中身を本当の場所へ。となりあうものは 1 MiB まで 1 回で、キャッシュのページから写さずに (block::write_pages_wait。
         //    前は 1 MiB のバッファをとって写してから書いたので、大きなロックを持ったまま 1 MiB ごとに 0.4 ms、はじめて
         //    さわるメモリ (QEMU) なら 10 ms 写していた)
-        let mut i = 0;
-        while i < pages.len() {
-            let j = run_end(i, pages.len(), &|k| pages[k].0);
-            let ptrs: Vec<*mut u8> = pages[i..j].iter().map(|&(_, p)| p).collect();
-            crate::blkcg::paid(|| crate::block::write_pages_wait(&self.disk, pages[i].0 * spb, &ptrs, self.bsize))?;
-            i = j;
-        }
+        let v = crate::blkq::runs(pages.len(), most, |k| pages[k].0);
+        crate::blkq::many(v.len(), lanes, &|r| {
+            let run = &pages[v[r].clone()];
+            let ptrs: Vec<*mut u8> = run.iter().map(|&(_, p)| p).collect();
+            crate::blkcg::paid(|| crate::block::write_pages_wait(&self.disk, run[0].0 * spb, &ptrs, self.bsize))
+        })?;
         if snap.is_empty() {
             return Ok(());
         }
@@ -5361,22 +5362,16 @@ impl ExtFs {
             }
         }
         // 3. メタデータを本当の場所へ (写しから)。写しのスーパーブロックには回復の印がある (journal_mark)
-        let mut i = 0;
-        while i < snap.len() {
-            let j = run_end(i, snap.len(), &|k| snap[k].0);
+        let v = crate::blkq::runs(snap.len(), most, |k| snap[k].0);
+        crate::blkq::many(v.len(), lanes, &|r| {
+            let run = &snap[v[r].clone()];
             let mut buf = Vec::new();
-            if j - i > 1 && buf.try_reserve_exact((j - i) * self.bsize).is_ok() {
-                for (_, d) in &snap[i..j] {
-                    buf.extend_from_slice(d);
-                }
-                self.disk.write(snap[i].0 * spb, &buf, true)?;
-            } else {
-                for (b, d) in &snap[i..j] {
-                    self.disk.write(b * spb, d, true)?;
-                }
+            if run.len() > 1 && buf.try_reserve_exact(run.len() * self.bsize).is_ok() {
+                run.iter().for_each(|(_, d)| buf.extend_from_slice(d));
+                return self.disk.write(run[0].0 * spb, &buf, true);
             }
-            i = j;
-        }
+            run.iter().try_for_each(|(b, d)| self.disk.write(b * spb, d, true))
+        })?;
         for (b, d) in snap {
             self.sb_written(*b, d);
         }

@@ -128,21 +128,16 @@ impl ExtFs {
         self.disk.write(j.blocks[lb as usize] * spb, data, sleep)
     }
 
-    /// lb から (輪のように) 続くブロックを書く。ディスクの上で続いているところは 1 回の要求にまとめる
+    /// lb から (輪のように) 続くブロックを書く。ディスクの上で続いているところは 1 回の要求にまとめる。眠って待つなら、いくつか並べて。
+    /// さいごの要求 (いっしょに書くコミットのブロックがある) だけは、ほかがみな終わってから
     fn jwrite_blocks(&self, j: &Journal, lb: u32, blocks: &[Vec<u8>], sleep: bool) -> Result<(), i64> {
         let spb = (self.bsize / crate::block::SECTOR) as u64;
-        let mut i = 0;
-        while i < blocks.len() {
-            let start = j.blocks[j.at(lb, i) as usize];
-            let mut k = i + 1;
-            while k < blocks.len() && j.blocks[j.at(lb, k) as usize] == start + (k - i) as u64 && k - i < 64 {
-                k += 1;
-            }
-            let buf: Vec<u8> = blocks[i..k].concat();
-            self.disk.write(start * spb, &buf, sleep)?;
-            i = k;
-        }
-        Ok(())
+        let at = |i: usize| j.blocks[j.at(lb, i) as usize];
+        let runs = crate::blkq::runs(blocks.len(), 64, at);
+        let write = |r: usize| self.disk.write(at(runs[r].start) * spb, &blocks[runs[r].clone()].concat(), sleep);
+        let Some(last) = runs.len().checked_sub(1) else { return Ok(()) };
+        crate::blkq::many(last, if sleep { self.disk.lanes() } else { 1 }, &write)?;
+        write(last)
     }
 
     fn jread(&self, j: &Journal, lb: u32) -> Result<Vec<u8>, i64> {

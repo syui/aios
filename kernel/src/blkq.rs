@@ -145,3 +145,119 @@ pub fn wait<T: Copy>(done: *mut Option<T>, sleep: bool, reap: impl Fn() -> bool)
         }
     }
 }
+
+// ---- 書き出しから、いくつも並べて ----
+//
+// 1 つの書き出し (fsync、書き出しのスレッド) は、離れたところへの書きをいくつも持っている (飛び飛びに書きかえた大きいファイル、散らばった
+// inode の表)。1 つ書いて待ってから次を書くと、往復の時間がその数だけかかる。Linux は blk_plug でためてまとめて出し、みな終わるのを待つ。
+// ここは、手つだうスレッド (Linux の kblockd や writeback の kworker) が 1 つずつ受けもち、それぞれがいつもの眠って待つ書き (write_wait、
+// write_pages_wait) をする: やりなおし、しくじり、数えかたは、どのドライバでも 1 つずつのときと同じ。
+// 並べる数は LANES まで: 書きをたくさん並べると、そのあとに来た読みが、みなの終わるまで待つ (Linux の blk-wbt も、書き出しの数をしぼる)
+
+/// 1 つの書き出しが、いっしょに出しておく数
+const LANES: usize = 8;
+
+/// 並べて出す人のスタックの上
+struct Many<'a> {
+    go: &'a dyn Fn(usize) -> bool,
+    f: &'a dyn Fn(usize) -> Result<(), i64>,
+    n: usize,
+    next: usize,
+    width: usize,
+    /// いま f の中にいる数 (0 になるまで、出した人は戻らない)
+    inside: usize,
+    err: Option<i64>,
+}
+
+static MANY: crate::cell::Bkl<Vec<*mut Many<'static>>> = crate::cell::Bkl::new(Vec::new());
+/// 手つだうスレッドの数
+static HELPERS: crate::cell::Bkl<usize> = crate::cell::Bkl::new(0);
+
+fn helpers_chan() -> usize {
+    &raw const HELPERS as usize
+}
+
+/// depth (札の数) のディスクに、1 つの書き出しが並べて出す数
+pub fn lanes(depth: u32) -> usize {
+    (depth as usize / 4).clamp(1, LANES)
+}
+
+/// f(0) から f(n - 1) (それぞれ、眠って待つ書き) を、width ずつ並べてする。みな終わってから戻る。しくじったら、そのあとのものは始めずに、
+/// はじめのエラーを。どの順に終わるかはわからないので、順のいるものは分けて呼ぶ。何も借りていない、眠ってよいところで
+pub fn many(n: usize, width: usize, f: &dyn Fn(usize) -> Result<(), i64>) -> Result<(), i64> {
+    many_while(n, width, &|_| true, f).map(|_| ())
+}
+
+/// many の、i を始める前に go(i) が false なら、そこでやめるもの。始めた (みな終わった) 数を
+pub fn many_while(n: usize, width: usize, go: &dyn Fn(usize) -> bool, f: &dyn Fn(usize) -> Result<(), i64>) -> Result<usize, i64> {
+    let width = if n < 2 { 1 } else { width };
+    let mut m = Many { go, f, n, next: 0, width, inside: 1, err: None };
+    // SAFETY: 名簿 (MANY) にあるのも、だれかが中にいる (inside) のも、この関数が戻るまで。みな大きなロックの中で触る
+    let m = &raw mut m as *mut Many<'static>;
+    if width > 1 {
+        MANY.get().push(m);
+        crate::proc::wakeup(helpers_chan());
+    }
+    unsafe { work(m) };
+    MANY.get().retain(|&o| o != m);
+    while unsafe { (*m).inside } != 0 {
+        crate::proc::sleep_io(m as usize);
+    }
+    unsafe { (*m).err.map_or(Ok((*m).next), Err) }
+}
+
+/// 番号 at(0) から at(n - 1) (増える順) の、となりあうもののかたまり。1 つは most こまで
+pub fn runs(n: usize, most: usize, at: impl Fn(usize) -> u64) -> Vec<core::ops::Range<usize>> {
+    let mut v: Vec<core::ops::Range<usize>> = Vec::new();
+    for i in 0..n {
+        match v.last_mut() {
+            Some(r) if r.len() < most && at(i) == at(i - 1) + 1 => r.end += 1,
+            _ => v.push(i..i + 1),
+        }
+    }
+    v
+}
+
+/// のこりを 1 つずつ受けもつ。inside は、呼ぶ前に足してある
+/// # Safety
+/// m は、inside が 0 でないあいだ生きている
+unsafe fn work(m: *mut Many<'static>) {
+    unsafe {
+        while (*m).next < (*m).n && (*m).err.is_none() {
+            let (i, go, f) = ((*m).next, (*m).go, (*m).f);
+            if !go(i) {
+                (*m).n = i;
+                break;
+            }
+            (*m).next += 1;
+            if let Err(e) = f(i) {
+                (*m).err.get_or_insert(e);
+            }
+        }
+        (*m).inside -= 1;
+        if (*m).inside == 0 {
+            crate::proc::wakeup(m as usize);
+        }
+    }
+}
+
+/// width ずつ並べるディスクを使いはじめる: 手つだうスレッドを、まだいなければ作る (足りなくても、many は進む)
+pub fn hire(width: usize) {
+    while *HELPERS.get() + 1 < width && crate::proc::kthread(b"flush-io", helper).is_some() {
+        *HELPERS.get() += 1;
+    }
+}
+
+extern "C" fn helper() -> ! {
+    loop {
+        // SAFETY: 名簿にあるものは、まだ戻っていない (many)
+        let more = |&m: &*mut Many<'static>| unsafe { (*m).next < (*m).n && (*m).inside < (*m).width && (*m).err.is_none() };
+        match MANY.get().iter().copied().find(more) {
+            Some(m) => unsafe {
+                (*m).inside += 1;
+                work(m);
+            },
+            None => crate::proc::sleep_nointr(helpers_chan()),
+        }
+    }
+}

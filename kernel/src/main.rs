@@ -433,6 +433,7 @@ pub extern "C" fn kmain() -> ! {
     vfs::start_flusher();
     sysrq::start();
     usb::start_hub();
+    blkq::hire(block::FsDisk::root().lanes());
     // NVIDIA の GPU (AIOS_NVIDIA をつけてビルドしたものだけ)
     #[cfg(aios_nvidia)]
     nvidia::init();

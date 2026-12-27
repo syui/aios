@@ -593,17 +593,20 @@ impl ExtFs {
         self.flushing.set(1);
         let spb = (self.bsize / crate::block::SECTOR) as u64;
         let t0 = crate::timer::uptime_ns();
-        let mut done = 0;
-        let mut r = Ok(());
-        while done < pages.len() && (done == 0 || self.late.waiters.get() == 0 || crate::timer::uptime_ns() < self.late.until.get()) {
-            let n = pages[done..].chunk_by(|a, b| a.0 + 1 == b.0).next().map_or(0, |r| r.len().min(256));
-            let ptrs: Vec<*mut u8> = pages[done..done + n].iter().map(|&(_, p)| p).collect();
-            r = crate::blkcg::paid(|| crate::block::write_pages_wait(&self.disk, pages[done].0 * spb, &ptrs, self.bsize));
-            if r.is_err() {
-                break;
-            }
-            done += n;
-        }
+        let (lanes, most) = self.lanes();
+        let runs = crate::blkq::runs(pages.len(), most, |k| pages[k].0);
+        let r = crate::blkq::many_while(
+            runs.len(),
+            lanes,
+            &|i| i == 0 || self.late.waiters.get() == 0 || crate::timer::uptime_ns() < self.late.until.get(),
+            &|i| {
+                let run = &pages[runs[i].clone()];
+                let ptrs: Vec<*mut u8> = run.iter().map(|&(_, p)| p).collect();
+                crate::blkcg::paid(|| crate::block::write_pages_wait(&self.disk, run[0].0 * spb, &ptrs, self.bsize))
+            },
+        );
+        // (しくじったら、書けたものもまた書く)
+        let done = r.map_or(0, |n| runs[..n].last().map_or(0, |r| r.end));
         if done > 0 {
             // ディスクの速さ (Linux の wb_update_write_bandwidth): 8 回ほどでならす
             let ns = (crate::timer::uptime_ns() - t0) / done as u64;
@@ -626,7 +629,7 @@ impl ExtFs {
             }
         }
         crate::proc::wakeup(self.flush_chan());
-        r
+        r.map(|_| ())
     }
 
     /// コミットが終わった (t0 に始めた): 中身だけの回の番に。かかった時間だけ
