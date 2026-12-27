@@ -83,6 +83,7 @@ ext4_encode_extra_time) に持つ。128 バイトの inode には extra がな�
 current_time): 同じ秒のうちに書いても mtime がちがうので、make と cargo が作りなおす。同じ tick のうちの、大きさの変わらない
 書きかえは inode を書かず、大きなロックなしの pwrite (vm::write_fast) も tick ごとに 1 度ふつうの道を通る。時刻だけが変わった inode は
 Cache の times に覚え、fdatasync (O_DSYNC も) は、それだけならコミットしない (Linux の i_datasync_tid)。fsync はする。
+tmpfs も粗い時計で、stat が時刻を見たあとの書きだけ細かい時計で (Linux の mgtime): 見て、すぐ書いて、また見れば、かならず進んでいる。
 粗い時計は、tick のほかに、CPU が眠りから起きたときにも進める (timer::idle。Linux の tick_irq_enter): 眠っては少しだけ動く CPU には
 tick が来ないので、cpu0 が割り込みを止めて長くいるあいだ (シリアルの端末に字を出すなど)、時計が 0.2 秒ほど止まり、30 ms ずつあけて
 書いたファイルの mtime が同じになっていた。
@@ -99,8 +100,8 @@ ext4 は inode に、tmpfs は自分の属性に持ち、stat と statx に出�
 - strictatime のマウントはいつも変える。noatime、nodiratime のマウントのディレクトリ、O_NOATIME、chattr +A、読むだけの
   マウントは変えない。書くのも stat も変えない
 - 大きなロックなしの read、pread、getdents、mmap は、変えるかもしれなければふつうの道へ: ext4 の inode ごとに「変えなくてよい
-  (いつまで)」を表に覚え (statc::atime_learn。inode を書けば古くなる)、なければ inode の時刻をロックなしで読んで (fast_meta)
-  決まりを見る。ext4 を strictatime でマウントしたことがあれば覚えを使わない
+  (いつまで)」を表に覚え (statc::atime_learn。inode を書けば古くなる)、なければ inode の時刻をロックなしで読んで (peek_meta)
+  決まりを見る。そのファイルシステムを strictatime でマウントしたことがあれば (Inode::marks) 覚えを使わない
 
 test/atime.c は root で ext4 と tmpfs とマウントの印で Linux と 5 行同じ。
 

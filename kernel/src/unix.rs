@@ -2004,9 +2004,8 @@ fn recv_urg(u: &UnixRef, max: usize, flags: u64) -> Result<Recv, i64> {
 /// 相手がまだ accept されていない、閉じた、エラーがある、ユーザーのメモリが写っていない ...)。答えはふつうの道と同じ
 // [lockless]
 pub fn fast_rw(me: &proc::Proc, fd: u64, buf: usize, len: usize, write: bool) -> Option<i64> {
-    use core::sync::atomic::Ordering::Relaxed;
     let r = fast_rw_inner(me, fd, buf, len, write);
-    crate::smp::UNIX_FAST[if r.is_none() { 2 } else { write as usize }].fetch_add(1, Relaxed);
+    crate::smp::UNIX_FAST.count(if r.is_none() { 2 } else { write as usize });
     r
 }
 

@@ -782,7 +782,7 @@ fn fast_splice(me: &proc::Proc, fd_in: u64, off_in: usize, fd_out: u64, off_out:
         return None;
     }
     let wake = |p: &Rc<PipeCell>| {
-        FAST_RW[6].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        FAST_RW.count(6);
         crate::smp::defer_wake(Rc::as_ptr(p) as usize);
     };
     match (&ofi.kind, &ofo.kind) {

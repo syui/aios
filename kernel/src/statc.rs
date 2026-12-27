@@ -161,8 +161,7 @@ pub fn slots() -> usize {
 }
 
 /// 答えた数と、ふつうの道へ行った数 (/proc/bkl)
-pub static HITS: AtomicU64 = AtomicU64::new(0);
-pub static MISSES: AtomicU64 = AtomicU64::new(0);
+pub static ASKED: crate::cell::Tally<2> = crate::cell::Tally::new();
 
 const _: () = assert!(WORDS == 64);
 
@@ -844,7 +843,7 @@ pub enum Open {
 
 /// file::fast_open: path (dirfd からの、follow なら最後のリンクをたどる: O_NOFOLLOW でなければ) が表にあって、通ったところが
 /// いまも同じで、呼んだ人が途中を通れれば、その答えと norm に畳んだパスの長さ。でなければ None (ふつうの道へ)。stat の数
-/// (HITS / MISSES) には入れない
+/// (ASKED) には入れない
 pub fn open_lookup(p: &Proc, dirfd: i64, pathp: usize, follow: bool, norm: &mut [u8; PATH]) -> Option<(Open, usize)> {
     find(p, dirfd, pathp, follow, false, norm).map(|(a, len, base, _)| {
         let a = match a {
@@ -884,7 +883,7 @@ pub fn epoch() -> u64 {
 
 // [lockless]
 fn count(r: Option<i64>) -> Option<i64> {
-    if r.is_some() { &HITS } else { &MISSES }.fetch_add(1, Relaxed);
+    ASKED.count(r.is_none() as usize);
     r
 }
 

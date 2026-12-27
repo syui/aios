@@ -96,6 +96,32 @@ impl<T: Copy> Early<T> {
     }
 }
 
+/// キャッシュの行を 1 つ使う (となりの CPU の書くものと、行を取りあわないように)
+#[repr(align(64))]
+pub struct Line<T>(pub T);
+
+/// CPU ごとに分けた N この数 (大きなロックなしの道が 1 回ごとに足すもの)。足すのは自分の CPU の行だけで、読むときに合わせる
+pub struct Tally<const N: usize>([Line<[core::sync::atomic::AtomicU64; N]>; crate::smp::MAXCPU]);
+
+impl<const N: usize> Tally<N> {
+    pub const fn new() -> Self {
+        Tally([const { Line([const { core::sync::atomic::AtomicU64::new(0) }; N]) }; crate::smp::MAXCPU])
+    }
+
+    // [lockless]
+    pub fn count(&self, i: usize) {
+        self.0[crate::smp::id()].0[i].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn sums(&self) -> [u64; N] {
+        core::array::from_fn(|i| self.0.iter().map(|l| l.0[i].load(core::sync::atomic::Ordering::Relaxed)).sum())
+    }
+
+    pub fn zero(&self) {
+        self.0.iter().flat_map(|l| &l.0).for_each(|c| c.store(0, core::sync::atomic::Ordering::Relaxed));
+    }
+}
+
 /// CPU ごとに 1 つずつ持つもの (ヒープの置き場、まとめて作った乱数、いま走らせているスレッド)。触るのは自分の CPU の分
 /// だけで、割り込みを止めたまま (カーネルはいつもそう: とちゅうでほかの CPU へ移らず、割り込みからも同時には触られない)。
 /// 眠る (スケジューラへ戻る) のをまたいで持たないこと (起きたら別の CPU かも)。

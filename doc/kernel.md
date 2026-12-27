@@ -301,7 +301,7 @@ MMF_OOM_SKIP と同じ。test/oomfault は Linux と同じ ok)。
 - わざと起こす: `fail ... heap` と `fail ... oom` (vm-check の ai-heap-enomem と ai-oom)、`ctl` の `heap hog N` (N MiB を
   取って持つ。`heap hog 0` で返す: ai-heap-grow)
 
-小さいもの (ヘッダこみ 512 バイトまで) は、CPU ごとの置き場 (heap.rs の PCPU: Linux の slab の CPU ごとの freelist) から
+小さいもの (ヘッダこみ 512 バイトまで) と、ちょうど 1、2、4 KiB のもの (読み書きの入れ物。大きさごとに 4 こまで) は、CPU ごとの置き場 (heap.rs の PCPU: Linux の slab の CPU ごとの freelist) から
 取って返す。CPU ごと・16 バイトきざみの大きさごとに 16 こまで持ち、ヒープのロックも TLSF も通らない (lockbench の heap
 alloc+free は 144 ns。TLSF を通ると 310 ns)。カーネルの中は IRQ を止めて走り、alloc の中でほかへ切りかわらないので、
 ロックなしで触れる。置き場にあるものは `/proc/ai/heap` の `cached`。heap trace と `fail` のあいだは置き場を通らない。

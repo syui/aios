@@ -803,6 +803,7 @@ pub fn set_wmark_min(min: usize) {
 }
 
 /// nfree の、CPU ごとの列を数えないもの (たっぷりあるかを安く見る)
+// [lockless]
 pub fn nfree_near() -> usize {
     NFREE.load(Ordering::Relaxed)
 }

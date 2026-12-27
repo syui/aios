@@ -232,7 +232,7 @@ vm::UNMAPPED から drop_unmapped が。Linux の delayed_fput の考え)。
   ロックなしの道のものだけ)
 - 時計: ファイルの時刻 (ext4 は秒まで)、パイプとソケットの時刻、書き出すころかには粗い時計 (timer.rs: tick のたびに覚
   える。Linux の current_time) を使い、ロックの中で時計を読まない。細かい時計でつけた時刻 (utimensat の NOW、
-  ftruncate、tmpfs) は床に覚え、粗い時刻はそれより前にならない (Linux の multigrain の floor)
+  ftruncate、見られたあとの tmpfs) は床に覚え、粗い時刻はそれより前にならない (Linux の multigrain の floor)
 
 ### 長くいるものと、ユーザーのメモリを写すところ
 
@@ -414,6 +414,8 @@ test/gaterace.c、test/closeshared.c、test/bigtree.c (木をたどるスレッ�
 口か (OpenFile の serial) を見る。位置は位置の札を取って進め、ふつうの道の覚え (OpenFile の dirents) にはさわらない。名前が UTF-8 でないもの、
 ハッシュの順に読まないディレクトリ、キャッシュにないブロック、IN_ACCESS の見張りがあるときはふつうの道へ。どちらの道も、位置の
 ハッシュから索引をたどって、葉を 1 つずつ読む (ExtFs::dir_from)。名前がいくつあっても、葉 1 つぶんしか持たない。
+1 回に返すのは 32 KiB まで (file::DENTS_MAX。glibc の入れ物の大きさ): 前は入れ物の大きさだけ読んだので、名前が 5 万のディレクトリを
+大きな入れ物で並べる人がいると、ほかの人の rename が 1 回 3 ms (tmpfs は 15 ms) 待った。いまは 0.1 ms と 0.2 ms。
 test/dentsfast.c (IN_ACCESS の見張りのあるときとバイトまで同じか)、test/extdents.c (大きなディレクトリ)。
 
 ### read と pwrite (上書き)
@@ -473,6 +475,45 @@ file::fast_pwrite から ExtFs::fast_append)。ext4 のロックをいっしょ�
   で、extent をその場で伸ばす (ext_extend_leaf) のと中身を写すのは、ほかのファイルの書きたしといっしょに進む
 - 使えるもの: fd の表と開いたファイルが自分だけ、1 回 1 MiB まで (ExtFs::FAST_APPEND_MAX)、O_DSYNC / O_DIRECT でない、
   LSM のラベルがない、IN_MODIFY の見張りがない。O_APPEND のファイルへの pwrite は off を見ずに終わりに書く
+
+### tmpfs (/tmp、/run、/dev/shm、memfd)
+
+tmpfs の開く・読む・閉じる・stat・getdents・作る・消す・書く (どの位置でも) も、大きなロックの外で (tmpfs.rs の Fast と TmpInode の fast_…)。
+前はみな大きなロックの中で、4 人で読んでも 1 人分より進まなかった。
+
+- inode の中身 (属性と、ページか名前) は inode ごとの読み書きロック (spinlock::RwSpin。Linux の i_rwsem) が守る。取るのは写したり引いたり
+  するあいだだけで、持ったまま眠らない・ゆずらない。ディレクトリを引くときは、親のロックの中で子のロックを取る
+- 名前を変えるふつうの道 (rename、link、mkdir ...) はファイルシステムのロック (smp::fs_lock) をひとりで、速い道はいっしょに持つ
+  (fs_lock_shared)。いっしょに持つ人は自分の CPU の印を立てるだけで、同じキャッシュの行を取りあわない (ひとりで持つ人が、みなの印が
+  おりるのを待つ)
+- ユーザーのメモリへ写すのは、写しているページ表の門 (PageTable::reading) を先にくぐってから、inode のロックの中で: 写っていなければ
+  何もせずにふつうの道へ
+- 一度も写されて (mmap、exec) いないファイルのものはページキャッシュの表にないので、書いても知らせない (Inner の framed。表のロックは機械に
+  1 つ)
+- 書いた時刻は粗い時計で、stat が見たあとだけ細かい時計で (Inner の asked。Linux の mgtime): 見られた時刻は 2 度つけない。atime も粗い
+  時計なので、書いてすぐ読んでも同じ tick の中ならふつうの道へ行かない
+- strictatime と noexec の印はファイルシステムごと (Inode::marks): 箱の /dev が strictatime でも、ほかの /tmp は速い道のまま
+- 切りつめや穴あけで外したページは、ロックを放してから返す。たくさんなら少しずつ
+- のこり: mmap のはじめのフォルト、名前を変えるもの、シンボリックリンクはふつうの道
+
+1 回の ns (aarch64、4 CPU。1 人と、4 人がちがうファイルで):
+
+| | 前 1 人 | 前 4 人 | いま 1 人 | いま 4 人 |
+|---|---|---|---|---|
+| 開く・4 KiB 読む・閉じる | 2650 | 7170 | 1040 | 1000 |
+| 作る・4 KiB 書く・閉じる・消す | 3200 | 17200 | 1890 | 2200 |
+| pread 4 KiB | 430 | 2700 | 154 | 162 |
+| pwrite 4 KiB | 450 | 3850 | 241 | 250 |
+| 100 バイトの書きたし | 430 | 2280 | 155 | 152 |
+| stat | 500 | 1960 | 176 | 205 |
+| getdents64 (3 つの名前) | 1780 | 9000 | 443 | 461 |
+| 書いてすぐ読む | 940 | 6700 | 380 | 399 |
+
+いっしょに分けたもの: 速い道が 1 回ごとに足す数 (/proc/bkl) は CPU ごとに (cell::Tally)、ヒープの CPU ごとの置き場は 1、2、4 KiB ちょうどの
+ものも持つ (doc/kernel.md)。どちらも 1 つを取りあって、4 KiB の pwrite と getdents が 4 人でも 1 人分だった。
+
+test/tmprace.c (中身が切れて見えない、書きたしがなくならない、名前と数がもどる、並べるとどの名前も 1 度) は ext4 と tmpfs で、Linux でも
+同じ。
   (doc/linux.md の「aios がえらんだちがい」の pwrite-append)。空のファイル (cp や tar が作ったばかり) へのはじめての
   write も、つづいて空いたところをさがして (first_free) extent を根に足す
 - 先取り (Resv。Linux の mballoc の inode の preallocation): ALLOC を取ったとき、あとにつづく空きを 1 回の書きたしの

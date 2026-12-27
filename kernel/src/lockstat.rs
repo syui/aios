@@ -44,7 +44,9 @@ pub fn reset(all: bool) {
     smp::STATS.slept.store(0, Ordering::Relaxed);
     smp::FAST_FAULTS.store(0, Ordering::Relaxed);
     smp::PREEMPTS.store(0, Ordering::Relaxed);
-    for c in crate::file::FAST_RW.iter().chain(crate::fastdir::FAST_NS.iter()).chain(smp::FS_WAIT.iter()).chain(smp::DISK_HELD.iter()).chain([&smp::DISK_SLEPT, &smp::TRADES, &crate::file::IO_RETRIES]) {
+    crate::file::FAST_RW.zero();
+    crate::fastdir::FAST_NS.zero();
+    for c in smp::FS_WAIT.iter().chain(smp::DISK_HELD.iter()).chain([&smp::DISK_SLEPT, &smp::TRADES, &crate::file::IO_RETRIES]) {
         c.store(0, Ordering::Relaxed);
     }
     smp::STATS.start.store(crate::timer::uptime_ns(), Ordering::Relaxed);
@@ -72,7 +74,7 @@ pub fn json() -> alloc::string::String {
     let dev: Vec<String> = ["disk", "gpu", "sched", "wake_to_run"].iter().enumerate().map(|(i, name)| format!("\"{}\":{{\"n\":{},\"ms\":{:.1}}}", name, smp::DEV_WAIT[i].0.load(Ordering::Relaxed), ms(smp::DEV_WAIT[i].1.load(Ordering::Relaxed)))).collect();
     let kinds = ["", "perm", "shared_file", "kernel_page", "swap", "page_cache", "anon_new", "file_new", "cow_copy", "page_cache_miss", "around", "reloc"];
     let faults: Vec<String> = crate::vm::FAULT_KIND.iter().enumerate().skip(1).map(|(i, (n, t))| format!("\"{}\":{{\"n\":{},\"ms\":{:.1}}}", kinds[i], n.load(Ordering::Relaxed), ms(t.load(Ordering::Relaxed)))).collect();
-    let fr: Vec<u64> = crate::file::FAST_RW.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let fr = crate::file::FAST_RW.sums();
     let [held, held_ns, held_max] = smp::DISK_HELD.each_ref().map(|c| c.load(Ordering::Relaxed));
     format!(
         "{{\"span_s\":{:.2},\"wait_pct\":{:.1},\"hold_pct\":{:.1},\"cpus\":[{}],\"top\":[{}],\"longest\":[{}],\"dev\":{{{}}},\"disk_held\":{{\"n\":{},\"ms\":{:.1},\"max_ms\":{:.1}}},\"faults\":{{{}}},\"fast_pipe\":{{\"ok\":{},\"table_busy\":{}}},\"fast_faults\":{},\"slept\":{},\"hold_sample\":{}}}\n",
@@ -137,31 +139,32 @@ pub fn text() -> alloc::string::String {
         s.push_str(&format!(" {}:{}/{:.1}", i, n.load(Ordering::Relaxed), ms(t.load(Ordering::Relaxed))));
     }
     s.push('\n');
-    let fr: Vec<u64> = crate::file::FAST_RW.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let fr = crate::file::FAST_RW.sums();
     s.push_str(&format!("ディスクを眠って待った: {} 回 (大きなロックを放して)、書かれたのでやりなおした読み: {} 回\n", smp::DISK_SLEPT.load(Ordering::Relaxed), crate::file::IO_RETRIES.load(Ordering::Relaxed)));
     let [n, t, max] = smp::DISK_HELD.each_ref().map(|c| c.load(Ordering::Relaxed));
     s.push_str(&format!("ディスクを眠らずに待った: {} 回 {:.1} ms、いちばん長いのは {:.1} ms (大きなロックを持ったまま)\n", n, ms(t), ms(max)));
     s.push_str(&format!("番の来た CPU が動いていない (VM の中) ので、札をとりかえて先に取った: {} 回\n", smp::TRADES.load(Ordering::Relaxed)));
     let (paths, missing) = crate::vfs::paths_len();
     s.push_str(&format!("パスの覚え: {} 個 (うちないもの {})、覚えから答えた {} 回\n", paths, missing, crate::vfs::PATHS_HIT.load(Ordering::Relaxed)));
-    s.push_str(&format!("ロックなしの stat (statc.rs): {} 回 (ふつうの道へ {}、表 {})\n", crate::statc::HITS.load(Ordering::Relaxed), crate::statc::MISSES.load(Ordering::Relaxed), crate::statc::slots()));
-    let uf: Vec<u64> = smp::UNIX_FAST.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let [hit, miss] = crate::statc::ASKED.sums();
+    s.push_str(&format!("ロックなしの stat (statc.rs): {} 回 (ふつうの道へ {}、表 {})\n", hit, miss, crate::statc::slots()));
+    let uf = smp::UNIX_FAST.sums();
     s.push_str(&format!("AF_UNIX のロックなしの読み書き: 読んだ {} 書いた {} (ふつうの道へ {})\n", uf[0], uf[1], uf[2]));
     s.push_str(&format!("パイプのロックなしの読み書き: {} (うち起こしを頼んだ {}、空で終わりか EAGAIN を返した {}。ふつうの道へ: 大きさ {} 表を変えている途中 {} パイプでない {} ページ {} いっぱい {} 空き {} 空 {} 写せない {} 名前つき {})\n", fr[0], fr[6], fr[7], fr[2], fr[3], fr[4], fr[5], fr[8], fr[9], fr[10], fr[11], fr[13]));
-    let fo: Vec<u64> = crate::file::FAST_OPEN.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let fo = crate::file::FAST_OPEN.sums();
     s.push_str(&format!("ロックなしの open / close (file の棚): 棚から開いた {} 新しく開いた {} ない (ENOENT) と答えた {} 棚にしまった {} (ふつうの道へ: statc にない {} 棚になく新しくも開けない {} 開けない形 {} しまえない {})\n", fo[0], fo[7], fo[1], fo[2], fo[3], fo[4], fo[5], fo[6]));
-    let cs: Vec<u64> = crate::file::FAST_CLOSE_SHARED.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let cs = crate::file::FAST_CLOSE_SHARED.sums();
     s.push_str(&format!("スレッドで分けた表のロックなしの close: {} (ふつうの道へ: 同じ表のスレッドが大きなロック {} 表を変えている途中 {} 閉じられない形 {} 落とすのを待つものがいっぱい {})。その場で落とした {}\n", cs[0], cs[1], cs[2], cs[3], cs[4], cs[5]));
-    let ns: Vec<u64> = crate::fastdir::FAST_NS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let ns = crate::fastdir::FAST_NS.sums();
     let fw = [smp::FS_WAIT[0].load(Ordering::Relaxed), smp::FS_WAIT[1].load(Ordering::Relaxed)];
     s.push_str(&format!("ロックなしの作る・消す (fastdir、ext4 のロックで): 作った {} 消した {} (ふつうの道へ: 形 {} 親が statc にない {} ext4 が断った {})。ext4 のロックを待った {} 回 {:.1} ms\n", ns[0], ns[1], ns[2], ns[3], ns[4], fw[0], fw[1] as f64 / 1e6));
-    let wf: Vec<u64> = crate::vm::WRITE_FAST.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let wf = crate::vm::WRITE_FAST.sums();
     s.push_str(&format!("ファイルのロックなしの pwrite (vm::write_fast): {} (ふつうの道へ: 許しがない・古い {} 大きさの外かキャッシュにない {} ユーザーのページが写っていない {} 書いたページがたまった {})\n", wf[0], wf[1], wf[2], wf[3], wf[4]));
-    let fa: Vec<u64> = crate::file::FAST_WRITE.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let fa = crate::file::FAST_WRITE.sums();
     s.push_str(&format!("ファイルのロックなしの書きたし (ExtFs::fast_append、ext4 のロックで): {} (ふつうの道へ: ファイルの形 {} 書き出すころ {} extent がつづかない {} 見張りかほか {})\n", fa[0], fa[1], fa[2], fa[3], fa[4]));
-    let gd: Vec<u64> = crate::file::FAST_DENTS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let gd = crate::file::FAST_DENTS.sums();
     s.push_str(&format!("ディレクトリのロックなしの getdents64: {} (ふつうの道へ: 口の形 {} ext4 が読めない {} 位置を使っている途中 {} 入らないか写せない {} atime {})\n", gd[0], gd[1], gd[2], gd[3], gd[4], gd[5]));
-    let fd: Vec<u64> = crate::file::FAST_READ.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let fd = crate::file::FAST_READ.sums();
     s.push_str(&format!("ファイルのロックなしの read: {} (ふつうの道へ: 大きさか fail {} IN_ACCESS の見張り {} fd の表を変えている途中 {} 位置を使っている途中 {} ext4 のファイルでない {} キャッシュにない {} atime {})\n", fd[0], fd[1], fd[2], fd[3], fd[4], fd[5], fd[6], fd[7]));
     s.push_str(&format!("(途中で眠ったもの: {}。ロックなしで片づけたページフォルト: {}。起こされたものにゆずらせた数: {})
 ", smp::STATS.slept.load(Ordering::Relaxed), smp::FAST_FAULTS.load(Ordering::Relaxed), smp::PREEMPTS.load(Ordering::Relaxed)));

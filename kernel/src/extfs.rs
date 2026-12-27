@@ -1288,6 +1288,8 @@ pub struct ExtFs {
     /// めやすだけなので、とるときに空いているかを見る
     small: [AtomicU64; 16],
     fs: usize,
+    /// Inode::marks
+    marks: core::sync::atomic::AtomicU8,
     bsize: usize,
     inode_size: usize,
     ipg: u32,
@@ -1942,6 +1944,7 @@ impl ExtFs {
         crate::vfs::set_fs_dev(id, ma, mi);
         let fs = Rc::new(ExtFs {
             fs: id,
+            marks: core::sync::atomic::AtomicU8::new(0),
             bsize,
             inode_size,
             ipg,
@@ -7201,7 +7204,7 @@ impl ExtFs {
     // [lockless]
     pub fn fast_append(&self, ino: u32, off: Option<usize>, buf: &[u8]) -> Option<(usize, usize)> {
         let refuse = |i: usize| -> Option<(usize, usize)> {
-            crate::file::FAST_WRITE[i].fetch_add(1, Ordering::Relaxed);
+            crate::file::FAST_WRITE.count(i);
             None
         };
         if self.shut() || buf.is_empty() || buf.len() > FAST_APPEND_MAX || self.bsize != PGSIZE || !self.extents {
@@ -7272,7 +7275,7 @@ impl ExtFs {
             let Some((g, gbit, k, first)) = plan else {
                 drop(a);
                 pages.iter().for_each(|&p| kalloc::free(p));
-                crate::file::FAST_WRITE[3].fetch_add(1, Ordering::Relaxed);
+                crate::file::FAST_WRITE.count(3);
                 return None;
             };
             // ここから書きかえる (読むブロックはみなキャッシュにあり、とるブロックは空いているので、しくじらない)
@@ -7696,7 +7699,7 @@ impl ExtFs {
     /// もの、名前が UTF-8 でないもの、読むブロックがキャッシュにないものは None。ディレクトリのロックの中で読むので、
     /// 作る・消すものとすれちがわない (ふつうの道で作る・消す・名前を変えるものは、ext4 のロックをひとりで持つ)
     // [lockless]
-    pub fn fast_readdir(&self, dir: u32, pos: u64, max: usize, names: &mut Vec<u8>) -> Option<Vec<(u64, u32, u32, u32, u8)>> {
+    pub fn fast_readdir(&self, dir: u32, pos: u64, max: usize, names: &mut Vec<u8>) -> Option<crate::fastdir::Entries> {
         let _d = dir_lock(dir);
         crate::proc::noio(|| {
             let dm = self.meta_now(dir)?;
@@ -7706,7 +7709,7 @@ impl ExtFs {
             let (mut out, mut used, mut odd) = (Vec::new(), 0, false);
             self.dir_from(dir, pos, &mut |p, ino, ft, name| {
                 odd |= core::str::from_utf8(name).is_err();
-                out.push((p, ino, self.mode_of_ft(ino, ft), names.len() as u32, name.len() as u8));
+                out.push((p, ino as u64, self.mode_of_ft(ino, ft), names.len() as u32, name.len() as u8));
                 names.extend_from_slice(name);
                 used += (19 + name.len() + 1 + 7) & !7;
                 used <= max && !odd
@@ -7751,38 +7754,39 @@ impl ExtFs {
 pub use crate::fastdir::FastUnlink;
 
 /// ロックなしの作る・消す・開く・stat (fastdir.rs) の相手 (ルートの ext4)
+// 番号 (id.1) は、ここへ来るまでに statc の表で ext4 のものと決まっているので、32 ビットに入る
 impl crate::fastdir::FastFs for Rc<ExtFs> {
     // [lockless]
-    fn fast_create(&self, dir: u32, name: &str, mode: u32, c: &crate::cred::Cred) -> Option<(InodeRef, crate::file::Stat, u64)> {
-        ExtFs::fast_create(self, dir, name, mode, c)
+    fn fast_create(&self, dir: (usize, u64), name: &str, mode: u32, c: &crate::cred::Cred) -> Option<(InodeRef, crate::file::Stat, u64)> {
+        ExtFs::fast_create(self, dir.1 as u32, name, mode, c)
     }
     // [lockless]
-    fn fast_unlink(&self, dir: u32, name: &str, c: &crate::cred::Cred) -> FastUnlink {
-        ExtFs::fast_unlink(self, dir, name, c)
+    fn fast_unlink(&self, dir: (usize, u64), name: &str, c: &crate::cred::Cred) -> FastUnlink {
+        ExtFs::fast_unlink(self, dir.1 as u32, name, c)
     }
     // [lockless]
-    fn cached_meta(&self, ino: u32) -> Option<Meta> {
-        ExtFs::cached_meta(self, ino)
+    fn cached_meta(&self, ino: (usize, u64)) -> Option<Meta> {
+        ExtFs::cached_meta(self, ino.1 as u32)
     }
     // [lockless]
-    fn inode_meta(&self, ino: u32) -> Option<Meta> {
-        crate::proc::noio(|| self.meta_now(ino))
+    fn inode_meta(&self, ino: (usize, u64)) -> Option<Meta> {
+        crate::proc::noio(|| self.meta_now(ino.1 as u32))
     }
     // [lockless]
-    fn fast_meta(&self, dir: u32, name: &str, ino: u32) -> Option<Meta> {
-        ExtFs::fast_meta(self, dir, name, ino)
+    fn fast_meta(&self, dir: (usize, u64), name: &str, ino: u64) -> Option<Meta> {
+        ExtFs::fast_meta(self, dir.1 as u32, name, ino as u32)
     }
     // [lockless]
-    fn fast_lookup(&self, dir: u32, name: &str, c: &crate::cred::Cred) -> Option<Option<(u32, Meta, u64)>> {
-        ExtFs::fast_lookup(self, dir, name, c)
+    fn fast_lookup(&self, dir: (usize, u64), name: &str, c: &crate::cred::Cred) -> Option<Option<(u64, Meta, u64)>> {
+        ExtFs::fast_lookup(self, dir.1 as u32, name, c).map(|r| r.map(|(ino, m, ver)| (ino as u64, m, ver)))
     }
     // [lockless]
-    fn fast_open(&self, dir: u32, name: &str, ino: u32, perm: u32, want_dir: bool, c: &crate::cred::Cred) -> Option<InodeRef> {
-        ExtFs::fast_open(self, dir, name, ino, perm, want_dir, c)
+    fn fast_open(&self, dir: (usize, u64), name: &str, ino: u64, perm: u32, want_dir: bool, c: &crate::cred::Cred) -> Option<InodeRef> {
+        ExtFs::fast_open(self, dir.1 as u32, name, ino as u32, perm, want_dir, c)
     }
     // [lockless]
-    fn fast_readdir(&self, dir: u32, pos: u64, max: usize, names: &mut Vec<u8>) -> Option<Vec<(u64, u32, u32, u32, u8)>> {
-        ExtFs::fast_readdir(self, dir, pos, max, names)
+    fn fast_readdir(&self, dir: (usize, u64), pos: u64, max: usize, names: &mut Vec<u8>) -> Option<crate::fastdir::Entries> {
+        ExtFs::fast_readdir(self, dir.1 as u32, pos, max, names)
     }
 }
 
@@ -8964,6 +8968,11 @@ impl Inode for ExtInode {
         true
     }
 
+    // [lockless]
+    fn marks(&self) -> Option<&core::sync::atomic::AtomicU8> {
+        Some(&self.fs.marks)
+    }
+
     /// いまの Meta (覚えか、キャッシュにある inode のブロックから。ディスクを読むなら None)。ext4 のロックをいっしょに持って
     // [lockless]
     fn fast_meta(&self) -> Option<Meta> {
@@ -8988,7 +8997,7 @@ impl Inode for ExtInode {
     fn fast_append(&self, off: Option<usize>, buf: &[u8]) -> Option<(usize, usize)> {
         let _e = fs_lock_shared();
         if crate::file::MODIFY_WATCHED.load(Ordering::SeqCst) != 0 || crate::file::SLOW_APPENDS.load(Ordering::SeqCst) != 0 {
-            crate::file::FAST_WRITE[4].fetch_add(1, Ordering::Relaxed);
+            crate::file::FAST_WRITE.count(4);
             return None;
         }
         self.fs.fast_append(self.ino, off, buf)

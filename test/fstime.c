@@ -3,6 +3,8 @@
 // (既定 /tmp。ext4 は @home で):
 //   steps     30 ms あけて 10 度書く (足す、その場で書きかえる、MAP_SHARED): mtime と ctime が毎回進む (tmpfs の写しは書き出しが
 //             なく、時刻が進むのは、写してからはじめて書くときだけなので、毎回写しなおす)
+//   seen      (tmpfs) 時刻を見て (fstat と stat)、すぐ書いて、また見ると、かならず進んでいる (Linux の mgtime: 見られた時刻は 2 度使わない)。
+//             そのあとほかのファイルに書いた時刻も、それより前にならない
 //   order     30 ms あけて作った 2 つのファイルとディレクトリの時刻が、作った順
 //   fast      同じところを 300 ms 書きつづける (aios は大きなロックなしの pwrite): 終わりの mtime が 50 ms とおくれない
 //   keep      utimensat の ns が、そのまま残る (2038 年と 2106 年より先も)。キャッシュを捨てて (root なら) 読みなおしても
@@ -101,6 +103,27 @@ int main(int argc, char **argv) {
                 was = s;
             }
             CHECK(how[h], bad == 0);
+        }
+        if (tmpfs) {
+            int bad = 0, bf = open(b, O_RDWR | O_CREAT | O_TRUNC, 0644);
+            for (int i = 0; i < 3000; i++) {
+                struct stat s, e, o;
+                if (i & 1)
+                    s = st(a);
+                else
+                    fstat(fd, &s);
+                if (pwrite(fd, buf, 100, 0) != 100 || pwrite(bf, buf, 100, 0) != 100)
+                    perror("pwrite");
+                fstat(bf, &o);
+                if (i & 2)
+                    e = st(a);
+                else
+                    fstat(fd, &e);
+                bad += ns(e.st_mtim) <= ns(s.st_mtim) || ns(e.st_ctim) <= ns(s.st_ctim) || ns(o.st_mtim) < ns(e.st_mtim);
+            }
+            close(bf);
+            unlink(b);
+            CHECK("seen", bad == 0);
         }
 
         usleep(30000);

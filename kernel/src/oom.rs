@@ -171,6 +171,7 @@ pub fn relieve() -> bool {
 
 /// 水位の min を割っても、ユーザーのページを取ってよいか: 殺されて終わるところのもの (取れないと終われない) と、ほかに殺す
 /// もののない init
+// [lockless]
 pub fn may_dip() -> bool {
     let me = crate::proc::current();
     me.killed || me.tgid == VICTIM.load(Relaxed) || me.tgid == 1 && NOBODY.load(Relaxed)
