@@ -214,7 +214,8 @@ test/fchroot.c は root で Linux と 8 行同じ。
   - **本当の場所へは、あとで** (Linux の jbd2 の checkpoint): fsync は、コミットがディスクに着けば戻る。コミットした写しは
     `Cache::ckpt` に (ブロックごとに、いちばん新しいもの)、書き出しのスレッドが 30 秒たつか、たまったときに、あいだにコミットを通しながら
     書く (ckpt_pass)。ジャーナルに場所がなければ、コミットの前にみな。書くまで、そのブロックはキャッシュから捨てない。のこりの数は
-    /proc/ai/fs の `unplaced_meta`。test/flashsync.py
+    /proc/ai/fs の `unplaced_meta`。test/flashsync.py。`sync` と `syncfs` は、Linux と同じく本当の場所まで書いて戻る (ckpt_sync。
+    ジャーナルを読まずにディスクを見る debugfs などのため。test/x86-vm.py の sysdiff は、sync のあとの像からファイルを取り出す)
   - ジャーナルに残っているブロックは、放してコミットしても、ジャーナルの後ろがそこを過ぎるまで取らない (`Cache::logged`、committed)。
     すぐほかのファイルの中身に使うと、落ちたあとの再生が、古いメタデータをその上に書く (Linux は revoke を書く)。空きが足りなければ、先に
     みな本当の場所へ (commit_freed)。e2fsck には見えないこわれなので、test/logreuse.py が中身をくらべる
@@ -232,6 +233,8 @@ test/fchroot.c は root で Linux と 8 行同じ。
     e2fsck は -f がなくても全部を調べて直し、直すまでは、マウントのたびに dmesg で言う。`aios health` の `fs`。
     スーパーブロックの s_errors か `errors=` が remount-ro なら、もう書かせない (EROFS)。panic のものも、機械は止めずに
     remount-ro と同じ。test/diskerr.py、test/extmount.c
+  - 「まだ使っていない」の印 (BLOCK_UNINIT、INODE_UNINIT) は、空きの数がグループの覚えている数と合い、はじめのグループでないときだけ信じる
+    (uninit_checked)。うその印を信じると、使っているブロックを配って、動いているプログラムの上にも書く。合わないグループからは取らない
   - たしかめは test/badext.py (正しい像を、チェックサムを合わせなおしながらこわして、1 つずつ起こす。落ちない、止まらない、
     区画の外に書かない。`--data` は、ルートでなく loop でマウントして、外して、もう 1 度) と、逆の test/goodext.py (mke2fs の作りかたを変えた正しい像を、こわれていると言わない。使ったあとも
     e2fsck がきれい。手で書いたジャーナルの再生が e2fsck と同じ)、test/extindex.py (e2fsck がつけた索引を、名前で引く)

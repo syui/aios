@@ -353,6 +353,7 @@ fn call(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> R {
             // sync(2) は void: しくじっても 0。FUSE の MAP_SHARED で書いたページと書き戻しのキャッシュも (眠って WRITE)
             let _ = crate::vm::sync_sleepy(None);
             let _ = crate::vfs::sync_all_wait();
+            crate::vfs::place_all();
             Ok(0)
         }
         FSYNC | FDATASYNC | SYNCFS => sysfile::fsync(a[0], nr == SYNCFS, nr == FDATASYNC),

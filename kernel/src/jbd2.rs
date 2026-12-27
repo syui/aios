@@ -12,7 +12,8 @@
 //   (Cache::committed)。ほかのファイルの中身を直接書いたあとで落ちると、再生が古いメタデータを上に書く。Linux は取り消しの記録
 //   (revoke) を書くが、aios はそのかわりに待つ
 // - いつ書くか: 書き出しのスレッドが、CKPT_AGE たつか、たまったとき (ckpt_pass)。すこしずつ、あいだにコミットを通して。ジャーナルに
-//   場所がなければ、コミットの前にみな (ckpt_all)。きれいに止めるときと、ジャーナルを通さずに書く前にも
+//   場所がなければ、コミットの前にみな (ckpt_all)。きれいに止めるときと、ジャーナルを通さずに書く前にも。sync と syncfs も、
+//   本当の場所まで (ckpt_sync): ジャーナルを読まずにディスクを見るもの (debugfs など) のために
 //
 // Linux と同じく、書いているあいだはずっと ext4 のスーパーブロックに回復の印 (needs_recovery) を立てておき、きれいに
 // 止めるとき (読むだけにする、電源を切る: journal_settle) に、ジャーナルを空にしてから消す。ジャーナルのスーパーブロックは、
@@ -833,6 +834,24 @@ impl ExtFs {
         if self.flushing.get() != 0 || !self.ckpt_due() {
             return Ok(());
         }
+        self.ckpt_turns()
+    }
+
+    /// sync と syncfs のおしまいに (眠ってよいところで): ここまでのコミットを、ころあいを待たずに本当の場所へ (Linux の sync も、
+    /// メタデータを本当の場所へ書く: sync_bdevs)。fsync はコミットまで。ジャーナルを読まないもの (debugfs、起動のローダー) が、
+    /// sync のあとのディスクをそのまま読めるように
+    pub(super) fn ckpt_sync(&self) -> Result<(), i64> {
+        // (書いている人がジャーナルを持っているあいだは、番号が見えない)
+        while self.flushing.get() != 0 {
+            crate::proc::sleep_io(self.flush_chan());
+        }
+        if self.journal.borrow().as_ref().is_none_or(|j| j.trans.is_empty()) {
+            return Ok(());
+        }
+        self.ckpt_turns()
+    }
+
+    fn ckpt_turns(&self) -> Result<(), i64> {
         let Some(upto) = self.journal.borrow().as_ref().map(|j| j.next_id) else { return Ok(()) };
         loop {
             // (コミットを待つ人は、コミットしてもしなくても、終われば起こす: flush_for)
