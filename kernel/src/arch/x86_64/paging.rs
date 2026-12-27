@@ -127,13 +127,13 @@ fn invlpg(va: usize) {
 // [lockless]
 pub fn flush_va(root: usize, va: usize) {
     flush_va_local(va);
-    super::smpboot::shootdown(root);
+    super::smpboot::shootdown(root, super::smpboot::pages(&[va]));
 }
 
 // [lockless]
 pub fn flush_all(root: usize) {
     flush_all_local();
-    super::smpboot::shootdown(root);
+    super::smpboot::shootdown(root, super::smpboot::ALL);
 }
 
 /// すべての CPU に 1 ページ (0 番地) を消させる: かかる時間を測るため
@@ -145,7 +145,7 @@ pub fn tlb_probe() {
 // [lockless]
 pub fn flush_list(root: usize, vas: &[usize]) {
     flush_list_local(vas);
-    super::smpboot::shootdown(root);
+    super::smpboot::shootdown(root, super::smpboot::pages(vas));
 }
 
 /// この CPU からだけ: 1 ページ (カーネルのものも)、ユーザーのものを 1 ページずつ、全部
@@ -166,6 +166,7 @@ pub fn flush_list_local(vas: &[usize]) {
 pub fn flush_all_local() {
     let t = super::trap::tlb(super::cpu::cpu_id());
     let need = t.need.load(Ordering::SeqCst);
+    take(t);
     if pti::on() {
         pti::flush_kernel();
         pti::flush_user();
@@ -173,6 +174,14 @@ pub fn flush_all_local() {
         unsafe { asm!("mov {t}, cr3", "mov cr3, {t}", t = out(reg) _, options(nostack, preserves_flags)) };
     }
     t.done.store(need, Ordering::SeqCst);
+}
+
+/// みな消すところ: たまっている頼みのページは、もういらない (need を読んだあと、消す前に)
+// [lockless]
+fn take(t: &super::trap::Tlb) {
+    if t.pages.load(Ordering::SeqCst) != 0 {
+        t.pages.swap(0, Ordering::SeqCst);
+    }
 }
 
 /// カーネルの写し (G) も、みな
@@ -197,6 +206,7 @@ pub fn pte_new() {}
 pub fn set_user_root(pa: usize) {
     let t = super::trap::tlb(super::cpu::cpu_id());
     let need = t.need.load(Ordering::SeqCst);
+    take(t);
     if pti::on() {
         pti::set_user(pa);
         if need != t.done.load(Ordering::Relaxed) {

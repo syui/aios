@@ -461,14 +461,27 @@ trap_ret:
     mov     rcx, gs:[{need}]
     cmp     rcx, gs:[{done}]
     je      4f
-    mov     rdx, cr3
+    // 頼みが少しのページだけなら、それだけを。0 は、だれかが先に取った (そのあとの頼みかもしれない): みな消す
+    xor     eax, eax
+    xchg    gs:[{pages}], rax
+    test    rax, rax
+    jle     5f
+    movzx   edx, al
+    shr     rax, 8
+    shl     rax, 12
+6:  invlpg  [rax]
+    add     rax, 4096
+    dec     edx
+    jnz     6b
+    jmp     7f
+5:  mov     rdx, cr3
     mov     cr3, rdx
     PTI_ONLY
     mov     rdx, gs:[{ucr3}]
     btr     rdx, 63
     mov     gs:[{next}], rdx
     PTI_END
-    mov     gs:[{done}], rcx
+7:  mov     gs:[{done}], rcx
 4:  // 48 ビットの決まりから外れた戻り先 (sigreturn や tracer が書ける) は、カーネルの中で落ちる (sysret も iretq も)。
     // ユーザーの番地の上限のページ (なにも写らない) にして、ユーザーのフォルトにする
     mov     rcx, [rsp + {rip}]
@@ -542,6 +555,7 @@ verw_sel:
     user = const core::mem::offset_of!(PerCpu, tlb) + core::mem::offset_of!(Tlb, user),
     need = const core::mem::offset_of!(PerCpu, tlb) + core::mem::offset_of!(Tlb, need),
     done = const core::mem::offset_of!(PerCpu, tlb) + core::mem::offset_of!(Tlb, done),
+    pages = const core::mem::offset_of!(PerCpu, tlb) + core::mem::offset_of!(Tlb, pages),
     ist_mask = const IST_SIZE - 1,
     gs_base = const MSR_GS_BASE,
     scratch = const core::mem::offset_of!(PerCpu, scratch),
@@ -597,9 +611,11 @@ struct EntryStack([u64; 16]);
 pub struct Tlb {
     /// ユーザーで走っているか (入口と出口で)
     pub user: AtomicU64,
-    /// 頼まれた番号と、消し終わった番号。ちがえば、ユーザーへ戻る前にみな消す
+    /// 頼まれた番号と、消し終わった番号。ちがえば、ユーザーへ戻る前に消す
     pub need: AtomicU64,
     pub done: AtomicU64,
+    /// たまっている頼みのページ (smpboot::pages の値)。need を増やす前に書き、need を読んだあとで取る
+    pub pages: AtomicU64,
 }
 
 #[repr(C, packed(4))]
@@ -614,7 +630,7 @@ struct Tss {
 }
 
 static PERCPU: crate::cell::Raw<[PerCpu; MAXCPU]> = crate::cell::Raw::new(
-    [const { PerCpu { id: 0, kstack: 0, scratch: 0, vec: 0, tlb: Tlb { user: AtomicU64::new(0), need: AtomicU64::new(0), done: AtomicU64::new(0) }, tss: Tss { _r0: 0, rsp: [0; 3], _r1: 0, ist: [0; 7], _r2: 0, _r3: 0, iomap: 104 }, gdt: [0; 10], kcr3: AtomicU64::new(0), ucr3: AtomicU64::new(0), next: AtomicU64::new(0), estack: 0, stack: EntryStack([0; 16]) } }; MAXCPU],
+    [const { PerCpu { id: 0, kstack: 0, scratch: 0, vec: 0, tlb: Tlb { user: AtomicU64::new(0), need: AtomicU64::new(0), done: AtomicU64::new(0), pages: AtomicU64::new(0) }, tss: Tss { _r0: 0, rsp: [0; 3], _r1: 0, ist: [0; 7], _r2: 0, _r3: 0, iomap: 104 }, gdt: [0; 10], kcr3: AtomicU64::new(0), ucr3: AtomicU64::new(0), next: AtomicU64::new(0), estack: 0, stack: EntryStack([0; 16]) } }; MAXCPU],
 );
 
 /// 別のスタック (IST): CPU ごとに、ダブルフォルト (カーネルのスタックのあふれ)、NMI、マシンチェック、#DB

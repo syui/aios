@@ -72,7 +72,8 @@ x86_64 のきまり:
   あるので、2 度目は飛ばす (Linux の acpi_parse_x2apic。前は、もう走っている CPU に INIT を送って、起動のとちゅうで止まった)。下の 1 MiB の使えるページに踏み台を写す
 - ほかの CPU の TLB を消す命令がないので、割り込みで頼む (`smpboot::shootdown`)。カーネルは割り込みを止めて走り、ユーザーのページは
   物理メモリの写しのほうで触るので、カーネルの中にいる CPU は待たない: ユーザーへ戻る前に自分で消す (trap.rs の `trap_ret`)。
-  待つのはユーザーで走っている CPU だけ。外したページ表のページは、みなが消し終わるまで返さない (`retire_table`)
+  待つのはユーザーで走っている CPU だけ。頼むのは、32 ページまでなら、そのページだけ (`smpboot::pages`。Linux の flush_tlb_mm_range)。頼みがかさなったときと、
+  広いときと、KPTI のときは、みな。外したページ表のページは、みなが消し終わるまで返さない (`retire_table`)
 - シリアルの口のない PC では、UEFI のファームウェアの画面 (GOP) に println とコンソールの字を出す (fbcon.rs。x86_64 は 2 MiB のページの
   PAT で WC に写す)。字は ASCII と、けい線・ブロック・点字 (UTF-8)。GPU のドライバ (nvidia-drm、virtio_gpu) が画面を持つまで (simpledrm でだれかが映しているあいだも)。そのあいだ、USB などのキーボードで打った字は
   コンソールに入る (kbd.rs。US の並び。usbhid は modprobe か /etc/modules-load.d で)

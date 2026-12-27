@@ -5,6 +5,8 @@
 //   fork     書き手が走っているまま fork。子の写しは、fork のときの中身のまま変わらない (親は写して書きつづける)
 //   tables   2 MiB をこえる領域 (ページ表のページごと外れる) を作っては外すあいだに、ほかのスレッドがシステムコールを
 //            くりかえす。どの領域も、はじめは 0 で、書いた印は変わらない
+//   both     fork のあと、2 つのスレッドが同時に、べつべつのページに書く (どちらも新しいページに写る)。両方を読みつづける
+//            スレッドは、書いたという知らせのあとに、古いページの中身を読まない (2 つの掃除の頼みが重なっても、どちらも済む)
 // CPU が 1 つでも通る (そのときは、掃除はためしていない)。1 行に ok NAME か FAIL NAME、おしまいに tlbrace: N failed
 #define _GNU_SOURCE
 #include <errno.h>
@@ -200,6 +202,74 @@ static void run_tables(double secs) {
   check("tables", bad, n);
 }
 
+// both: 知らせ (fork で分かれないページ)。go は回の番号、told[i] は i 番めのページに書いたと知らせた回
+struct both {
+  volatile long go, told[2];
+};
+static struct both *bo;
+static volatile uint64_t *bp[2];
+static volatile long stale;
+
+static void *both_writer(void *a) {
+  long me = (long)a, n = 0;
+  while (!stop) {
+    if (bo->go == n)
+      continue;
+    n = bo->go;
+    *bp[me] = n;
+    __atomic_store_n(&bo->told[me], n, __ATOMIC_SEQ_CST);
+  }
+  return NULL;
+}
+
+static void *both_reader(void *a) {
+  (void)a;
+  while (!stop)
+    for (int i = 0; i < 2; i++) {
+      long t = __atomic_load_n(&bo->told[i], __ATOMIC_SEQ_CST);
+      if ((long)*bp[i] < t)
+        __atomic_fetch_add(&stale, 1, __ATOMIC_RELAXED);
+    }
+  return NULL;
+}
+
+static void run_both(double secs) {
+  bo = mmap(NULL, PG, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  char *m = map(64 * PG);
+  bp[0] = (void *)(m + 3 * PG), bp[1] = (void *)(m + 47 * PG);
+  *bp[0] = *bp[1] = 0;
+  stop = 0;
+  pthread_t t[3];
+  pthread_create(&t[0], NULL, both_writer, (void *)0);
+  pthread_create(&t[1], NULL, both_writer, (void *)1);
+  pthread_create(&t[2], NULL, both_reader, NULL);
+  int n = 0;
+  for (double e = now() + secs; now() < e;) {
+    // 子がいるあいだは、2 つのページは親と子で同じもの
+    pid_t c = fork();
+    if (c == 0)
+      for (;;)
+        pause();
+    if (c < 0) {
+      perror("fork");
+      exit(2);
+    }
+    usleep(50); // 読み手が、読むだけの写しを TLB に入れるまで
+    bo->go = ++n;
+    while (bo->told[0] != n || bo->told[1] != n)
+      usleep(10);
+    spin(20);
+    kill(c, SIGKILL);
+    waitpid(c, NULL, 0);
+  }
+  stop = 1;
+  for (int i = 0; i < 3; i++)
+    pthread_join(t[i], NULL);
+  int bad = stale != 0;
+  munmap(m, 64 * PG);
+  check("both", bad, n);
+}
+
 int main(int c, char **v) {
   double secs = c > 1 ? atof(v[1]) : 1.5;
   struct sigaction sa = {.sa_handler = on_segv};
@@ -209,6 +279,7 @@ int main(int c, char **v) {
   run_unmap(secs);
   run_fork(secs);
   run_tables(secs);
+  run_both(secs);
   printf("tlbrace: %d failed\n", fails);
   return fails != 0;
 }

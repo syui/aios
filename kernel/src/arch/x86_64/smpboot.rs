@@ -247,26 +247,59 @@ fn warp(cpu: usize) {
 // 止めて走るので、大きなロックを待つ CPU は、ロックを持って待っている CPU の頼みを受けられない。そこで、カーネルの中の CPU は
 // 待たない。カーネルはユーザーのページを、いつも物理メモリの写しのほうで触るので、ユーザーの TLB が古くてもかまわず、ユーザーへ
 // 戻る前に自分で消せばよい (trap.rs の trap_ret)。待つのは、ユーザーで走っている (割り込みを受けられる) CPU だけ:
-//   頼むほう  need を増やす → user を読む: 1 なら割り込みを送り、カーネルに入る (user が 0 になる) か消す (done) まで待つ
-//   戻るほう  user を 1 にする → need を読む: done とちがえば、みな消す
+//   頼むほう  消すページ (pages) を書く → need を増やす → user を読む: 1 なら割り込みを送り、カーネルに入る (user が 0 になる) か消す (done) まで待つ
+//   戻るほう  user を 1 にする → need を読む: done とちがえば、消すページ (pages) を取って消す。空なら、みな消す
 // どちらも、書いてから読むあいだをロックつきの命令で守るので、かならずどちらかが相手を見る。user を 0 にする書きこみは、その前の
 // ユーザーの読み書きより後に見える (TSO) ので、0 と見えたら、古い写しへの書きこみは終わっている
 
 /// 頼みの通し番号
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 
-/// root を載せているほかの CPU に、ユーザーの TLB をみな消させる。もどったら、どの CPU のユーザーのプログラムも古い写しを
+/// 消すページ: はじめのページの番号 << 8 | 数 (32 まで) か、ALL。1 ページずつなら、相手の TLB のほかのものは残る (Linux の
+/// flush_tlb_mm_range と tlb_single_page_flush_ceiling の 33)。みな消させると、スレッドの 1 つが munmap や
+/// madvise するたびに、ほかの CPU で走っているスレッドは、使っている番地をみな引きなおす
+pub const ALL: u64 = 1 << 63;
+const FEW: usize = 32;
+
+/// vas (どんな順でも) を含む幅。広ければ ALL。KPTI のときは、ユーザーの PCID のものを消す命令がちがうので、みな
+// [lockless]
+pub fn pages(vas: &[usize]) -> u64 {
+    let (Some(lo), Some(hi)) = (vas.iter().min(), vas.iter().max()) else { return ALL };
+    let (lo, n) = (lo >> 12, (hi >> 12) - (lo >> 12) + 1);
+    if n > FEW || lo >> 36 != 0 || super::pti::on() { ALL } else { (lo as u64) << 8 | n as u64 }
+}
+
+/// CPU c の消すページに what を足す。まだ取っていない頼みがあれば、みなに。番号 (EPOCH) は、頼む CPU のみなに書いたあとで取る:
+/// 相手は need を読んでからページを取るので、番号が e より後の頼みを済ませた相手は、これも済ませている。先に番号を取ると、
+/// 同時に頼んだ後の番号の CPU のページだけが消えて、done がこちらの番号も追いこし、こちらのページが残る
+// [lockless]
+fn add(c: usize, what: u64) {
+    let t = tlb(c);
+    if what == ALL || t.pages.compare_exchange(0, what, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        t.pages.store(ALL, Ordering::SeqCst);
+    }
+}
+
+/// root を載せているほかの CPU に、ユーザーの TLB から what (pages か ALL) を消させる。もどったら、どの CPU のユーザーのプログラムも古い写しを
 /// 使わない。PTE を書いたあとで呼ぶ
 // [lockless]
-pub fn shootdown(root: usize) {
+pub fn shootdown(root: usize, what: u64) {
     let n = crate::smp::online();
     if n == 1 {
         return;
     }
     let me = cpu_id();
+    let mut on = 0u64;
+    for c in (0..n).filter(|&c| c != me && crate::vm::may_be_loaded(c, root)) {
+        add(c, what);
+        on |= 1 << c;
+    }
+    if on == 0 {
+        return;
+    }
     let e = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
     let mut wait = 0u64;
-    for c in (0..n).filter(|&c| c != me && crate::vm::may_be_loaded(c, root)) {
+    for c in (0..n).filter(|&c| on >> c & 1 != 0) {
         tlb(c).need.fetch_max(e, Ordering::SeqCst);
         if tlb(c).user.load(Ordering::SeqCst) != 0 {
             icr(crate::smp::target(c) as u32, TLB);
@@ -304,6 +337,9 @@ fn passed(cpu: usize, e: u64) -> bool {
 /// (スタックの写しには G がないので、ユーザーの TLB といっしょに消える)。大きなロックを待つ CPU があるかもしれないので、
 /// 待たない。済んだかは kstacks_flushed に、この番号で
 pub fn flush_kstacks() -> u64 {
+    for c in 0..crate::smp::online() {
+        add(c, ALL);
+    }
     let e = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
     for c in 0..crate::smp::online() {
         tlb(c).need.fetch_max(e, Ordering::SeqCst);
