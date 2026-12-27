@@ -6,7 +6,7 @@
 //   /sys/devices/system/cpu/intel_pstate/       みなのつまみ (no_turbo、max_perf_pct、min_perf_pct など)
 // 周波数を決めるもの (arch の pstate.rs) のない機械では、どれもない。書いたものは、その CPU のつぎの見なおし (10 ms おき) から効く。
 // まだ: status に passive と off を書くこと (EOPNOTSUPP)
-use crate::arch::pstate::{self, CPUS, Hw, MAX_PCT, MIN_PCT, NO_TURBO};
+use crate::arch::pstate::{self, CPUS, EPPS, Hw, MAX_PCT, MIN_PCT, NO_TURBO};
 use crate::sysfs::rel;
 use crate::vfs::*;
 use alloc::format;
@@ -37,12 +37,15 @@ pub enum Up {
     CpuN(u16),
 }
 
-const FILES: [(&str, u32); 13] = [
+const FILES: [(&str, u32); 16] = [
     ("affected_cpus", 0o444),
+    ("base_frequency", 0o444),
     ("cpuinfo_avg_freq", 0o444),
     ("cpuinfo_max_freq", 0o444),
     ("cpuinfo_min_freq", 0o444),
     ("cpuinfo_transition_latency", 0o444),
+    ("energy_performance_available_preferences", 0o444),
+    ("energy_performance_preference", 0o644),
     ("related_cpus", 0o444),
     ("scaling_available_governors", 0o444),
     ("scaling_cur_freq", 0o444),
@@ -52,6 +55,8 @@ const FILES: [(&str, u32); 13] = [
     ("scaling_min_freq", 0o644),
     ("scaling_setspeed", 0o644),
 ];
+/// HWP のときだけ
+const HWP_ONLY: [&str; 3] = ["base_frequency", "energy_performance_available_preferences", "energy_performance_preference"];
 const KNOBS: [(&str, u32); 6] = [("max_perf_pct", 0o644), ("min_perf_pct", 0o644), ("no_turbo", 0o644), ("num_pstates", 0o444), ("status", 0o644), ("turbo_pct", 0o444)];
 
 pub fn is_dir(t: T) -> bool {
@@ -108,7 +113,7 @@ pub fn under_cpun(n: u16) -> Option<(String, T)> {
 pub fn children(t: T) -> Vec<(String, T)> {
     match t {
         T::Dir => (0..crate::smp::online().max(1) as u16).map(|n| (format!("policy{}", n), T::Policy(n))).collect(),
-        T::Policy(n) => FILES.iter().enumerate().map(|(f, x)| (x.0.into(), T::File(n, f as u8))).collect(),
+        T::Policy(n) => FILES.iter().enumerate().filter(|(_, x)| pstate::hw().is_some_and(|h| h.hwp) || !HWP_ONLY.contains(&x.0)).map(|(f, x)| (x.0.into(), T::File(n, f as u8))).collect(),
         T::Pstate => KNOBS.iter().enumerate().map(|(f, x)| (x.0.into(), T::Knob(f as u8))).collect(),
         _ => Vec::new(),
     }
@@ -128,9 +133,16 @@ pub fn read(t: T) -> Result<Vec<u8>, i64> {
     let s = match t {
         T::File(n, f) => {
             let c = CPUS.get(n as usize).ok_or(-ENOENT)?;
+            let h = pstate::of(c).ok_or(-ENOENT)?;
             let num = |v: u32| format!("{}\n", v);
             match FILES[f as usize].0 {
                 "affected_cpus" | "related_cpus" => num(n as u32),
+                "base_frequency" => num(pstate::base(&h)),
+                "energy_performance_available_preferences" => ["default"].into_iter().chain(EPPS.iter().map(|e| e.0)).map(|e| format!("{} ", e)).collect::<String>() + "\n",
+                "energy_performance_preference" => {
+                    let v = if c.performance.load(Relaxed) { 0 } else { c.epp.load(Relaxed) };
+                    EPPS.iter().find(|e| e.1 == v).map_or_else(|| num(v), |e| format!("{}\n", e.0))
+                }
                 "cpuinfo_avg_freq" | "scaling_cur_freq" => num(pstate::khz(n as usize)),
                 "cpuinfo_max_freq" => num(pstate::range(&h).1),
                 "cpuinfo_min_freq" => num(pstate::range(&h).0),
@@ -175,6 +187,7 @@ pub fn write(t: T, b: &[u8]) -> Result<usize, i64> {
                 },
                 "scaling_max_freq" => c.hi.store(num()?, Relaxed),
                 "scaling_min_freq" => c.lo.store(num()?, Relaxed),
+                "energy_performance_preference" => pstate::set_epp(c, word)?,
                 "scaling_setspeed" => return Err(-EINVAL),
                 _ => return Err(-EACCES),
             }

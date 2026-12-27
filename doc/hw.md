@@ -695,13 +695,19 @@ Linux の intel_pstate の active mode と同じ (pstate.rs。つまみは syscp
 - `/sys/devices/system/cpu/cpufreq/policyN` の `scaling_governor` (powersave と performance)、`scaling_max_freq`、`scaling_min_freq`、
   `scaling_cur_freq` と、`/sys/devices/system/cpu/intel_pstate` の `no_turbo`、`max_perf_pct`、`min_perf_pct`。/proc/cpuinfo の cpu MHz は、
   APERF と MPERF の比
+- HWP (Skylake からの Intel) があれば、入れて使う (Linux も同じ): CPU が 1 ms もかからずに自分で速さを決めるので、頼むのは幅と EPP (速さと電気の
+  どちらが大事か) だけ。Coffee Lake からあとは HWP でしか頼めず、前の aios はさわらなかったので、ファームウェアが入れていない PC ではターボが使えなかった。
+  つまみは `energy_performance_preference` (`balance_performance`、`performance`、`power` など、か 0 から 255)、`base_frequency`。
+  起動の記録に `intel_pstate: HWP: 800 to 3000 MHz, turbo 5700 MHz, EPP 128` のように出る。`intel_pstate=no_hwp` で入れない
+- コアごとのいちばん速い速さ (HWP の highest、AMD は CPPC の highest_perf) で、スケジューラが速いコアから使う (doc/syscall.md)
+- QEMU には HWP がないので、頼みかたは、にせの MSR で確かめただけ
 - 引数は Linux と同じ `intel_pstate=disable` と `cpufreq.default_governor=performance`
 - 頼んでも速くならないときは、カーネルの記録の `intel_pstate:` を見る。`PROCHOT# is asserted from outside` なら、CPU の外 (機械の番人) が
   おさえている。バッテリーのない MacBook がそう (Linux でも 0.8 GHz のまま)
 - `aios.prochot=ignore` (Linux にはない): その信号を聞かない。かわりにターボを CPU のほうで切る。アダプタの電気が足りなければ電源が落ちる
   かもしれないので、わかっている機械だけに。CPU が自分の熱を守るしくみは、のこる
 - 重さ (Sandy Bridge、じか。0.8 GHz / 1.8 GHz): システムコール 1502 / 648 ns、ページフォルト 4118 / 1893 ns、パイプの往復 26.2 / 11.7 us
-- まだ: HWP (ファームウェアが入れていれば、さわらない)、Atom、AMD、iowait_boost、C1 より深い眠り
+- まだ: HWP の割り込み (highest があとから変わる機械)、Atom、AMD (amd_pstate。頼まなくてもブーストはする)、iowait_boost、C1 より深い眠り
 
 ## 温度とファン (hwmon)
 

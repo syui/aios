@@ -64,6 +64,19 @@ __x86_return_thunk:
     .quad   {p_ret}
 .popsection
 
+// rdmsr_try(n, p): 読めたら p に書いて 0、#GP なら 1 (wrmsr_fixup)
+.global rdmsr_try
+rdmsr_try:
+    mov     ecx, edi
+.global rdmsr_try_at
+rdmsr_try_at:
+    rdmsr
+    shl     rdx, 32
+    or      rax, rdx
+    mov     [rsi], rax
+    xor     eax, eax
+    jmp     __x86_return_thunk
+
 // wrmsr_try(n, v): 書けたら 0、#GP なら 1 (wrmsr_fixup)
 .global wrmsr_try
 wrmsr_try:
@@ -113,9 +126,11 @@ unsafe extern "C" {
     static srso_alias_return_thunk: u8;
     static wrmsr_try_at: u8;
     static wrmsr_try_bad: u8;
+    static rdmsr_try_at: u8;
     static _patch_start: [u64; 2];
     static _patch_end: [u64; 2];
     fn wrmsr_try(n: u32, v: u64) -> u32;
+    fn rdmsr_try(n: u32, v: *mut u64) -> u32;
 }
 
 /// 書きかえるところの種類 (.patch に (番地、種類) で。trap.rs の PATCH_AT)
@@ -188,9 +203,10 @@ static LAST: [AtomicU32; MAXCPU] = [const { AtomicU32::new(0) }; MAXCPU];
 const RETPOLINE: bool = cfg!(aios_retpoline);
 const RETHUNK: bool = cfg!(aios_rethunk);
 
-/// #GP で落ちたのが wrmsr_try なら、つづきを「だめ」のほうへ (trap.rs から)
+/// #GP で落ちたのが wrmsr_try か rdmsr_try なら、つづきを「だめ」のほうへ (trap.rs から)
 pub fn wrmsr_fixup(rip: u64) -> Option<u64> {
-    (rip == &raw const wrmsr_try_at as u64).then_some(&raw const wrmsr_try_bad as u64)
+    let at = [&raw const wrmsr_try_at as u64, &raw const rdmsr_try_at as u64];
+    at.contains(&rip).then_some(&raw const wrmsr_try_bad as u64)
 }
 
 /// family、model、stepping
@@ -203,6 +219,12 @@ fn fms() -> (u32, u32, u32) {
 /// wrmsr。CPU がことわれば false
 pub fn wrmsr_safe(n: u32, v: u64) -> bool {
     unsafe { wrmsr_try(n, v) == 0 }
+}
+
+/// rdmsr。CPU がことわれば None
+pub fn rdmsr_safe(n: u32) -> Option<u64> {
+    let mut v = 0;
+    unsafe { rdmsr_try(n, &mut v) == 0 }.then_some(v)
 }
 
 /// ハイパーバイザーの上か

@@ -17,7 +17,7 @@
 // TPIDR_EL1 (x86_64 は GS の指すところ) に CPU の番号を入れておく。
 use alloc::vec::Vec;
 use crate::lastwords::Wait;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 pub const MAXCPU: usize = crate::arch::MAXCPU;
 pub const STACK_SIZE: usize = 16 * 1024;
@@ -49,11 +49,44 @@ static TOPO: [[AtomicI32; 4]; MAXCPU] = [const { [const { AtomicI32::new(0) }; 4
 /// CPU の番号ごとの、同じコアの CPU (自分も) のビット (Linux の cpu_smt_mask)
 static CORE: [AtomicUsize; MAXCPU] = [const { AtomicUsize::new(0) }; MAXCPU];
 
+/// CPU の番号ごとの、いちばん速く走れる速さ (大きいほど速い。Linux の sched_core_priority: Intel の P コアと E コア、Turbo Boost Max 3.0、
+/// AMD の preferred core)。arch の pstate.rs が CPU から読む。aios.rank=10,10,6,6 のように決めることもできる (試すため)
+static RANK: [AtomicU32; MAXCPU] = [const { AtomicU32::new(0) }; MAXCPU];
+/// 速さのちがうコアがあるか
+static UNEVEN: AtomicBool = AtomicBool::new(false);
+
+fn rank(cpu: usize) -> u32 {
+    RANK[cpu].load(Ordering::Relaxed)
+}
+
+/// cpu よりはっきり (1/8 より多く) 速いもの
+pub fn faster(cpu: usize) -> usize {
+    if !UNEVEN.load(Ordering::Relaxed) {
+        return 0;
+    }
+    (0..online()).filter(|&c| rank(c) * 7 > rank(cpu) * 8).fold(0, |m, c| m | 1 << c)
+}
+
+/// set (空でない) から 1 つ: near があって、いちばん速いものとあまりちがわなければ near (キャッシュが温かい)、でなければ、いちばん速いもの
+fn best(set: usize, near: usize) -> usize {
+    let near = Some(near).filter(|&c| c < MAXCPU && set >> c & 1 != 0);
+    if UNEVEN.load(Ordering::Relaxed) {
+        let top = (0..MAXCPU).filter(|c| set >> c & 1 != 0).rev().max_by_key(|&c| rank(c)).unwrap_or(0);
+        return near.filter(|&c| rank(c) * 8 >= rank(top) * 7).unwrap_or(top);
+    }
+    near.unwrap_or(set.trailing_zeros() as usize)
+}
+
 /// 起きた cpu のいるところを書く (大きなロックを持って)
 fn init_topology(cpu: usize) {
     let t = crate::arch::topology(cpu);
     for (a, v) in TOPO[cpu].iter().zip([t.package, t.die, t.cluster, t.core]) {
         a.store(v, Ordering::Relaxed);
+    }
+    let rank = crate::dtb::arg("aios.rank").and_then(|l| l.split(',').nth(cpu)?.parse().ok()).unwrap_or_else(crate::arch::pstate::rank);
+    RANK[cpu].store(rank, Ordering::Relaxed);
+    if (0..MAXCPU).any(|c| CORE[c].load(Ordering::Relaxed) != 0 && RANK[c].load(Ordering::Relaxed) != rank) {
+        UNEVEN.store(true, Ordering::Relaxed);
     }
     let same = (0..MAXCPU).filter(|&c| CORE[c].load(Ordering::Relaxed) != 0 && topology(c) == t).fold(1 << cpu, |m, c| m | 1 << c);
     for c in (0..MAXCPU).filter(|c| same >> c & 1 != 0) {
@@ -122,14 +155,14 @@ pub fn idle(cpu: usize) -> bool {
 /// 割り込みを送らない)。前は、起きて印を自分で外すまで何度でも送ったので、眠っては起こしあう 2 人が、番号の若い CPU (cpu0) を割り込みの
 /// 中に 10 ms も閉じこめ、そのタイマも待たせた。
 /// 選ぶ順 (Linux の select_idle_sibling と select_idle_core): 1 つのコアの 2 つのスレッドは、いっしょに働くと 1 つずつが 6 割ほどの速さしか
-/// 出ないので、まるごと空いているコアを先に。どちらの中でも、near (前に走った CPU。キャッシュが温かい) から
+/// 出ないので、まるごと空いているコアを先に。どちらの中でも、near (前に走った CPU。キャッシュが温かい) から。速さのちがうコアがあれば、速いものから
 pub fn wake_idle_in(n: usize, mask: u64, near: usize) -> bool {
     let idle = IDLE.load(Ordering::Acquire) & !(1 << id());
     let ok = idle & mask as usize;
     let mut sent = 0;
     for (mut left, alone) in [(whole(idle) & ok, true), (ok, false)] {
         while left != 0 && sent < n {
-            let cpu = if left >> near.min(MAXCPU - 1) & 1 != 0 { near } else { left.trailing_zeros() as usize };
+            let cpu = best(left, near);
             left &= !if alone { core(cpu) } else { 1 << cpu };
             sent += wake(cpu) as usize;
         }
@@ -137,10 +170,15 @@ pub fn wake_idle_in(n: usize, mask: u64, near: usize) -> bool {
     sent > 0
 }
 
-/// この CPU のコアで、ほかの CPU も働いていて、mask の中に、まるごと空いているコアがあるか。あれば、そのコアの CPU
+/// この CPU のコアで、ほかの CPU も働いているか
+pub fn shared() -> bool {
+    core(id()) & !(IDLE.load(Ordering::Acquire) | 1 << id()) != 0
+}
+
+/// mask の中に、まるごと空いていて、ここより広いコアがあるか: ここが shared ならどれでも、でなければ、ここより速いもの。あれば、そのコアの CPU
 pub fn roomier(mask: u64) -> usize {
-    let (idle, me) = (IDLE.load(Ordering::Acquire), 1 << id());
-    if core(id()) & !(idle | me) == 0 { 0 } else { whole(idle & !me) & mask as usize }
+    let want = if shared() { !0 } else { faster(id()) } & mask as usize;
+    if want == 0 { 0 } else { whole(IDLE.load(Ordering::Acquire) & !(1 << id())) & want }
 }
 
 /// cpu が眠っていれば起こす。起こしたら true (眠っていないか、もうだれかが起こしたなら、自分で選びなおす)

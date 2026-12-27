@@ -3916,7 +3916,11 @@ pub fn rt_ent(i: usize) -> &'static mut Rt {
 }
 
 pub fn sched_cpus(i: usize) -> u64 {
-    procs()[i].affinity & !procs()[i].shun
+    let p = &procs()[i];
+    match p.affinity & !p.shun {
+        0 => p.affinity,
+        m => m,
+    }
 }
 
 pub fn at_slot(i: usize) -> &'static Proc {
@@ -5316,7 +5320,8 @@ static CROWDED: [core::sync::atomic::AtomicU32; MAXCPU] = [const { core::sync::a
 
 /// tick から: 1 つのコアの 2 つのスレッドがどちらも働いているあいだに、まるごと空いているコアがある: そちらへ移るために、ゆずるか (Linux の
 /// SMT のあいだの負荷分散: sched_balance_rq の active balance)。起こすときに空いているコアを選ぶので (smp::wake_idle_in)、これは、あとから
-/// 空いたときのもの。すこしのあいだのことなら移らない。両方が移らないように、番号の若いほうは長く待つ
+/// 空いたときのもの。すこしのあいだのことなら移らない。両方が移らないように、番号の若いほうは長く待つ。
+/// ここより速いコア (P コア) が空いたときも、そちらへ (Linux の SD_ASYM_PACKING)
 pub fn crowded() -> bool {
     use core::sync::atomic::Ordering::Relaxed;
     let (me, n) = (crate::smp::id(), &CROWDED[crate::smp::id()]);
@@ -5330,7 +5335,7 @@ pub fn crowded() -> bool {
         return false;
     }
     n.store(0, Relaxed);
-    p.shun = crate::smp::core(me) as u64;
+    p.shun = if crate::smp::shared() { crate::smp::core(me) } else { !crate::smp::faster(me) } as u64;
     true
 }
 

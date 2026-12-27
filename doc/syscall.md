@@ -155,7 +155,8 @@ SCHED_FLAG_KEEP_PARAMS でほかの決まりにするのは EINVAL (7.5)。
 - 並びは CPU みんなで 1 つ。走ってよい CPU の組みあわせごとに分けてあり、出し入れは log n
 - 起こす CPU は、まるごと空いているコアから (Linux の select_idle_core)。1 つのコアの 2 つのスレッド (SMT) は、いっしょに働くと、1 つずつは
   6 割ほどの速さなので。同じなら前に走った CPU。あとからコアが空いたら、こみあったコアの 1 つがそちらへ移る (proc::crowded: active
-  balance)。ひまな CPU が受けた割り込みで起きたものは、その CPU が走らせる (前は、ほかの CPU にも割り込みを送った)
+  balance)。速さのちがうコア (P コアと E コア、AMD の preferred core) があれば、はっきり (1/8 より多く) 速いものから使い、空けばそちらへ移る
+  (Linux の ITMT と SD_ASYM_PACKING。速さは arch の pstate::rank。試すときは `aios.rank=41,41,68,68`)。ひまな CPU が受けた割り込みで起きたものは、その CPU が走らせる (前は、ほかの CPU にも割り込みを送った)
 - 待つものを見つけても、1 ms はゆずらない (proc::turn_over)。前は、起こされた CPU が取りにくるまでのあいだに tick が来ると、計算しているものが
   ゆずって、空いている CPU へ引っこした (test/smtpick.c)
 - 人は、実の uid (ns::payer。ユーザーの namespace の中は、作った人)。変わったら (setuid、unshare、setns)、同じセッションの中の、

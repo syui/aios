@@ -3,6 +3,7 @@
 //   spread   コアの数だけのプログラムを同時に働かせると、それぞれがちがうコアに
 //   move     こみあっているときに始まったものは、あとからコアが空けば、そこへ移る
 //   calm     CPU が空いているあいだは、だれかが起きても、計算しているものは引っこさない
+//   fast     速さのちがうコアがあれば (コマンドラインの aios.rank=1,1,9,9)、1 つだけ働くものは、いちばん速いコアに。遅いコアにいても、速いのが空けば移る
 //   stay     眠っては起きるものは、ほかがひまなら、同じ CPU に戻る (キャッシュが温かい)
 //   smtpick  Linux でもそのまま通る。SMT のない機械では calm と stay だけ。QEMU なら AIOS_SMP=4,cores=2,threads=2 (動かす機械の CPU の数まで: こえると、ホストに止められた CPU を待つ)
 #define _GNU_SOURCE
@@ -97,6 +98,25 @@ static int calm(void) {
     return moved * 10 < woke;
 }
 
+// 速いコアの数だけをはじめにふさいでから、もう 1 つを: ふさいだものが終われば、速いコアへ
+static int rank[MAX], top;
+static int fast(void) {
+    int k = 0, ok = 0;
+    for (int c = 0; c < ncpu; c++) k += rank[c] == top;
+    for (int i = 0; i < k; i++) at[i] = -1, burn(i, 0.5);
+    usleep(100000), at[k] = -1, burn(k, 2.2), usleep(900000);
+    for (int i = 0; i < 50; i++) usleep(20000), ok += at[k] >= 0 && rank[at[k]] == top;
+    return reap(), ok * 2;
+}
+
+static void ranks(void) {
+    char b[4096] = "", *p;
+    FILE *f = fopen("/proc/cmdline", "r");
+    if (f) p = fgets(b, sizeof b, f), fclose(f);
+    if (!(p = strstr(b, "aios.rank="))) return;
+    for (int c = 0; c < ncpu && (*p == '=' || *p == ',' || !c); c++) rank[c] = strtol(c ? p + 1 : p + 10, &p, 10), top = rank[c] > top ? rank[c] : top;
+}
+
 static int stay(void) {
     int same = 0, last = sched_getcpu();
     for (int i = 0; i < 200; i++) {
@@ -126,6 +146,11 @@ int main(void) {
     if (ncpu > 3) {
         for (int i = 0; i < 3 && !ok; i++) ok = calm();
         say("calm", ok), printf("two busy programs moved %d times while another woke %d times\n", moved, woke);
+    }
+    ranks();
+    if (top) {
+        for (int i = v = 0; i < 3 && v < 70; i++) v = fast();
+        say("fast", v >= 70), printf("%d%% of the time on the fastest cores\n", v);
     }
     for (int i = v = 0; i < 3 && v < 120; i++) v = stay();
     say("stay", v >= 120), printf("%d of 200 times on the same cpu\n", v);
