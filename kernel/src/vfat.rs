@@ -17,6 +17,7 @@
 // meta は、開いたファイルを借りて呼ばれることがある (lseek の SEEK_END) ので、覚えていればロックも読み書きもしない。
 use crate::block::{self, Part, SECTOR};
 use crate::file::{FileOps, Kind};
+use crate::memlayout::PGSIZE;
 use crate::tmpfs::statfs_bytes;
 use crate::vfs::*;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -1236,7 +1237,15 @@ impl Inode for FatNode {
         let chain = self.fs.chain(cluster_of(&e));
         let len = len.min((chain.len() * self.fs.csize).saturating_sub(off));
         self.fs.file_io(&chain, off, len, |base, o, d, n| self.fs.io(base, o, n, |t, r| buf[d..d + n].copy_from_slice(&t[r]), false))?;
+        crate::vm::own_read(self.id(), off, &mut buf[..len]);
         Ok(len)
+    }
+
+    /// 眠って待つあいだに切りつめられていたら、いまの終わりまで (書くと、また伸びる)
+    fn write_page(&self, off: usize, buf: &[u8]) -> Result<(), i64> {
+        let _l = self.fs.lock();
+        let n = (self.meta().size as usize).saturating_sub(off).min(buf.len());
+        self.write_at(off, &buf[..n]).map(|_| ())
     }
 
     fn write_at(&self, off: usize, buf: &[u8]) -> Result<usize, i64> {
@@ -1302,6 +1311,11 @@ impl Inode for FatNode {
             self.fs.file_io(&chain, size, hole - size, |base, o, _, n| self.fs.io(base, o, n, |t, r| t[r].fill(0), true))?;
         }
         self.fs.file_io(&chain, off, buf.len(), |base, o, d, n| self.fs.io(base, o, n, |t, r| t[r].copy_from_slice(&buf[d..d + n]), true))?;
+        // 共有で写している人にも (読んだ写し)
+        if off > size {
+            crate::vm::own_zeroed(self.id(), size, off.min(size.next_multiple_of(PGSIZE)));
+        }
+        crate::vm::own_wrote(self.id(), off, buf);
         if end > size {
             e[28..32].copy_from_slice(&(end as u32).to_le_bytes());
         }
@@ -1358,6 +1372,9 @@ impl Inode for FatNode {
             }
             return Ok(());
         }
+        // 写しているところから、なくなるページを外す (触れば SIGBUS)。残るページの、終わりの先は 0 に
+        crate::vm::drop_file_pages(self.id(), len.div_ceil(PGSIZE), usize::MAX, true);
+        crate::vm::own_zeroed(self.id(), len, len.next_multiple_of(PGSIZE));
         let cs = self.fs.csize;
         let chain = self.fs.chain(cluster_of(&e));
         let keep = len.div_ceil(cs);

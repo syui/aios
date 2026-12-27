@@ -77,13 +77,16 @@ def one(job):
         return name, "e2fsck before: " + r.stdout.strip()[-300:]
     os.rename(part, disk)
     why, seen = [], []
-    for more in (" badext.make", ""):
-        text, late = badext.machine(kernel, disk, log, 120, b"badext: made" if more else b"\0", more, "/dev/vda")
+    for more in (" badext.make", " badext.mix"):
+        making = more == " badext.make"
+        text, late = badext.machine(kernel, disk, log, 120, b"badext: made" if making else b"\0", more, "/dev/vda")
         seen += [x for x in text.split("\n") if "extfs: " in x]
-        if os.environ.get("AIOS_SECOND") and not more and not ("second: umount: ok" in text and "second: the disk is free" in text):
+        if os.environ.get("AIOS_SECOND") and not making and not ("second: umount: ok" in text and "second: the disk is free" in text):
             why.append("not unmounted: " + " / ".join(x for x in text.split("\n") if "second: " in x))
-        if ("badext: made" if more else "badext: done 0") not in text or late:
+        if ("badext: made" if making else "badext: done 0") not in text or late:
             why.append("not done: " + " / ".join(text.strip().split("\n")[-3:])[:300])
+        if not making and "mapmix: 0 failed" not in text:
+            why.append("mapmix: " + " / ".join(x for x in text.split("\n") if "mapmix" in x)[:300])
         why += [x for x in text.split("\n") if "corrupted" in x or "panicked" in x or "bad orphan" in x or "orphan list" in x][:4]
     r = run("e2fsck", "-fn", disk)
     if r.returncode:

@@ -150,13 +150,15 @@ static int bad_mount(const char *dev) {
 
 static void say(const char *what) { printf("at %s\n", what); }
 
+#include "mapmix.h"
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
     mount("proc", "/proc", "proc", 0, 0);
     int c = open("/proc/cmdline", O_RDONLY);
     if (c >= 0) buf[read(c, buf, 4000) & 4095] = 0, close(c);
     if (argc < 2 && strstr(buf, "badext.make")) make();
-    int data = argc < 2 && strstr(buf, "badext.data") != 0, loop = -1;
+    int data = argc < 2 && strstr(buf, "badext.data") != 0, loop = -1, mix = strstr(buf, "badext.mix") != 0;
     if (data) {
         mount("dev", "/dev", "devtmpfs", 0, 0);
         int img = open("/img", O_RDWR);
@@ -186,6 +188,12 @@ int main(int argc, char **argv) {
         struct { unsigned long long a, b, c; } r = {0, -1ull, 0};
         ioctl(fd, _IOWR('X', 121, r), &r), close(fd);
         say("remove"), seen = 0, walk("/", 0, 2), sync();
+        if (mix) {
+            int bad = 0;
+            say("mix");
+            for (int seed = 1; seed <= 3; seed++) bad += mapmix("/", seed, 200);
+            printf("mapmix: %d failed\n", bad);
+        }
         say("fill");
         for (int i = 0; i < 40; i++) { char q[40]; snprintf(q, sizeof q, "/fill%d", i), put(q, 100000 * (i % 7)); }
         sync(), statfs("/", &sf);
