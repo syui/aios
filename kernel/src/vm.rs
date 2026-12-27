@@ -396,7 +396,7 @@ pub fn msync_finish(m: Msync) -> Result<(), i64> {
         }
     }
     for i in m.inos.into_values() {
-        if let Err(e) = i.fsync_file(true).unwrap_or_else(|| i.sync()) {
+        if let Err(e) = i.fsync_file(true).unwrap_or_else(|| crate::vfs::sync_wait(&i, Some(true))) {
             serr.get_or_insert(e);
         }
     }

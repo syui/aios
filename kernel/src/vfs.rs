@@ -787,6 +787,11 @@ pub trait Inode {
     fn bmap(&self, _block: u64) -> Option<Result<u64, i64>> {
         None
     }
+    /// FIEMAP: ファイルの [from, to) バイトのうち、はじめのいくつかのブロックの並びと、見おわった位置 (つづきはそこから)。xattr なら、
+    /// 拡張属性のあるところ。None は持たない (EOPNOTSUPP)
+    fn fiemap(&self, _xattr: bool, _from: u64, _to: u64) -> Option<Result<(Vec<Piece>, u64), i64>> {
+        None
+    }
     /// getxattr(2) を size のまま聞く ((全体の大きさ, 中身))。None はふつうに getxattr で
     fn getxattr_sized(&self, _name: &str, _size: usize) -> Option<Result<(usize, Vec<u8>), i64>> {
         None
@@ -812,12 +817,24 @@ pub trait Inode {
     fn umount_begin(&self) {}
 }
 
+/// FIEMAP の、ひとつづきのブロック: ファイルの中の位置、ディスクの上の位置、長さ (どれもバイト)、印 (Linux の FIEMAP_EXTENT_*)
+#[derive(Clone, Copy)]
+pub struct Piece {
+    pub logical: u64,
+    pub physical: u64,
+    pub len: u64,
+    pub flags: u32,
+}
+
 /// これからするもの (Inode::ready)。書きかえる操作の中はひとつづきで、途中では眠れないので、要るブロックは先に、許しを
 /// 見るより前に (見てから眠ると、そのあいだに変わる) 読んでおく
 #[derive(Clone, Copy)]
 pub enum Soon<'a> {
     /// このディレクトリの中の name を引いて、その inode を書く
     Look(&'a str),
+    /// name を、同じファイルシステムのほかのディレクトリ (inode の番号) へ動かす: Look と、ディレクトリなら、その .. (書きかえる)
+    /// と、行き先から根までの .. (自分の下へ動かすのでないか)
+    Move(&'a str, u64),
     /// name を作る (dir ならディレクトリか、ブロックのいるもの)
     Create(&'a str, bool),
     /// name を消す
@@ -843,7 +860,7 @@ pub enum Soon<'a> {
 impl Soon<'_> {
     /// 書きかえるものか (読んだ時刻のほかを)
     pub fn changes(&self) -> bool {
-        !matches!(self, Soon::Look(_) | Soon::List | Soon::Read(..) | Soon::Xattr(false))
+        !matches!(self, Soon::Look(_) | Soon::Move(..) | Soon::List | Soon::Read(..) | Soon::Xattr(false))
     }
 }
 
@@ -3665,9 +3682,14 @@ pub fn sync_all_wait() -> SyncErrors {
 /// ファイルの fsync が、遅いディスクの書き残しを待たないように。file が Some(datasync) なら、そのファイルの fsync か fdatasync
 /// (ほかのファイルの中身は待たない)
 pub fn sync_one_wait(ino: &InodeRef, file: Option<bool>) -> Result<(), i64> {
-    let sleep = crate::proc::try_current().is_some() && crate::smp::holding();
     let fs = ino.id().0;
-    crate::vm::sync_shared(sleep, |f| f == fs);
+    crate::vm::sync_shared(crate::proc::try_current().is_some() && crate::smp::holding(), |f| f == fs);
+    sync_wait(ino, file)
+}
+
+/// sync_one_wait の、写しで書いたページはもう書いてあるとき (msync)
+pub fn sync_wait(ino: &InodeRef, file: Option<bool>) -> Result<(), i64> {
+    let sleep = crate::proc::try_current().is_some() && crate::smp::holding();
     let sync = || match file {
         Some(data) => ino.sync_this(data),
         None => ino.sync(),

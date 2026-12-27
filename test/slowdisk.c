@@ -3,6 +3,7 @@
 //   slowdisk DIR SECS N MS wide  書く人は、大きなファイル (256 MiB) を上から書きつづける人と、小さなファイルを作って消す人だけ
 //   slowdisk DIR SECS 1 MS map FILE   書く人は、できているファイル FILE の写し (MAP_SHARED) に書きつづける人だけ。ログの人は、1 行ごとに
 //                                新しいファイルに書いて、名前を変える
+//   slowdisk DIR SECS 1 MS msync FILE   map と同じで、4 MiB 書くごとに msync(MS_SYNC)
 // 時計の人は、大きなロックの要る小さなシステムコール (ディスクはさわらない) を 1 ms ごとにして、いちばん長くかかった時間を言う
 // (Linux: 書く人だけが balance_dirty_pages で待つ)。ログの人は、同じディスクに 0.1 秒ごとに 1 行だけ足す: たくさん書く人のせいで
 // 長く待たないこと (Linux は書いた量に合わせて待たせる。wide ではいちばん長い待ち、ほかでは平均)。書いたものは、さいごに読んで
@@ -24,7 +25,7 @@
 enum { B = 4096, MB = 1 << 20, SPAN = 40000, MAXW = 256 };
 // ログの人の待ち。since は、いま待っていれば、その始まり
 static struct { double worst, sum, since; unsigned long n; } *line;
-static int wide;
+static int wide, syncs;
 static const char *map;
 static double now(void) {
   struct timespec t;
@@ -93,6 +94,7 @@ static void mapped(int me) {
     for (off_t at = 0; at < st.st_size; at += B) {
       *(volatile unsigned long *)(m + at) = i;
       if (at % (16 * MB) == 0) ops[me]++;
+      if (syncs && (at + B) % (4 * MB) == 0 && msync(m + at + B - 4 * MB, 4 * MB, MS_SYNC)) die("msync");
     }
 }
 
@@ -120,7 +122,8 @@ int main(int argc, char **argv) {
   static void (*const mix[])(int) = {scatter, scatter, scatter, churn, churn, churn, big, scatter};
   static void (*const large[])(int) = {big, big, big, churn, big, big, big, churn};
   static void (*const maps[])(int) = {mapped, mapped, mapped, mapped, mapped, mapped, mapped, mapped};
-  if (argc > 6 && !strcmp(argv[5], "map")) map = argv[6];
+  syncs = argc > 6 && !strcmp(argv[5], "msync");
+  if (argc > 6 && (syncs || !strcmp(argv[5], "map"))) map = argv[6];
   wide = map || (argc > 5 && !strcmp(argv[5], "wide"));
   void (*const *f)(int) = map ? maps : wide ? large : mix;
   pid_t p[MAXW];

@@ -1947,6 +1947,12 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
     let mut nowrite = false;
     let back = if flags & MAP_ANONYMOUS == 0 {
         let fr = proc::current().files().get(fd as u64).cloned().ok_or(-EBADF)?;
+        // 下で見る印 (chattr +a) の inode がキャッシュになければ、何も借りないうちに、眠って読む
+        let look = match &*fr.borrow() {
+            f if flags & MAP_SHARED != 0 && f.flags & crate::file::O_ACCMODE != crate::file::O_RDONLY => f.node().map(|(i, _)| i.clone()),
+            _ => None,
+        };
+        let append = look.is_some_and(|i| proc::io_restart(|| i.append_only()));
         let f = fr.borrow();
         if f.flags & crate::file::O_PATH != 0 {
             return Err(-EBADF);
@@ -1985,7 +1991,7 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
             // 触れたときの大きさで見る (その先のページは SIGBUS。vm.rs)
             crate::file::Kind::Inode(ino, p) if ino.meta().mode & crate::vfs::S_IFMT == crate::vfs::S_IFREG => {
                 // 足すだけのもの (chattr +a) を書ける口で共有に写すのは EACCES (Linux の do_mmap)
-                if flags & MAP_SHARED != 0 && mode != crate::file::O_RDONLY && ino.append_only() {
+                if append {
                     return Err(-EACCES);
                 }
                 // LSM (AppArmor): 実行して写すなら m (security_mmap_file)

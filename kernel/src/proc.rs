@@ -5857,6 +5857,19 @@ pub fn io_restart<R>(mut f: impl FnMut() -> R) -> R {
     f()
 }
 
+/// f (先に眠って読んでおくもの: Inode::ready) を、大きなロックを 1 度も放さずに終わるまでくり返す。あとの 1 つを読むのに眠るあいだに、
+/// はじめの 1 つの読んだものが、また捨てられていることがある。もどったときには、みなキャッシュにある (ready は、書き残しが減るのも
+/// 待つので、いつも放すほど混んでいるなら、8 回であきらめる)
+pub fn ready_together(mut f: impl FnMut()) {
+    for _ in 0..8 {
+        let turn = crate::smp::turn();
+        f();
+        if crate::smp::turn() == turn {
+            break;
+        }
+    }
+}
+
 /// io_restart の中なら、fs のブロック [b, b + n) を読みたいと書きとめて true: 読まずに EAGAIN でもどること
 pub fn io_want(fs: usize, b: u64, n: u64) -> bool {
     let Some(i) = cur() else { return false };

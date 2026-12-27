@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -268,12 +269,16 @@ static int run(char **v) {
   int dirty = 0;
   for (int k = 0; k < 5 * CL + 500; k++) dirty += big[k] != (k == 10 ? 'a' : k == 3 * CL + 5 ? 'b' : 0);
   CHECK(!dirty, "%d bytes of a hole are not 0", dirty);
+  // 写しから書いて msync
+  char *m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (m != MAP_FAILED) memcpy(m + 100, "written by msync", 16);
+  CHECK(m != MAP_FAILED && !msync(m, 4096, MS_SYNC) && !munmap(m, 4096), "msync");
   close(fd);
   again();
   CHECK(is("two/OLD", 3, 3000) && !access("two/sub", F_OK) && access("dir", F_OK), "after a mount again");
   fd = open("hole", O_RDONLY);
   memset(big, 1, sizeof big);
-  CHECK(pread(fd, big, sizeof big, 0) == 5 * CL + 500 && !big[2000] && big[10] == 'a' && big[3 * CL + 5] == 'b', "the hole after a mount again");
+  CHECK(pread(fd, big, sizeof big, 0) == 5 * CL + 500 && !memcmp(big + 100, "written by msync", 16) && !big[2000] && big[10] == 'a' && big[3 * CL + 5] == 'b', "the hole after a mount again");
   close(fd);
 
   // いっぱい。両方のディレクトリのクラスタを、エントリでぴったりに

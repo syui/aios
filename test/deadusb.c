@@ -12,6 +12,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -140,9 +141,16 @@ static void files(int root, int long_, int power) {
     double t = now(), *gap = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     int bad = 0, tick = fork();
     if (!tick) mlockall(MCL_CURRENT);  // このプログラムそのもののページも、だまるディスクから読むので、先に
+    struct rusage was;
+    getrusage(RUSAGE_SELF, &was);
     if (!tick) for (double a = now(), b;; a = b) {
         usleep(5000), b = now();
         if (b - a > *gap) *gap = b - a;
+        // 長ければ、その場で (カーネルの言ったことのあいだに出る)。自分のページを読みなおしたのなら、フォルトの数が増えている
+        struct rusage r;
+        getrusage(RUSAGE_SELF, &r);
+        if (b - a > 1) printf("deadusb: another process stood still for %d ms (%ld page faults, %ld from the disk, %ld times asleep)\n", (int)((b - a) * 1000), r.ru_minflt - was.ru_minflt, r.ru_majflt - was.ru_majflt, r.ru_nvcsw - was.ru_nvcsw);
+        was = r;
     }
     for (int p = 0; p < 4; p++) {
         if (fork()) continue;
@@ -165,6 +173,11 @@ static void files(int root, int long_, int power) {
             int fd = open(n, O_RDWR | O_CREAT | O_TRUNC, 0644);
             if (fd < 0 || write(fd, buf, (i % 8 + 1) << 13) != (i % 8 + 1) << 13) fails++, printf("deadusb: %s: %s\n", n, strerror(errno));
             else if (i % 4 == 0 && fsync(fd)) fails++, printf("deadusb: fsync %s: %s\n", n, strerror(errno));
+            else if (i % 4 == 2) {  // 写しから書いて msync するのも
+                char *m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                if (m == MAP_FAILED || (memset(m, buf[0], 4096), msync(m, 4096, MS_SYNC))) fails++, printf("deadusb: msync %s: %s\n", n, strerror(errno));
+                if (m != MAP_FAILED) munmap(m, 4096);
+            }
             if (fd >= 0 && (pread(fd, back, 64 << 10, 0) != (i % 8 + 1) << 13 || memcmp(back, buf, (i % 8 + 1) << 13))) fails++, printf("deadusb: %s: read back: %s\n", n, strerror(errno));
             close(fd);
         }

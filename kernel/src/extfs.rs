@@ -1365,6 +1365,8 @@ pub struct ExtFs {
     cutting: Shared<BTreeSet<u32>>,
     /// O_TMPFILE で O_EXCL なしに作った、まだ名前のない inode (link で一度だけ名前をつけられる)
     linkable: Shared<BTreeSet<u32>>,
+    /// いちばんあとに眠って読んでおいたときの、大きなロックの番 (smp::turn) と inode (ExtInode::still_warm)
+    warmed: Cell<(usize, u32)>,
     /// project ごとの割りあて (quota.rs)
     quotas: crate::quota::Table,
     /// スワップに使っているファイル (書きかえさせない)
@@ -2020,6 +2022,7 @@ impl ExtFs {
             orphans: Shared::new(BTreeSet::new()),
             cutting: Shared::new(BTreeSet::new()),
             linkable: Shared::new(BTreeSet::new()),
+            warmed: Cell::new((0, 0)),
             quotas: crate::quota::Table::new(),
             errors: core::sync::atomic::AtomicU16::new(errors),
             halted: core::sync::atomic::AtomicBool::new(false),
@@ -3820,11 +3823,36 @@ impl ExtFs {
             }
             // 予約された inode (最初のグループの 1..first_ino) は飛ばす
             let from = if g == 0 { first_ino - 1 } else { 0 };
-            let Some(bit) = self.take_in(self.inode_bitmap(g), from, self.ipg)? else { continue };
-            self.fresh_inode_block(g, bit)?;
+            let bm = self.inode_bitmap(g);
+            let Some(mut bit) = self.take_in(bm, from, self.ipg)? else { continue };
+            if !self.fresh_inode_block(g, bit)?
+                && let Some(near) = self.near_inode(g, bit)?
+            {
+                self.modify_block(bm, |d| {
+                    d[(bit / 8) as usize] &= !(1 << (bit % 8));
+                    d[(near / 8) as usize] |= 1 << (near % 8);
+                    Some(())
+                })?;
+                self.fresh_inode_block(g, near)?;
+                bit = near;
+            }
             return Ok(self.inode_taken(g, bit, dir));
         }
         Err(-ENOSPC)
+    }
+
+    /// グループ g の from から先で、inode 表のブロックを読まずに使える、空いている inode のビット。はじめの空きのブロックは ready が
+    /// 読んであるが、そのあとに、大きなロックなしの作る・消すが空きを変えたとき (ここでは眠れず、読むと機械じゅうが待つ)
+    fn near_inode(&self, g: u32, from: u32) -> Result<Option<u32>, i64> {
+        let (bm, per, mut at) = (self.inode_bitmap(g), (self.bsize / self.inode_size) as u32, from);
+        for _ in 0..64 {
+            let Some(bit) = self.with_block(bm, |d| first_zero(d, at, self.ipg))? else { break };
+            if self.cached(self.inode_loc(g * self.ipg + bit + 1).0) || self.lone_inode(g, bit) {
+                return Ok(Some(bit));
+            }
+            at = (bit / per + 1) * per;
+        }
+        Ok(None)
     }
 
     /// 大きなロックなしの作る道 (fast_create): alloc_inode が選ぶ (グループ, ビット) を、何も書きかえずに。初期化して
@@ -3862,13 +3890,18 @@ impl ExtFs {
 
     /// 作る inode (グループ g のビット bit) の inode 表のブロックがキャッシュになくて、ほかの inode がみな空いていれば、
     /// ディスクから読まずに 0 から (Linux の __ext4_get_inode_loc と同じ。たくさん作るとき、16 こに 1 度の読みがなくなる)
+    /// 答えは、読まずに使えるか
     // [lockless]
-    fn fresh_inode_block(&self, g: u32, bit: u32) -> Result<(), i64> {
+    fn fresh_inode_block(&self, g: u32, bit: u32) -> Result<bool, i64> {
         let b = self.inode_loc(g * self.ipg + bit + 1).0;
-        if !self.cached(b) && self.lone_inode(g, bit) {
+        if self.cached(b) {
+            return Ok(true);
+        }
+        let lone = self.lone_inode(g, bit);
+        if lone {
             self.with_block_new(b, |_| ())?;
         }
-        Ok(())
+        Ok(lone)
     }
 
     /// alloc_inode が選ぶ (グループ, ビット) を、何も書きかえずに (ready から: ビットマップがなければ読む)。初期化して
@@ -4116,6 +4149,59 @@ impl ExtFs {
         }
     }
 
+    /// FIEMAP の 1 回分: 論理ブロック [lb, end) のうち、lb のあたりの葉 1 つの受け持つところの並び (ブロックで) と、その終わり
+    fn pieces(&self, r: &Raw, lb: u64, end: u64) -> Result<(Vec<crate::vfs::Piece>, u64), i64> {
+        const UNWRITTEN: u32 = 0x800;
+        const MERGED: u32 = 0x1000;
+        let mut out: Vec<crate::vfs::Piece> = Vec::new();
+        let (mut node, mut bound) = (r.0[40..100].to_vec(), end);
+        if r.flags() & EXTENTS_FL == 0 {
+            // ブロックの表: となりどうしのブロックをつなげる (Linux の ext4_ind_map_blocks。印は MERGED)
+            let (b, first, stop) = if lb < 12 { (0, 0, 12) } else { self.table_of(r, lb)? };
+            let bound = stop.min(end);
+            let mut each = |d: &[u8]| {
+                for l in lb..bound {
+                    let p = u32_at(d, (l - first) as usize * 4) as u64;
+                    match out.last_mut() {
+                        _ if p == 0 => {}
+                        Some(x) if x.logical + x.len == l && x.physical + x.len == p => x.len += 1,
+                        _ => out.push(crate::vfs::Piece { logical: l, physical: p, len: 1, flags: MERGED }),
+                    }
+                }
+            };
+            if lb < 12 {
+                each(&node);
+            } else if b != 0 {
+                self.with_block(b, |d| each(d))?;
+            }
+            return Ok((out, bound));
+        }
+        loop {
+            let n = self.ext_head(&node, None, None)?;
+            if u16_at(&node, 6) == 0 {
+                for i in 0..n {
+                    let (b, len, start) = ExtFs::leaf_item(&node, i);
+                    if b + len <= lb || b >= end {
+                        continue;
+                    }
+                    if !self.valid(start, len) {
+                        return Err(self.broken());
+                    }
+                    let from = b.max(lb);
+                    let flags = if u16_at(&node, 16 + i * 12) as u32 > EXT_INIT_MAX_LEN { UNWRITTEN } else { 0 };
+                    out.push(crate::vfs::Piece { logical: from, physical: start + (from - b), len: (b + len).min(end) - from, flags });
+                }
+                return Ok((out, bound));
+            }
+            let key = |i: usize| u32_at(&node, 12 + i * 12) as u64;
+            let i = (0..n).rev().find(|&i| key(i) <= lb).unwrap_or(0);
+            if i + 1 < n {
+                bound = bound.min(key(i + 1).max(lb + 1));
+            }
+            node = self.ext_child(&node, i)?;
+        }
+    }
+
     /// 葉の i 番目の extent: (はじめの論理ブロック, 数, 物理ブロック)
     fn leaf_item(node: &[u8], i: usize) -> (u64, u64, u64) {
         let e = &node[12 + i * 12..24 + i * 12];
@@ -4208,9 +4294,15 @@ impl ExtFs {
                 }
                 Ok(())
             }
-            Soon::Look(name) => {
-                if let Some((child, _)) = self.entry_at(ino, &r, name)? {
-                    self.read_inode(child)?;
+            Soon::Look(name) | Soon::Move(name, _) => {
+                if let Some((child, _)) = self.entry_at(ino, &r, name)?
+                    && self.read_inode(child)?.mode() & S_IFMT == S_IFDIR
+                {
+                    // (find は名前のキャッシュから答えることがある: set_dotdot はブロックを書く)
+                    if let Soon::Move(_, to) = what {
+                        self.entry_at(child, &self.read_inode(child)?, "..")?;
+                        self.is_under(to as u32, child)?;
+                    }
                 }
                 Ok(())
             }
@@ -6924,9 +7016,9 @@ impl ExtFs {
 
     fn set_dotdot(&self, dir: u32, parent: u32) -> Result<(), i64> {
         let r = self.read_inode(dir)?;
-        let ents = self.dir_entries(dir)?;
-        let e = ents.iter().find(|e| e.4 == "..").ok_or_else(|| self.broken())?;
-        let done = self.modify_dir_block(dir, r.gen_no(), e.0, |d| put32(d, e.1, parent));
+        // .. ははじめのブロックに (前は、中の名前をみな読んでいた: たくさん入ったディレクトリの mv が、そのぶん長くロックを持った)
+        let (_, (b, o, ..)) = self.entry_at(dir, &r, "..")?.ok_or_else(|| self.broken())?;
+        let done = self.modify_dir_block(dir, r.gen_no(), b, |d| put32(d, o, parent));
         self.name_gone(dir, "..");
         done
     }
@@ -7733,8 +7825,37 @@ impl ExtFs {
         })
     }
 
+    /// 空のディレクトリか: 名前が 1 つあれば、そこまで (Linux の ext4_empty_dir。前は、みな読んでから見ていた)。穴とこわれた項目は
+    /// dir_entries と同じに
     fn is_empty_dir(&self, ino: u32) -> Result<bool, i64> {
-        Ok(self.dir_entries(ino)?.iter().all(|e| e.2 == 0 || e.4 == "." || e.4 == ".."))
+        let mut r = self.read_inode(ino)?;
+        for fb in 0..r.size().div_ceil(self.bsize as u64).min(self.blocks) {
+            let b = self.map(ino, &mut r, fb, false)?;
+            if b == 0 {
+                if fb * self.bsize as u64 > r.blocks512(self.bsize) * 512 {
+                    break;
+                }
+                continue;
+            }
+            let used = self.with_block(b, |d| {
+                let mut o = 0;
+                while o + 8 <= self.bsize {
+                    let Some((i, rl, nl, _)) = dirent(d, o, self.bsize, self.inodes) else {
+                        self.broken();
+                        break;
+                    };
+                    if i != 0 && !matches!(&d[o + 8..o + 8 + nl.min(rl - 8)], b"." | b"..") {
+                        return true;
+                    }
+                    o += rl;
+                }
+                false
+            })?;
+            if used {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// dir は ino の子孫か (dir 自身も含む)
@@ -8320,7 +8441,8 @@ impl ExtInode {
         let child = fs.find(self.ino, old)?;
         let r = fs.read_inode(child)?;
         let is_dir = r.mode() & S_IFMT == S_IFDIR;
-        if is_dir && fs.is_under(nd, child)? {
+        // 同じディレクトリの中なら、自分の下ではありえない (Linux の lock_rename と同じく、上へたどらない)
+        if is_dir && nd != self.ino && fs.is_under(nd, child)? {
             return Err(crate::why::inval());
         }
         // 変えられない・足すだけのもの、そのディレクトリからは動かせず、変えられないディレクトリへは入れられない (Linux の
@@ -8405,7 +8527,7 @@ impl ExtInode {
         let (ar, br) = (fs.read_inode(a)?, fs.read_inode(b)?);
         let (am, bm) = (ar.mode(), br.mode());
         let (adir, bdir) = (am & S_IFMT == S_IFDIR, bm & S_IFMT == S_IFDIR);
-        if (adir && fs.is_under(nd, a)?) || (bdir && fs.is_under(self.ino, b)?) {
+        if nd != self.ino && ((adir && fs.is_under(nd, a)?) || (bdir && fs.is_under(self.ino, b)?)) {
             return Err(crate::why::inval());
         }
         // どちらも消して作るのと同じ (Linux の may_delete を両方に)
@@ -8464,6 +8586,9 @@ impl ExtInode {
         // 許しを取り消し、ロックなしで写しているものを待ち、そのあいだに入ったものだけを捨てる)。大きなロックも放して
         // (ロックなしの道のもの: 32 MiB の切りつめで 3〜4 ms。4 つのプロセスが大きく書いて切りつめると、大きなロックに並んだ)
         crate::smp::unlocked(|| crate::vm::forget_file(id));
+        if !self.still_warm() {
+            self.warm(Soon::Truncate(len.unwrap_or(0)));
+        }
         self.freeing(|| {
             let _p = crate::prof::span("extfs:truncate");
             // 中身が変わる: ページキャッシュ (vm.rs) にある分を、前と後に捨てる
@@ -8575,13 +8700,26 @@ impl ExtInode {
             }
             self.fs.make_room(3);
         }
+        self.warm(what)
+    }
+
+    /// what の読むものを、眠って読んでおく (ExtFs::ready)。読みおわってから大きなロックを放すと、また捨てられるかもしれない: 書きかえる
+    /// 操作は、放したあとに、もう 1 度呼ぶ (書きかえているとちゅうでは眠れず、大きなロックを持ったままディスクを待つ。答えないディスク
+    /// なら、機械じゅうが何秒も止まる)。答えは touch と同じ
+    fn warm(&self, what: Soon) -> bool {
         let on = Cell::new(false);
         crate::proc::io_restart(|| {
             let _e = fs_lock();
             on.set(self.fs.cutting.borrow().contains(&self.ino));
             let _ = self.fs.ready(self.ino, what);
         });
+        self.fs.warmed.set((crate::smp::turn(), self.ino));
         on.get()
+    }
+
+    /// このファイルを warm してから、自分が大きなロックを 1 度放しただけで、そのあいだにだれも持たなかったか (捨てるのは持つ人だけ)
+    fn still_warm(&self) -> bool {
+        self.fs.warmed.get() == (crate::smp::turn().wrapping_sub(1), self.ino)
     }
 
     /// write_at と write_append (off が None: 書きはじめは ext4 のロックの中で読んだ終わり。Linux の generic_write_checks が
@@ -9083,6 +9221,53 @@ impl Inode for ExtInode {
         }
     }
 
+    /// Linux の ext4_fiemap (iomap_fiemap の、ディスクの木を読むところ)。ふつうのファイルとディレクトリだけ
+    fn fiemap(&self, xattr: bool, from: u64, to: u64) -> Option<Result<(Vec<crate::vfs::Piece>, u64), i64>> {
+        const INLINE: u32 = 0x200;
+        let fs = &self.fs;
+        let bs = fs.bsize as u64;
+        let r = crate::proc::io_restart(|| {
+            let _e = fs_lock();
+            let r = self.raw()?;
+            if !matches!(r.mode() & S_IFMT, S_IFREG | S_IFDIR) {
+                return Ok(None);
+            }
+            // inode の中のもの (拡張属性、inline_data) の場所。拡張属性のは、Linux の ext4_iomap_xattr_fiemap と同じく、
+            // ブロックの中の inode の位置を足さない
+            let (b, off) = fs.inode_loc(self.ino);
+            let one = |physical: u64, len: u64, flags: u32| if from < len { vec![crate::vfs::Piece { logical: 0, physical, len, flags }] } else { Vec::new() };
+            if xattr {
+                return Ok(Some((match fs.xa_ibody(&r) {
+                    Some((s, e)) if u32_at(&r.0, s) == XATTR_MAGIC => one(b * bs + s as u64, (e - s) as u64, INLINE),
+                    _ if ExtFs::xa_block_of(&r) != 0 => one(ExtFs::xa_block_of(&r) * bs, bs, 0),
+                    _ => Vec::new(),
+                }, to)));
+            }
+            if r.flags() & INLINE_DATA_FL != 0 {
+                return Ok(Some((one(b * bs + off as u64 + 40, r.size(), INLINE), to)));
+            }
+            let (mut out, next) = fs.pieces(&r, from / bs, to.div_ceil(bs))?;
+            for p in &mut out {
+                (p.logical, p.physical, p.len) = (p.logical * bs, p.physical * bs, p.len * bs);
+            }
+            Ok(Some((out, next * bs)))
+        });
+        r.transpose()
+    }
+
+    /// FIBMAP (Linux の ext4_bmap): 書き残しをディスクへ書いてから。未初期化のところと穴と、しくじったときは 0
+    fn bmap(&self, block: u64) -> Option<Result<u64, i64>> {
+        if crate::vfs::sync_one_wait(&self.at(self.ino), Some(true)).is_err() {
+            return Some(Ok(0));
+        }
+        let find = || {
+            let _e = fs_lock();
+            let mut r = self.raw()?;
+            if r.flags() & INLINE_DATA_FL != 0 || block >= 1 << 32 { Ok(0) } else { self.fs.map(self.ino, &mut r, block, false) }
+        };
+        Some(Ok(crate::proc::io_restart(find).unwrap_or(0)))
+    }
+
     /// aios がえらんだちがい (seek-unwritten): fallocate でとってまだ書いていないところ (未初期化の extent) は、いつも
     /// 穴 (ext_next_data が飛ばす)。Linux の ext4 は、そこのページがキャッシュにあれば (読んだあと) データとするので、
     /// 答えがキャッシュのぐあいで変わる。doc/linux.md の「aios がえらんだちがい」
@@ -9218,6 +9403,11 @@ impl Inode for ExtInode {
         while at < end {
             if mode & PUNCH_HOLE == 0 {
                 self.fs.commit_freed((end - at) / bs);
+            }
+            let n = (end - at) as usize;
+            // (はじめの分は、呼ぶ前の ready が読んである)
+            if at != off || !self.still_warm() {
+                self.warm(if mode & (PUNCH_HOLE | ZERO_RANGE) != 0 { Soon::Punch(at as usize, n) } else { Soon::Write(Some(at as usize), n.min(bs as usize)) });
             }
             at = self.freeing(|| {
                 let _p = crate::prof::span("extfs:fallocate");

@@ -2347,6 +2347,11 @@ pub fn lseek(fd: u64, off: i64, whence: u64) -> R {
         return Err(crate::why::inval());
     }
     file::pos_wait(&f)?;
+    // SEEK_DATA と SEEK_HOLE は extent の木を読む: 借りる前に、眠って読んでおく
+    if whence >= 3 {
+        let ino = f.borrow().node().map(|(i, _)| i.clone());
+        proc::io_restart(|| ino.as_ref().and_then(|i| i.seek_data(off.max(0) as u64, whence == 4)));
+    }
     let n = f.borrow_mut().lseek(off, whence as u32)?;
     Ok(n as i64)
 }
@@ -2930,6 +2935,18 @@ pub fn linkat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) ->
     if p.dir.id().0 != ino.id().0 || vfs::mount_of(&src).0 != vfs::mount_of(&p.home()).0 {
         return Err(-vfs::EXDEV);
     }
+    // new_name が読んだもののほかに、つなぐ元の inode も。眠ったなら、どちらも、名前ももう 1 度
+    let turn = crate::smp::turn();
+    ino.ready(vfs::Soon::Attr);
+    if crate::smp::turn() != turn {
+        proc::ready_together(|| {
+            p.dir.ready(vfs::Soon::Create(&p.name, false));
+            ino.ready(vfs::Soon::Attr);
+        });
+        if p.dir.lookup(&p.name).is_ok() {
+            return Err(-EEXIST);
+        }
+    }
     may_linkat(&ino)?;
     if ino.meta().is_dir() {
         return Err(-vfs::EPERM);
@@ -2977,8 +2994,15 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     o.alive()?;
     o.name_ok()?;
     // 行き先を先に: 書きだまりを待って、長く眠ることがある (そのあいだに、先に読んだものは捨てられる)
-    n.dir.ready(vfs::Soon::Replace(&n.name));
-    o.dir.ready(vfs::Soon::Look(&o.name));
+    let (od, nd) = (o.dir.id(), n.dir.id());
+    let goes = |p: &vfs::Parent, to: u64| p.dir.ready(if od == nd { vfs::Soon::Look(&p.name) } else { vfs::Soon::Move(&p.name, to) });
+    proc::ready_together(|| {
+        n.dir.ready(vfs::Soon::Replace(&n.name));
+        goes(&o, nd.1);
+        if flags & RENAME_EXCHANGE != 0 {
+            goes(&n, od.1);
+        }
+    });
     let moving = o.dir.lookup(&o.name)?;
     n.alive()?;
     n.name_ok()?;
@@ -3264,10 +3288,11 @@ pub fn fallocate(fd: u64, mode: u64, off: i64, len: i64) -> R {
         return Err(-EBADF);
     }
     // 足すだけのもの (chattr +a) は場所をとるだけ、変えられないもの (+i) は何も (Linux の vfs_fallocate)
-    let guard = match &f.borrow().kind {
-        Kind::Inode(i, _) => i.guard_flags(),
-        _ => 0,
+    let i = match &f.borrow().kind {
+        Kind::Inode(i, _) => Some(i.clone()),
+        _ => None,
     };
+    let guard = i.map_or(0, |i| proc::io_restart(|| i.guard_flags()));
     if (mode & !KEEP_SIZE != 0 && guard & 0x20 != 0) || guard & 0x10 != 0 {
         return Err(-vfs::EPERM);
     }
@@ -3298,7 +3323,7 @@ pub fn fallocate(fd: u64, mode: u64, off: i64, len: i64) -> R {
 pub fn punch(ino: &InodeRef, off: usize, len: usize) -> Result<(), i64> {
     const PUNCH_HOLE_KEEP_SIZE: u32 = 0x03;
     // 足すだけのもの (chattr +a) と変えられないもの (+i)
-    if ino.guard_flags() & 0x30 != 0 {
+    if proc::io_restart(|| ino.guard_flags()) & 0x30 != 0 {
         return Err(-vfs::EPERM);
     }
     ino.ready(vfs::Soon::Punch(off, len));
@@ -4219,7 +4244,10 @@ fn file_attr_checks(usize_: usize, at_flags: u64) -> Result<(), i64> {
 /// cowextsize。24 バイト。大きい入れものの残りは 0) に。印を持たないものは EOPNOTSUPP
 pub fn file_getattr(dfd: i64, pathp: usize, ufattr: usize, usize_: usize, at_flags: u64) -> R {
     file_attr_checks(usize_, at_flags)?;
-    let (flags, projid) = match file_attr_target(dfd, pathp, at_flags)?.map(|(_, i)| i.fs_flags().map(|f| (f, i.projid()))) {
+    let (flags, projid) = match file_attr_target(dfd, pathp, at_flags)?.map(|(_, i)| {
+        i.ready(vfs::Soon::Xattr(false));
+        i.fs_flags().map(|f| (f, i.projid()))
+    }) {
         Some(Ok(f)) => f,
         Some(Err(e)) if e != -ENOTTY => return Err(e),
         _ => return Err(-vfs::EOPNOTSUPP),
@@ -4248,11 +4276,153 @@ pub fn file_setattr(dfd: i64, pathp: usize, ufattr: usize, usize_: usize, at_fla
     }
     let fa = FileAttr::xflags(x as u32, w(8), w(16), w(20));
     let (at, ino) = file_attr_target(dfd, pathp, at_flags)?.ok_or(-vfs::EOPNOTSUPP)?;
+    ino.ready(vfs::Soon::Attr);
     vfs::check_writable(&at.here())?;
     match fileattr_set(&ino, fa) {
         Err(e) if e == -ENOTTY => Err(-vfs::EOPNOTSUPP),
         r => r.map(|_| 0),
     }
+}
+
+/// どのファイルにもある ioctl のうち、ファイルシステムのもの (Linux の do_vfs_ioctl。f_op の ioctl より先)。ほかは None
+fn vfs_ioctl(f: &FileRef, req: u64, arg: usize) -> Option<R> {
+    const FIGETBSZ: u64 = 2;
+    const FIOQSIZE: u64 = 0x5460;
+    const FICLONE: u64 = 0x4004_9409;
+    const FICLONERANGE: u64 = 0x4020_940d;
+    const FS_IOC_FIEMAP: u64 = 0xc020_660b;
+    Some(match req {
+        FS_IOC_FIEMAP => {
+            let ino = f.borrow().node().map(|(i, _)| i.clone());
+            fiemap(ino, arg)
+        }
+        FIGETBSZ => {
+            let size = f.borrow().stat().blksize as i32;
+            out(arg, &size.to_le_bytes()).map(|_| 0)
+        }
+        // ディスクの上でとっている大きさ (Linux の inode_get_bytes)
+        FIOQSIZE => {
+            let ino = f.borrow().node().map(|(i, _)| i.meta());
+            match ino {
+                Some(m) if matches!(m.mode & S_IFMT, vfs::S_IFREG | vfs::S_IFDIR) => out(arg, &(m.blocks * 512).to_le_bytes()).map(|_| 0),
+                _ => Err(-ENOTTY),
+            }
+        }
+        // 中身を分けあう写し (reflink): できるファイルシステムはない。答えは Linux の vfs_clone_file_range の順
+        FICLONE | FICLONERANGE => (|| {
+            let src = if req == FICLONE {
+                arg as u32 as u64
+            } else {
+                let mut b = [0u8; 32];
+                proc::current().pt().copy_in(&mut b, arg).ok_or(-EFAULT)?;
+                u64::from_le_bytes(b[..8].try_into().unwrap()) as u32 as u64
+            };
+            let src = file_of(src)?;
+            let (a, b) = (src.borrow(), f.borrow());
+            let fs = |f: &file::OpenFile| f.node().map(|(i, _)| i.id().0);
+            if fs(&a) != fs(&b) {
+                return Err(-vfs::EXDEV);
+            }
+            let (am, bm) = (a.stat().mode & S_IFMT, b.stat().mode & S_IFMT);
+            if am == vfs::S_IFDIR || bm == vfs::S_IFDIR {
+                return Err(-EISDIR);
+            }
+            if am != vfs::S_IFREG || bm != vfs::S_IFREG {
+                return Err(crate::why::inval());
+            }
+            let acc = |f: &file::OpenFile| f.flags & 3;
+            if acc(&a) == file::O_WRONLY || acc(&b) == file::O_RDONLY || b.flags & file::O_APPEND != 0 {
+                return Err(-EBADF);
+            }
+            Err(-vfs::EOPNOTSUPP)
+        })(),
+        _ => return None,
+    })
+}
+
+/// FIEMAP (Linux の ioctl_fiemap と fiemap_prep、iomap_fiemap): ファイルのブロックが、ディスクのどこにあるか。頭 (struct fiemap の 32
+/// バイト) を読み、並びを 1 つずつ書き、頭を書きもどす (しくじっても)。並びの数が 0 なら、数えるだけ。いちばんあとの並びには LAST。
+/// 印は SYNC (先に書き出す) と XATTR と CACHE で、ほかは EBADR (いけなかった印を書きもどす)
+fn fiemap(ino: Option<InodeRef>, arg: usize) -> R {
+    const SYNC: u32 = 1;
+    const XATTR: u32 = 2;
+    const CACHE: u32 = 4;
+    const LAST: u32 = 1;
+    const NOT_ALIGNED: u32 = 0x100;
+    const INLINE: u32 = 0x200;
+    const EINTR: i64 = 4;
+    const EFBIG: i64 = 27;
+    const EBADR: i64 = 53;
+    let ino = ino.filter(|i| i.fiemap(false, 0, 0).is_some()).ok_or(-vfs::EOPNOTSUPP)?;
+    let mut h = [0u8; 32];
+    proc::current().pt().copy_in(&mut h, arg).ok_or(-EFAULT)?;
+    let (start, len) = (u64::from_le_bytes(h[..8].try_into().unwrap()), u64::from_le_bytes(h[8..16].try_into().unwrap()));
+    let word = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().unwrap());
+    let (mut flags, room) = (word(16) & !CACHE, word(24));
+    if room > u32::MAX / 56 {
+        return Err(crate::why::inval());
+    }
+    let mut mapped = 0u32;
+    // 並び 1 つを書く。もう書けなければ false
+    let mut put = |p: &vfs::Piece, more: u32| -> Result<bool, i64> {
+        if room == 0 {
+            mapped += 1;
+            return Ok(true);
+        }
+        if mapped >= room {
+            return Ok(false);
+        }
+        let mut b = [0u8; 56];
+        b[..8].copy_from_slice(&p.logical.to_le_bytes());
+        b[8..16].copy_from_slice(&p.physical.to_le_bytes());
+        b[16..24].copy_from_slice(&p.len.to_le_bytes());
+        b[40..44].copy_from_slice(&(p.flags | more | if p.flags & INLINE != 0 { NOT_ALIGNED } else { 0 }).to_le_bytes());
+        out(arg + 32 + mapped as usize * 56, &b)?;
+        mapped += 1;
+        Ok(mapped < room)
+    };
+    let mut run = || -> Result<(), i64> {
+        let max = ino.max_bytes();
+        if len == 0 {
+            return Err(crate::why::inval());
+        }
+        if start >= max {
+            return Err(-EFBIG);
+        }
+        let end = start + len.min(max - start);
+        let xattr = flags & XATTR != 0;
+        flags &= !XATTR;
+        if flags & !SYNC != 0 {
+            flags &= !SYNC;
+            return Err(-EBADR);
+        }
+        if flags & SYNC != 0 {
+            vfs::sync_one_wait(&ino, Some(true))?;
+        }
+        // 次があるかがわかるまで、1 つ持っておく (いちばんあとのものに LAST をつける)
+        let (mut at, mut held) = (start, None);
+        while at < end {
+            let (list, next) = ino.fiemap(xattr, at, end).ok_or(-vfs::EOPNOTSUPP)??;
+            for p in list {
+                if let Some(h) = held.replace(p)
+                    && !put(&h, 0)?
+                {
+                    return Ok(());
+                }
+            }
+            at = next.max(at + 1);
+            proc::give_way();
+            if crate::signal::fatal_pending(proc::current()) {
+                return Err(-EINTR);
+            }
+        }
+        held.map_or(Ok(()), |h| put(&h, LAST).map(|_| ()))
+    };
+    let r = run();
+    h[16..20].copy_from_slice(&flags.to_le_bytes());
+    h[20..24].copy_from_slice(&mapped.to_le_bytes());
+    out(arg, &h)?;
+    r.map(|_| 0)
 }
 
 pub fn ioctl(fd: u64, req: u64, arg: usize) -> R {
@@ -4272,6 +4442,9 @@ pub fn ioctl(fd: u64, req: u64, arg: usize) -> R {
             e.cloexec = req == FIOCLEX;
         }
         return Ok(0);
+    }
+    if let Some(r) = vfs_ioctl(&f, req, arg) {
+        return r;
     }
     // ソケットの持ち主 (Linux の sock_ioctl): FIOSETOWN と SIOCSPGRP は F_SETOWN、FIOGETOWN と SIOCGPGRP は F_GETOWN
     if (0x8901..=0x8904).contains(&req) && f.borrow().stat().mode & S_IFMT == vfs::S_IFSOCK {
@@ -4318,7 +4491,7 @@ pub fn ioctl(fd: u64, req: u64, arg: usize) -> R {
         return r;
     }
     // FIBMAP (Linux の file_ioctl の ioctl_fibmap: ふつうのファイルだけ。ほかは f_op の ioctl へ: FUSE のディレクトリは IOCTL)。
-    // CAP_SYS_RAWIO がなければ EPERM、負は EINVAL。ファイルシステムが bmap を持たなければ (tmpfs、proc、ext4 ...) EINVAL で、
+    // CAP_SYS_RAWIO がなければ EPERM、負は EINVAL。ファイルシステムが bmap を持たなければ (tmpfs、proc ...) EINVAL で、
     // しくじったら 0 を書く
     const FIBMAP: u64 = 1;
     if req == FIBMAP {
@@ -4384,6 +4557,7 @@ pub fn ioctl(fd: u64, req: u64, arg: usize) -> R {
             Kind::Inode(i, _) => i.clone(),
             _ => return Err(-ENOTTY),
         };
+        ino.ready(if matches!(req, FS_IOC_GETFLAGS | FS_IOC_FSGETXATTR) { vfs::Soon::Xattr(false) } else { vfs::Soon::Attr });
         match req {
             FS_IOC_GETFLAGS => return out(arg, &ino.fs_flags()?.to_le_bytes()).map(|_| 0),
             FS_IOC_FSGETXATTR => {

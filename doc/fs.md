@@ -232,6 +232,14 @@ test/fchroot.c は root で Linux と 8 行同じ。
     中身のブロックのビットマップ、拡張属性のブロックとそのビットマップ)。どれかがなければ、ふつうの道へ
   - たしかめは test/dropcache.py: キャッシュを捨てながら、書く、足す、切る、消す、名前を変える、拡張属性、穴などをでたらめにして、
     中身があるはずのとおりで、e2fsck がきれいと言うこと (ext4 の形 4 つ。手本の Linux でも動く)
+- FIEMAP (ファイルのブロックがディスクのどこにあるか。filefrag と、眠る前にスワップファイルの場所をしらべる systemd など): ext4 の
+  ふつうのファイルとディレクトリ。Linux の ext4_fiemap と同じ順で答える (extfs.rs の pieces が、葉を 1 つずつ眠って読む)。とっただけの
+  ところは UNWRITTEN、ext3 のブロックの表のものは MERGED、いちばんあとは LAST。XATTR は拡張属性のところ。ほかのファイルシステムは
+  EOPNOTSUPP。aios はブロックを write のときにとるので、DELALLOC はない。となりどうしの extent は、つなげずに木のとおり (Linux は、
+  覚えのぐあいでつながることがある)
+- どのファイルにもある ioctl: FIGETBSZ (ブロックの大きさ)、FIOQSIZE (とっている大きさ)、FICLONE と FICLONERANGE (reflink のできる
+  ファイルシステムはないので EOPNOTSUPP。その前のしらべは Linux の vfs_clone_file_range の順)。前は、どれも ENOTTY。
+  たしかめは test/fiemap.c (手本の Linux でもそのまま通る。装置から読んで、教えた場所に中身があるかも見る)
 - sync_file_range: Linux の fs/sync.c の答えと順。書き出しは fsync と同じ (PostgreSQL の initdb と checkpointer が使う)。
   test/syncrange.c は Linux と 20 行同じ
 - vmsplice (splice.rs、extra): Linux の fs/splice.c と同じ順で flags、fd (O_PATH や読めも書けもしない口は EBADF)、iovec (1024
@@ -639,8 +647,8 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
 - FIBMAP (ioctl 1。Linux の ioctl_fibmap と fuse_bmap): ふつうのファイルだけ (ほかはファイルシステムの ioctl へ)。
   CAP_SYS_RAWIO がなければ EPERM、負のブロックは EINVAL (書き戻さない)。fuseblk でなければ 0、そうなら BMAP (block、
   blocksize、ブロックはサーバーの答え) を送る。ENOSYS なら、それからは送らずに 0、ほかのしくじりも 0。INT_MAX をこえれば ERANGE
-  (0 を書き戻す)。bmap を持たないファイルシステムは EINVAL (0 を書き戻す)。aios のちがい: ext4 も bmap を持たないので EINVAL
-  (Linux は装置のブロック番号を返す)
+  (0 を書き戻す)。bmap を持たないファイルシステムは EINVAL (0 を書き戻す)。ext4 は、書き残しを書いてから、装置のブロックの番号
+  (穴、とっただけのところ、inline_data は 0)
 
 root でない人は fuse3 のパッケージ (libfuse) の setuid の fusermount3 でマウントする (setfsuid で自分になって /dev/fuse を開き、
 自分の書けるディレクトリに nosuid,nodev と自分の user_id= / group_id= で。fd は _FUSE_COMMFD のソケットで返す)。外すのは
