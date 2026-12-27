@@ -280,6 +280,12 @@ static DROP_CACHES_QUIET: AtomicBool = AtomicBool::new(false);
 fn drop_caches(s: &str) -> Result<(), i64> {
     let v = num(s, 1, 4)?;
     if v & 1 != 0 {
+        // 捨てられてばかりで進めない人がいれば、すこし待つ (長くても 1 秒)
+        for _ in 0..100 {
+            if !crate::proc::io_starved() || crate::proc::sleep_killable_until(0, crate::timer::ticks() + 1).is_err() {
+                break;
+            }
+        }
         crate::vm::drop_caches();
         crate::fuse::drop_caches(1);
     }

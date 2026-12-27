@@ -2282,6 +2282,8 @@ struct Sleepy {
     cut: bool,
     /// ほかのスレッドが、長い変えかたをしている: 終わるのを待つ (PageTable::alone)
     alone: bool,
+    /// スワップから読むスロットと、そのためにとったページ (swap::load が、足りなくて読めなかったとき)
+    slot: Option<(Slot, *mut u8)>,
 }
 
 /// 読んだページ (使わなければ返す)
@@ -2301,8 +2303,13 @@ impl Sleepy {
     /// want を読む (眠る)。ファイルの終わりのあとは 0
     fn fetch(&mut self) -> Result<(), FaultErr> {
         let p = crate::proc::current();
+        let slot = self.slot.take();
         if p.killed || crate::signal::fatal_pending(p) {
+            slot.into_iter().for_each(|(_, page)| kalloc::put(page));
             return Err(FaultErr::Killed);
+        }
+        if let Some((slot, page)) = slot {
+            return swap::load_to(slot, page).map_err(|_| FaultErr::Bus);
         }
         if core::mem::take(&mut self.cut) {
             return crate::cuts::wait().map_err(|_| FaultErr::Killed);
@@ -2623,6 +2630,11 @@ pub trait Swap: Sync {
     }
     /// 眠って待って、メモリに読んでおく (何も借りていないところから)
     fn load(&self, _slot: Slot) {}
+    /// load を、もうとってあるページ (参照ごと渡す) に。読めなければ Err
+    fn load_to(&self, _slot: Slot, page: *mut u8) -> Result<(), i64> {
+        kalloc::put(page);
+        Ok(())
+    }
     /// 追い出す余地があるか
     fn has_room(&self) -> bool {
         false
@@ -2664,6 +2676,9 @@ mod swap {
     }
     pub fn put(slot: Slot, page: *mut u8) {
         SWAP.val().put(slot, page);
+    }
+    pub fn load_to(slot: Slot, page: *mut u8) -> Result<(), i64> {
+        SWAP.val().load_to(slot, page)
     }
     pub fn kick() {
         SWAP.val().kick();
@@ -5641,6 +5656,11 @@ impl PageTable {
                     }
                     kalloc::put(from);
                     page?
+                }
+                None if sleepy.wait => {
+                    // メモリが足りなくて、読んでおけなかった (read_first)。空けてとったこのページに、眠って読む
+                    sleepy.slot = Some((slot, self.alloc_page(sleepy).ok_or(FaultErr::NoMem)?));
+                    return Err(FaultErr::Sleep);
                 }
                 None => {
                     let page = charged(self.alloc_page(sleepy).ok_or(FaultErr::NoMem)?)?;

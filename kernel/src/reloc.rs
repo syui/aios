@@ -81,7 +81,8 @@ impl Fix {
 
 /// ファイル 1 つの表。segs は (PT_LOAD の番号, 書きかえるところ)。None なら、しないもの (読みなおさないように覚える)
 struct Table {
-    ver: (u64, u64),
+    /// 更新時刻と、inode の変わった時刻と、大きさ。更新時刻だけだと、書きかえてから、もとの時刻にもどせる (touch -r)
+    ver: (u64, u64, u64),
     segs: Option<Vec<(usize, Rc<Seg>)>>,
 }
 
@@ -95,22 +96,33 @@ impl Table {
 static TABLES: Bkl<BTreeMap<(usize, u64), Table>> = Bkl::new(BTreeMap::new());
 
 /// exec が static-PIE (ET_DYN で PT_INTERP のないもの) を置いたあとに: 書きかえるところを領域につける。dynamic は PT_DYNAMIC の
-/// (p_vaddr, p_offset, p_filesz)、ver は領域を写したときの版
-pub fn attach(pt: &mut PageTable, ino: &InodeRef, ver: (u64, u64), loads: &[Load], dynamic: (usize, usize, usize), bias: usize) {
+/// (p_vaddr, p_offset, p_filesz)
+pub fn attach(pt: &mut PageTable, ino: &InodeRef, loads: &[Load], dynamic: (usize, usize, usize), bias: usize) {
     if crate::parts::off(crate::parts::Part::Reloc) {
         return;
     }
-    let id = ino.id();
-    if TABLES.get().get(&id).is_none_or(|t| t.ver != ver) {
-        // 読むあいだは眠って、ほかのプロセスが走る (そのあいだに同じ表ができていれば、入れかえるだけ)
-        let Some(segs) = build(ino, loads, dynamic) else { return };
+    let m = ino.meta();
+    let (id, ver) = (ino.id(), (m.mtime, m.ctime, m.size));
+    let mut set = |segs: &Option<Vec<(usize, Rc<Seg>)>>| {
+        for (i, seg) in segs.iter().flatten() {
+            pt.set_fix(pg_down(loads[*i].vaddr + bias), Fix { seg: seg.clone(), bias });
+        }
+    };
+    if let Some(t) = TABLES.get().get(&id).filter(|t| t.ver == ver) {
+        return set(&t.segs);
+    }
+    // 読むあいだは眠って、ほかのプロセスが走る (そのあいだに同じ表ができていれば、入れかえるだけ)
+    let Some(segs) = build(ino, loads, dynamic) else { return };
+    set(&segs);
+    // 書いたばかりのものは、覚えない: このあとすぐまた書くと、時刻が同じになって、変わったのが分からない (時刻の目は、tick ごと。
+    // FAT は 2 秒)
+    if m.mtime.max(m.ctime).abs_diff(crate::timer::coarse_epoch_ns()) > FRESH_NS {
         keep(id, Table { ver, segs });
     }
-    let Some(Table { segs: Some(segs), .. }) = TABLES.get().get(&id) else { return };
-    for (i, seg) in segs {
-        pt.set_fix(pg_down(loads[*i].vaddr + bias), Fix { seg: seg.clone(), bias });
-    }
 }
+
+/// これより前に書いたファイルだけ、表を覚える
+const FRESH_NS: u64 = 3_000_000_000;
 
 /// 覚える。多すぎれば、いま動いているプログラムが使っていないものを捨てる
 fn keep(id: (usize, u64), t: Table) {

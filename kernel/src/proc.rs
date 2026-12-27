@@ -5913,6 +5913,31 @@ pub fn set_io_fetch(f: fn(usize, u64, u64) -> bool) {
 /// io_restart がやりなおす回数の上限 (1 回に少なくとも 1 ブロック進む)
 const IO_RESTARTS: usize = 4096;
 
+/// 先に読んでおくもの (io_restart、ready_together) が、読むそばから捨てられて、そろわない人の数
+static STARVED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// そろわない人がいるか。キャッシュをみな捨てる人 (vm/drop_caches) は、いなくなるまで待つ: 捨てつづける人がいると、いくつものブロックが
+/// いっしょに要るもの (rename) がいつまでも進まず、しまいに大きなロックを持ったままディスクを待っていた (KVM の CI の test/heldread.c)
+pub fn io_starved() -> bool {
+    STARVED.load(core::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// 落とすまで、そろわない人に数える
+struct Starved;
+
+impl Starved {
+    fn new() -> Starved {
+        STARVED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        Starved
+    }
+}
+
+impl Drop for Starved {
+    fn drop(&mut self) {
+        STARVED.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// 読むだけの f を、ディスクを待つあいだは何も持たずに: f がキャッシュにないブロックを読もうとしたら、そこでしくじらせて
 /// (io_want。答えは捨てる) 全部ほどいてから、眠って読み、f を頭からやりなおす。f は途中で眠らないので、大きなロックの中で
 /// ひとつづきに動く (Linux はディレクトリのロックを持ったまま眠る)。前はパスをたどるあいだの読みが眠れず、USB メモリの
@@ -5920,7 +5945,11 @@ const IO_RESTARTS: usize = 4096;
 /// 書きかえたものもないところ。f は何度動いても同じもの
 pub fn io_restart<R>(mut f: impl FnMut() -> R) -> R {
     let Some(fetch) = io_fetch().filter(|_| cur().is_some_and(|i| procs()[i].io_want.is_none() && procs()[i].noio == 0 && procs()[i].awake == 0)) else { return f() };
-    for _ in 0..IO_RESTARTS {
+    let mut starved = None;
+    for i in 0..IO_RESTARTS {
+        if i == 32 {
+            starved = Some(Starved::new());
+        }
         current().io_want = Some((0, 0, 0));
         let r = f();
         match current().io_want.take() {
@@ -5933,14 +5962,20 @@ pub fn io_restart<R>(mut f: impl FnMut() -> R) -> R {
             _ => return r,
         }
     }
-    f()
+    let r = f();
+    drop(starved);
+    r
 }
 
 /// f (先に眠って読んでおくもの: Inode::ready) を、大きなロックを 1 度も放さずに終わるまでくり返す。あとの 1 つを読むのに眠るあいだに、
 /// はじめの 1 つの読んだものが、また捨てられていることがある。もどったときには、みなキャッシュにある (ready は、書き残しが減るのも
 /// 待つので、いつも放すほど混んでいるなら、8 回であきらめる)
 pub fn ready_together(mut f: impl FnMut()) {
-    for _ in 0..8 {
+    let mut _starved = None;
+    for i in 0..8 {
+        if i == 2 {
+            _starved = Some(Starved::new());
+        }
         let turn = crate::smp::turn();
         f();
         if crate::smp::turn() == turn {
