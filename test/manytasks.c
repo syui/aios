@@ -103,10 +103,29 @@ static void threads(int n, const char *name) {
     free(t), free(tids);
 }
 
+// いま走っているもの (cut が遅かったとき、だれに番をゆずったのか)
+static void running(void) {
+    DIR *d = opendir("/proc");
+    for (struct dirent *e; d && (e = readdir(d));) {
+        char p[300], b[200] = "", *q;
+        snprintf(p, sizeof p, "/proc/%s/stat", e->d_name);
+        int f = e->d_name[0] >= '1' && e->d_name[0] <= '9' ? open(p, O_RDONLY) : -1;
+        if (f >= 0 && read(f, b, sizeof b - 1) > 0 && (q = strrchr(b, ')')) && q[2] == 'R')
+            fprintf(stderr, "# running: %.100s\n", b);
+        if (f >= 0)
+            close(f);
+    }
+    if (d)
+        closedir(d);
+}
+
+static struct rusage before;
+
 // ファイルを短くするのにかかる時間 (us、まん中)
 static double cut(void) {
     char b[8192] = {1};
     double d[101];
+    getrusage(RUSAGE_SELF, &before);
     int fd = memfd_create("cut", 0);
     for (int i = 0; i < 101; i++) {
         if (pwrite(fd, b, sizeof b, 0) != sizeof b)
@@ -156,6 +175,13 @@ static void procs(int n) {
             exit(2);
     usleep(20000);
     double many = cut(), t2 = now();
+    if (many >= few * 20 + 20) {
+        struct rusage r;
+        getrusage(RUSAGE_SELF, &r);
+        fprintf(stderr, "# cut: switched %ld times (%ld of them slept)\n", r.ru_nvcsw + r.ru_nivcsw - before.ru_nvcsw - before.ru_nivcsw, r.ru_nvcsw - before.ru_nvcsw);
+        running();
+        t2 = now();
+    }
     close(fd[0]), close(fd[1]), close(up[0]), close(up[1]);
     for (int i = 0; i < made; i++) {
         int st;
