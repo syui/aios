@@ -111,6 +111,9 @@ sudo mount -o remount,ro /data         # --bind、--rbind、--move も
 sudo umount /data                      # 使っていれば、だれが何を使っているかを言う。-R は中のものも、-l は使っていても
 ```
 
+x86_64 では、ルートのほかのディスクは、言わなければ読むだけ (ほかの OS のはいった PC で起こすので)。書くなら、起動の引数に `aios.disks=all`、
+いまだけなら `sudo blockdev --setrw /dev/sda` のあとで。でなければ `mount` は EACCES になる (doc/hw.md)。
+
 起動のときにつけるものは `/etc/fstab` に。名前 (sda) はつながった順で変わるので `UUID=` で書く:
 
 ```
