@@ -1586,6 +1586,7 @@ struct Index {
 static MIXER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 impl Index {
+    // [lockless]
     fn mix(x: u64) -> u64 {
         let m = x as u128 * MIXER.load(core::sync::atomic::Ordering::Relaxed) as u128;
         m as u64 ^ (m >> 64) as u64
@@ -2209,6 +2210,12 @@ static INIT_VIEW: View = View::new();
 // [lockless]
 fn mount_key(id: (usize, u64)) -> u64 {
     id.1 | (id.0 as u64) << 48
+}
+
+/// inode の番号の hash (上のほうのビットを使う)。となりどうしのファイルシステムの、となりどうしの番号も散らばる
+// [lockless]
+pub fn ino_hash(id: (usize, u64)) -> u64 {
+    Index::mix(mount_key(id))
 }
 
 impl View {

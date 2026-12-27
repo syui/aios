@@ -2048,7 +2048,7 @@ struct Counted(Option<u16>);
 impl Counted {
     // [lockless]
     fn slot(id: (usize, u64)) -> usize {
-        ((id.0 as u64 ^ id.1).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize
+        (crate::vfs::ino_hash(id) >> 52) as usize
     }
 
     // [lockless]

@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -119,22 +120,46 @@ static void running(void) {
         closedir(d);
 }
 
+// aios の大きなロックの数えなおし (/proc/bkl。Linux と、root でないときは、なにもしない) と、その表のはじめ (だれが持っていたか)
+static void lock_all(const char *how) {
+    int f = open("/proc/bkl", O_WRONLY);
+    if (f >= 0 && write(f, how, strlen(how)) < 0)
+        fprintf(stderr, "# bkl: errno %d\n", errno);
+    if (f >= 0)
+        close(f);
+}
+
+static void lock_say(void) {
+    char b[400];
+    FILE *f = fopen("/proc/bkl", "r");
+    for (int i = 0; f && i < 24 && fgets(b, sizeof b, f); i++)
+        fprintf(stderr, "# bkl: %s", b);
+    if (f)
+        fclose(f);
+}
+
 static struct rusage before;
+static struct stat file;
+
+// fd を短くするのにかかる時間 (us)
+static double cut1(int fd) {
+    static char b[8192] = {1};
+    if (pwrite(fd, b, sizeof b, 0) != sizeof b)
+        exit(2);
+    double a = now();
+    if (ftruncate(fd, 4096))
+        exit(2);
+    return (now() - a) * 1e6;
+}
 
 // ファイルを短くするのにかかる時間 (us、まん中)
 static double cut(void) {
-    char b[8192] = {1};
     double d[101];
     getrusage(RUSAGE_SELF, &before);
     int fd = memfd_create("cut", 0);
-    for (int i = 0; i < 101; i++) {
-        if (pwrite(fd, b, sizeof b, 0) != sizeof b)
-            exit(2);
-        double a = now();
-        if (ftruncate(fd, 4096))
-            exit(2);
-        d[i] = (now() - a) * 1e6;
-    }
+    fstat(fd, &file);
+    for (int i = 0; i < 101; i++)
+        d[i] = cut1(fd);
     close(fd);
     for (int i = 0; i <= 50; i++)
         for (int k = i + 1; k < 101; k++)
@@ -143,6 +168,22 @@ static double cut(void) {
                 d[i] = d[k], d[k] = x;
             }
     return d[50];
+}
+
+// 256 このファイルのうち、いつも most us より遅いものの数 (前は、みなの写しているファイルと、番号の混ぜ方が重なるものがあった)
+static int slow(double most) {
+    int bad = 0;
+    for (int i = 0; i < 256; i++) {
+        int fd = memfd_create("cut", 0);
+        double best = 1e9;
+        for (int k = 0; k < 5; k++) {
+            double d = cut1(fd);
+            best = d < best ? d : best;
+        }
+        bad += best > most;
+        close(fd);
+    }
+    return bad;
 }
 
 static void procs(int n) {
@@ -174,14 +215,18 @@ static void procs(int n) {
         if (read(up[0], &c, 1) != 1)
             exit(2);
     usleep(20000);
+    lock_all("all");
     double many = cut(), t2 = now();
     if (many >= few * 20 + 20) {
+        lock_say();
         struct rusage r;
         getrusage(RUSAGE_SELF, &r);
-        fprintf(stderr, "# cut: switched %ld times (%ld of them slept)\n", r.ru_nvcsw + r.ru_nivcsw - before.ru_nvcsw - before.ru_nivcsw, r.ru_nvcsw - before.ru_nvcsw);
+        fprintf(stderr, "# cut: file %#lx:%lu, switched %ld times (%ld of them slept)\n", (long)file.st_dev, (long)file.st_ino, r.ru_nvcsw + r.ru_nivcsw - before.ru_nvcsw - before.ru_nivcsw, r.ru_nvcsw - before.ru_nvcsw);
         running();
         t2 = now();
     }
+    int others = slow(few * 20 + 20);
+    lock_all("reset");
     close(fd[0]), close(fd[1]), close(up[0]), close(up[1]);
     for (int i = 0; i < made; i++) {
         int st;
@@ -192,8 +237,8 @@ static void procs(int n) {
     snprintf(b, sizeof b, "%d of %d (%s), %d wrong status", made, n, e ? strerror(e) : "no error", wrongst);
     say(made == n && !wrongst, "procs", b);
     fprintf(stderr, "# procs: fork %.3f s (%.1f us each), finish %.3f s\n", t1 - t0, (t1 - t0) / made * 1e6, now() - t2);
-    snprintf(b, sizeof b, "%.1f us, before them %.1f us", many, few);
-    say(many < few * 20 + 20, "cut", b);
+    snprintf(b, sizeof b, "%.1f us, before them %.1f us, %d of 256 more files are slow", many, few, others);
+    say(many < few * 20 + 20 && !others, "cut", b);
     free(p);
 }
 
