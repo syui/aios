@@ -460,6 +460,37 @@ pub fn page_held(id: (usize, u64), index: usize) -> bool {
     PRIV.lock().pages.get(&key).is_some_and(|p| !p.idle()) || shared_file().contains_key(&key)
 }
 
+/// ファイル id の [from, to) にかかる、共有の読んだ写し (own) の切れはし (番地と長さ) と、from からの位置を f に
+fn own_parts(id: (usize, u64), from: usize, to: usize, mut f: impl FnMut(*mut u8, usize, usize)) {
+    if from >= to {
+        return;
+    }
+    for (k, c) in shared_file().range((id.0, id.1, from / PGSIZE)..=(id.0, id.1, (to - 1) / PGSIZE)).filter(|(_, c)| c.own) {
+        let base = k.2 * PGSIZE;
+        let (a, b) = (from.max(base), to.min(base + PGSIZE));
+        f(unsafe { c.page.add(a - base) }, b - a, a - from);
+    }
+}
+
+/// ページで持たないファイルシステム (ブロックが 1 ページでない ext4、vfat) が、ファイル id の off から buf を書いた: 共有の写し
+/// (はじめに読んだもの) にも同じものを。しないと、写している人には見えず、あとで写しを書き出すと、前の中身にもどる
+pub fn own_wrote(id: (usize, u64), off: usize, buf: &[u8]) {
+    // 写しの書き出しなら、buf は写しそのもの
+    own_parts(id, off, off + buf.len(), |p, n, at| unsafe { core::ptr::copy(buf[at..].as_ptr(), p, n) });
+}
+
+/// own_wrote と同じ。[from, to) を 0 に (穴あけ、切りつめ、伸ばすとき)
+pub fn own_zeroed(id: (usize, u64), from: usize, to: usize) {
+    own_parts(id, from, to, |p, n, _| unsafe { core::ptr::write_bytes(p, 0, n) });
+}
+
+/// ページで持たないファイルシステムの read_at が読んだ buf (ファイル id の off から) を、共有の写しにあるところは、写しの中身に
+/// (まだ書き出していないものも見える)
+pub fn own_read(id: (usize, u64), off: usize, buf: &mut [u8]) {
+    let (n, dst) = (buf.len(), buf.as_mut_ptr());
+    own_parts(id, off, off + n, |p, n, at| unsafe { core::ptr::copy(p, dst.add(at), n) });
+}
+
 /// 新しく写すとき (mmap): ファイルの off から len を写し、そこに終わりのページがあって写したことがあれば、終わりの先
 /// (同じページの中) を 0 にする (ほかの人が写しで書いたごみが見えない。その人の写しにも映る)。書き出すとき
 /// (WriteJob::run) とあわせて、いつ写しても終わりの先は 0: aios がえらんだちがい (mmap-eof-zero)。
@@ -1677,6 +1708,12 @@ fn file_page_or_hole(ino: &InodeRef, foff: usize, ra: &FaultRa) -> Option<Option
     let (page, owned) = match ino.page_frame(foff, false, ra) {
         Ok(Some(p)) => (p, true),
         Ok(None) => return Some(None),
+        // 共有の写しがあれば、そのページを (書き出す前のものも、read と私有の写しに見える)
+        Err(e) if e == -crate::vfs::ENODEV && shared_file().get(&key).is_some_and(|c| c.own) => {
+            let page = shared_file()[&key].page;
+            kalloc::get(page);
+            (page, false)
+        }
         Err(e) if e == -crate::vfs::ENODEV => {
             let page = alloc_file()?;
             let size = ver.1 as usize;
@@ -1788,6 +1825,8 @@ fn shared_page(ino: &InodeRef, key: &FileKey, foff: usize, ra: &FaultRa) -> Resu
     let (page, hole, own) = match ino.page_frame(foff, false, ra) {
         Ok(Some(p)) => (p, false, false),
         Ok(None) => (alloc_file().ok_or(FaultErr::NoMem)?, true, false),
+        // read か私有の写しが読んだページがあれば、それを (みな同じページを見る: file_page_or_hole も)
+        Err(e) if e == -crate::vfs::ENODEV && let Some(page) = cached_page(key, file_ver(ino), false) => (page, false, true),
         Err(e) if e == -crate::vfs::ENODEV => {
             let page = alloc_file().ok_or(FaultErr::NoMem)?;
             let size = ino.meta().size as usize;
@@ -5525,11 +5564,15 @@ impl PageTable {
                 if *fend == usize::MAX && foff >= pg_up(size_of(ino)) {
                     return Err(FaultErr::Bus);
                 }
-                if ver.is_some() && !shared_file().contains_key(&key) {
-                    let page = {
-                        let got = sleepy.take(ino, foff, &fault_ra, true)?;
-                        kalloc::get(got.page);
-                        got.page
+                if let Some(ver) = ver && !shared_file().contains_key(&key) {
+                    // read か私有の写しが読んだページがあれば、それを (shared_page と同じ)
+                    let page = match cached_page(&key, ver, false) {
+                        Some(page) => page,
+                        None => {
+                            let got = sleepy.take(ino, foff, &fault_ra, true)?;
+                            kalloc::get(got.page);
+                            got.page
+                        }
                     };
                     shared_file().insert(key, Cached { page, dirty: false, hole: false, own: true, ino: ino.clone(), dirtied: 0 });
                 }
@@ -5599,7 +5642,18 @@ impl PageTable {
             let foff = off + (page_va - start);
             let key = file_key(ino, foff);
             let whole = foff % PGSIZE == 0;
-            let hit = if whole { cached_page(&key, ver, fault_ra.exec) } else { None };
+            // 共有の写しがあれば、そのページを (file_page_or_hole と同じ)
+            let hit = match shared_file().get(&key).filter(|c| c.own && whole).map(|c| c.page) {
+                Some(page) => {
+                    if fault_ra.exec {
+                        sync_icache(page as usize, PGSIZE);
+                    }
+                    kalloc::get(page);
+                    Some(page)
+                }
+                None if whole => cached_page(&key, ver, fault_ra.exec),
+                None => None,
+            };
             slept = Some(match hit {
                 Some(page) => Held(page),
                 None => {

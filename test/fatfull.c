@@ -23,6 +23,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "mapmix.h"
 
 static int bad;
 #define CHECK(x, ...) do { if (!(x)) { bad++; printf("FAIL %d: ", __LINE__); printf(__VA_ARGS__); printf(" (errno %d)\n", errno); fflush(stdout); } } while (0)
@@ -152,6 +153,9 @@ static int run(char **v) {
     return no ? printf("ok (no vfat)\n"), 0 : 2;
   }
   long start = blocks();
+
+  // 写しと read と write が同じものを見る
+  for (int seed = 1; seed <= 3; seed++) CHECK(!mapmix(".", seed, 300), "mapmix");
 
   // 開いたまま消す
   make("gone", 1, 5 * CL + 100);

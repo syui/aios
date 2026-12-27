@@ -2551,7 +2551,14 @@ impl ExtFs {
     // [lockless]
     fn zero_gap(&self, ino: u32, r: &mut Raw, size: usize, upto: usize) {
         let bs = self.bsize;
-        if size % bs == 0 || upto <= size {
+        if upto <= size {
+            return;
+        }
+        if bs != PGSIZE {
+            // lockless-ok: 大きなロックなしの書きたしは、ブロックが 1 ページのものだけ
+            crate::vm::own_zeroed((self.fs, ino as u64), size, upto.min(size.next_multiple_of(PGSIZE)));
+        }
+        if size % bs == 0 {
             return;
         }
         let Ok(b) = self.map(ino, r, (size / bs) as u64, false) else { return };
@@ -3028,6 +3035,9 @@ impl ExtFs {
     fn zero_tail(&self, ino: u32, r: &mut Raw, len: usize) -> Result<(), i64> {
         let bs = self.bsize;
         let b = if len % bs != 0 { self.map(ino, r, (len / bs) as u64, false)? } else { 0 };
+        if bs != PGSIZE {
+            crate::vm::own_zeroed((self.fs, ino as u64), len, len.next_multiple_of(PGSIZE));
+        }
         if b != 0 {
             self.modify_data_block(b, |d| d[len % bs..].fill(0))?;
             self.cache.borrow_mut().must.insert(b);
@@ -6533,6 +6543,9 @@ impl ExtFs {
             return Ok(());
         }
         let bs = self.bsize as u64;
+        if self.bsize != PGSIZE {
+            crate::vm::own_zeroed((self.fs, ino as u64), from as usize, to as usize);
+        }
         let zero = |r: &mut Raw, lb: u64, a: u64, b: u64| -> Result<(), i64> {
             let p = self.map(ino, r, lb, false)?;
             if p != 0 {
@@ -6687,6 +6700,10 @@ impl ExtFs {
                 v.push((fb, b, p));
             }
             done += n;
+        }
+        if self.bsize != PGSIZE {
+            // lockless-ok: 大きなロックなしの書きたしは、ブロックが 1 ページのものだけ
+            crate::vm::own_wrote((self.fs, ino as u64), off, &buf[..done]);
         }
         if (off + done) as u64 > r.size() {
             self.late_grow(ino, r.size());
@@ -8081,6 +8098,36 @@ impl ExtInode {
         self.fs.read_inode(self.ino)
     }
 
+    /// ブロックが 1 ページでないファイルを共有で写したもの (読んだ写し) の、foff のページにはじめて書く: 終わりまでの穴に、いま
+    /// ブロックをとる (Linux の page_mkwrite。書き出すときにとると、場所がなければ、書いたものがなくなる)。中身は書き出すときに
+    fn take_blocks(&self, foff: usize) -> Result<(), i64> {
+        let (fs, bs) = (&self.fs, self.fs.bsize);
+        self.not_swapfile()?;
+        self.write_op(|| {
+            let mut r = self.raw()?;
+            if r.mode() & S_IFMT != S_IFREG {
+                return Err(-ENODEV);
+            }
+            let end = (r.size() as usize).min(foff + PGSIZE).div_ceil(bs) as u64;
+            let took = ((foff / bs) as u64..end).try_for_each(|lb| {
+                let fresh = fs.map(self.ino, &mut r, lb, false)? == 0;
+                let b = fs.map(self.ino, &mut r, lb, true)?;
+                if fresh {
+                    fs.modify_data_block_adopt(b, true, None, |_| ())?;
+                }
+                // 書いたのはいまの人 (書き出すときは、だれでもない)
+                crate::blkcg::dirtied(fs.io, b, bs as u64);
+                Ok(())
+            });
+            // とちゅうで場所がなくなっても、とった分は inode に
+            r.touch();
+            fs.write_inode(self.ino, &r)?;
+            took
+        })?;
+        fs.mapped_write();
+        Ok(())
+    }
+
     /// スワップに使っている間は書けない (ETXTBSY)
     fn not_swapfile(&self) -> Result<(), i64> {
         const ETXTBSY: i64 = 26;
@@ -8988,7 +9035,11 @@ impl Inode for ExtInode {
     }
 
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
-        self.fault_read(off, buf, &crate::vfs::FaultRa { want: 1, ..crate::proc::read_hint() })
+        let n = self.fault_read(off, buf, &crate::vfs::FaultRa { want: 1, ..crate::proc::read_hint() })?;
+        if self.fs.bsize != PGSIZE {
+            crate::vm::own_read(self.id(), off, &mut buf[..n]);
+        }
+        Ok(n)
     }
 
     /// WILLNEED: off から len バイト (0 なら終わりまで) を、眠って読んでおく (Linux の force_page_cache_ra)。ahead_room まで。
@@ -9259,17 +9310,15 @@ impl Inode for ExtInode {
     fn page_written(&self, foff: usize, touch: bool) -> Result<(), i64> {
         let _e = fs_lock();
         self.fs.check_rw()?;
+        if self.fs.bsize != PGSIZE {
+            return if touch { self.take_blocks(foff) } else { Ok(()) };
+        }
         let mut r = self.raw()?;
         if r.mode() & S_IFMT != S_IFREG {
             return Err(-ENODEV);
         }
-        let b = self.fs.map(self.ino, &mut r, (foff / self.fs.bsize) as u64, false)?;
-        if self.fs.bsize != PGSIZE {
-            // 写しは読んだ写し (page_frame は ENODEV): ブロックを汚すのは書き出すとき (write_page) だが、書いたのはいまの人
-            if touch {
-                crate::blkcg::dirtied(self.fs.io, b, PGSIZE as u64);
-            }
-        } else if b != 0 {
+        let b = self.fs.map(self.ino, &mut r, (foff / PGSIZE) as u64, false)?;
+        if b != 0 {
             let mut c = self.fs.cache.borrow_mut();
             if c.map.contains_key(&b) {
                 c.dirty.remove(&b);
