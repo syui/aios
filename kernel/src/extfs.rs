@@ -4893,6 +4893,9 @@ impl ExtFs {
         // (MAP_SHARED のページを書くときの maybe_flush など) は眠らせない
         let saved = crate::proc::flush_sleep_take();
         let sleep = saved > 0 && crate::smp::holding();
+        if sleep && !crate::vfs::in_flusher() {
+            self.late_hurry();
+        }
         let r = if sleep { self.write_ahead(who).and_then(|_| self.flush_times(data, who)) } else { self.flush_inner(false, data, &Times::all()) };
         if sleep {
             // コミットを待つ人に番をゆずっていた人 (extlate.rs の data_round) へ: 書かずに終わることもある
@@ -9885,6 +9888,10 @@ impl Inode for ExtInode {
     fn brake(&self, wrote: u32) -> Option<crate::vfs::Brake> {
         let _e = fs_lock();
         self.fs.brake(wrote)
+    }
+
+    fn write_closed_data(&self) -> bool {
+        self.fs.write_closed_data()
     }
 
     fn make_room(&self) {

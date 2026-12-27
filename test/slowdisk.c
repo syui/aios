@@ -4,6 +4,7 @@
 //   slowdisk DIR SECS 1 MS map FILE   書く人は、できているファイル FILE の写し (MAP_SHARED) に書きつづける人だけ。ログの人は、1 行ごとに
 //                                新しいファイルに書いて、名前を変える
 //   slowdisk DIR SECS 1 MS msync FILE   map と同じで、4 MiB 書くごとに msync(MS_SYNC)
+//   slowdisk DIR SECS N MS again   書く人は、10 MiB のファイルを 0 に切りつめて書きなおして閉じる人だけ。ログの人は、1 行ごとに fsync
 // 時計の人は、大きなロックの要る小さなシステムコール (ディスクはさわらない) を 1 ms ごとにして、いちばん長くかかった時間を言う
 // (Linux: 書く人だけが balance_dirty_pages で待つ)。ログの人は、同じディスクに 0.1 秒ごとに 1 行だけ足す: たくさん書く人のせいで
 // 長く待たないこと (Linux は書いた量に合わせて待たせる。wide ではいちばん長い待ち、ほかでは平均)。書いたものは、さいごに読んで
@@ -25,7 +26,7 @@
 enum { B = 4096, MB = 1 << 20, SPAN = 40000, MAXW = 256 };
 // ログの人の待ち。since は、いま待っていれば、その始まり
 static struct { double worst, sum, since; unsigned long n; } *line;
-static int wide, syncs;
+static int wide, syncs, again;
 static const char *map;
 static double now(void) {
   struct timespec t;
@@ -98,6 +99,20 @@ static void mapped(int me) {
     }
 }
 
+// 書きなおして閉じたものは、次のコミットより先にディスクへ (Linux の auto_da_alloc)。Linux は、閉じるときに出し (filemap_flush)、
+// ディスクの列がいっぱいなら、閉じる人がそこで待つ (blk-wbt)
+static void rewrite(int me) {
+  char *b = malloc(MB), n[32];
+  memset(b, me + 1, MB);
+  for (;; ops[me]++) {
+    snprintf(n, sizeof n, "w%d-%lu", me, ops[me] % 8);
+    int fd = open(n, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    for (int i = 0; i < 10; i++)
+      if (write(fd, b, MB) != MB) die("rewrite");
+    close(fd);
+  }
+}
+
 static void lines(void) {
   line->since = now();
   int fd = open("log", O_WRONLY | O_CREAT | O_APPEND, 0644);
@@ -105,6 +120,7 @@ static void lines(void) {
     if (map && (close(fd), fd = open("log.new", O_WRONLY | O_CREAT | O_TRUNC, 0644)) < 0) die("log.new");
     if (dprintf(fd, "one line of a log\n") < 0) die("log");
     if (map && rename("log.new", "log")) die("rename");
+    if (again && fsync(fd)) die("fsync");
     double d = now() - line->since;
     line->since = 0;
     if (d > line->worst) line->worst = d;
@@ -122,10 +138,12 @@ int main(int argc, char **argv) {
   static void (*const mix[])(int) = {scatter, scatter, scatter, churn, churn, churn, big, scatter};
   static void (*const large[])(int) = {big, big, big, churn, big, big, big, churn};
   static void (*const maps[])(int) = {mapped, mapped, mapped, mapped, mapped, mapped, mapped, mapped};
+  static void (*const olds[])(int) = {rewrite, rewrite, rewrite, rewrite, rewrite, rewrite, rewrite, rewrite};
+  again = argc > 5 && !strcmp(argv[5], "again");
   syncs = argc > 6 && !strcmp(argv[5], "msync");
   if (argc > 6 && (syncs || !strcmp(argv[5], "map"))) map = argv[6];
-  wide = map || (argc > 5 && !strcmp(argv[5], "wide"));
-  void (*const *f)(int) = map ? maps : wide ? large : mix;
+  wide = map || again || (argc > 5 && !strcmp(argv[5], "wide"));
+  void (*const *f)(int) = map ? maps : again ? olds : wide ? large : mix;
   pid_t p[MAXW];
   for (int i = 0; i < W; i++)
     if (!(p[i] = fork())) f[i % 8](i);

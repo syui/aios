@@ -579,6 +579,10 @@ pub trait Inode {
     fn brake(&self, _wrote: u32) -> Option<Brake> {
         None
     }
+    /// 書きなおして閉じたファイルの中身がたまりすぎていれば、書く (write_at_exit の印のついた人が、balance_dirty で)。答えは、書いたか
+    fn write_closed_data(&self) -> bool {
+        false
+    }
     /// たまりすぎて上限をこえていれば、減るまで待つ。だれも書き出していなければ、自分で眠って書く (balance_dirty)
     fn make_room(&self) {}
     /// ファイルの大きさの上限 (Linux の s_maxbytes。fallocate の EFBIG、sendfile の EOVERFLOW)。既定は
@@ -3957,6 +3961,17 @@ pub fn throttle_fast(fs: usize, blocks: usize) {
     }
 }
 
+/// いまのスレッドは、ユーザーへ戻る前に Inode::write_closed_data をする (書きなおして閉じたファイルの中身が、たまりすぎている)
+// [lockless]
+pub fn write_at_exit(fs: usize, blocks: usize) {
+    if let Some(p) = crate::proc::try_current()
+        && !p.kthread
+    {
+        throttle_fast(fs, blocks.max(1));
+        p.dirtied_look = 0;
+    }
+}
+
 /// いまのスレッドは、balance_dirty を見に行くほど書いたか
 pub fn throttle_due() -> bool {
     let p = crate::proc::current();
@@ -3977,7 +3992,17 @@ pub fn throttle_exit(p: &mut crate::proc::Proc) {
 pub fn balance_dirty() {
     const MIN: u64 = 10_000_000;
     const MAX: u64 = 200_000_000;
-    if !throttle_due() || !kick_flusher() {
+    if !throttle_due() {
+        return;
+    }
+    // 書いたのがそれだけなら、書き出しのスレッドには頼まない
+    if let Some((fs, blocks)) = crate::proc::current().dirtied
+        && all_roots().into_iter().find(|r| r.id().0 == fs).is_some_and(|r| r.write_closed_data() && r.brake(blocks).is_none())
+    {
+        crate::proc::current().dirtied = None;
+        return;
+    }
+    if !kick_flusher() {
         return;
     }
     crate::proc::current().dirtied_look = 0;

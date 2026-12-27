@@ -12,11 +12,14 @@
 //   (Linux の auto_da_alloc: fsync をしないで書きかえる人の中身がなくならないように)
 // - ジャーナルがなければ、直した写しを、そのまま本当の場所へ書く (flush_sleeping)。書いているとちゅうで落ちれば e2fsck の要る
 //   ものだが、コミットのあいだに落ちたときに見えるものは同じ
+// - 先に書くものがたまると、ほかの人の fsync がそれをみな待つ (50 MB/s のディスクで、10 MiB のファイルを書きなおしつづける人が
+//   いると、1 行の fsync に平均 2.1 秒)。さいきん fsync をした人がいれば、書きなおして閉じた人が、そこで書く (write_closed_data)。Linux は、
+//   閉じるときに出し (filemap_flush)、ディスクの列がいっぱいなら閉じる人が待つ (同じことをすると平均 0.5 秒)
 // - 書き残しが少なければ (FEW_BLOCKS と FEW_RUNS)、みな先に書く
 // - たくさん書くとき (sync、書き出しのスレッド、大きいファイルの fsync) は、中身だけの回 (data_round) に分けて書き、あいだに
 //   ほかの人のコミットを通す (順番は State::turn)
 use super::*;
-use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicU32, AtomicU64};
 
 /// 書き残しがこれより少なければ (ブロックの数と、つづいたところの数)、コミットの前にみな書く
 const FEW_BLOCKS: usize = 256;
@@ -27,6 +30,17 @@ const ROUND: usize = 2048;
 /// コミットは、ディスクの中のキャッシュを出しきるのを待つ (SSD で 8 MB のあと 130 ms): 短く切ってゆずると、その回数だけかかる
 const TURN_MIN: u64 = 20_000_000;
 const TURN_MAX: u64 = 200_000_000;
+/// 書きなおして閉じたファイルの書き残しは、ディスクがこれだけの間 (ns) に書けるぶんまで。fsync をした人がいたら、これだけのあいだ (tick)
+const CLOSED_NS: u64 = 100_000_000;
+const HURRY: u64 = 10 * crate::timer::HZ;
+
+/// 中身だけの回で書くもの: みな (あいだにコミットもする)、fsync をされたファイル、書きなおして閉じたファイル (SIGKILL でやめる)
+#[derive(PartialEq, Clone, Copy)]
+enum Ahead {
+    All,
+    File,
+    Closed,
+}
 
 pub(super) struct State {
     /// 次のコミットより先に中身を書く inode
@@ -34,6 +48,11 @@ pub(super) struct State {
     /// 0 に切りつめて、まだ閉じていない inode と、その数 (閉じるたびに BOOK を取らないように)
     rewrites: Shared<BTreeSet<u32>>,
     rewriting: AtomicUsize,
+    /// 前のコミットからあとに replaced に入れたファイルの大きさの合計 (ブロック。hurry のあいだだけ数える) と、その上限 (CLOSED_NS のぶん)
+    closed: AtomicUsize,
+    closed_most: AtomicUsize,
+    /// この tick まで、fsync を待つ人がいると見る
+    hurry: AtomicU64,
     /// 大きさの変わった inode の、もうディスクで見せた大きさ (コミットできたもの。そのあと切りつめていれば、その大きさ)。
     /// ここより先は、書いた順でなくても (書き出しはディスクの並びの順)、コミットに入る大きさでかくしてよい
     shown: Shared<BTreeMap<u32, u64>>,
@@ -56,6 +75,9 @@ impl State {
             replaced: Shared::new(BTreeSet::new()),
             rewrites: Shared::new(BTreeSet::new()),
             rewriting: AtomicUsize::new(0),
+            closed: AtomicUsize::new(0),
+            closed_most: AtomicUsize::new(10 * FEW_BLOCKS),
+            hurry: AtomicU64::new(0),
             shown: Shared::new(BTreeMap::new()),
             grown: AtomicU32::new(0),
             itables: Shared::new(Vec::new()),
@@ -241,6 +263,14 @@ impl ExtFs {
     // [lockless]
     pub(super) fn late_replaced(&self, ino: u32) {
         self.late.replaced.borrow_mut().insert(ino);
+        if crate::timer::coarse_ticks() < self.late.hurry.load(Ordering::Relaxed)
+            && let Ok(r) = self.read_inode(ino)
+        {
+            let n = r.size().div_ceil(self.bsize as u64) as usize;
+            if self.late.closed.fetch_add(n, Ordering::Relaxed) + n > self.late.closed_most.load(Ordering::Relaxed) {
+                crate::vfs::write_at_exit(self.fs, n);
+            }
+        }
     }
 
     /// inode を空けた
@@ -263,6 +293,7 @@ impl ExtFs {
         c.nodes.clear();
         drop(c);
         self.late.replaced.borrow_mut().clear();
+        self.late.closed.store(0, Ordering::Relaxed);
         self.late.shown.borrow_mut().clear();
         self.late.grown.store(0, Ordering::Relaxed);
     }
@@ -296,6 +327,7 @@ impl ExtFs {
     /// このコミットより先に中身を書くブロック。None ならみな
     pub(super) fn late_pick(&self) -> Option<Ranges> {
         let replaced = core::mem::take(&mut *self.late.replaced.borrow_mut());
+        self.late.closed.store(0, Ordering::Relaxed);
         let mut p = {
             let mut c = self.cache.borrow_mut();
             let p = core::mem::take(&mut c.must);
@@ -495,43 +527,79 @@ impl ExtFs {
     /// いっしょに書くように覚えておくだけ (Cache::must)
     pub(super) fn write_ahead(&self, who: Option<u32>) -> Result<(), i64> {
         // そのファイルの木は、先に眠って読む (下でたどるときは眠れない)
-        if let Some(ino) = who {
-            let mut left = FLUSH_READS;
-            while left > 0 && self.read_first(&|| self.leaves_of(ino, &mut |_| ())) == Ok(true) {
-                left -= 1;
-            }
-        }
+        who.inspect(|&ino| self.read_tree(ino));
         // 切りつめで放したブロックの片づけが先 (放したものの中身は書かない)
         self.drain_forgets();
         self.take_fast_writes();
-        // ほかの人が書いているところ (writeback) も: 途中でやめてゆずるか、しくじると、書き残しにもどる
-        let mut todo = {
-            let mut p = Ranges::default();
-            let one = who.is_some_and(|ino| self.file_blocks(ino, &mut p));
-            let c = self.cache.borrow();
-            if one {
-                let mut t = Ranges::from_sorted(p.0.iter().flat_map(|(&s, &e)| c.data.range(s..e).copied()));
-                p.0.iter().for_each(|(&s, &e)| c.writeback.within(s, e).for_each(|(s, e)| t.insert_range(s, e)));
-                t
-            } else {
-                let mut t = Ranges::from_sorted(c.data.iter().copied());
-                c.writeback.0.iter().for_each(|(&s, &e)| t.insert_range(s, e));
-                t
-            }
-        };
+        let mut p = Ranges::default();
+        let one = who.is_some_and(|ino| self.file_blocks(ino, &mut p));
+        let mut todo = self.unwritten_in(one.then_some(&p));
         if todo.blocks() <= FEW_BLOCKS as u64 {
             self.cache.borrow_mut().must.take_from(&mut todo);
             return Ok(());
         }
+        self.data_rounds(todo, if who.is_none() { Ahead::All } else { Ahead::File })
+    }
+
+    /// ファイル ino の木を、眠って読む
+    fn read_tree(&self, ino: u32) {
+        let mut left = FLUSH_READS;
+        while left > 0 && self.read_first(&|| self.leaves_of(ino, &mut |_| ())) == Ok(true) {
+            left -= 1;
+        }
+    }
+
+    /// まだ書いていない中身のブロック (p があれば、その中の)。ほかの人が書いているところ (writeback) も: 途中でやめてゆずるか、しくじると、
+    /// 書き残しにもどる
+    fn unwritten_in(&self, p: Option<&Ranges>) -> Ranges {
+        let c = self.cache.borrow();
+        let Some(p) = p else {
+            let mut t = Ranges::from_sorted(c.data.iter().copied());
+            c.writeback.0.iter().for_each(|(&s, &e)| t.insert_range(s, e));
+            return t;
+        };
+        let mut t = Ranges::from_sorted(p.0.iter().flat_map(|(&s, &e)| c.data.range(s..e).copied()));
+        p.0.iter().for_each(|(&s, &e)| c.writeback.within(s, e).for_each(|(s, e)| t.insert_range(s, e)));
+        t
+    }
+
+    /// 書きなおして閉じた人が、ユーザーへ戻る前に (Inode::write_closed_data): 次のコミットより先に書くものがたまりすぎていれば、書く
+    pub(super) fn write_closed_data(&self) -> bool {
+        if self.no_write() || self.late.closed.load(Ordering::Relaxed) <= self.late.closed_most.load(Ordering::Relaxed) || !crate::proc::may_throttle() {
+            return false;
+        }
+        let _e = fs_lock();
+        let inos: Vec<u32> = self.late.replaced.borrow().iter().copied().collect();
+        let mut p = Ranges::default();
+        for ino in inos {
+            // (extent でないものと、読めないものは、次のコミットが書く)
+            self.read_tree(ino);
+            self.file_blocks(ino, &mut p);
+        }
+        self.drain_forgets();
+        self.take_fast_writes();
+        self.late.closed.store(0, Ordering::Relaxed);
+        // (しくじったら、書き出しのスレッドがまた書いて、そこで知らせる)
+        let _ = self.data_rounds(self.unwritten_in(Some(&p)), Ahead::Closed);
+        true
+    }
+
+    /// だれかが fsync か sync をした: しばらく、先に書くものをためすぎない
+    pub(super) fn late_hurry(&self) {
+        self.late.hurry.store(crate::timer::coarse_ticks() + HURRY, Ordering::Relaxed);
+    }
+
+    /// todo を、中身だけの回に分けて書く
+    fn data_rounds(&self, mut todo: Ranges, what: Ahead) -> Result<(), i64> {
         let mut last = crate::timer::coarse_ticks();
         self.late.writers.inc();
         let mut r = Ok(());
-        while !todo.is_empty() && r.is_ok() {
+        while !todo.is_empty() && r.is_ok() && !(what == Ahead::Closed && crate::proc::current().killed) {
             r = self.data_round(&mut todo);
             // みなを書くのが長くかかるあいだも、5 秒ごとにコミットする (Linux の jbd2 の j_commit_interval)
             // (メタデータがたまって、書く人が待っているなら、もっと早く)
             let every = if self.backlog(&self.journal.borrow(), &self.cache.borrow(), 0).0 >= 2 { crate::timer::HZ / 5 } else { 5 * crate::timer::HZ };
-            if r.is_ok() && who.is_none() && !todo.is_empty() && crate::timer::coarse_ticks() >= last + every {
+            if r.is_ok() && what == Ahead::All && !todo.is_empty() && crate::timer::coarse_ticks() >= last + every {
                 self.late.writers.dec();
                 r = self.flush_inner(true, false, &Times { max: 0, ..Times::all() }).map(|_| ());
                 self.late.writers.inc();
@@ -611,6 +679,7 @@ impl ExtFs {
             // ディスクの速さ (Linux の wb_update_write_bandwidth): 8 回ほどでならす
             let ns = (crate::timer::uptime_ns() - t0) / done as u64;
             self.block_ns.set(if self.block_ns.get() == 0 { ns } else { (self.block_ns.get() * 7 + ns) / 8 }.max(1));
+            self.late.closed_most.store(((CLOSED_NS / self.block_ns.get()) as usize).max(FEW_BLOCKS), Ordering::Relaxed);
         }
         self.flushing.set(0);
         if crate::timer::uptime_ns() >= self.late.until.get() {
