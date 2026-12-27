@@ -308,6 +308,73 @@ static void ports(void) {
     printf("deadusb: still the same disks: %s\n", !access("/sys/block/sda", F_OK) && !access("/sys/block/sdb", F_OK) && access("/sys/block/sdc", F_OK) ? "yes" : "NO");
 }
 
+/// 飛び飛びの 4 KiB を、w 人がいっしょに secs 秒: 読んだ (書いた) 数。中身がちがえば bad に
+static long together(const char *dev, int w, double secs, int wr, int hole, int *bad) {
+    struct { long n, eio, bad; } *sh = mmap(0, 64 * sizeof *sh, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    double end = now() + secs;
+    for (int k = 0; k < w; k++) if (!fork()) {
+        int fd = open(dev, O_RDWR | O_DIRECT);
+        unsigned *p = mmap(0, 256 << 10, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), x = 2463534242u + k * 7919;
+        while (now() < end) {
+            x ^= x << 13, x ^= x >> 17, x ^= x << 5;
+            // 読みは前の半分 (どのセクタにも番号)、書きは後ろの半分に (人ごとに分けて、書いて読む)。4 MiB からの 1 MiB に始まるものは、いつもエラー
+            int len = x % 5 ? 4096 : 65536, mb = wr ? 8 : 0, s = (wr ? (x / 8 % (2048 / w - 16) + 2048 / w * k) : x / 8 % 2032) * 8 + mb * 2048, holed = s >= 4 * 2048 && s < 5 * 2048;
+            if (holed && !hole || s < 4 * 2048 && s + len / 512 > 4 * 2048) continue;
+            if (wr) {
+                for (int i = 0; i < len / 512; i++) p[i * 128] = s + i, p[i * 128 + 1] = x;
+                if (pwrite(fd, p, len, s * 512L) != len) sh[k].bad++;
+                memset(p, 0, len);
+            }
+            long r = pread(fd, p, len, s * 512L);
+            if (holed) sh[k].eio += r < 0 && errno == EIO;
+            if (holed ? r >= 0 : r != len) sh[k].bad++, printf("deadusb: %d bytes at sector %d: %ld (%s)\n", len, s, r, r < 0 ? strerror(errno) : holed ? "no error" : "short");
+            for (int i = 0; r == len && i < len / 512; i++) if (p[i * 128] != s + i || wr && p[i * 128 + 1] != x) {
+                sh[k].bad++, printf("deadusb: %d bytes at sector %d: %u, not %d\n", len, s + i, p[i * 128], s + i);
+                break;
+            }
+            sh[k].n++;
+        }
+        _exit(0);
+    }
+    while (wait(0) > 0);
+    long n = 0, eio = 0;
+    for (int k = 0; k < w; k++) n += sh[k].n, eio += sh[k].eio, *bad += sh[k].bad;
+    if (hole) printf("deadusb: errors among others: %s\n", eio > 0 ? "yes" : "no");
+    munmap(sh, 64 * sizeof *sh);
+    return n;
+}
+
+/// UAS: いくつも並べて出るか。読みは 1 つに 5 ms かかる
+static void uas(void) {
+    int bad = 0;
+    printf("deadusb: a disk: %s\n", until("/dev/sda", 1, 20) ? "yes" : "no");
+    printf("deadusb: driver %s, queue_depth %s\n", strrchr(realpath("/sys/block/sda/device/../../../driver", 0) ?: "/?", '/') + 1, get("/sys/block/sda/device/queue_depth"));
+    long one = together("/dev/sda", 1, 2, 0, 0, &bad), eight = together("/dev/sda", 8, 2, 0, 0, &bad);
+    printf("deadusb: reads by 1: %ld, by 8: %ld, %d bad\n", one, eight, bad);
+    bad = 0;
+    long w1 = together("/dev/sda", 1, 2, 1, 0, &bad), w8 = together("/dev/sda", 8, 2, 1, 0, &bad);
+    printf("deadusb: writes by 1: %ld, by 8: %ld, %d bad\n", w1, w8, bad);
+    bad = 0;
+    long h = together("/dev/sda", 8, 4, 0, 1, &bad);
+    printf("deadusb: reads with errors: %ld, %d bad\n", h, bad);
+    bad = 0;
+    long many = together("/dev/sda", 32, 3, 0, 0, &bad);
+    printf("deadusb: reads by 32: %ld, %d bad\n", many, bad);
+    bad = 0;
+    // 1 つ (18 MiB のところ) が、はじめの 1 度は 3 秒答えない: リセットに巻きこまれた、ほかのものも、みな出しなおされる
+    int fd = open("/dev/sda", O_RDWR | O_DIRECT), st;
+    double t = now();
+    if (!fork()) {
+        long r = pread(fd, buf, 4096, 18L << 20);
+        printf("deadusb: the silent one: %ld, %s, after %.1f s\n", r, r == 4096 && *(int *)buf == 18 * 2048 ? "right" : "wrong", now() - t);
+        _exit(0);
+    }
+    long rest = together("/dev/sda", 8, 5, 0, 0, &bad);
+    printf("deadusb: reads beside a silent one: %ld, %d bad\n", rest, bad);
+    while (wait(&st) > 0);
+    close(fd);
+}
+
 int main(void) {
     mount("devtmpfs", "/dev", "devtmpfs", 0, 0);
     if (fcntl(1, F_GETFD) < 0) for (int i = open("/dev/console", O_RDWR); i >= 0 && i < 2;) i = dup(i);
@@ -328,7 +395,7 @@ int main(void) {
     if (end) *end = 0, snprintf(speed, sizeof speed, "/sys/block/%s/speed", path), printf("deadusb: at %s, %s Mb/s\n", strrchr(path, '/') + 1, get(speed));
     int many = strstr(c, "deadusb.files") != 0, r = put("/sys/block/sda/device/timeout", many ? "3\n" : "1\n");
     printf("deadusb: timeout %s s%s%s\n", get("/sys/block/sda/device/timeout"), r ? ": " : "", r ? strerror(-r) : "");
-    many ? files(strstr(c, "root=/dev/sda") != 0, strstr(c, "deadusb.files=long") != 0, strstr(c, "deadusb.files=power") != 0) : strstr(c, "deadusb.cable") ? cable() : strstr(c, "deadusb.ports") ? ports() : raw();
+    many ? files(strstr(c, "root=/dev/sda") != 0, strstr(c, "deadusb.files=long") != 0, strstr(c, "deadusb.files=power") != 0) : strstr(c, "deadusb.cable") ? cable() : strstr(c, "deadusb.ports") ? ports() : strstr(c, "deadusb.uas") ? uas() : raw();
     printf("deadusb: done\n");
     sync();
     reboot(RB_POWER_OFF);

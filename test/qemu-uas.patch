@@ -1,0 +1,207 @@
+QEMU (11.2.0) の USB のディスクに、UAS の箱のくせを足す (test/deadusb.py の uasalt、uasbad と uasmute で使う)。ほかの test/qemu-*.patch と、
+どれが先でもよい
+  usb-uas の bot=on          ほんものの箱のように、口の alternate setting の 0 が Bulk-Only (形だけ: 転送は STALL) で、UAS は 1 (SuperSpeed だけ)
+  usb-storage の uas=1 か 2  alternate setting の 1 で UAS だと言うのに、そこの転送は、STALL (1) か、いつまでも答えない (2)
+  usb-uas のリセット         ディスクに 2 つ以上たのんでいるとき、とりけすのを待つあいだに終わったものに触らない (QEMU の虫)
+  cd qemu-11.2.0 && patch -p1 < qemu-uas.patch && ./configure --target-list=x86_64-softmmu,aarch64-softmmu && ninja -C build
+
+--- a/hw/usb/dev-storage-classic.c
++++ b/hw/usb/dev-storage-classic.c
+@@ -54,6 +54,9 @@
+     s->conf.blk = NULL;
+ 
+     usb_desc_create_serial(dev);
++    if (s->uas) {
++        dev->usb_desc = usb_msd_desc_uas();
++    }
+     usb_desc_init(dev);
+     dev->flags |= (1 << USB_DEV_FLAG_IS_SCSI_STORAGE);
+     scsi_bus_init(&s->bus, sizeof(s->bus), DEVICE(dev),
+@@ -73,6 +76,7 @@
+     DEFINE_BLOCK_ERROR_PROPERTIES(MSDState, conf),
+     DEFINE_PROP_BOOL("removable", MSDState, removable, false),
+     DEFINE_PROP_BOOL("commandlog", MSDState, commandlog, false),
++    DEFINE_PROP_UINT32("uas", MSDState, uas, 0),
+ };
+ 
+ static void usb_msd_class_storage_initfn(ObjectClass *klass, const void *data)
+--- a/hw/usb/dev-storage.c
++++ b/hw/usb/dev-storage.c
+@@ -177,6 +177,47 @@
+     .str   = desc_strings,
+ };
+ 
++/*
++ * aios: uas=1 か 2 は、UAS だと言う (alternate setting の 1) のに、そこでは動かない箱 (SuperSpeed だけ): 1 は転送が STALL、2 は答えない
++ */
++#define UAS_EP(nr, dir, attr) {                                 \
++        .bEndpointAddress = (dir) | (nr),                       \
++        .bmAttributes = USB_ENDPOINT_XFER_BULK,                 \
++        .wMaxPacketSize = 1024,                                 \
++        .bMaxBurst = 15,                                        \
++        .bmAttributes_super = attr,                             \
++        .extra = (uint8_t[]) { 0x04, 0x24, nr, 0x00 },          \
++    }
++
++static USBDescEndpoint uas_eps[] = {
++    UAS_EP(1, USB_DIR_OUT, 0),
++    UAS_EP(2, USB_DIR_IN, 4),
++    UAS_EP(3, USB_DIR_IN, 4),
++    UAS_EP(4, USB_DIR_OUT, 4),
++};
++
++const USBDesc *usb_msd_desc_uas(void)
++{
++    static USBDescIface ifs[2];
++    static USBDescConfig conf;
++    static USBDescDevice super;
++    static USBDesc both;
++
++    ifs[0] = ifs[1] = desc_iface_super;
++    ifs[1].bAlternateSetting = 1;
++    ifs[1].bInterfaceProtocol = 0x62;
++    ifs[1].bNumEndpoints = 4;
++    ifs[1].eps = uas_eps;
++    conf = desc_device_super.confs[0];
++    conf.nif = 2;
++    conf.ifs = ifs;
++    super = desc_device_super;
++    super.confs = &conf;
++    both = desc;
++    both.super = &super;
++    return &both;
++}
++
+ static void usb_msd_packet_complete(MSDState *s, int status)
+ {
+     USBPacket *p = s->packet;
+@@ -408,6 +449,10 @@
+         p->status = USB_RET_STALL;
+         return;
+     }
++    if (dev->altsetting[0] == 1) {
++        p->status = s->uas == 2 ? USB_RET_NAK : USB_RET_STALL;
++        return;
++    }
+ 
+     switch (p->pid) {
+     case USB_TOKEN_OUT:
+--- a/hw/usb/dev-uas.c
++++ b/hw/usb/dev-uas.c
+@@ -117,6 +117,7 @@
+ 
+ struct UASDevice {
+     USBDevice                 dev;
++    bool                      bot;
+     SCSIBus                   bus;
+     QEMUBH                    *status_bh;
+     QTAILQ_HEAD(, UASStatus)  results;
+@@ -649,12 +650,17 @@
+ static void usb_uas_handle_reset(USBDevice *dev)
+ {
+     UASDevice *uas = USB_UAS(dev);
+-    UASRequest *req, *nreq;
++    UASRequest *req;
+     UASStatus *st, *nst;
+ 
+     trace_usb_uas_reset(dev->addr);
+-    QTAILQ_FOREACH_SAFE(req, &uas->requests, next, nreq) {
+-        scsi_req_cancel(req->req);
++    /* Cancelling one waits for the disk, and that can finish (and free) others */
++again:
++    QTAILQ_FOREACH(req, &uas->requests, next) {
++        if (req->req->enqueued) {
++            scsi_req_cancel(req->req);
++            goto again;
++        }
+     }
+     QTAILQ_FOREACH_SAFE(st, &uas->results, next, nst) {
+         QTAILQ_REMOVE(&uas->results, st, next);
+@@ -840,6 +846,10 @@
+     UASRequest *req;
+     int length;
+ 
++    if (uas->bot && dev->altsetting[0] == 0) {
++        p->status = USB_RET_STALL;
++        return;
++    }
+     switch (p->ep->nr) {
+     case UAS_PIPE_ID_COMMAND:
+         length = MIN(sizeof(iu), p->iov.size);
+@@ -948,12 +958,53 @@
+     qemu_bh_delete(uas->status_bh);
+ }
+ 
++/*
++ * aios: bot=on は、ほんものの箱のように、口の alternate setting の 0 が Bulk-Only (形だけ: 転送は STALL) で、UAS は 1 番 (SuperSpeed だけ)
++ */
++static const USBDesc *usb_uas_desc_bot(void)
++{
++    static USBDescIface ifs[2];
++    static USBDescConfig conf;
++    static USBDescDevice super;
++    static USBDesc both;
++    static USBDescEndpoint eps[] = {
++        {
++            .bEndpointAddress      = USB_DIR_IN | UAS_PIPE_ID_DATA_IN,
++            .bmAttributes          = USB_ENDPOINT_XFER_BULK,
++            .wMaxPacketSize        = 1024,
++            .bMaxBurst             = 15,
++        },{
++            .bEndpointAddress      = USB_DIR_OUT | UAS_PIPE_ID_DATA_OUT,
++            .bmAttributes          = USB_ENDPOINT_XFER_BULK,
++            .wMaxPacketSize        = 1024,
++            .bMaxBurst             = 15,
++        },
++    };
++
++    ifs[0] = ifs[1] = desc_iface_super;
++    ifs[0].bInterfaceProtocol = 0x50;
++    ifs[0].bNumEndpoints = 2;
++    ifs[0].eps = eps;
++    ifs[1].bAlternateSetting = 1;
++    conf = desc_device_super.confs[0];
++    conf.nif = 2;
++    conf.ifs = ifs;
++    super = desc_device_super;
++    super.confs = &conf;
++    both = desc;
++    both.super = &super;
++    return &both;
++}
++
+ static void usb_uas_realize(USBDevice *dev, Error **errp)
+ {
+     UASDevice *uas = USB_UAS(dev);
+     DeviceState *d = DEVICE(dev);
+ 
+     usb_desc_create_serial(dev);
++    if (uas->bot) {
++        dev->usb_desc = usb_uas_desc_bot();
++    }
+     usb_desc_init(dev);
+     if (d->hotplugged) {
+         uas->dev.auto_attach = 0;
+@@ -979,6 +1030,7 @@
+ 
+ static const Property uas_properties[] = {
+     DEFINE_PROP_UINT32("log-scsi-req", UASDevice, requestlog, 0),
++    DEFINE_PROP_BOOL("bot", UASDevice, bot, false),
+ };
+ 
+ static void usb_uas_class_initfn(ObjectClass *klass, const void *data)
+--- a/include/hw/usb/msd.h
++++ b/include/hw/usb/msd.h
+@@ -41,6 +41,7 @@
+     bool commandlog;
+     SCSIDevice *scsi_dev;
+     bool needs_reset;
++    uint32_t uas;
+ };
+ 
+ typedef struct MSDState MSDState;
+@@ -53,3 +54,4 @@
+ void usb_msd_request_cancelled(SCSIRequest *req);
+ void *usb_msd_load_request(QEMUFile *f, SCSIRequest *req);
+ void usb_msd_handle_reset(USBDevice *dev);
++const USBDesc *usb_msd_desc_uas(void);

@@ -116,6 +116,8 @@ const TRB_IDT: u32 = 1 << 6;
 /// Reset Endpoint の Transfer State Preserve (data toggle をそのままに: やわらかく)
 const TRB_TSP: u32 = 1 << 9;
 const DIR_IN: u32 = 1 << 16;
+/// stream の context の SCT: その stream の転送のリング (primary の表の)
+const SCT_PRIMARY: u32 = 1 << 1;
 /// 完了の番号: うまくいった、短い
 const CC_SUCCESS: u32 = 1;
 const CC_BABBLE: u32 = 3;
@@ -130,6 +132,8 @@ const CC_STOPPED_SHORT: u32 = 28;
 const SOFT_RETRIES: u8 = 3;
 /// コマンドの答えがなかった (完了の番号ではない)
 const NO_ANSWER: u32 = 0;
+/// stream を使うとおかしくなるもの (vendor と device。Linux の XHCI_BROKEN_STREAMS: Fresco Logic、Etron、VIA、ASMedia 1042)
+const BROKEN_STREAMS: [(u16, u16); 6] = [(0x1b73, 0x1000), (0x1b73, 0x1009), (0x1b6f, 0x7023), (0x1b6f, 0x7052), (0x1106, 0x3432), (0x1b21, 0x1042)];
 
 /// 1 ページのリングの TRB の数 (最後はリングの先頭へもどる Link)
 const RING_TRBS: usize = PAGE / 16;
@@ -169,11 +173,25 @@ impl Ring {
             };
             r.segs.push((b as *mut u32, v2p(b as usize) as u64));
         }
-        for k in 0..n {
-            let next = r.segs[(k + 1) % n].1;
-            r.write(k, RING_TRBS - 1, [lo(next), hi(next), 0, TRB_LINK << 10 | if k == n - 1 { TRB_TC } else { 0 }]);
-        }
+        r.link();
         Some(r)
+    }
+
+    fn link(&self) {
+        let n = self.segs.len();
+        for k in 0..n {
+            let next = self.segs[(k + 1) % n].1;
+            self.write(k, RING_TRBS - 1, [lo(next), hi(next), 0, TRB_LINK << 10 | if k == n - 1 { TRB_TC } else { 0 }]);
+        }
+    }
+
+    /// 作ったときのように (閉じた端点を、また開くとき)
+    fn rewind(&mut self) {
+        for &(b, _) in &self.segs {
+            unsafe { core::ptr::write_bytes(b as *mut u8, 0, PAGE) };
+        }
+        (self.seg, self.enq, self.cycle) = (0, 0, 1);
+        self.link();
     }
 
     /// はじめの segment の物理番地 (端点の context と CRCR が指す)
@@ -192,6 +210,21 @@ impl Ring {
         self.segs.len() * (RING_TRBS - 1)
     }
 
+    /// この segment ののこりを使わずに、次の segment へ: いまのところに Link を置く。のこりは、次にまわってきたときに古いものを読まないよう、
+    /// この周の cycle にしておく。(No-Op を並べてもよいはずだが、QEMU は長さ 0 の転送として装置に送ってしまう)
+    fn skip(&mut self) {
+        let (seg, at, last) = (self.seg, self.enq, self.seg + 1 == self.segs.len());
+        for i in at + 1..RING_TRBS - 1 {
+            self.write(seg, i, [0, 0, 0, TRB_NOOP << 10 | self.cycle]);
+        }
+        let next = self.segs[if last { 0 } else { seg + 1 }].1;
+        for i in [RING_TRBS - 1, at] {
+            self.write(seg, i, [lo(next), hi(next), 0, TRB_LINK << 10 | if last { TRB_TC } else { 0 } | self.cycle]);
+        }
+        (self.enq, self.seg) = (0, if last { 0 } else { seg + 1 });
+        self.cycle ^= last as u32;
+    }
+
     /// 次に置くところ (cycle つき: Set TR Dequeue Pointer に)
     fn next(&self) -> u64 {
         self.segs[self.seg].1 + (self.enq * 16) as u64 | self.cycle as u64
@@ -201,12 +234,21 @@ impl Ring {
         self.write_at(unsafe { self.segs[seg].0.add(i * 4) }, t);
     }
 
+    /// 物理番地 at の TRB
+    fn trb(&self, at: u64) -> Option<*mut u32> {
+        let &(b, pa) = self.segs.iter().find(|s| at >= s.1 && at < s.1 + PAGE as u64)?;
+        Some(unsafe { b.add((at - pa) as usize / 4) })
+    }
+
+    /// 置いた TRB の cycle
+    fn cycle_of(&self, at: u64) -> u32 {
+        self.trb(at).map_or(0, |p| unsafe { read_volatile(p.add(3)) } & 1)
+    }
+
     /// 置いた TRB を No-Op に (cycle だけのこす: Linux の trb_to_noop)
     fn noop(&self, at: u64) {
-        let Some(&(b, pa)) = self.segs.iter().find(|s| at >= s.1 && at < s.1 + PAGE as u64) else { return };
-        let p = unsafe { b.add((at - pa) as usize / 4) };
-        let c = unsafe { read_volatile(p.add(3)) } & 1;
-        self.write_at(p, [0, 0, 0, TRB_NOOP << 10 | c]);
+        let Some(p) = self.trb(at) else { return };
+        self.write_at(p, [0, 0, 0, TRB_NOOP << 10 | self.cycle_of(at)]);
     }
 
     fn write_at(&self, p: *mut u32, t: [u32; 4]) {
@@ -282,7 +324,53 @@ struct Intr {
 /// 端点をみな開く)
 struct Ep {
     dci: u32,
-    ring: Ring,
+    /// リング。stream (1 つの端点の中の、番号つきの転送の列: uas.rs) を使う端点なら、1 番から番号ごとに
+    rings: Vec<Ring>,
+    /// stream の context の表 (1 ページ。使わなければ null)
+    streams: *mut u8,
+}
+
+impl Ep {
+    /// stream (なければ 0) の数だけ、pages ページのリングを
+    fn new(dci: u32, streams: u16, pages: usize) -> Option<Ep> {
+        let mut e = Ep { dci, rings: Vec::new(), streams: core::ptr::null_mut() };
+        for _ in 0..streams.max(1) {
+            match Ring::with(pages) {
+                Some(r) => e.rings.push(r),
+                None => {
+                    e.free();
+                    return None;
+                }
+            }
+        }
+        if streams != 0 {
+            match crate::kalloc::alloc() {
+                Some(t) => e.streams = t,
+                None => {
+                    e.free();
+                    return None;
+                }
+            }
+        }
+        Some(e)
+    }
+
+    fn fits(&self, streams: u16, pages: usize) -> bool {
+        self.streams.is_null() == (streams == 0) && self.rings.len() == streams.max(1) as usize && self.rings[0].segs.len() == pages
+    }
+
+    fn ring(&mut self, stream: u16) -> Option<&mut Ring> {
+        self.rings.get_mut((stream as usize).saturating_sub(1))
+    }
+
+    fn free(self) {
+        for r in &self.rings {
+            r.free();
+        }
+        if !self.streams.is_null() {
+            crate::kalloc::free(self.streams);
+        }
+    }
 }
 
 struct Dev {
@@ -296,6 +384,9 @@ struct Dev {
     hub: Option<(u8, u32)>,
     intrs: Vec<Intr>,
     eps: Vec<Ep>,
+    /// 閉じた端点のページ: リセットか CLEAR_HALT のあと、また開くときに使う。ディスク (root かもしれない) をもどすのは、メモリの足りない
+    /// とき (書き出さないとメモリが空かない) かもしれないので、放して、とりなおさない
+    spare: Vec<Ep>,
 }
 
 struct Hc {
@@ -316,6 +407,10 @@ struct Hc {
     protos: Vec<(u8, u32, u32)>,
     ltc: bool,
     ppc: bool,
+    /// 1 つの端点の stream の数の上限 (0 は、使えない)
+    streams: u16,
+    /// 端点を止めると、stream の続きの場所を忘れる (QEMU: resync)
+    forgets: bool,
     /// コマンドや制御転送を待つあいだに読んだ、ほかのイベント (あとで service が)
     pending: VecDeque<[u32; 4]>,
     /// 出した転送 (usbfs と usbstor)
@@ -334,6 +429,8 @@ struct Xfer {
     done: fn(u64, i32, usize),
     slot: u32,
     dci: u32,
+    /// stream の番号 (0 は、使わない)
+    stream: u16,
     /// TRB の物理番地と運ぶ長さ (Setup と Status は 0)
     trbs: Vec<(u64, u32)>,
     after: u64,
@@ -342,6 +439,19 @@ struct Xfer {
     short: Option<usize>,
     /// 送りそこねて、続きから出しなおした数
     soft: u8,
+}
+
+impl Xfer {
+    /// 端点を止めたときのイベントが言う、止まるまでに運んだ長さ
+    fn stopped(&self, e: &[u32; 4]) -> usize {
+        let (n, j) = ((e[2] & 0xff_ffff) as usize, self.trbs.iter().position(|t| t.0 == ptr(e)));
+        match (cc(e), j) {
+            // 長さは、のこりでなく運んだ数 (EDTLA)
+            (CC_STOPPED_SHORT, _) => n,
+            (CC_STOPPED, Some(j)) => self.trbs[..j].iter().map(|t| t.1 as usize).sum::<usize>() + (self.trbs[j].1 as usize).saturating_sub(n),
+            _ => 0,
+        }
+    }
 }
 
 fn typ(e: &[u32; 4]) -> u32 {
@@ -482,16 +592,68 @@ impl Hc {
         !matches!(r, Err(NO_ANSWER | CC_ABORTED)) || self.dead && r32(self.op + USBSTS) & STS_HCH != 0
     }
 
+    /// これから閉じる端点を 1 度だけ止めて、出ている転送を、みなとりやめる (1 つずつ cancel すると、そのたびに、のこりがまた動きだす)
+    fn flush(&mut self, slot: u32, dci: u32, status: i64) {
+        let left = |hc: &Hc| hc.xfers.iter().position(|x| (x.slot, x.dci) == (slot, dci));
+        if left(self).is_none() {
+            return;
+        }
+        let r = self.command([0, 0, 0, TRB_STOP_EP << 10 | dci << 16 | slot << 24]);
+        if !self.settled(&r) {
+            self.died();
+        }
+        // 止めるまでに終わったものは、そのとおりに
+        let mine = |e: &[u32; 4]| typ(e) == EV_TRANSFER && e[3] >> 24 == slot && (e[3] >> 16) & 0x1f == dci;
+        let mut stopped = None;
+        while let Some(e) = self.pending.iter().position(mine).and_then(|k| self.pending.remove(k)) {
+            let at = self.xfers.iter().position(|x| (x.slot, x.dci) == (slot, dci) && x.trbs.iter().any(|t| t.0 == ptr(&e)));
+            match (cc(&e), at) {
+                (CC_SUCCESS | CC_SHORT, _) => {
+                    self.xfer_event(&e);
+                }
+                (CC_STOPPED | CC_STOPPED_INVALID | CC_STOPPED_SHORT, Some(i)) => stopped = Some((self.xfers[i].id, self.xfers[i].stopped(&e))),
+                (c, Some(i)) => self.finish(i, errno(c), 0),
+                _ => {}
+            }
+        }
+        while let Some(i) = left(self) {
+            let id = self.xfers[i].id;
+            self.finish(i, status, stopped.filter(|s| s.0 == id).map_or(0, |s| s.1));
+        }
+    }
+
     /// 止まった端点をもどし、しくじった TD をとばして after から (Linux の xhci_handle_halted_endpoint)
-    fn unhalt(&mut self, slot: u32, dci: u32, after: u64) {
+    fn unhalt(&mut self, slot: u32, dci: u32, stream: u16, after: u64) {
         let _ = self.command([0, 0, 0, TRB_RESET_EP << 10 | dci << 16 | slot << 24]);
-        let _ = self.command([lo(after), hi(after), 0, TRB_SET_DEQ << 10 | dci << 16 | slot << 24]);
+        self.set_deq(slot, dci, stream, after);
+    }
+
+    /// 止まっている端点 (の stream) を、after から (Set TR Dequeue Pointer。stream なら、context と同じく SCT も)
+    fn set_deq(&mut self, slot: u32, dci: u32, stream: u16, after: u64) {
+        let sct = if stream != 0 { SCT_PRIMARY } else { 0 };
+        let _ = self.command([lo(after) | sct, hi(after), (stream as u32) << 16, TRB_SET_DEQ << 10 | dci << 16 | slot << 24]);
+    }
+
+    /// 端点のドアベルを鳴らす。stream を使う端点なら、転送の出ている stream のみなに (止まると、みな止まる: Linux の
+    /// ring_doorbell_for_active_rings)
+    fn bell(&self, slot: u32, dci: u32) {
+        let db = self.db + 4 * slot as usize;
+        let mut seen = 0u64;
+        for s in self.xfers.iter().filter(|x| x.slot == slot && x.dci == dci && x.stream != 0).map(|x| x.stream) {
+            if seen & 1 << (s & 63) == 0 {
+                seen |= 1 << (s & 63);
+                w32(db, dci | (s as u32) << 16);
+            }
+        }
+        if !self.at(slot).is_some_and(|d| self.devs[d].eps.iter().any(|e| e.dci == dci && !e.streams.is_null())) {
+            w32(db, dci);
+        }
     }
 
     /// 送りそこねて止まった端点を、同じ TD の続きから (Linux の EP_SOFT_RESET)
     fn soft_retry(&mut self, slot: u32, dci: u32) {
         let _ = self.command([0, 0, 0, TRB_RESET_EP << 10 | TRB_TSP | dci << 16 | slot << 24]);
-        w32(self.db + 4 * slot as usize, dci);
+        self.bell(slot, dci);
     }
 
     /// 続きから出しなおしてよいしくじりか (TT の下のものは、data toggle が分からなくなるのでしない)
@@ -500,19 +662,46 @@ impl Hc {
     }
 
     /// 止めた端点 (Stop Endpoint のあと) から TD を外す: TRB を No-Op に、止まったところがその中なら Set TR Dequeue Pointer で次へ
-    fn drop_td(&mut self, slot: u32, dci: u32, trbs: &[u64], after: u64) {
+    fn drop_td(&mut self, slot: u32, dci: u32, stream: u16, trbs: &[u64], after: u64) {
         let Some(d) = self.at(slot) else { return };
-        let dev = &self.devs[d];
-        if let Some(ring) = if dci == 1 { Some(&dev.ep0) } else { dev.eps.iter().find(|e| e.dci == dci).map(|e| &e.ring) } {
+        // 止まったところ (output の context か、stream の context の TR Dequeue Pointer)
+        let mut p = unsafe { self.devs[d].out.add(dci as usize * self.csz + 8) } as *const u32;
+        let dev = &mut self.devs[d];
+        let ring = match dci {
+            1 => Some(&mut dev.ep0),
+            _ => dev.eps.iter_mut().find(|e| e.dci == dci).and_then(|e| {
+                if stream != 0 {
+                    p = unsafe { e.streams.add(16 * stream as usize) } as *const u32;
+                }
+                e.ring(stream)
+            }),
+        };
+        if let Some(ring) = ring {
             for &t in trbs {
                 ring.noop(t);
             }
         }
-        // 止まったところ (output の context の TR Dequeue Pointer)
-        let p = unsafe { dev.out.add(dci as usize * self.csz) } as *const u32;
-        let deq = unsafe { read_volatile(p.add(2)) as u64 | (read_volatile(p.add(3)) as u64) << 32 } & !0xf;
+        let deq = unsafe { read_volatile(p) as u64 | (read_volatile(p.add(1)) as u64) << 32 } & !0xf;
         if trbs.contains(&deq) {
-            let _ = self.command([lo(after), hi(after), 0, TRB_SET_DEQ << 10 | dci << 16 | slot << 24]);
+            self.set_deq(slot, dci, stream, after);
+        }
+    }
+
+    /// QEMU の hcd-xhci は、端点を止めると、stream ごとの続きの場所を忘れて、stream の context から読みなおす。そこには、もう終わった転送が
+    /// のこっていることがあり、cycle も見ない (いつも 1) ので、リングをまわったあとは、前の周のものをもう一度運んでしまう。どの stream にも、
+    /// まだ終わっていない転送 (なければ、次に置くところ) からだと言いなおす。(ほんもののコントローラには言わない: 途中まで運んだものがある)
+    fn resync(&mut self, slot: u32, dci: u32) {
+        let Some(d) = self.at(slot).filter(|_| self.forgets) else { return };
+        let Some(e) = self.devs[d].eps.iter().find(|e| e.dci == dci && !e.streams.is_null()) else { return };
+        // (終わったという知らせを、まだ読んでいないものは、終わっている)
+        let over = |x: &Xfer| self.pending.iter().any(|e| typ(e) == EV_TRANSFER && !matches!(cc(e), CC_STOPPED | CC_STOPPED_INVALID | CC_STOPPED_SHORT) && x.trbs.iter().any(|t| t.0 == ptr(e)));
+        let from = |(s, ring): (u16, &Ring)| {
+            let x = self.xfers.iter().find(|x| (x.slot, x.dci, x.stream) == (slot, dci, s) && !over(x));
+            (s, x.map_or(ring.next(), |x| x.trbs[0].0 | ring.cycle_of(x.trbs[0].0) as u64))
+        };
+        let all: Vec<(u16, u64)> = (1u16..).zip(&e.rings).map(from).collect();
+        for (s, at) in all {
+            self.set_deq(slot, dci, s, at);
         }
     }
 
@@ -597,12 +786,16 @@ impl Hc {
     }
 
     /// usbfs が使う端点を開く (Configure Endpoint。Linux は SET_CONFIGURATION のときに口の端点をみな: usb_hcd_alloc_bandwidth
-    /// と xhci_endpoint_init)。bulk のリングは大きな転送のために 16 ページ
-    fn open_ep(&mut self, d: usize, ep: u8, (attr, wmps, interval): (u8, u16, u8), cds: &[Vec<u8>]) -> Result<(), i64> {
+    /// と xhci_endpoint_init)。bulk のリングは大きな転送のために 16 ページ。streams が 0 でなければ、その数の stream つきで
+    /// (Linux の xhci_alloc_streams)
+    fn open_ep(&mut self, d: usize, ep: u8, (attr, wmps, interval): (u8, u16, u8), streams: u16, cds: &[Vec<u8>]) -> Result<(), i64> {
         let dci = dci_of(ep);
         let dev = &self.devs[d];
-        if dev.eps.iter().any(|e| e.dci == dci) {
-            return Ok(());
+        if let Some(e) = dev.eps.iter().find(|e| e.dci == dci) {
+            return if e.streams.is_null() == (streams == 0) && e.rings.len() == streams.max(1) as usize { Ok(()) } else { Err(-EINVAL) };
+        }
+        if streams > self.streams {
+            return Err(-EOPNOTSUPP);
         }
         if dev.intrs.iter().any(|x| x.dci == dci) {
             return Err(-EBUSY);
@@ -612,8 +805,32 @@ impl Hc {
         if kind == 1 {
             return Err(-EOPNOTSUPP);
         }
-        let ring = Ring::with(if kind == 2 { 16 } else { 1 }).ok_or(-ENOMEM)?;
         let speed = dev.at.speed;
+        // (stream は Linux と同じ 2 ページ)
+        let pages = if kind != 2 { 1 } else if streams == 0 { 16 } else { 2 };
+        let spare = &mut self.devs[d].spare;
+        let e = match spare.iter().position(|e| e.dci == dci).map(|i| spare.swap_remove(i)) {
+            Some(mut e) if e.fits(streams, pages) => {
+                e.rings.iter_mut().for_each(Ring::rewind);
+                e
+            }
+            old => {
+                old.into_iter().for_each(Ep::free);
+                Ep::new(dci, streams, pages).ok_or(-ENOMEM)?
+            }
+        };
+        // stream の context の表: 番号ごとに、リングのはじめ (0 番は使わない)。端点の context が指すのは、リングでなくこの表
+        let (mut deq, mut most) = (e.rings[0].pa() | 1, 0);
+        if streams != 0 {
+            let t = e.streams;
+            unsafe { core::ptr::write_bytes(t, 0, PAGE) };
+            for (k, r) in e.rings.iter().enumerate() {
+                unsafe { write_volatile((t as *mut u64).add(2 * (k + 1)), r.pa() | SCT_PRIMARY as u64 | 1) };
+            }
+            deq = v2p(t as usize) as u64;
+            // 表の大きさは 2 の (MaxPStreams + 1) 乗。LSA (表は 1 段)
+            most = ((streams as u32 + 1).next_power_of_two().max(4).ilog2() - 1) << 10 | 1 << 15;
+        }
         // HS の割り込みは 1 マイクロフレームに 1 + mult 個 (Max Burst)。1 つの間隔に運ぶ長さ (Max ESIT Payload)
         let (mps, mult) = ((wmps & 0x7ff) as u32, ((wmps >> 11) & 3) as u32);
         let burst = if speed == SPEED_HIGH && kind == 3 {
@@ -629,20 +846,20 @@ impl Hc {
         let w = |p: *mut u32, k: usize, v: u32| unsafe { write_volatile(p.add(k), v) };
         w(self.ctx(d, 0), 1, 1 | 1 << dci);
         self.slot_ctx(d, self.last_dci(d).max(dci));
-        let e = self.ctx(d, 1 + dci as usize);
-        w(e, 0, if kind == 3 { ep_interval(speed, interval) << 16 } else { 0 });
-        w(e, 1, 3 << 1 | (kind | (ep >> 7) as u32 * 4) << 3 | burst << 8 | mps << 16);
-        w(e, 2, lo(ring.pa()) | 1);
-        w(e, 3, hi(ring.pa()));
-        w(e, 4, esit | esit << 16);
+        let x = self.ctx(d, 1 + dci as usize);
+        w(x, 0, if kind == 3 { ep_interval(speed, interval) << 16 } else { 0 } | most);
+        w(x, 1, 3 << 1 | (kind | (ep >> 7) as u32 * 4) << 3 | burst << 8 | mps << 16);
+        w(x, 2, lo(deq));
+        w(x, 3, hi(deq));
+        w(x, 4, esit | esit << 16);
         let r = self.configure(d);
         if r.is_err() {
             if self.settled(&r) {
-                ring.free();
+                e.free();
             }
             return Err(-EIO);
         }
-        self.devs[d].eps.push(Ep { dci, ring });
+        self.devs[d].eps.push(e);
         Ok(())
     }
 
@@ -678,18 +895,21 @@ impl Hc {
                 self.finish(i, 0, n);
             }
             c => {
-                let (id, actual, after, ctrl, soft) = (x.id, x.short.map_or(got, |s| s.min(got)), x.after, x.ctrl, x.soft);
+                let (id, actual, after, ctrl, soft, stream) = (x.id, x.short.map_or(got, |s| s.min(got)), x.after, x.ctrl, x.soft, x.stream);
                 if !ctrl && self.is_soft(slot, c, soft) {
                     self.xfers[i].soft += 1;
                     self.soft_retry(slot, dci);
                     return true;
                 }
                 // 止まった端点をもどし、この TD をとばす。つづきの転送のためにドアベルも
-                self.unhalt(slot, dci, after);
+                self.unhalt(slot, dci, stream, after);
                 if let Some(i) = self.xfers.iter().position(|x| x.id == id) {
                     self.finish(i, errno(c), actual);
                 }
-                w32(self.db + 4 * slot as usize, dci);
+                if stream != 0 {
+                    self.resync(slot, dci);
+                }
+                self.bell(slot, dci);
             }
         }
         true
@@ -824,9 +1044,7 @@ impl Hcd for Hc {
                 x.ring.free();
                 crate::kalloc::free(x.buf);
             }
-            for x in dev.eps.drain(..).filter(|_| free) {
-                x.ring.free();
-            }
+            dev.spare.extend(dev.eps.drain(..).filter(|_| free));
             let in_pa = self.address_ctx(d);
             let at = self.cmd.push([lo(in_pa), hi(in_pa), 0, TRB_ADDRESS_DEVICE << 10 | id << 24]);
             self.slow = Some((at, None));
@@ -876,7 +1094,7 @@ impl Hcd for Hc {
             return Err("no memory");
         };
         unsafe { write_volatile(self.dcbaa.add(slot as usize), v2p(out as usize) as u64) };
-        self.devs.push(Dev { slot, ep0, out, in_ctx, at: at.clone(), hub: None, intrs: Vec::new(), eps: Vec::new() });
+        self.devs.push(Dev { slot, ep0, out, in_ctx, at: at.clone(), hub: None, intrs: Vec::new(), eps: Vec::new(), spare: Vec::new() });
         let in_pa = self.address_ctx(self.devs.len() - 1);
         if self.command_rest([lo(in_pa), hi(in_pa), 0, TRB_ADDRESS_DEVICE << 10 | slot << 24], true).is_err() {
             self.remove(slot);
@@ -934,8 +1152,8 @@ impl Hcd for Hc {
             x.ring.free();
             crate::kalloc::free(x.buf);
         }
-        for x in dev.eps {
-            x.ring.free();
+        for x in dev.eps.into_iter().chain(dev.spare) {
+            x.free();
         }
         dev.ep0.free();
         crate::kalloc::free(dev.in_ctx);
@@ -969,7 +1187,7 @@ impl Hcd for Hc {
                 // 答えない装置: 止めて、この TD を外す (Linux の usb_kill_urb。あとから buf に書かれて、次の転送の中身とまざらないように)
                 let _ = self.command([0, 0, 0, TRB_STOP_EP << 10 | 1 << 16 | id << 24]);
                 self.pending.retain(|e| !mine(e));
-                self.drop_td(id, 1, &trbs, after);
+                self.drop_td(id, 1, 0, &trbs, after);
                 w32(self.db + 4 * id as usize, 1);
                 return Err(-ETIMEDOUT);
             };
@@ -978,7 +1196,7 @@ impl Hcd for Hc {
                 CC_SUCCESS | CC_SHORT | CC_STOPPED | CC_STOPPED_INVALID | CC_STOPPED_SHORT => continue,
                 c => {
                     // 止まった端点 0 をもどす (SET_IDLE を STALL するマウスなど)
-                    self.unhalt(id, 1, after);
+                    self.unhalt(id, 1, 0, after);
                     w32(self.db + 4 * id as usize, 1);
                     return Err(errno(c));
                 }
@@ -1044,10 +1262,10 @@ impl Hcd for Hc {
         let d = self.at(id).ok_or(-ENODEV)?;
         let dci = if u.ep & 0xf == 0 { 1 } else { dci_of(u.ep) };
         if dci != 1 {
-            self.open_ep(d, u.ep, u.desc, cds)?;
+            self.open_ep(d, u.ep, u.desc, u.stream.1, cds)?;
         }
-        let (db, csz) = (self.db, self.csz);
-        let busy: usize = self.xfers.iter().filter(|x| x.slot == id && x.dci == dci).map(|x| x.trbs.len()).sum();
+        let ((stream, _), db, csz) = (u.stream, self.db, self.csz);
+        let busy: usize = self.xfers.iter().filter(|x| x.slot == id && x.dci == dci && x.stream == stream).map(|x| x.trbs.len()).sum();
         let dev = &mut self.devs[d];
         // 端点の最大のパケット (output の context から: TD Size を数える)
         let mps = (unsafe { read_volatile((dev.out.add(dci as usize * csz) as *const u32).add(1)) } >> 16).max(1) as usize;
@@ -1055,9 +1273,20 @@ impl Hcd for Hc {
         let chunks = segs.len();
         let zero = u.zero && !ctrl && !input && u.len > 0 && u.len % mps == 0;
         let need = if ctrl { chunks + 2 } else { chunks.max(1) + zero as usize };
-        let ring = if dci == 1 { &mut dev.ep0 } else { &mut dev.eps.iter_mut().find(|e| e.dci == dci).ok_or(-EINVAL)?.ring };
-        if busy + need + 1 > ring.size() {
+        let ring = if dci == 1 { &mut dev.ep0 } else { dev.eps.iter_mut().find(|e| e.dci == dci).and_then(|e| e.ring(stream)).ok_or(-EINVAL)? };
+        // パケットの倍数でないところで切れるかたまりが、Link をまたぐと、うまく運べないコントローラがある (Linux の xhci_align_td は、そこを
+        // 写す): またぐなら、次の segment から
+        let mut at = 0;
+        let odd = !ctrl && segs.iter().take(chunks.saturating_sub(1)).any(|s| {
+            at += s.1;
+            at % mps != 0
+        });
+        let pad = if odd && ring.enq + need > RING_TRBS - 1 { RING_TRBS - 1 - ring.enq } else { 0 };
+        if busy + pad + need + 1 > ring.size() {
             return Err(-ENOMEM);
+        }
+        if pad > 0 {
+            ring.skip();
         }
         let mut trbs = Vec::new();
         if let Some(s) = u.setup {
@@ -1095,9 +1324,9 @@ impl Hcd for Hc {
             trbs.push((ring.push([0, 0, 0, TRB_NORMAL << 10 | TRB_IOC | if input { TRB_ISP } else { 0 }]), 0));
         }
         let after = ring.next();
-        self.xfers.push(Xfer { id: u.id, done: u.done, slot: id, dci, trbs, after, ctrl, short: None, soft: 0 });
+        self.xfers.push(Xfer { id: u.id, done: u.done, slot: id, dci, stream, trbs, after, ctrl, short: None, soft: 0 });
         barrier();
-        w32(db + 4 * id as usize, dci);
+        w32(db + 4 * id as usize, dci | (stream as u32) << 16);
         Ok(())
     }
 
@@ -1105,7 +1334,7 @@ impl Hcd for Hc {
     /// Pointer で次の TD へ。ドアベルでつづきを
     fn cancel(&mut self, urb: u64, status: i64) -> bool {
         let Some(x) = self.xfers.iter().find(|x| x.id == urb) else { return false };
-        let (slot, dci, trbs, after) = (x.slot, x.dci, x.trbs.clone(), x.after);
+        let (slot, dci, stream, trbs, after) = (x.slot, x.dci, x.stream, x.trbs.clone(), x.after);
         let r = self.command([0, 0, 0, TRB_STOP_EP << 10 | dci << 16 | slot << 24]);
         // 止められないなら、中身のページにまだ書くかもしれない: コントローラごと止める (Linux と同じ)
         if !self.settled(&r) {
@@ -1115,16 +1344,13 @@ impl Hcd for Hc {
         let (mut stopped, mut k) = (0, 0);
         while k < self.pending.len() {
             let e = self.pending[k];
-            let Some(j) = trbs.iter().position(|t| t.0 == ptr(&e)).filter(|_| typ(&e) == EV_TRANSFER) else {
+            if typ(&e) != EV_TRANSFER || !trbs.iter().any(|t| t.0 == ptr(&e)) {
                 k += 1;
                 continue;
-            };
+            }
             self.pending.remove(k);
             match cc(&e) {
-                // 長さは、のこりでなく運んだ数 (EDTLA)
-                CC_STOPPED_SHORT => stopped = (e[2] & 0xff_ffff) as usize,
-                CC_STOPPED => stopped = trbs[..j].iter().map(|t| t.1 as usize).sum::<usize>() + (trbs[j].1 as usize).saturating_sub((e[2] & 0xff_ffff) as usize),
-                CC_STOPPED_INVALID => {}
+                CC_STOPPED | CC_STOPPED_INVALID | CC_STOPPED_SHORT => stopped = self.xfers.iter().find(|x| x.id == urb).map_or(0, |x| x.stopped(&e)),
                 _ => {
                     self.xfer_event(&e);
                 }
@@ -1132,13 +1358,20 @@ impl Hcd for Hc {
         }
         if self.xfers.iter().any(|x| x.id == urb) {
             let at: Vec<u64> = trbs.iter().map(|t| t.0).collect();
-            self.drop_td(slot, dci, &at, after);
+            self.drop_td(slot, dci, stream, &at, after);
         }
         if let Some(i) = self.xfers.iter().position(|x| x.id == urb) {
             self.finish(i, status, stopped);
         }
-        w32(self.db + 4 * slot as usize, dci);
+        if stream != 0 {
+            self.resync(slot, dci);
+        }
+        self.bell(slot, dci);
         true
+    }
+
+    fn streams(&self) -> u16 {
+        self.streams
     }
 
     fn queued(&self, id: u32, ep: u8) -> bool {
@@ -1152,8 +1385,8 @@ impl Hcd for Hc {
         if drop.is_empty() {
             return;
         }
-        while let Some(urb) = self.xfers.iter().find(|x| x.slot == id && drop.contains(&x.dci)).map(|x| x.id) {
-            self.cancel(urb, -ESHUTDOWN);
+        for &dci in &drop {
+            self.flush(id, dci, -ESHUTDOWN);
         }
         let dev = &mut self.devs[d];
         let gone: Vec<Ep> = dev.eps.extract_if(.., |e| drop.contains(&e.dci)).collect();
@@ -1164,9 +1397,7 @@ impl Hcd for Hc {
         self.slot_ctx(d, self.last_dci(d));
         let r = self.configure(d);
         if self.settled(&r) {
-            for e in gone {
-                e.ring.free();
-            }
+            self.devs[d].spare.extend(gone);
         }
     }
 
@@ -1231,7 +1462,7 @@ impl Hcd for Hc {
                 }
                 c => {
                     self.devs[d].intrs[k].soft = 0;
-                    self.unhalt(slot, dci, after);
+                    self.unhalt(slot, dci, 0, after);
                     Err(errno(c))
                 }
             };
@@ -1331,7 +1562,13 @@ fn errno(c: u32) -> i64 {
 pub fn probe(i: usize, base: usize) -> Option<Box<dyn Hcd>> {
     // MSI-X があれば 0 番の口を割り込みの口 (interrupter) 0 に (Linux の xhci_try_enable_msi)。なければ MSI、INTx
     let irq = crate::pci::msix(i, 1).map(|v| v[0]).or_else(|| crate::pci::msi(i)).or_else(|| crate::pci::intx(i));
-    Some(Box::new(start(base, irq)?))
+    let mut hc = start(base, irq)?;
+    let p = &crate::pci::devs()[i];
+    if BROKEN_STREAMS.contains(&(p.vendor, p.device)) {
+        hc.streams = 0;
+    }
+    hc.forgets = p.subvendor == 0x1af4;
+    Some(Box::new(hc))
 }
 
 /// 起こす (Linux の xhci_pci_setup と xhci_init、xhci_run)
@@ -1422,7 +1659,9 @@ fn start(base: usize, irq: Option<u32>) -> Option<Hc> {
     println!("xhci: version {:x}, {} ports, {} slots", r32(base) >> 16, (hcs1 >> 24) & 0xff, slots);
     let (ports, ltc, ppc) = ((hcs1 >> 24) & 0xff, hcc & HCC_LTC != 0, hcc & HCC_PPC != 0);
     let csz = if hcc & (1 << 2) != 0 { 64 } else { 32 };
-    Some(Hc { op, rt, db, csz, cmd, ev, dcbaa, buf, irq, devs: Vec::new(), ports, protos, ltc, ppc, pending: VecDeque::new(), xfers: Vec::new(), slow: None, cmds: Vec::new(), dead: false })
+    // MaxPSASize: stream の表の大きさは 2 の (これ + 1) 乗まで。0 番は使わない。1 ページに入るだけ (表の 1 つは 16 バイト)
+    let streams = if (hcc >> 12) & 0xf == 0 { 0 } else { ((1u32 << (((hcc >> 12) & 0xf) + 1)) - 1).min(63) as u16 };
+    Some(Hc { op, rt, db, csz, cmd, ev, dcbaa, buf, irq, devs: Vec::new(), ports, protos, ltc, ppc, streams, forgets: false, pending: VecDeque::new(), xfers: Vec::new(), slow: None, cmds: Vec::new(), dead: false })
 }
 
 /// 割り込みの端点の間隔 (Linux の xhci_get_endpoint_interval: HS と SS は 2^(bInterval-1) マイクロフレーム、FS と LS

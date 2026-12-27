@@ -46,6 +46,8 @@ struct Dev {
     fua: bool,
     max_sectors: usize,
     cnt: [u32; 4],
+    /// UAS なら、一度に出せるコマンドの数
+    uas: Option<usize>,
     at: At,
 }
 
@@ -69,6 +71,7 @@ impl Dev {
             fua: s.fua,
             max_sectors: s.max_sectors,
             cnt: s.cnt,
+            uas: s.uas.as_ref().map(|u| u.depth()),
             at: At::Usb(s.b, s.d, s.iface),
         }
     }
@@ -83,13 +86,14 @@ impl Dev {
             fua: false,
             max_sectors: 0,
             cnt: [p.cnt[0], p.cnt[1], p.cnt[2], 0],
+            uas: None,
             at: At::Ata(p),
         }
     }
 
     fn bare(disk: u8) -> Option<Dev> {
         crate::block::gendisk(disk).filter(|g| g.major != crate::block::SD_MAJOR && g.hidden.is_none())?;
-        Some(Dev { host: 0, inquiry: &[0; 36], sdev: false, disk, wce: false, fua: false, max_sectors: 0, cnt: [0; 4], at: At::Bare })
+        Some(Dev { host: 0, inquiry: &[0; 36], sdev: false, disk, wce: false, fua: false, max_sectors: 0, cnt: [0; 4], uas: None, at: At::Bare })
     }
 
     fn port(&self) -> Option<&'static crate::ahci::Port> {
@@ -782,8 +786,8 @@ pub fn children(n: S) -> Vec<(String, S)> {
 
 /// SATA だけのファイルは、SATA のものにだけ (TRIM のない装置に VPD の B2 はない。ahci_port_cmd は実装されたポートだけ)
 fn shown(k: u8, f: &str) -> bool {
-    // max_sectors は usb-storage のもの (sysfs_device_attr_list)
-    if k >= ATA && f == "max_sectors" {
+    // max_sectors は usb-storage のもの (sysfs_device_attr_list。uas にはない)
+    if f == "max_sectors" && (k >= ATA || st(k).is_some_and(|s| s.uas.is_some())) {
         return false;
     }
     !ata_only(f) || k >= ATA && (f != "ahci_port_cmd" || st(k).and_then(|s| s.port()).and_then(crate::ahci::port_cmd).is_some())
@@ -888,6 +892,14 @@ fn shost_file(s: &Dev, f: &str) -> Result<String, i64> {
             _ => {}
         }
     }
+    // UAS のもの (uas_host_template)
+    if let Some(n) = s.uas {
+        match f {
+            "can_queue" => return Ok(format!("{}\n", n)),
+            "proc_name" => return Ok("uas\n".into()),
+            _ => {}
+        }
+    }
     Ok(match f {
         "active_mode" | "supported_mode" => "Initiator\n".into(),
         "can_queue" | "nr_hw_queues" | "use_blk_mq" => "1\n".into(),
@@ -911,6 +923,7 @@ fn sdev_file(s: &Dev, f: &str) -> Result<Vec<u8>, i64> {
     let q = s.inquiry;
     let text = |r: core::ops::Range<usize>| format!("{}\n", String::from_utf8_lossy(&q[r]));
     let st = match f {
+        "blacklist" if s.uas.is_some() => "\n".into(),
         "blacklist" => "SKIP_IO_HINTS\n".into(),
         "delete" | "rescan" => return Err(-EACCES),
         "eh_timeout" => "10\n".into(),
@@ -923,8 +936,9 @@ fn sdev_file(s: &Dev, f: &str) -> Result<Vec<u8>, i64> {
         "max_sectors" => format!("{}\n", s.max_sectors),
         "modalias" => format!("scsi:t-0x{:02x}\n", q[0] & 0x1f),
         "model" => text(16..32),
-        "queue_depth" => "1\n".into(),
-        "queue_type" => "none\n".into(),
+        "queue_depth" => format!("{}\n", s.uas.unwrap_or(1)),
+        // (INQUIRY の CmdQue)
+        "queue_type" => if s.uas.is_some() && q[7] & 2 != 0 { "simple\n" } else { "none\n" }.into(),
         "rev" => text(32..36),
         // Linux の scsi_add_lun: 版が 2 から (と CCS の 1) は 1 足す
         "scsi_level" => format!("{}\n", (q[2] & 7) + ((q[2] & 7) >= 2 || ((q[2] & 7) == 1 && q[3] & 0xf == 1)) as u8),

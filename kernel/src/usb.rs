@@ -215,6 +215,10 @@ pub trait Hcd {
     fn cancel(&mut self, urb: u64, status: i64) -> bool;
     /// 端点に転送を出したままか
     fn queued(&self, id: u32, ep: u8) -> bool;
+    /// 1 つの端点に、いくつの stream を開けるか (Urb の stream。xHCI だけ)
+    fn streams(&self) -> u16 {
+        0
+    }
     /// submit が開いた端点を閉じる (次に使うときに開きなおすので、data toggle ももどる)
     fn close_eps(&mut self, id: u32, eps: &[u8]);
     /// open_intr で開いた端点の data toggle をもどす
@@ -922,7 +926,7 @@ fn enumerate_dev(host: &mut Host, at: At) -> Result<(), &'static str> {
     }
     let (speed, dd, manufacturer, product, hids) = (speed as u8, core::array::from_fn(|k| dd[k]), manu, prod, sys_hids);
     let (hub, nports) = (host.devs[d].at.hub.clone(), host.devs[d].hub.unwrap_or(0));
-    let sys = UsbDev { port: 0, hub, nports, devnum: 0, speed, dd, cds, bos, manufacturer, product, serial, configuration, ifnames, hids, urbs };
+    let sys = UsbDev { port: 0, hub, nports, devnum: 0, speed, dd, cds, bos, manufacturer, product, serial, configuration, ifnames, alts: Vec::new(), hids, urbs };
     host.found.push((port, d, sys));
     Ok(())
 }
@@ -1634,7 +1638,7 @@ fn reset_ctrl(host: &mut Host, id: u32, r: &mut Reset, setup: [u8; 8]) -> Step<(
     if crate::fail::usb() {
         return Step::Wait(STAGE_MS);
     }
-    let u = Urb { id: r.urb, done: reset_done, ep: 0, desc: (0, 64, 0), setup: Some(setup), len, zero: false };
+    let u = Urb { id: r.urb, done: reset_done, ep: 0, desc: (0, 64, 0), setup: Some(setup), len, zero: false, stream: (0, 0) };
     match host.hc.submit(id, &u, &segs(&[r.buf], len), &[]) {
         Ok(()) => Step::Wait(STAGE_MS),
         Err(_) => Step::Fail,
@@ -1647,11 +1651,17 @@ fn reset_step(host: &mut Host, x: usize, r: &mut Reset) -> Step<()> {
     let bad = r.st.take().is_some_and(|(st, _)| st < 0);
     // (言語の一覧を答えない装置もある: 数えるときと同じく、英語で)
     // (ハブのポートの、リセットのあとの印を消すのは、しくじってもよい)
-    if bad && (r.stage, r.k) != (Stage::Verify, 3) && !(matches!(r.stage, Stage::Config | Stage::Port) && r.k >= if r.stage == Stage::Port { 4 } else { 2 }) {
+    let known = BUSES.get()[r.b as usize].devs[r.d as usize].as_ref();
+    let idle = |k: u8| k >= 2 && known.is_some_and(|u| k as usize <= u.hids.len() + 1);
+    let fine = match r.stage {
+        Stage::Port => r.k >= 4,
+        Stage::Config => idle(r.k),
+        stage => (stage, r.k) == (Stage::Verify, 3),
+    };
+    if bad && !fine {
         return Step::Fail;
     }
     let data = unsafe { core::slice::from_raw_parts(r.buf, 255) };
-    let known = BUSES.get()[r.b as usize].devs[r.d as usize].as_ref();
     // 別の装置になった (ファームウェアを読みこんだあとや、差しかえたあと): くり返さない
     let other = |r: &mut Reset| {
         r.tries = TRIES;
@@ -1741,6 +1751,11 @@ fn reset_step(host: &mut Host, x: usize, r: &mut Reset) -> Step<()> {
             let iface = known.map_or(0, |u| u.hids[k as usize - 1].iface);
             reset_ctrl(host, id, r, [0x21, 0x0a, 0, 0, iface, 0, 0, 0])
         }
+        // 0 でない alternate setting だった口も、そこへ (Linux の usb_reset_and_verify_device)
+        (Stage::Config, k) if known.is_some_and(|u| (k as usize) <= u.hids.len() + u.alts.len()) => {
+            let (iface, alt) = known.map_or((0, 0), |u| u.alts[k as usize - 1 - u.hids.len()]);
+            reset_ctrl(host, id, r, set_interface(iface, alt))
+        }
         (Stage::Config, _) => {
             // 閉じた割り込みの端点 (いっしょの口の HID) を開きなおす。bulk の端点は、次の転送が開く。装置は、押していたキーを忘れて
             // いるので、離したことにする (まだ押していれば、装置がまた言う)
@@ -1827,6 +1842,8 @@ pub struct Urb {
     pub len: usize,
     /// OUT の長さが最大のパケットの倍数なら、長さ 0 のパケットを足す (URB_ZERO_PACKET)
     pub zero: bool,
+    /// SuperSpeed の bulk の stream の番号 (1 から) と、その端点に開く stream の数。使わなければ (0, 0)
+    pub stream: (u16, u16),
 }
 
 impl Urb {
@@ -1882,6 +1899,26 @@ pub fn close_eps(b: u8, d: u8, eps: &[u8]) {
     if let Some((host, x)) = locate(b, d) {
         host.hc.close_eps(host.devs[x].id, eps);
     }
+}
+
+/// SET_INTERFACE の setup
+pub fn set_interface(iface: u8, alt: u8) -> [u8; 8] {
+    [1, 11, alt, 0, iface, 0, 0, 0]
+}
+
+/// 口を alternate setting alt にした (SET_INTERFACE は、呼ぶ人が送った): リセットのあとも、そこへもどす
+pub fn set_alt(b: u8, d: u8, iface: u8, alt: u8) {
+    if let Some(u) = BUSES.get().get_mut(b as usize).and_then(|bu| bu.devs.get_mut(d as usize)?.as_mut()) {
+        u.alts.retain(|a| a.0 != iface);
+        if alt != 0 {
+            u.alts.push((iface, alt));
+        }
+    }
+}
+
+/// 装置のあるコントローラで、1 つの端点に開ける stream の数
+pub fn streams(b: u8, d: u8) -> u16 {
+    locate(b, d).map_or(0, |(host, _)| host.hc.streams())
 }
 
 /// 端点の data toggle をもどす (Linux の usb_reset_endpoint: CLEAR_HALT と RESETEP)。開いていれば閉じて、次に使うときに
@@ -2015,6 +2052,8 @@ pub struct UsbDev {
     pub configuration: Option<String>,
     /// 口の名前 (iInterface のあるもの: 口の番号と名前)
     pub ifnames: Vec<(u8, String)>,
+    /// 0 でない alternate setting にした口 (口の番号と alternate: set_alt)
+    pub alts: Vec<(u8, u8)>,
     /// usbhid がつかんだ口
     pub hids: Vec<UsbHid>,
     /// 出した要求の数 (Linux の urbnum)
@@ -2151,6 +2190,7 @@ fn root_hub(ss: bool, pci: usize, rh: RootHub) -> UsbDev {
         serial: Some(crate::pci::devs()[pci].name()),
         configuration: None,
         ifnames: Vec::new(),
+        alts: Vec::new(),
         hids: Vec::new(),
         urbs: Box::leak(Box::new(AtomicU32::new(0))),
     }

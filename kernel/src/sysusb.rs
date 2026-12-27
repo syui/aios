@@ -94,8 +94,8 @@ pub enum Up {
 
 /// /sys/bus/usb のファイル (Linux の bus_attrs と uevent)
 const BUS_FILES: [(&str, u32); 3] = [("drivers_autoprobe", 0o644), ("drivers_probe", 0o200), ("uevent", 0o200)];
-/// /sys/bus/usb/drivers のドライバ (usbhid、usb-storage と asix はモジュールを読みこんだときだけ)
-const DRIVERS: [&str; 6] = ["hub", "usb", "usbfs", "usbhid", "usb-storage", "asix"];
+/// /sys/bus/usb/drivers のドライバ (usbhid、usb-storage と asix はモジュールを読みこんだときだけ。uas は、つかんだ口があるときだけ)
+const DRIVERS: [&str; 7] = ["hub", "usb", "usbfs", "usbhid", "usb-storage", "asix", "uas"];
 /// ドライバのファイル (口のドライバは new_id と remove_id も: Linux の usb_create_newid_files。usb は装置のドライバ)
 const DRV_FILES: [(&str, u32); 5] = [("bind", 0o200), ("new_id", 0o644), ("remove_id", 0o644), ("uevent", 0o200), ("unbind", 0o200)];
 /// 装置のファイル (Linux の dev_attrs、dev_string_attrs と dev_bin_attrs、ルートハブの usb_bus_attrs、dev と uevent)
@@ -191,7 +191,7 @@ fn u16at(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
 }
 
-/// 口 (使っている設定の alternate 0): descriptor、端点、それをふくむ IAD (Linux の usb_parse_configuration と find_iad)
+/// 口 (使っている設定の、いまの alternate setting): descriptor、端点、それをふくむ IAD (Linux の usb_parse_configuration と find_iad)
 struct Intf {
     desc: [u8; 9],
     eps: Vec<[u8; 7]>,
@@ -211,7 +211,7 @@ fn intfs(u: &UsbDev) -> Vec<Intf> {
         match b[1] {
             0x0b if len >= 8 => iads.push(core::array::from_fn(|k| b[k])),
             4 if len >= 9 => {
-                cur = b[3] == 0;
+                cur = b[3] == u.alts.iter().find(|a| a.0 == b[2]).map_or(0, |a| a.1);
                 if cur {
                     let iad = iads.iter().find(|a| b[2] >= a[2] && (b[2] as u16) < a[2] as u16 + a[3] as u16).copied();
                     out.push(Intf { desc: core::array::from_fn(|k| b[k]), eps: Vec::new(), iad });
@@ -300,7 +300,7 @@ fn intf_driver(x: D) -> Option<u8> {
         return Some(2);
     }
     if crate::usbstor::claimed(x.b, x.d, n) {
-        return Some(4);
+        return Some(if crate::usbstor::stors().any(|s| (s.b, s.d, s.iface) == (x.b, x.d, n) && !s.gone && s.uas.is_some()) { 6 } else { 4 });
     }
     if crate::ax88772::claimed(x.b, x.d, n) {
         return Some(5);
@@ -316,6 +316,7 @@ fn drivers() -> impl Iterator<Item = u8> {
         3 => crate::module::loaded("usbhid"),
         4 => crate::module::loaded("usb_storage"),
         5 => crate::module::loaded("asix"),
+        6 => crate::usbstor::stors().any(|s| !s.gone && s.uas.is_some()),
         _ => true,
     })
 }

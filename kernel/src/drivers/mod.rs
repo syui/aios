@@ -41,6 +41,7 @@ pub mod sound {
 }
 pub mod usb {
     pub mod ehci;
+    pub mod uas;
     pub mod usbstor;
     pub mod xhci;
 }

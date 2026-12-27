@@ -414,7 +414,7 @@ impl Asix {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
             self.rx[k].id = id;
             let ep = self.eps.input;
-            if usb::submit(self.b, self.d, &Urb { id, done, ep: ep.0, desc: ep.1, setup: None, len: RX_SIZE, zero: false }, &self.rx[k].seg(RX_SIZE)).is_err() {
+            if usb::submit(self.b, self.d, &Urb { id, done, ep: ep.0, desc: ep.1, setup: None, len: RX_SIZE, zero: false, stream: (0, 0) }, &self.rx[k].seg(RX_SIZE)).is_err() {
                 self.rx[k].id = 0;
                 self.rx_idle.push(k);
                 self.pause = now_ns() + THROTTLE_MS * MS;
@@ -430,7 +430,7 @@ impl Asix {
         }
         let (id, ep) = (NEXT.fetch_add(1, Ordering::Relaxed), self.eps.intr);
         self.intr.id = id;
-        if usb::submit(self.b, self.d, &Urb { id, done, ep: ep.0, desc: ep.1, setup: None, len: 8, zero: false }, &self.intr.seg(8)).is_err() {
+        if usb::submit(self.b, self.d, &Urb { id, done, ep: ep.0, desc: ep.1, setup: None, len: 8, zero: false, stream: (0, 0) }, &self.intr.seg(8)).is_err() {
             self.intr.id = 0;
         }
     }
@@ -507,7 +507,7 @@ impl Nic for Port {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         t.id = id;
         // 出せなければ落とす (usbnet_start_xmit の drop)
-        if usb::submit(a.b, a.d, &Urb { id, done, ep: ep.0, desc: ep.1, setup: None, len, zero: false }, &t.seg(len)).is_err() {
+        if usb::submit(a.b, a.d, &Urb { id, done, ep: ep.0, desc: ep.1, setup: None, len, zero: false, stream: (0, 0) }, &t.seg(len)).is_err() {
             t.id = 0;
         }
     }
@@ -578,7 +578,7 @@ fn control(g: u64, setup: [u8; 8], data: &mut [u8]) -> Result<usize, i64> {
     }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     *CTL.get() = Some((id, None));
-    let u = Urb { id, done, ep: 0, desc: (0, 64, 0), setup: Some(setup), len: data.len(), zero: false };
+    let u = Urb { id, done, ep: 0, desc: (0, 64, 0), setup: Some(setup), len: data.len(), zero: false, stream: (0, 0) };
     let sent = usb::submit(b, d, &u, &usb::segs(&[page], data.len()));
     let end = now_ns() + CTRL_MS * MS;
     let r = match sent {

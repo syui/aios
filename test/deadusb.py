@@ -13,7 +13,12 @@
 #            test/qemu-ss-hub.patch もあてたもの
 #   power    root の ext4 に書いているとき、電気ごと切れて、ディスクの中のキャッシュ (flush していない書き) が、ところどころ消える:
 #            fsync できたと言ったものは、みなあって、ファイルシステムは、ジャーナルを当てれば正しいか。QEMU は cable と同じもの
-#   python3 test/deadusb.py KERNEL [raw] [files] [cable] [cablefs] [ports] [power] [xhci] [ehci] [hub] [sshub]
+#   parallel コマンドを並べて出すディスク (usb-uas と scsi-hd。aios.uas=1): どの答えも 5 ms おくれるディスクで、8 人の読み書きは 1 人の何倍か、
+#            エラーになる読みがまじっても、ほかの人の中身は合っているか。xhci と言えば、同じものを usb-storage で (くらべるため)
+#            名前に、ディスクのつなぎかた uas を足すと、raw、files、cable、cablefs と power も、usb-uas のディスクで。QEMU に test/qemu-uas.patch
+#            もあてると、uasalt (ほんものの箱のように、UAS が alternate setting の 1)、uasbad と uasmute (UAS だと言うのに、転送がことわられる、
+#            答えない: Bulk-Only にもどる) も
+#   python3 test/deadusb.py KERNEL [raw] [files] [cable] [cablefs] [ports] [power] [parallel] [xhci] [ehci] [hub] [sshub] [uas] [uasalt] [uasbad] [uasmute]
 #                                    KERNEL は Image (aarch64) か ELF (x86_64)。名前がなければみな (同時に。AIOS_QEMU がなければ cable のほか)
 #   python3 test/deadusb.py linux:VMLINUZ:MODULES_DIR ...                手本の Linux (initramfs で)
 #     AIOS_SHOW=1 で、カーネルの言ったことも。AIOS_SEED で files の答えないところが変わる
@@ -90,6 +95,7 @@ class Disk:
                 k = (typ, off // MB)
                 self.seen[k] = self.seen.get(k, 0) + 1
                 what, came = self.rule(self, typ, off // MB, self.seen[k]), time.time()
+                self.what = what
                 if what == "stall":
                     time.sleep(self.stall)
                 with self.lock:
@@ -146,6 +152,11 @@ def raw_rule(d, typ, mb, nth):
 HUBS = {"hub": ["-device", "usb-hub,bus=hc.0,port=1,id=hub"], "sshub": ["-device", "usb-ss-hub,bus=hc.0,port=1,id=top", "-device", "usb-ss-hub,bus=hc.0,port=1.4,id=hub,ssp=on"]}
 
 
+# aios.uas=1 で起こすもの: ふつうの QEMU の usb-uas と、test/qemu-uas.patch の、UAS が alternate setting の 1 のもの (ほんものの箱のように) と、
+# UAS だと言うのに、転送がことわられるもの、答えないもの (Bulk-Only にもどる)
+UAS = {"uas": [], "uasalt": ["-global", "usb-uas.bot=on"], "uasbad": ["-global", "usb-storage.uas=1"], "uasmute": ["-global", "usb-storage.uas=2"]}
+
+
 def port(hc, n):
     return {"hub": "1.%d", "sshub": "1.4.%d"}.get(hc, "%d") % n
 
@@ -171,6 +182,9 @@ class Machine:
             q += ["-append", "root=/dev/sda rw init=/init panic=1 " + console + more]
         else:
             q += ["-append", "root=/dev/vda rw init=/init panic=1 aios.disks=all " + console + more, "-drive", "file=%s,if=none,format=raw,snapshot=on,id=r" % root(arm), "-device", "virtio-blk-%s,drive=r" % ("device" if arm else "pci")]
+        if hc in UAS:
+            q[q.index("-append") + 1] += " aios.uas=1"
+            q += UAS[hc]
         q += ["-device", {"ehci": "usb-ehci"}.get(hc, "qemu-xhci") + ",id=hc", *HUBS.get(hc, []), *disk_args]
         self.at = "/machine/peripheral/" + ("hub" if hc == "sshub" else "hc/xhci-core")
         open(self.log, "w").close()
@@ -189,6 +203,14 @@ class Machine:
                 pass
         s.close()
         return l.decode()
+
+    def plug(self, hc, drive, i, **more):
+        """ディスクをつなぐ (usb-uas は、ディスクをのせてから、USB につながる)"""
+        r = self.monitor("device_add", driver="usb-uas" if hc in ("uas", "uasalt") else "usb-storage", bus="hc.0", id=i, **({} if hc in ("uas", "uasalt") else {"drive": drive}), **more)
+        if hc in ("uas", "uasalt"):
+            self.monitor("device_add", driver="scsi-hd", drive=drive, bus=i + ".0", id=i + "-disk")
+            self.monitor("qom-set", path="/machine/peripheral/" + i, property="attached", value=True)
+        return r
 
     def cut(self, n):
         """USB 3 の n 番のポートのつながりを切る (qemu-inactive.patch と qemu-ss-hub.patch: +0x100 は空、+0x200 は warm reset でももどらない)"""
@@ -264,8 +286,17 @@ def initrd(mods, arm):
     return to
 
 
-def usb(sock, hc):
-    return ["-blockdev", "driver=nbd,node-name=d,server.type=unix,server.path=" + sock, "-device", "usb-storage,drive=d,bus=hc.0,id=u" + (",port=" + port(hc, 1) if hc in HUBS else "")]
+def stick(hc, drive, i, at=None, more=""):
+    """ディスク 1 つの -device (hc が uas なら、usb-uas の下の scsi-hd)。シリアル番号は -global で"""
+    more += ",port=" + at if at else ""
+    if hc in ("uas", "uasalt"):
+        return ["-device", "usb-uas,bus=hc.0,id=%s%s" % (i, more), "-device", "scsi-hd,drive=%s,bus=%s.0,id=%s-disk" % (drive, i, i)]
+    return ["-device", "usb-storage,drive=%s,bus=hc.0,id=%s%s" % (drive, i, more)]
+
+
+def usb(sock, hc, serial=False):
+    named = ["-global", "usb-storage.serial=ONE", "-global", "usb-uas.serial=ONE"] if serial else []
+    return ["-blockdev", "driver=nbd,node-name=d,server.type=unix,server.path=" + sock, *stick(hc, "d", "u", port(hc, 1) if hc in HUBS else None), *named]
 
 
 def tell(name, text, bad):
@@ -294,11 +325,13 @@ def raw(kernel, hc):
                 m.cut(0x801)
                 time.sleep(0.5)
                 state["after"] = m.resets()
+            if hc in ("uas", "uasalt"):  # 答えを待っている usb-uas をそのまま消すと、QEMU が自分の assert で終わる
+                m.monitor("qom-set", path="/machine/peripheral/u", property="attached", value=False)
             m.monitor("device_del", id="u")
         if "del" in state and "add" not in state and time.time() > state["del"] + 4:
-            state["add"] = m.monitor("device_add", driver="usb-storage", drive="d", bus="hc.0", id="u2", **({"port": port(hc, 2)} if hc in HUBS else {}))
+            state["add"] = m.plug(hc, "d", "u2", **({"port": port(hc, 2)} if hc in HUBS else {}))
         if "two" not in state and "two more, please" in m.text():
-            state["two"] = m.monitor("device_add", driver="usb-storage", drive="d2", bus="hc.0", id="u3")
+            state["two"] = m.plug(hc, "d2", "u3")
             time.sleep(0.5)
             m.monitor("device_add", driver="usb-kbd", bus="hc.0", id="k")
 
@@ -339,8 +372,10 @@ def raw(kernel, hc):
 
 
 def place(hc, text):
-    """USB 3 のハブの下のハブのディスクは、その場所に、その速さで"""
+    """USB 3 のハブの下のハブのディスクは、その場所に、その速さで。UAS は、使ったか、使えずに Bulk-Only にもどったか"""
     g = re.search(r"deadusb: at (.*) Mb/s", text)
+    if hc in UAS and ("using usb-storage instead" in text) != (hc in ("uasbad", "uasmute")) or hc in UAS and not re.search(r"scsi host\d+: uas 2-\d", text):
+        return ["not by uas"] if hc in ("uas", "uasalt") else ["did not turn to usb-storage"]
     return ["the disk is at %s" % (g.group(1) if g else "nowhere")] if hc == "sshub" and (not g or g.group(1) != "2-1.4.1, 10000") else []
 
 
@@ -354,15 +389,20 @@ def files(kernel, hc, cut=False):
 
     def rule(d, typ, mb, nth):
         n = len(d.log)
-        if cut:
+        if cut or one and typ == FLUSH:
             return None
-        if "deadusb: timeout" in (m.text() if not d.stalls else "deadusb: timeout") and n >= d.next and d.stalls < 8:  # ときどき 1 度だけ
+        if "deadusb: timeout" in (m.text() if not d.stalls else "deadusb: timeout") and n >= d.next and d.stalls < 8 and time.time() > d.quiet:  # ときどき 1 度だけ
             d.next, d.stalls = n + r.randrange(20, 90), d.stalls + 1
-            return "stall"
+            d.quiet = time.time() + d.stall + 0.3 if one else 0
+            return "silent" if one else "stall"
 
-    disk = Disk(sock, f, rule, 4.2 if linux else 3.6)
-    disk.stalls = disk.next = 0
-    m = Machine(kernel, "files-" + hc, bus, usb(sock, bus) + ["-global", "usb-storage.serial=ONE"], " deadusb.files" + "=long" * cut, not linux)
+    # ふつうの QEMU の usb-uas は、ディスクに 2 つ以上たのんでいるときにリセットすると、もうないものに触る (test/qemu-uas.patch でなおる):
+    # 黙るのは 1 つだけ (flush は、QEMU の中でほかの flush も待たせるので、黙らない) で、ほかのものには (そのあいだにみな終わらないように、すこしおくれて) 答える
+    one = bus == "uas" and not os.environ.get("AIOS_QEMU")
+    disk = (Slow if one else Disk)(sock, f, rule, 4.2 if linux else 3.6)
+    disk.stalls = disk.next = disk.quiet = 0
+    disk.delay = 0.05
+    m = Machine(kernel, "files-" + hc, bus, usb(sock, bus, True), " deadusb.files" + "=long" * cut, not linux)
 
     def each():  # 書いているあいだ、つながりを何度も切る
         if cut and "deadusb: timeout" in m.text() and time.time() > disk.next and "deadusb: files" not in m.text():
@@ -372,7 +412,7 @@ def files(kernel, hc, cut=False):
     text = m.wait(int(os.environ.get("AIOS_LIMIT", "90")), each)
     os.unlink(sock)
     bad = place(bus, text) + ([] if "deadusb: files: 0 failed" in text else ["the guest saw an error"])
-    if disk.stalls < 4:
+    if disk.stalls < (2 if one else 4):
         bad.append("only %d %s" % (disk.stalls, "cuts" if cut else "requests got no answer"))
     gap = re.search(r"the others waited (\d+) ms", text)
     # 時間切れから、サーバーが答えるまでは、QEMU が止まっている (このファイルのはじめ)。答えの遅れた分は、カーネルのせいではない
@@ -395,7 +435,7 @@ def cable(kernel, hc):
     f = os.path.join(out, "disk-cable-" + hc)
     with open(f, "wb") as d:
         d.write(b"".join(struct.pack("<I", s) + b"\0" * 508 for s in range(16 * 2048)))
-    m = Machine(kernel, "cable-" + hc, hc, ["-blockdev", "driver=file,node-name=d,filename=" + f, "-device", "usb-storage,drive=d,bus=hc.0,port=%s,id=u,serial=ONE" % port(hc, 1),
+    m = Machine(kernel, "cable-" + hc, hc, ["-blockdev", "driver=file,node-name=d,filename=" + f, *stick(hc, "d", "u", port(hc, 1), ",serial=ONE"),
                                       "-blockdev", "driver=file,node-name=d2,read-only=on,locking=off,filename=" + f], " deadusb.cable")
     done, n = set(), {}
 
@@ -416,14 +456,14 @@ def cable(kernel, hc):
             elif c == "empty":
                 m.cut(0x102)
                 time.sleep(1)
-                m.monitor("device_add", driver="usb-storage", drive="d2", bus="hc.0", port=port(hc, 2), id="u2", serial="TWO")
+                m.plug(hc, "d2", "u2", port=port(hc, 2), serial="TWO")
             elif c == "dead":
                 m.cut(0x201)
             elif c == "mended":
                 m.cut(0)
                 m.monitor("device_del", id="u")
                 time.sleep(0.5)
-                m.monitor("device_add", driver="usb-storage", drive="d", bus="hc.0", port=port(hc, 1), id="u3", serial="ONE")
+                m.plug(hc, "d", "u3", port=port(hc, 1), serial="ONE")
 
     text = m.wait(int(os.environ.get("AIOS_LIMIT", "90")), each)
     bad = ["no line: " + l for l in ("still the same disk: yes", "a disk in the port that was cut: yes", "the disk went away: yes", "a new disk: yes", "done") if "deadusb: %s\n" % l not in text]
@@ -495,7 +535,7 @@ def power(kernel, hc):
         subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-E", "root_owner=0:0", "-d", tree(os.path.exists(os.path.join(out, "root-arm"))), f, "64M"], check=True, env=ENV, stderr=subprocess.DEVNULL)
         disk = Disk(sock, f, lambda *a: None, 0)
         disk.next, disk.cuts = 0, []
-        m = Machine(kernel, name, hc, usb(sock, hc) + ["-global", "usb-storage.serial=ONE"], " deadusb.files=power", True)
+        m = Machine(kernel, name, hc, usb(sock, hc, True), " deadusb.files=power", True)
 
         def each():
             if "deadusb: timeout" in m.text() and "deadusb: kept" not in m.text():
@@ -530,6 +570,69 @@ def power(kernel, hc):
     return tell("power %s (%s)" % (hc, "; ".join(said)), text, bad[:5])
 
 
+class Slow(Disk):
+    """どの要求の答えも delay 秒あとの NBD (並べて来たものは、並べて。"silent" は stall 秒あと)"""
+
+    def serve(self, c):
+        self.most, self.out = 0, []
+        send, wake = c.sendall, threading.Condition()
+
+        def later():
+            while True:
+                with wake:
+                    while not self.out:
+                        wake.wait()
+                    left = self.out[0][0] - time.time()
+                    if left > 0 and wake.wait(left) and self.out[0][0] > time.time():
+                        continue
+                    data = self.out[0][1]
+                try:
+                    send(data)
+                except OSError:  # QEMU が終わった
+                    return
+                with wake:
+                    self.out.remove(next(x for x in self.out if x[1] is data))
+
+        threading.Thread(target=later, daemon=True).start()
+
+        class Late:
+            """答えだけを、あとから"""
+            def makefile(_, how):
+                return c.makefile(how)
+
+            def sendall(_, data):
+                if data[:4] != struct.pack(">I", 0x67446698):
+                    return send(data)
+                with wake:
+                    self.out.append((time.time() + (self.stall if self.what == "silent" else self.delay), data))
+                    self.out.sort(key=lambda x: x[0])
+                    self.most = max(self.most, len(self.out))
+                    wake.notify()
+
+        super().serve(Late())
+
+
+def parallel(kernel, hc):
+    f, sock = os.path.join(out, "disk-parallel-" + hc), "/tmp/deadusb-%d-parallel-%s" % (os.getpid(), hc)
+    with open(f, "wb") as d:
+        d.write(b"".join(struct.pack("<I", s) + b"\0" * 508 for s in range(20 * 2048)))
+    disk = Slow(sock, f, lambda d, typ, mb, nth: "error" if (typ, mb) == (READ, 4) else "silent" if (typ, mb, nth) == (READ, 18, 1) else None, 3)
+    disk.delay = 0.005
+    m = Machine(kernel, "parallel-" + hc, hc, usb(sock, hc), " deadusb.uas")
+    text = m.wait(int(os.environ.get("AIOS_LIMIT", "90")))
+    os.unlink(sock)
+    get = lambda how: [int(x) for x in (re.search(how, text) or [0, -1, -1, -1]).groups()] if re.search(how, text) else [-1] * 3
+    r, w, e, many = get(r"reads by 1: (\d+), by 8: (\d+), (\d+) bad"), get(r"writes by 1: (\d+), by 8: (\d+), (\d+) bad"), get(r"reads with errors: (\d+), (\d+) bad"), get(r"reads by 32: (\d+), (\d+) bad")
+    rest = get(r"reads beside a silent one: (\d+), (\d+) bad")
+    bad = ["%s: %s bad" % (n, x) for n, x in (("reads", r[2]), ("writes", w[2]), ("reads with errors", e[1]), ("reads by 32", many[1]), ("reads beside a silent one", rest[1])) if x]
+    bad += ["no line: " + l for l in ("errors among others: yes", "the silent one: 4096, right", "done") if "deadusb: " + l not in text]
+    if hc in ("uas", "uasalt"):
+        bad += ["%s: %d by 1, %d by 8" % (n, *x[:2]) for n, x in (("reads", r), ("writes", w)) if x[1] < 3 * x[0]]
+        if "driver uas, queue_depth 14\n" not in text or disk.most < 8:
+            bad.append("not uas (%d requests at once)" % disk.most)
+    return tell("parallel %s (4 KiB and 64 KiB reads in 2 s: %d by 1, %d by 8; writes %d, %d; %d requests at once)" % (hc, *r[:2], *w[:2], disk.most), text, bad)
+
+
 def tree_out(hc):
     d = os.path.join(out, "dump-" + hc)
     os.makedirs(d)
@@ -544,13 +647,18 @@ def main():
     else:
         root(open(kernel, "rb").read(64)[:4] != b"\x7fELF" or open(kernel, "rb").read(64)[18] == 183)
     picked = lambda *of: set(of) & set(names) or set(of)
-    kinds = picked("raw", "files", "cable", "cablefs", "ports", "power")
-    hcs = picked("xhci", "ehci", "hub", "sshub")
+    kinds = picked("raw", "files", "cable", "cablefs", "ports", "power", "parallel")
+    hcs = picked("xhci", "ehci", "hub", "sshub", *UAS)
     jobs = [(t, hc) for t in (raw, files) for hc in ("xhci", "ehci", "hub") if t.__name__ in kinds and hc in hcs]
     more = [t for t in (cable, cablefs, ports, power) if t.__name__ in kinds and (os.environ.get("AIOS_QEMU") or t.__name__ in names)]
     jobs += [(t, "xhci") for t in more if "xhci" in hcs]
     if "sshub" in names:
         jobs += [(t, "sshub") for t in (raw, files, *more) if t.__name__ in kinds and t != ports]
+    for hc in UAS:
+        if hc in (hcs if hc == "uas" else names):
+            jobs += [(t, hc) for t in (parallel, raw, files, *more) if t.__name__ in kinds and t != ports]
+    if "parallel" in names and "xhci" in names:
+        jobs.append((parallel, "xhci"))
     with concurrent.futures.ThreadPoolExecutor(len(jobs)) as ex:
         bad = sum(ex.map(lambda j: j[0](kernel, j[1]), jobs))
     print("deadusb: %d failed" % bad)

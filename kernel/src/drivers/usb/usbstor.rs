@@ -31,7 +31,9 @@
 // 答えないディスクは、区画表を読むだけで何分も待つので、usb-hub (ほかの装置をつないだり外したり) と modprobe を待たせない。
 // あとからつないだ装置は usb-hub が数えたあと added で、外した装置は remove で
 // (Linux の usb_stor_disconnect: ディスクを block.rs の del_disk で外す。開いているあいだはホストと sd の番号を
-// とっておき、みな閉じたら release で空ける)。まだ: 512 バイトでないセクタ、LUN が 2 つ以上、UAS
+// とっておき、みな閉じたら release で空ける)。まだ: 512 バイトでないセクタ、LUN が 2 つ以上。
+// コマンドを並べて出す UAS は uas.rs (aios.uas=1 のとき。Stor の uas: 数えかたと block.rs への口は、ここのもの)
+use super::uas::{self, Uas};
 use crate::block::{self, Gendisk, SD_MAJOR, SECTOR, Unflushed};
 use crate::cell::Bkl;
 use crate::usb::{self, Seg, Urb};
@@ -54,6 +56,8 @@ const TIMEOUT_MS: u32 = 30_000;
 /// 読み書きと flush を出しなおす回数 (Linux の SD_MAX_RETRIES) と、数えるとき (scsi_probe_lun) の回数
 const MAX_RETRIES: u32 = 5;
 const PROBE_RETRIES: u32 = 3;
+/// UAS の 1 回のかたまりの数の上限 (Linux の SG_CHUNK_SIZE)。Bulk-Only は 16 ページのリングに入るだけ
+const MAX_SEGS: usize = 128;
 /// 写して運ぶ大きさ (そろっていないメモリ)
 const BOUNCE: usize = 64 << 10;
 /// 写さずに運べるそろい方 (SuperSpeed の bulk のパケット)
@@ -75,7 +79,7 @@ const LOCK_STEP_NS: u64 = 10_000_000;
 /// つかんだ口と、そのディスク
 pub struct Stor {
     /// つかむたびに新しい番号 (眠っているあいだに外れて、同じところに別の装置が来たのを見わける)
-    serial: u64,
+    pub(super) serial: u64,
     /// バスと装置 (usb.rs の buses の番号)、口の番号
     pub b: u8,
     pub d: u8,
@@ -113,13 +117,15 @@ pub struct Stor {
     probing: bool,
     /// 出ているコマンド
     cmd: Option<Cmd>,
+    /// UAS なら、その札など (uas.rs。cmd は使わない)
+    pub uas: Option<Uas>,
     /// CBW と CSW のページ、REQUEST SENSE の答えのページ、写して運ぶページ (BOUNCE)
-    bufs: Vec<*mut u8>,
+    pub(super) bufs: Vec<*mut u8>,
     /// まだキャッシュから出していない書きがあるか
     unflushed: Unflushed,
-    /// ディスクの中のキャッシュに、終わった書きのコマンドがあるか (コマンドは 1 つずつなので、flush が終われば空)、それがなくなった
+    /// ディスクの中のキャッシュに、終わった書きのコマンドがあるか (Bulk-Only はコマンドが 1 つずつなので、flush が終われば空)、それがなくなった
     /// か (power_lost: 次の flush はしくじる)
-    cached: bool,
+    pub(super) cached: bool,
     lost: bool,
     /// 順番を待っている読みの数と、終わりの読みが終わったとき (uptime_ns)
     readers: u32,
@@ -153,9 +159,17 @@ enum Then {
     Fail(i64),
 }
 
-/// WRITE(10) と SYNCHRONIZE CACHE(10)
+/// READ と WRITE の、(10) と、2 TiB より先に届く (16)、SYNCHRONIZE CACHE(10)
+pub(super) const READ: u8 = 0x28;
 const WRITE: u8 = 0x2a;
-const SYNC_CACHE: u8 = 0x35;
+pub(super) const READ_16: u8 = 0x88;
+const WRITE_16: u8 = 0x8a;
+pub(super) const SYNC_CACHE: u8 = 0x35;
+
+pub(super) fn is_write(op: u8) -> bool {
+    matches!(op, WRITE | WRITE_16)
+}
+
 /// もどすもの: 端点の番地。RESET は Bulk-Only Mass Storage Reset (端点 0 への class の要求)
 const RESET: u8 = 0;
 
@@ -190,7 +204,7 @@ struct Cmd {
 
 /// コマンドの終わり
 #[derive(Clone, Copy)]
-enum Done {
+pub(super) enum Done {
     /// 運んだバイト数 (CSW の residue を引いたもの)
     Ok(usize),
     /// CHECK CONDITION (CSW の status 1): REQUEST SENSE の (sense key, ASC, ASCQ)
@@ -201,14 +215,17 @@ static STORS: Bkl<Vec<Option<Stor>>> = Bkl::new(Vec::new());
 /// 終わった制御転送: (番号, 状態, 運んだ長さ)
 static DONE: Bkl<Vec<(u64, i32, usize)>> = Bkl::new(Vec::new());
 /// 転送の番号 (usbfs のものと分ける)
-static NEXT: AtomicU64 = AtomicU64::new(1 << 62);
+pub(super) static NEXT: AtomicU64 = AtomicU64::new(1 << 62);
 
-fn chan() -> usize {
+pub(super) fn chan() -> usize {
     &NEXT as *const _ as usize
 }
 
 /// 転送が終わった (usb.rs から)
 pub fn done(id: u64, status: i32, actual: usize) {
+    if uas::done(id, status, actual) {
+        return;
+    }
     match STORS.get().iter_mut().flatten().filter_map(|s| s.cmd.as_mut()).find(|c| c.id == id) {
         Some(c) => c.st = Some((status, actual)),
         None => {
@@ -222,6 +239,11 @@ pub fn done(id: u64, status: i32, actual: usize) {
 /// つかんだ口とディスク (外して、まだ番号をとっておくものも)
 pub fn stors() -> impl Iterator<Item = &'static Stor> {
     STORS.get().iter().flatten()
+}
+
+/// stor_mut の番号の数
+pub(super) fn places() -> usize {
+    STORS.get().len()
 }
 
 /// つかんでいる口とディスク (番号つき: sysscsi.rs の /sys)
@@ -250,6 +272,8 @@ pub fn remove(b: u8, d: u8) {
             usb::cancel(id);
             crate::proc::wakeup(chan());
         }
+        uas::zap(k, -ENODEV);
+        crate::proc::wakeup(chan());
         drop_disk(k);
     }
 }
@@ -279,6 +303,7 @@ fn drop_disk(k: usize) {
 fn release(key: usize) {
     if let Some(s) = STORS.get().get_mut(key).and_then(Option::take) {
         free_pages(&s.bufs);
+        free_pages(s.uas.as_ref().map_or(&[], Uas::pages));
     }
 }
 
@@ -305,7 +330,7 @@ const SCAN_MS: u64 = 10_000;
 /// ない) と、thread が作れないときは、ここで
 fn scan(b: u8, d: u8) {
     let Some(bu) = usb::buses().get(b as usize) else { return };
-    let Some((iface, ..)) = bu.devs.get(d as usize).and_then(|u| u.as_ref()).and_then(|u| find_iface(u.cds.first()?)) else { return };
+    let Some((iface, ..)) = bu.devs.get(d as usize).and_then(|u| u.as_ref()).and_then(|u| storage(u.cds.first()?)) else { return };
     if claimed(b, d, iface) {
         return;
     }
@@ -335,14 +360,14 @@ extern "C" fn scanner() -> ! {
     }
 }
 
-fn now_ns() -> u64 {
+pub(super) fn now_ns() -> u64 {
     crate::timer::uptime_ns()
 }
 
 /// 制御転送を出して、終わりを待つ (数えるとき。時間切れはとりやめて ETIMEDOUT)。状態と運んだ長さ。プロセスの中なら眠って待つ
 fn control(b: u8, d: u8, setup: [u8; 8], pages: &[*mut u8], len: usize) -> Result<(i32, usize), i64> {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    usb::submit(b, d, &Urb { id, done, ep: 0, desc: (0, 64, 0), setup: Some(setup), len, zero: false }, &usb::segs(pages, len))?;
+    usb::submit(b, d, &Urb { id, done, ep: 0, desc: (0, 64, 0), setup: Some(setup), len, zero: false, stream: (0, 0) }, &usb::segs(pages, len))?;
     let end = now_ns() + CTRL_MS * 1_000_000;
     loop {
         usb::kick();
@@ -364,7 +389,7 @@ fn control(b: u8, d: u8, setup: [u8; 8], pages: &[*mut u8], len: usize) -> Resul
 }
 
 /// ページを len バイトぶん
-fn alloc_pages(len: usize) -> Result<Vec<*mut u8>, i64> {
+pub(super) fn alloc_pages(len: usize) -> Result<Vec<*mut u8>, i64> {
     let mut v = Vec::new();
     for _ in 0..len.div_ceil(PAGE).max(1) {
         match crate::kalloc::alloc() {
@@ -403,7 +428,7 @@ fn mend(s: &mut Stor, mut i: u8) -> Result<Option<Done>, i64> {
         let setup = if ep == RESET { [0x21, 0xff, 0, 0, iface, 0, 0, 0] } else { [0x02, 1, 0, 0, ep, 0, 0, 0] };
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         (c.phase, c.id, c.st, c.end) = (Phase::Fix(i), id, None, now_ns() + CTRL_MS * 1_000_000);
-        if usb::submit(b, d, &Urb { id, done, ep: 0, desc: (0, 64, 0), setup: Some(setup), len: 0, zero: false }, &[]).is_ok() {
+        if usb::submit(b, d, &Urb { id, done, ep: 0, desc: (0, 64, 0), setup: Some(setup), len: 0, zero: false, stream: (0, 0) }, &[]).is_ok() {
             return Ok(None);
         }
         mended(b, d, ep);
@@ -423,7 +448,7 @@ fn mended(b: u8, d: u8, ep: u8) {
     }
 }
 
-fn stor_mut(k: usize) -> Result<&'static mut Stor, i64> {
+pub(super) fn stor_mut(k: usize) -> Result<&'static mut Stor, i64> {
     STORS.get().get_mut(k).and_then(|s| s.as_mut()).ok_or(-ENODEV)
 }
 
@@ -439,7 +464,7 @@ fn issue(s: &mut Stor, out: bool, segs: &[Seg], len: usize) -> Result<(), i64> {
     if let Some(c) = s.cmd.as_mut() {
         (c.id, c.st) = (id, None);
     }
-    usb::submit(s.b, s.d, &Urb { id, done, ep: ep.0, desc: ep.1, setup: None, len, zero: false }, segs)
+    usb::submit(s.b, s.d, &Urb { id, done, ep: ep.0, desc: ep.1, setup: None, len, zero: false, stream: (0, 0) }, segs)
 }
 
 /// CBW を出す: 'USBC'、tag、長さ、向き、LUN、コマンドの長さとコマンド
@@ -536,10 +561,10 @@ fn step(k: usize, sleep: bool) {
         (true, _) => Err(-EIO),
         (false, r) => r,
     };
-    match (r, c.op) {
-        (Ok(Done::Ok(_)), WRITE) => s.cached = true,
-        (Ok(Done::Ok(_)), SYNC_CACHE) => s.cached = false,
-        (Ok(Done::Ok(_)), _) => {}
+    match r {
+        Ok(Done::Ok(_)) if is_write(c.op) => s.cached = true,
+        Ok(Done::Ok(_)) if c.op == SYNC_CACHE => s.cached = false,
+        Ok(Done::Ok(_)) => {}
         _ => s.cnt[2] = s.cnt[2].wrapping_add(1),
     }
     if let (Some(to), Ok(Done::Ok(n))) = (c.back, r) {
@@ -637,7 +662,7 @@ fn advance(s: &mut Stor, st: i64, n: usize) -> Result<Option<Done>, i64> {
 }
 
 /// 写して運ぶページと p の n バイト (put なら p から)
-fn copy(pages: &[*mut u8], p: *mut u8, n: usize, put: bool) {
+pub(super) fn copy(pages: &[*mut u8], p: *mut u8, n: usize, put: bool) {
     for (k, &page) in pages.iter().enumerate().take(n.div_ceil(PAGE)) {
         let (at, m) = (unsafe { p.add(k * PAGE) }, (n - k * PAGE).min(PAGE));
         let (from, to) = if put { (at, page) } else { (page, at) };
@@ -650,11 +675,33 @@ fn direct(data: &[(*mut u8, usize)]) -> bool {
     data.iter().all(|x| x.0 as usize % ALIGN == 0) && data.iter().rev().skip(1).all(|x| x.1 % ALIGN == 0)
 }
 
-/// Bulk-Only でコマンドを 1 つ出して、終わりを待つ。中身は data (カーネルのメモリのかたまり。direct でないなら 1 つだけで、
+/// straight (写さずに運べるか) なら、ページごとのかたまり。写すなら 1 つだけで、BOUNCE まで
+pub(super) fn layout(data: &[(*mut u8, usize)], straight: bool) -> Result<Vec<Seg>, i64> {
+    let len: usize = data.iter().map(|x| x.1).sum();
+    let mut segs: Vec<Seg> = Vec::with_capacity(len.div_ceil(PAGE) + data.len());
+    if straight {
+        for &(p, n) in data {
+            let (mut va, end) = (p as usize, p as usize + n);
+            while va < end {
+                let m = (PAGE - va % PAGE).min(end - va);
+                segs.push((crate::memlayout::v2p(va) as u64, m));
+                va += m;
+            }
+        }
+    } else if data.len() != 1 || len > BOUNCE {
+        return Err(-EIO);
+    }
+    Ok(segs)
+}
+
+/// コマンドを 1 つ出して、終わりを待つ (UAS の口なら uas.rs で)。中身は data (カーネルのメモリのかたまり。direct でないなら 1 つだけで、
 /// BOUNCE まで)。sleep なら眠って
 fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: bool) -> Result<Done, i64> {
     // 起動のとき (まだプロセスがない) は眠れない
     let sleep = sleep && crate::proc::try_current().is_some();
+    if stor_mut(k)?.uas.is_some() {
+        return uas::exec(k, cdb, input, data, sleep);
+    }
     let t0 = now_ns();
     let serial = stor_mut(k)?.serial;
     let mine = || stor_mut(k).and_then(|s| if s.serial == serial { Ok(s) } else { Err(-ENODEV) });
@@ -672,20 +719,8 @@ fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: boo
         step(k, sleep);
     };
     let len: usize = data.iter().map(|x| x.1).sum();
-    let mut segs: Vec<Seg> = Vec::with_capacity(len.div_ceil(PAGE) + data.len());
     let straight = direct(data);
-    if straight {
-        for &(p, n) in data {
-            let (mut va, end) = (p as usize, p as usize + n);
-            while va < end {
-                let m = (PAGE - va % PAGE).min(end - va);
-                segs.push((crate::memlayout::v2p(va) as u64, m));
-                va += m;
-            }
-        }
-    } else if data.len() != 1 || len > BOUNCE {
-        return Err(-EIO);
-    }
+    let mut segs = layout(data, straight)?;
     // ほかの人のコマンドが終わるまで。眠って待つ書きは、読みにもゆずる (頭の「順番」。回って待つものは大きなロックを
     // 持ったままなので、ゆずっても読む人は来られない)
     let queued = now_ns();
@@ -817,23 +852,32 @@ fn scsi_retry(k: usize, cdb: &[u8], input: bool, data: &mut [u8], sleep: bool) -
 }
 
 /// コマンドの時間切れ (ns)
-fn timeout(s: &Stor) -> u64 {
+pub(super) fn timeout(s: &Stor) -> u64 {
     let ms = if s.disk != 0 { block::timeout_ms(s.disk) } else { TIMEOUT_MS };
     ms as u64 * 1_000_000
 }
 
-/// READ(10) と WRITE(10) (ブロックは 512 バイト): data (カーネルのメモリのかたまり) を sector からつづけて
+/// READ と WRITE (ブロックは 512 バイト): data (カーネルのメモリのかたまり) を sector からつづけて。2 TiB より大きなディスクは (16) で
+/// (Linux の use_16_for_rw)
 fn rw(k: usize, sector: u64, data: &[(*mut u8, usize)], write: bool, sleep: bool) -> Result<(), i64> {
     let n = data.iter().map(|x| x.1).sum::<usize>() / SECTOR;
-    if n == 0 || sector + n as u64 > u32::MAX as u64 {
-        return if n == 0 { Ok(()) } else { Err(-EIO) };
+    if n == 0 {
+        return Ok(());
     }
-    let op = if write { WRITE } else { 0x28 };
-    let l = (sector as u32).to_be_bytes();
-    let c = (n as u16).to_be_bytes();
-    let cdb = [op, 0, l[0], l[1], l[2], l[3], 0, c[0], c[1], 0];
+    let mut cdb = [0u8; 16];
+    let cdb = if stor_mut(k)?.blocks > u32::MAX as u64 {
+        cdb[0] = if write { WRITE_16 } else { READ_16 };
+        cdb[2..10].copy_from_slice(&sector.to_be_bytes());
+        cdb[10..14].copy_from_slice(&(n as u32).to_be_bytes());
+        &cdb[..]
+    } else {
+        cdb[0] = if write { WRITE } else { READ };
+        cdb[2..6].copy_from_slice(&(sector as u32).to_be_bytes());
+        cdb[7..9].copy_from_slice(&(n as u16).to_be_bytes());
+        &cdb[..10]
+    };
     // 途中で外したときも EIO (Linux の filemap_read_folio)
-    match retry(k, n * SECTOR, || scsi_segs(k, &cdb, !write, data, sleep)).map_err(|_| -EIO)? {
+    match retry(k, n * SECTOR, || scsi_segs(k, cdb, !write, data, sleep)).map_err(|_| -EIO)? {
         Ok(m) if m == n * SECTOR => Ok(()),
         r => {
             println!("usb-storage: {} of sector {} + {} failed ({:?})", if write { "write" } else { "read" }, sector, n, r);
@@ -844,10 +888,10 @@ fn rw(k: usize, sector: u64, data: &[(*mut u8, usize)], write: bool, sleep: bool
 
 /// つづいたメモリ (buf, len) を、1 回のコマンドで運べるぶんずつ
 fn rw_buf(k: usize, sector: u64, buf: *mut u8, len: usize, write: bool, sleep: bool) -> Result<(), i64> {
-    let straight = direct(&[(buf, len)]);
     let mut at = 0;
     while at < len {
         let s = disk_mut(k)?;
+        let straight = if s.uas.is_some() { uas::direct(&[(buf, len)]) } else { direct(&[(buf, len)]) };
         let max = match (straight, write) {
             (false, _) => BOUNCE,
             (true, true) => write_sectors(s) * SECTOR,
@@ -896,11 +940,12 @@ fn pieces(key: usize, sector: u64, pages: &[*mut u8], each: usize, write: bool, 
     let (mut at, mut rest) = (sector, pages);
     while !rest.is_empty() {
         let s = disk_mut(key)?;
-        let per = (if write { write_sectors(s) } else { s.max_sectors } * SECTOR / each).max(1);
+        let most = if s.uas.is_some() { MAX_SEGS } else { usize::MAX };
+        let per = (if write { write_sectors(s) } else { s.max_sectors } * SECTOR / each).clamp(1, most);
         let chunk;
         (chunk, rest) = rest.split_at(per.min(rest.len()));
         let v: Vec<(*mut u8, usize)> = chunk.iter().map(|&p| (p, each)).collect();
-        if direct(&v) {
+        if direct(&v) || s.uas.is_some() && uas::direct(&v) {
             rw(key, at, &v, write, sleep)?;
         } else {
             for (i, x) in v.iter().enumerate() {
@@ -951,11 +996,17 @@ fn find_iface(cd: &[u8]) -> Option<(u8, (u8, (u8, u16, u8)), (u8, (u8, u16, u8))
     Some((found?, ein?, eout?))
 }
 
+/// つかむ口と、Bulk-Only の端点 (UAS だけの口なら、0 番のまま)
+fn storage(cd: &[u8]) -> Option<(u8, (u8, (u8, u16, u8)), (u8, (u8, u16, u8)))> {
+    let none = (0, (0, 0, 0));
+    find_iface(cd).or_else(|| Some((uas::only(cd)?, none, none)))
+}
+
 /// 口をつかんでディスクを数える (Linux の storage_probe、usb_stor_scan_dwork、scsi_scan_host と sd_probe)
 fn attach(b: u8, d: u8) {
     let Some(bu) = usb::buses().get(b as usize) else { return };
     let Some(u) = bu.devs.get(d as usize).and_then(|u| u.as_ref()) else { return };
-    let Some((iface, ep_in, ep_out)) = u.cds.first().and_then(|cd| find_iface(cd)) else { return };
+    let Some((iface, ep_in, ep_out)) = u.cds.first().and_then(|cd| storage(cd)) else { return };
     if claimed(b, d, iface) || crate::usbfs::claimed(b, d, iface) {
         return;
     }
@@ -986,6 +1037,7 @@ fn attach(b: u8, d: u8) {
         gone: false,
         probing: true,
         cmd: None,
+        uas: None,
         bufs,
         unflushed: Unflushed::new(),
         cached: false,
@@ -1005,13 +1057,21 @@ fn attach(b: u8, d: u8) {
             STORS.get().len() - 1
         }
     };
-    println!("scsi host{}: usb-storage {}-{}:1.{}", host, bu.num, u.devpath(), iface);
-    // Get Max LUN (LUN 0 だけを見る。口は上でつかんだので、usb-hub と modprobe の両方からは来ない)
-    if let Ok(page) = alloc_pages(PAGE) {
-        let _ = control(b, d, [0xa1, 0xfe, 0, 0, iface, 0, 1, 0], &page, 1);
-        free_pages(&page);
+    let to_uas = to_uas(k, u);
+    println!("scsi host{}: {} {}-{}:1.{}", host, if to_uas { "uas" } else { "usb-storage" }, bu.num, u.devpath(), iface);
+    let mut r = if to_uas { probe(k) } else { Err(-ENODEV) };
+    if r.is_err() && ep_in.0 != 0 {
+        if to_uas {
+            to_bot(k);
+        }
+        // Get Max LUN (LUN 0 だけを見る。口は上でつかんだので、usb-hub と modprobe の両方からは来ない)
+        if let Ok(page) = alloc_pages(PAGE) {
+            let _ = control(b, d, [0xa1, 0xfe, 0, 0, iface, 0, 1, 0], &page, 1);
+            free_pages(&page);
+        }
+        r = probe(k);
     }
-    if let Err(e) = probe(k) {
+    if let Err(e) = r {
         println!("usb-storage: host{}: no disk ({})", host, e);
     }
     // 見ているあいだに外した
@@ -1021,6 +1081,51 @@ fn attach(b: u8, d: u8) {
             drop_disk(k);
         }
     }
+}
+
+/// UAS で動けるなら、その alternate setting へ (Linux の uas_probe)
+fn to_uas(k: usize, u: &usb::UsbDev) -> bool {
+    let Ok(s) = stor_mut(k) else { return false };
+    let (b, d, iface) = (s.b, s.d, s.iface);
+    let Some((x, alt, sectors)) = uas::usable(b, d, u, iface) else { return false };
+    let r = control(b, d, usb::set_interface(iface, alt), &[], 0);
+    match stor_mut(k) {
+        Ok(s) if matches!(r, Ok((0, _))) && !s.gone => {
+            usb::set_alt(b, d, iface, alt);
+            (s.uas, s.max_sectors) = (Some(x), sectors);
+            true
+        }
+        _ => {
+            free_pages(x.pages());
+            false
+        }
+    }
+}
+
+/// UAS では答えなかった: Bulk-Only (alternate setting の 0) にもどす
+fn to_bot(k: usize) {
+    uas::zap(k, -EIO);
+    let Ok(s) = stor_mut(k) else { return };
+    let Some(x) = s.uas.take() else { return };
+    let (b, d, iface) = (s.b, s.d, s.iface);
+    (s.max_sectors, s.sdev) = (MAX_SECTORS_SS, false);
+    println!("uas: host{}: no answer, using usb-storage instead", s.host);
+    usb::close_eps(b, d, &x.eps());
+    free_pages(x.pages());
+    usb::set_alt(b, d, iface, 0);
+    let _ = control(b, d, usb::set_interface(iface, 0), &[], 0);
+}
+
+/// 回らないディスクか (SSD): VPD の B1 (Block Device Characteristics) の回る速さが 1 (Linux の sd_read_block_characteristics。
+/// usb-storage は VPD を読まない: 答えられずに止まるものがある)
+fn solid(k: usize) -> bool {
+    if !stor_mut(k).is_ok_and(|s| s.uas.is_some()) {
+        return false;
+    }
+    let mut v = [0u8; 64];
+    let page = |p: u8, v: &mut [u8; 64]| matches!(scsi_retry(k, &[0x12, 1, p, 0, 64, 0], true, v, true), Ok(Ok(n)) if n >= 6 && v[1] == p);
+    let listed = page(0, &mut v) && v[4..(4 + v[3] as usize).min(64)].contains(&0xb1);
+    listed && page(0xb1, &mut v) && v[4..6] == [0, 1]
 }
 
 /// 用意ができるまで待つ (Linux の sd_spinup_disk): 止まっている HDD は START STOP UNIT で回しはじめ、1 秒ごとに見る。取りかえた
@@ -1108,16 +1213,17 @@ fn probe(k: usize) -> Result<(), i64> {
         println!("usb-storage: host{}: {} byte sectors (not yet)", STORS.get()[k].as_ref().map_or(0, |s| s.host), bsize);
         return Err(-EIO);
     }
+    let ssd = solid(k);
     let index = block::next_sd();
     let s = STORS.get()[k].as_mut().ok_or(-ENODEV)?;
     (s.blocks, s.bsize, s.ro, s.index, s.wce, s.fua) = (blocks, bsize, ro, index, wce, fua);
     let name = block::disk_letters("sd", index);
-    // queue/ に見せるもの (Linux の sd: 回るディスク、add_random、1 つの要求は max_sectors まで、タグは can_queue の 1、
+    // queue/ に見せるもの (Linux の sd: 回るディスク、add_random、1 つの要求は max_sectors まで、タグは can_queue の 1 (UAS は札の数)、
     // タイムアウトは SD_TIMEOUT の 30 秒)。先読みは blkqueue.rs が blk_apply_bdi_limits で (max_sectors の 2 倍、
     // 128 KiB より小さくはしない)
     let hw = crate::blkqueue::Hw {
-        rotational: true,
-        add_random: true,
+        rotational: !ssd,
+        add_random: !ssd,
         wc: wce,
         fua,
         max_hw_sectors: s.max_sectors as u32,
@@ -1128,7 +1234,7 @@ fn probe(k: usize) -> Result<(), i64> {
         discard_gran: 0,
         discard_max: 0,
         wzeroes_unmap: 0,
-        depth: 1,
+        depth: s.uas.as_ref().map_or(1, Uas::depth) as u32,
         timeout_ms: Some(TIMEOUT_MS),
     };
     let g = Gendisk {

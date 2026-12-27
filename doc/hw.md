@@ -343,7 +343,18 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   /sys/bus/scsi、/sys/class の scsi_host、scsi_device、scsi_disk、bsg、/sys/block、/sys/class/block、/sys/dev/block と
   /sys/dev/char/252:N。つないだり外したり (あとからつないだ装置もつかみ、外すと /dev、/proc/partitions、/sys から
   消す。開いた /dev/sdX は読むと 0 で大きさ 0、区画は EIO。開いているあいだ、ホストと sd の番号はとっておく)。
-  まだ: /dev/bsg、512 バイトでないセクタ、LUN が 2 つ以上、UAS
+  まだ: /dev/bsg、512 バイトでないセクタ、LUN が 2 つ以上
+- UAS (USB Attached SCSI: kernel/src/drivers/usb/uas.rs、Linux の drivers/usb/storage/uas.c): 起動の引数に `aios.uas=1` と書いた
+  ときだけ。Bulk-Only はコマンドが 1 つずつなので、飛び飛びの読み書きは、1 つごとに USB を往復する。UAS は、札 (と同じ番号の
+  xHCI の stream) の数だけ並べて出せて、終わる順も自由。いまの USB 3 のケースや USB の SSD は、たいていできる (口の alternate
+  setting の protocol 0x62: Linux の `lsusb -t` で Driver=uas)。使えたら、起動の字が `scsi hostN: uas` で、
+  /sys/bus/usb/drivers/uas と、/sys の queue_depth が札の数。SuperSpeed (USB 3) だけで、USB 2 につないだときと、Linux が UAS から
+  外している装置 (unusual_uas.h と uas-detect.h) と、stream のこわれた xHCI (Linux の XHCI_BROKEN_STREAMS) は、いままでどおり
+  Bulk-Only。しくじった転送と時間切れは、出ているものをみなとりやめ、装置をリセットし (alternate setting も、もとのところへ)、
+  出しなおす (時間切れなら、その前に 2 秒まで、次を出さずに、ほかのものが終わるのを待つ。そのあいだに答えが来れば、リセットしない)。
+  数えるときに UAS で (5 秒) 答えなければ、Bulk-Only にもどす。Linux のように既定にしないのは、UAS はこわれた装置が多く
+  (Linux は 1 つずつ外してきた)、ほんものではまだ動かしていないから。起動しなくなったら、引数を消せばよい。
+  SSD かどうか (queue/rotational) も、ディスクに聞く (VPD の B1)
 - USB のストレージを root に: `root=/dev/sda2`、`root=PARTUUID=...`、`root=UUID=...` (はじめのディスクになければ、usb_storage を
   起こして 10 秒まで待つ)。ESP も同じディスクから /boot に。SCSI のコマンドは 1 つずつ、CBW、中身、CSW と進める機械にして、
   眠れるもの (大きなロックを放す) も眠れないものも、割り込みも、だれでも先へ進められる。中身は写さずに、ページの
@@ -495,7 +506,9 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   test/x86-boot.py。答えなくなるディスクは test/deadusb.py (返事を止める NBD のサーバーを、ふつうの QEMU の usb-storage に。xHCI、
   EHCI、ハブの下で: 1 度だけ、いつも、エラー、待っているあいだに抜く、リセットしてももどらない、つないだとたんに答えない。
   USB の ext4 が root で、何度も答えなくなっても、中身がみな正しく e2fsck がきれいで、ほかのプロセスが止まらない)。USB 3 の
-  つながりが切れるのは、その cable と cablefs で (test/qemu-inactive.patch をあてた QEMU を AIOS_QEMU に)。USB 3 のハブの下の
+  つながりが切れるのは、その cable と cablefs で (test/qemu-inactive.patch をあてた QEMU を AIOS_QEMU に)。UAS は、同じテストに uas と
+  書いて (`deadusb.py KERNEL uas`: QEMU の usb-uas。どの答えも 5 ms おくれるディスクで何倍になるかは parallel。
+  ほんものの箱のような並びの uasalt と、UAS がこわれている箱の uasbad と uasmute は、test/qemu-uas.patch も)。USB 3 のハブの下の
   ハブにつないだディスクは sshub で (QEMU にないので、test/qemu-ss-hub.patch も)。同じテストは
   手本の Linux でも通る (KERNEL に linux:VMLINUZ:MODULES_DIR)。遅くてときどき黙るディスクが root で、メモリも足りないときは
   test/usbfreeze.py (ディスクにさわらない人が待たされないか、そのディスクの上のスワップの中身が入れかわらないか)。

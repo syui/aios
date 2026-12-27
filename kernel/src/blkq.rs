@@ -69,7 +69,7 @@ impl<T> BlkQ<T> {
     }
 
     /// いま出せるなら札をとる。turn は、眠って待つ人の番号 (先に来て待っている人とも重ならないこと)。None は回る人
-    fn pick(&mut self, span: Span, done: *mut Option<T>, turn: Option<u64>) -> Option<usize> {
+    pub fn pick(&mut self, span: Span, done: *mut Option<T>, turn: Option<u64>) -> Option<usize> {
         if self.out.iter().flatten().any(|o| o.span.meets(&span)) {
             return None;
         }
@@ -82,6 +82,17 @@ impl<T> BlkQ<T> {
         self.out[tag] = Some(Out { span, done });
         self.writes += span.write as usize;
         Some(tag)
+    }
+
+    /// 眠って待つ人の列に並ぶ (enter を使わずに、自分で pick をくり返すドライバ: uas.rs)。番号を。終わったら leave
+    pub fn line_up(&mut self, span: Span) -> u64 {
+        self.turn += 1;
+        self.waiting.push((self.turn - 1, span));
+        self.turn - 1
+    }
+
+    pub fn leave(&mut self, turn: u64) {
+        self.waiting.retain(|w| w.0 != turn);
     }
 
     /// 札 tag の要求が終わった (st は答え): 札を空けて、待つ人を起こす
