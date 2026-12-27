@@ -179,6 +179,19 @@ fn add_table(i: &mut Info, pa: u64, t: &[u8]) {
 
 /// MADT: GICC (0x0b: CPU ごと。PMU の割り込みも)、GICD (0x0c)、GIC MSI Frame (0x0d)、GICR (0x0e)、GIC ITS (0x0f)
 fn madt(i: &mut Info, t: &[u8]) {
+    // 1 つの CPU を 2 度書く BIOS がある (LAPIC と x2APIC の両方に): 2 度目を起こすと、もう走っている CPU に INIT を送ってしまう
+    let add = |i: &mut Info, id: u64| {
+        if i.ncpus < MAX_CPUS && !i.cpus[..i.ncpus].contains(&id) {
+            i.cpus[i.ncpus] = id;
+            i.ncpus += 1;
+        }
+    };
+    let mut lapic = false;
+    let mut o = 44;
+    while o + 8 <= t.len() && t[o + 1] >= 2 {
+        lapic |= t[o] == 0 && t[o + 1] >= 8 && t[o + 3] != 0xff && u32_at(t, o + 4) & 1 != 0;
+        o += t[o + 1] as usize;
+    }
     let mut o = 44;
     while o + 2 <= t.len() {
         let (ty, len) = (t[o], t[o + 1] as usize);
@@ -188,14 +201,13 @@ fn madt(i: &mut Info, t: &[u8]) {
         let e = &t[o..o + len];
         match ty {
             // PC の LAPIC (0: APIC ID が 1 バイト) と x2APIC (9: 4 バイト)。flags の 0 ビットが立っていれば使える
-            0x00 if len >= 8 && u32_at(e, 4) & 1 != 0 && i.ncpus < MAX_CPUS => {
-                i.cpus[i.ncpus] = e[3] as u64;
-                i.ncpus += 1;
-            }
-            0x09 if len >= 16 && u32_at(e, 8) & 1 != 0 && i.ncpus < MAX_CPUS => {
-                i.cpus[i.ncpus] = u32_at(e, 4) as u64;
-                i.ncpus += 1;
-            }
+            // (Linux の acpi_parse_lapic と acpi_parse_x2apic: LAPIC のある表では、255 より小さい x2APIC は見ない)
+            0x00 if len >= 8 && u32_at(e, 4) & 1 != 0 && e[3] != 0xff => add(i, e[3] as u64),
+            0x09 if len >= 16 && u32_at(e, 8) & 1 != 0 => match u32_at(e, 4) {
+                u32::MAX => {}
+                id if lapic && id < 0xff => {}
+                id => add(i, id as u64),
+            },
             0x0b if len >= 76 => {
                 // flags (12): bit 0 使える、bit 3 あとで使える (online capable)
                 let flags = u32_at(e, 12);

@@ -942,7 +942,7 @@ pub fn cpus(list: bool) -> String {
     if list {
         if n == 1 { "0\n".into() } else { format!("0-{}\n", n - 1) }
     } else {
-        format!("{:x}\n", (1u64 << n) - 1)
+        format!("{}\n", crate::cputopo::hex(u64::MAX >> (64 - n)))
     }
 }
 

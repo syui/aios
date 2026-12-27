@@ -7,7 +7,7 @@
 // Intel だけ (CPUID の 0xa。QEMU の TCG にはない)。AMD はまだ。hlt で止まっている CPU は数えない (それを見るのは装置の番犬)
 use super::cpu::{cpuid, has_leaf, rdmsr, wrmsr};
 use super::cpuvuln::wrmsr_safe;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 const PMC0: u32 = 0xc1;
 const PERFEVTSEL0: u32 = 0x186;
@@ -28,7 +28,7 @@ static COUNT: AtomicU64 = AtomicU64::new(0);
 /// CPU ごとの、さいごに巻きもどした時刻 (counter。0 なら止めてある)
 static WOUND: [AtomicU64; crate::smp::MAXCPU] = [const { AtomicU64::new(0) }; crate::smp::MAXCPU];
 /// 用意のできた CPU
-static READY: AtomicU32 = AtomicU32::new(0);
+static READY: AtomicU64 = AtomicU64::new(0);
 
 /// 起動のとき (cpu0): 数える速さをはかる
 pub fn init() {

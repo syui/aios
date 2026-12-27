@@ -220,6 +220,7 @@ pub extern "C" fn kmain() -> ! {
     }
     if has_acpi {
         // RAM は EFI のメモリマップから。使えないところ (ACPI の表、ランタイムサービス、すき間) はよける
+        efi::memory_args();
         if let Some((base, size)) = efi::memory() {
             memlayout::set_ram(base as usize, size as usize);
             memlayout::set_holes(efi::holes());

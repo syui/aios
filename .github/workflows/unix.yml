@@ -88,6 +88,11 @@ jobs:
           # いまの AMD や Intel にあるものを使わない道: TSC deadline と x2APIC と FSGSBASE なし、CPU 1 つ
           AIOS_ACCEL=kvm AIOS_CPU=host,-tsc-deadline,-x2apic,-fsgsbase python3 test/x86-vm.py run threadmap tlbrace fpregs forkcow hrtimers itimerq
           AIOS_ACCEL=kvm AIOS_SMP=1 python3 test/x86-vm.py run tlbrace fpregs forkcow hrtimers itimerq
+          # 1 つのコアに 2 つのスレッド (SMT) の機械で、空いているコアから使うか
+          AIOS_ACCEL=kvm AIOS_SMP=4,cores=2,threads=2 python3 test/x86-vm.py run smtpick
+          # CPU が 40 こ、メモリが 96 GiB の機械 (memmap= で 4 から 70 GiB を使わせず、その上だけを。使わないメモリは用意しない)
+          big='-machine memory-backend=big -object memory-backend-ram,id=big,size=96G,reserve=off'
+          AIOS_ACCEL=kvm AIOS_SMP=40 AIOS_MEM=96G AIOS_ARGS='memmap=66G$4G' AIOS_QEMU_ARGS="$big" python3 test/x86-vm.py run bigbox
           # root を USB のストレージに
           AIOS_ACCEL=kvm AIOS_DISK_BUS=usb python3 test/x86-vm.py run
 

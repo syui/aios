@@ -70,10 +70,10 @@ struct Ring {
     /// 名前で絞る (空ならみな)
     filter: [u8; 16],
     /// CPU ごとに、前に走らせたスレッド (Switch の x)
-    last: [u32; 8],
+    last: [u32; crate::smp::MAXCPU],
 }
 
-static RING: SpinLock<Ring> = SpinLock::new(Ring { ev: [EMPTY; N], head: 0, len: 0, dropped: 0, filter: [0; 16], last: [0; 8] });
+static RING: SpinLock<Ring> = SpinLock::new(Ring { ev: [EMPTY; N], head: 0, len: 0, dropped: 0, filter: [0; 16], last: [0; crate::smp::MAXCPU] });
 
 /// tid → 名前 (exec と fork で覚える。終わったプロセスの名前も出せるように)。1024 まで
 static NAMES: SpinLock<BTreeMap<u32, [u8; 16]>> = SpinLock::new(BTreeMap::new());

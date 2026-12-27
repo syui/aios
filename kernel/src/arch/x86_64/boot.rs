@@ -5,11 +5,12 @@
 // どちらも primary64 (64 ビット、1:1 の写し) に来て、ページ表を作り、上のアドレスの kmain へ跳ぶ (memlayout.rs):
 //   PML4[0]    いま走っているところの 1 GiB を 1:1 (memlayout::protect が外す。2 つめからの CPU を起こすあいだだけ、踏み台の
 //              1 ページを写す: smpboot.rs)
-//   PML4[273]  物理メモリの写し (KBASE): 0 から MAX_RAM まで 2 MiB ずつ。RAM の大きさがわかったら set_ram がなおす
+//   PML4[273]  物理メモリの写し (KBASE): 0 から BOOT_RAM まで 2 MiB ずつ、その先は (CPU にあれば) 1 GiB ずつ。RAM の大きさが
+//              わかったら set_ram がなおす
 //   PML4[402]  装置 (map_device) と、カーネルのスタック (kstack.rs)
 //   PML4[511]  カーネル (KTEXT + 2 MiB から): 置かれたところを 2 MiB ずつ。はじめは書けて走らせられる (手当てがコードを書きかえる
 //              ので)。それが済んだら、memlayout::protect がどちらかだけにする
-use super::memlayout::{DEV_PDS, KBASE, KTEXT, MAX_RAM, VMAP_VA, p2v};
+use super::memlayout::{BOOT_RAM, DEV_PDS, KBASE, KTEXT, VMAP_VA, p2v};
 
 core::arch::global_asm!(
     r#"
@@ -198,6 +199,23 @@ primary64:
     incl    %ecx
     cmpl    $({ram_gib}), %ecx
     jb      5b
+    // その先を 1 GiB ずつ (pdpe1gb があれば): UEFI は、上のほうに ACPI の表や initrd を置くことがある
+    movl    $0x80000000, %eax
+    cpuid
+    cmpl    $0x80000001, %eax
+    jb      9f
+    movl    $0x80000001, %eax
+    cpuid
+    btl     $26, %edx
+    jnc     9f
+    movabsq $(0x80000000000001e3 + ({ram_gib} << 30)), %rdx
+    movl    $({ram_gib}), %ecx
+4:  movq    %rdx, (%rsi, %rcx, 8)
+    addq    $0x40000000, %rdx
+    incl    %ecx
+    cmpl    $512, %ecx
+    jb      4b
+9:
     leaq    3(%rsi), %rdx
     movq    %rdx, {ram_slot}*8(%r11)
 
@@ -278,6 +296,7 @@ boot_pdpt_hi:
 .global boot_pd_hi
 boot_pd_hi:
     .skip   4096
+.global boot_pdpt_ram
 boot_pdpt_ram:
     .skip   4096
 .global boot_pdpt_vmap
@@ -291,7 +310,7 @@ boot_pd_ram:
     .skip   4096 * {ram_gib}
 "#,
     ktext = const KTEXT as i64,
-    ram_gib = const MAX_RAM >> 30,
+    ram_gib = const BOOT_RAM >> 30,
     ram_slot = const (KBASE >> 39) & 511,
     vmap_slot = const (VMAP_VA >> 39) & 511,
     dev_pds = const DEV_PDS,

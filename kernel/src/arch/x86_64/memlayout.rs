@@ -13,8 +13,10 @@ const GIB: usize = 0x4000_0000;
 const MIB2: usize = 2 << 20;
 
 pub const PGSIZE: usize = 4096;
-/// 使う RAM の上限。番地の上限なので、4 GiB の下の穴の分だけ RAM は少ない
-pub const MAX_RAM: usize = 64 * GIB;
+/// 使う RAM の上限 (PML4 の項目 1 つ分)。番地の上限なので、4 GiB の下の穴の分だけ RAM は少ない
+pub const MAX_RAM: usize = 512 * GIB;
+/// 2 MiB ずつ写すところ (boot.rs)。その先は 1 GiB ずつ: そのページのない CPU (pdpe1gb) では、ここまで
+pub const BOOT_RAM: usize = 64 * GIB;
 /// 装置の窓の PD の数 (1 つで 1 GiB)
 pub const DEV_PDS: usize = 4;
 
@@ -33,7 +35,8 @@ unsafe extern "C" {
     static __kernel_end: u8;
     static boot_pml4: [AtomicU64; 512];
     static boot_pd_hi: [AtomicU64; 512];
-    static mut boot_pd_ram: [u64; 512 * (MAX_RAM / GIB)];
+    static boot_pdpt_ram: [AtomicU64; 512];
+    static mut boot_pd_ram: [u64; 512 * (BOOT_RAM / GIB)];
     static mut boot_pd_dev: [u64; 512 * DEV_PDS];
     static mut boot_pdpt_vmap: [u64; 512];
 }
@@ -98,11 +101,31 @@ pub fn ram_size() -> usize {
     }
 }
 
+#[repr(C, align(4096))]
+struct Dir([AtomicU64; 512]);
+/// BOOT_RAM の先の RAM の、終わりの半端な 1 GiB の PD
+static TOP_PD: Dir = Dir([const { AtomicU64::new(0) }; 512]);
+
 /// RAM の範囲 [base, base + size) (メモリマップのいちばん上まで。使えないところは efi::reserve_firmware が kalloc に知らせる)。
 /// 起動のとき、ほかの CPU の前に 1 度
 pub fn set_ram(base: usize, size: usize) {
-    let top = (base + size).min(MAX_RAM);
-    let pd = unsafe { &mut *(&raw mut boot_pd_ram) };
+    let (pdpt, pd) = unsafe { (&boot_pdpt_ram, &mut *(&raw mut boot_pd_ram)) };
+    let top = (base + size).min(if pdpt[BOOT_RAM / GIB].load(Ordering::Relaxed) == 0 { BOOT_RAM } else { MAX_RAM });
+    if top < base + size {
+        println!("mm: only the first {} GiB of the RAM can be used ({} GiB)", top / GIB, (base + size) / GIB);
+    }
+    // 終わりの半端な 1 GiB は、2 MiB ずつに (RAM のないところは写さない)
+    let high = (top / GIB).max(BOOT_RAM / GIB);
+    let part = if top > BOOT_RAM { (top % GIB).div_ceil(MIB2) } else { 0 };
+    if part != 0 {
+        for (i, e) in TOP_PD.0.iter().enumerate().take(part) {
+            e.store((high * GIB + i * MIB2) as u64 | ATTR_RAM, Ordering::Relaxed);
+        }
+        pdpt[high].store(v2p(TOP_PD.0.as_ptr() as usize) as u64 | 3, Ordering::Release);
+    }
+    for e in &pdpt[high + (part != 0) as usize..] {
+        e.store(0, Ordering::Relaxed);
+    }
     for e in pd.iter_mut().skip(top.div_ceil(MIB2)) {
         *e = 0;
     }
@@ -313,7 +336,7 @@ pub fn is_stack(va: usize, len: usize) -> bool {
 pub fn is_mapped_ram(pa: usize, len: usize) -> bool {
     // RAM の大きさがまだわからなければ、起動のときに写した分。わかったあとも、終わりの 2 MiB は残りまで写っている (BIOS は
     // ACPI の表を、RAM のすぐ後ろの「使えない」ところに置く)
-    let limit = if PHYSTOP.val() == 0 { MAX_RAM } else { phystop().next_multiple_of(MIB2) };
+    let limit = if PHYSTOP.val() == 0 { BOOT_RAM } else { phystop().next_multiple_of(MIB2) };
     pa.checked_add(len).is_some_and(|e| e <= limit)
 }
 

@@ -711,7 +711,7 @@ pub struct Options {
 }
 
 /// Linux の memparse: 数 (0x は 16 進、0 から始まれば 8 進) と、k m g t p e (大文字も) の倍。(数, のこり)
-fn memparse(s: &str) -> Option<(u64, &str)> {
+pub fn memparse(s: &str) -> Option<(u64, &str)> {
     let (radix, body) = if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         (16, h)
     } else if s.len() > 1 && s.starts_with('0') {

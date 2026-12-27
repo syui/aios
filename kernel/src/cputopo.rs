@@ -45,5 +45,12 @@ pub fn show(cpu: usize, i: u8) -> String {
     if set != name {
         return format!("{}\n", crate::procfs::cpu_list(mask));
     }
-    format!("{:0w$x}\n", mask, w = online().div_ceil(4))
+    format!("{}\n", hex(mask))
+}
+
+/// CPU の組を 16 進で (Linux の %*pb): 桁は CPU の数の分、32 こごとにコンマ
+pub fn hex(mask: u64) -> String {
+    let n = online().max(1);
+    let low = mask as u32;
+    if n > 32 { format!("{:0w$x},{:08x}", mask >> 32, low, w = (n - 32).div_ceil(4)) } else { format!("{:0w$x}", low, w = n.div_ceil(4)) }
 }

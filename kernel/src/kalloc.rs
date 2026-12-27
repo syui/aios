@@ -7,7 +7,7 @@
 // まだ一度も使っていない領域からしか続いたものを作れず、それを使いきるとヒープは足せなかった
 //
 // かたまりの印 (頭のしるし、リストの次と前、大きさ) と参照の数はページの中ではなく、RAM のおしまいに置く表 (ページあたり
-// 12 バイトと 1 ビット。Linux の mem_map のようなもの) に書く。空いているページには触らないので、起動のときに触るのは表の少しだけ
+// 12 バイトと 1 ビットと、持つ人の使う数。Linux の mem_map のようなもの) に書く。空いているページには触らないので、起動のときに触るのは表の少しだけ
 // (VM のホストは、触ったところにだけメモリを用意する。頭のページに書くと 4 MiB ごとに 1 ページ触ることになり、2 GiB の
 // VM の起動が 8 秒おそくなった: ホストが 2 MiB ずつ用意するので)。頭のしるしと参照の数だけ 0 で埋め、ほかはしるしのあるところだけ
 // 読む。表の大きさは RAM に合わせる (bss に MAX_RAM の分を置くと、小さな機械でもむだになり、bss のならびも変わる)。
@@ -22,7 +22,7 @@
 use crate::memlayout::{p2v, pg_round_up, phystop, v2p, ram_base, PGSIZE};
 use crate::spinlock::SpinLock;
 use core::ptr;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 /// いちばん大きなかたまりは 2^MAX_ORDER ページ (4 MiB。Linux の MAX_PAGE_ORDER と同じ。/proc/buddyinfo の列も同じ数)
 pub const MAX_ORDER: usize = 10;
@@ -38,6 +38,8 @@ static REFS: crate::cell::Early<&'static [AtomicU32]> = crate::cell::Early::new(
 static TAGS: crate::cell::Early<&'static [AtomicU64]> = crate::cell::Early::new(&[]);
 /// ページごとの、列の前と次 (link)
 static LINKS: [crate::cell::Early<&'static [AtomicU64]>; crate::pagelist::KINDS] = [const { crate::cell::Early::new(&[]) }; crate::pagelist::KINDS];
+/// ページごとの、いまいる列の入れもの (row)
+static ROWS: crate::cell::Early<&'static [AtomicU16]> = crate::cell::Early::new(&[]);
 
 // [lockless]
 fn ref_slot(page: *mut u8) -> &'static AtomicU32 {
@@ -90,6 +92,17 @@ pub fn set_link(k: usize, i: usize, v: u64) {
     LINKS[k].get()[i].store(v, Ordering::Relaxed);
 }
 
+/// ページ i の、いまいる列の入れもの (pagelist.rs の GROUP)。変えるのは link と同じく
+// [lockless]
+pub fn row(i: usize) -> u16 {
+    ROWS.get()[i].load(Ordering::Relaxed)
+}
+
+// [lockless]
+pub fn set_row(i: usize, g: u16) {
+    ROWS.get()[i].store(g, Ordering::Relaxed);
+}
+
 /// RAM のページの数 (番号はこれより小さい)
 pub fn npages() -> usize {
     (phystop() - ram_base()) / PGSIZE
@@ -97,8 +110,10 @@ pub fn npages() -> usize {
 
 /// リストのおしまい (表の次と前で)
 const NONE: u32 = u32::MAX;
-/// 表の前は 24 ビット (ページの番号は MAX_PAGES = 2^24 まで)。みな 1 ならおしまい
-const PREV_MASK: u32 = 0xff_ffff;
+/// 表の次と前は 29 ビットずつ (ページの番号は 2 TiB の分まで)。みな 1 ならおしまい。のこりの 6 ビットに大きさ
+const LINK_BITS: usize = 29;
+const LINK_MASK: u32 = (1 << LINK_BITS) - 1;
+const _: () = assert!(MAX_PAGES < LINK_MASK as usize);
 
 struct Kmem {
     /// 大きさごとのリストの頭 (ページの番号)
@@ -112,8 +127,8 @@ struct Kmem {
     /// 配るページの番号の範囲 [lo, hi) (カーネルのうしろから表の前まで)
     lo: usize,
     hi: usize,
-    /// 表 (ページの番号で引く): 空いているかたまりの頭か (1 ビット) と、その頭の、リストの次 (0..32 ビット)、前 (32..56)、
-    /// 大きさ (56..64)。1 つにまとめるのは、1 回に触るところを少なくするため (TCG では触るページごとに TLB を使う)
+    /// 表 (ページの番号で引く): 空いているかたまりの頭か (1 ビット) と、その頭の、リストの次 (0..29 ビット)、前 (29..58)、
+    /// 大きさ (58..64)。1 つにまとめるのは、1 回に触るところを少なくするため (TCG では触るページごとに TLB を使う)
     heads: *mut u64,
     meta: *mut u64,
 }
@@ -141,28 +156,36 @@ impl Kmem {
         unsafe { *self.meta.add(i) }
     }
 
-    fn next_of(&self, i: usize) -> u32 {
-        self.meta_of(i) as u32
-    }
-
-    fn prev_of(&self, i: usize) -> u32 {
-        match (self.meta_of(i) >> 32) as u32 & PREV_MASK {
-            PREV_MASK => NONE,
+    fn link_of(&self, i: usize, shift: usize) -> u32 {
+        match (self.meta_of(i) >> shift) as u32 & LINK_MASK {
+            LINK_MASK => NONE,
             p => p,
         }
     }
 
+    fn set_link_of(&mut self, i: usize, shift: usize, to: u32) {
+        let m = (LINK_MASK as u64) << shift;
+        unsafe { *self.meta.add(i) = (*self.meta.add(i) & !m) | ((to & LINK_MASK) as u64) << shift };
+    }
+
+    fn next_of(&self, i: usize) -> u32 {
+        self.link_of(i, 0)
+    }
+
+    fn prev_of(&self, i: usize) -> u32 {
+        self.link_of(i, LINK_BITS)
+    }
+
     fn order_of(&self, i: usize) -> usize {
-        (self.meta_of(i) >> 56) as usize
+        (self.meta_of(i) >> (2 * LINK_BITS)) as usize
     }
 
     fn set_next(&mut self, i: usize, next: u32) {
-        unsafe { *self.meta.add(i) = (*self.meta.add(i) & !0xffff_ffff) | next as u64 };
+        self.set_link_of(i, 0, next);
     }
 
     fn set_prev(&mut self, i: usize, prev: u32) {
-        let p = (prev & PREV_MASK) as u64;
-        unsafe { *self.meta.add(i) = (*self.meta.add(i) & !((PREV_MASK as u64) << 32)) | p << 32 };
+        self.set_link_of(i, LINK_BITS, prev);
     }
 
     /// i が 2^k の空いているかたまりの頭か
@@ -172,7 +195,7 @@ impl Kmem {
 
     fn push(&mut self, i: usize, k: usize) {
         let next = self.lists[k];
-        unsafe { *self.meta.add(i) = (k as u64) << 56 | (PREV_MASK as u64) << 32 | next as u64 };
+        unsafe { *self.meta.add(i) = (k as u64) << (2 * LINK_BITS) | (LINK_MASK as u64) << LINK_BITS | (next & LINK_MASK) as u64 };
         if next != NONE {
             self.set_prev(next as usize, i as u32);
         }
@@ -350,11 +373,12 @@ pub fn init(early: usize) -> Option<*mut u8> {
         resv[j] = (a, b);
         nr += 1;
     }
-    // 表は RAM のおしまいに (ページの番号 0..hi で引く: 頭のしるしに 1 ビット、次と前と大きさに 8 バイト、参照の数に 4 バイト、持つ人の書く数と、列の種類ごとの前と次に 8 バイトずつ: 33 バイト、RAM の 0.8%。
-    // Linux の struct page は 64 バイト)。
+    // 表は RAM のおしまいに (ページの番号 0..hi で引く: 頭のしるしに 1 ビット、次と前と大きさに 8 バイト、参照の数に 4 バイト、持つ人の書く数と、列の種類ごとの前と次に 8 バイトずつ、
+    // 列の入れものに 2 バイト: 38 バイト、RAM の 0.9%。Linux の struct page は 64 バイト)。
     // よける領域にかかれば、その下へ (上に残るすきまは使わない)
     let words = hi.div_ceil(64);
-    let tpages = (words * 8 + hi * 8 * (2 + crate::pagelist::KINDS) + hi * 4).div_ceil(PGSIZE);
+    let more_len = hi * 8 * (1 + crate::pagelist::KINDS) + hi * (4 + 2);
+    let tpages = (words * 8 + hi * 8 + more_len).div_ceil(PGSIZE);
     let mut top = hi - tpages;
     while let Some(r) = resv[..nr].iter().rev().find(|r| r.0 < top + tpages && r.1 > top) {
         if r.0 < tpages {
@@ -368,12 +392,14 @@ pub fn init(early: usize) -> Option<*mut u8> {
     k.meta = unsafe { base.add(words * 8) } as *mut u64;
     unsafe {
         let more = base.add(words * 8 + hi * 8);
-        ptr::write_bytes(more, 0, hi * 8 * (1 + crate::pagelist::KINDS) + hi * 4);
+        ptr::write_bytes(more, 0, more_len);
         TAGS.set(core::slice::from_raw_parts(more as *const AtomicU64, hi));
         for (i, l) in LINKS.iter().enumerate() {
             l.set(core::slice::from_raw_parts(more.add(hi * 8 * (1 + i)) as *const AtomicU64, hi));
         }
-        REFS.set(core::slice::from_raw_parts(more.add(hi * 8 * (1 + crate::pagelist::KINDS)) as *const AtomicU32, hi));
+        let refs = more.add(hi * 8 * (1 + crate::pagelist::KINDS));
+        REFS.set(core::slice::from_raw_parts(refs as *const AtomicU32, hi));
+        ROWS.set(core::slice::from_raw_parts(refs.add(hi * 4) as *const AtomicU16, hi));
     }
     let n = pg_round_up(early) / PGSIZE;
     // early は、よける領域にかからないはじめのところに

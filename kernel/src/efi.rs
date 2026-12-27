@@ -389,6 +389,51 @@ pub fn save_memory(n: usize, desc: impl Fn(usize) -> (u32, u64, u64)) {
     }
 }
 
+/// コマンドラインの mem=大きさ (そこから上は使わない) と、memmap=大きさ$はじめ[,…] (そこは使わない: こわれたメモリをよける)。memmap=大きさ
+/// だけなら mem= と同じ (Linux の arch/x86/kernel/e820.c の parse_memopt と parse_memmap_one)。save_memory のあと、set_ram の前に
+pub fn memory_args() {
+    let m = MEM.get_mut();
+    for w in crate::dtb::bootargs().unwrap_or("").split_whitespace() {
+        let list = w.strip_prefix("memmap=").or(w.strip_prefix("mem=")).unwrap_or("");
+        for one in list.split(',').filter(|s| !s.is_empty()) {
+            let (size, at) = one.split_once('$').map_or((one, None), |(a, b)| (a, Some(b)));
+            let num = |s: &str| crate::tmpfs::memparse(s).filter(|(n, rest)| rest.is_empty() && *n < 1 << 52).map(|r| r.0);
+            let ok = match (num(size), at.map(num)) {
+                (Some(n), None) if n > m.lo => {
+                    m.hi = m.hi.min(n & !0xfff);
+                    true
+                }
+                (Some(n), Some(Some(at))) => hide(m, at & !0xfff, (at + n).next_multiple_of(4096)),
+                _ => false,
+            };
+            if !ok {
+                println!("mm: cannot use {:?} in {:?}", one, w);
+            }
+        }
+    }
+}
+
+/// [a, b) も穴に (穴は番地の順で、重ならない)。穴が多すぎれば false
+fn hide(m: &mut Mem, a: u64, b: u64) -> bool {
+    let (mut a, mut b) = (a.max(m.lo), b.min(m.hi));
+    if a >= b {
+        return true;
+    }
+    // かさなるもの (とくっついているもの) は、1 つに
+    let first = m.hole[..m.n].iter().position(|h| h[1] >= a).unwrap_or(m.n);
+    let end = m.hole[..m.n].iter().position(|h| h[0] > b).unwrap_or(m.n);
+    if first == end && m.n == MEM_MAX {
+        return false;
+    }
+    for h in &m.hole[first..end] {
+        (a, b) = (a.min(h[0]), b.max(h[1]));
+    }
+    m.hole.copy_within(end..m.n, first + 1);
+    m.n = m.n - (end - first) + 1;
+    m.hole[first] = [a, b];
+    true
+}
+
 /// kalloc::init の前に: ランタイムサービスの RAM (キャッシュできるもの。ファームウェアがあとも使う) を kalloc によけてもらう
 /// (Linux の efi_init の reserve_regions が memblock_reserve を呼ぶのと同じ向き: kalloc は UEFI を知らない)
 pub fn reserve_runtime() {

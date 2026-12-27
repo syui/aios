@@ -3831,7 +3831,6 @@ impl ExtFs {
                 self.modify_block(bm, |d| {
                     d[(bit / 8) as usize] &= !(1 << (bit % 8));
                     d[(near / 8) as usize] |= 1 << (near % 8);
-                    Some(())
                 })?;
                 self.fresh_inode_block(g, near)?;
                 bit = near;

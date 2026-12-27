@@ -1528,7 +1528,7 @@ fn status_text(p: &Proc, threads: usize, sig: &str) -> String {
     s += &format!("Landlock:\t{}\n", crate::landlock::layers(c));
     s += &spec_status(p.spec_ssb);
     let mask = (if cpus >= 64 { u64::MAX } else { (1u64 << cpus) - 1 }) & p.affinity;
-    s += &format!("Cpus_allowed:\t{:x}\nCpus_allowed_list:\t{}\n", mask, cpu_list(mask));
+    s += &format!("Cpus_allowed:\t{}\nCpus_allowed_list:\t{}\n", crate::cputopo::hex(mask), cpu_list(mask));
     s += &format!("voluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}\n", p.nvcsw, p.nivcsw);
     s
 }

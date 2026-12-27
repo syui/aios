@@ -477,7 +477,7 @@ pub fn clear_page(page: *mut u8, len: usize) {
 }
 
 /// 使う CPU の数の上限
-pub const MAXCPU: usize = 16;
+pub const MAXCPU: usize = 64;
 
 /// CPU 間の割り込みの宛先 (APIC ID)
 pub fn ipi_target(hw: u64) -> usize {
