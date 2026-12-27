@@ -248,7 +248,7 @@ pub fn part_of_dev(ma: u32, mi: u32) -> Option<Part> {
 // ---- あとから足すディスク (USB のストレージ: usbstor.rs。Linux の add_disk と del_gendisk) ----
 
 /// 足したディスクの捨てる関数 (Gendisk の discard)
-pub type Discard = fn(usize, u64, u64, u64, u64, bool) -> Result<u64, i64>;
+pub type Discard = fn(usize, u64, u64, u64, u64) -> Result<u64, i64>;
 
 /// sd の major (Linux の SCSI_DISK0_MAJOR)。ディスクごとに 16 の minor (区画は 15 まで)
 pub const SD_MAJOR: u32 = 8;
@@ -1649,10 +1649,10 @@ fn discard_part(p: &Part, mine: bool, sector: u64, count: u64, zero: bool) -> Re
     let _p = crate::prof::span("block:discard");
     let t0 = crate::timer::uptime_ns();
     let hw = match dev() {
-        Ok(Dev::Virtio) if p.disk == 0 => virtio_blk::discard(0, s, count, zero, false),
-        // NVMe の deallocate は大きなディスクでは長くかかることがあるので、眠って待つ (使っている区画にはかからない)
-        Ok(Dev::Nvme) if p.disk == 0 => nvme_discard(p, s, count, zero, true),
-        _ if p.disk != 0 && !zero => gd_discard(p, s, count, true),
+        // 大きなディスクでは長くかかることがあるので、眠って待つ (使っている区画にはかからない)
+        Ok(Dev::Virtio) if p.disk == 0 => virtio_blk::discard(0, s, count, zero),
+        Ok(Dev::Nvme) if p.disk == 0 => nvme_discard(p, s, count, zero),
+        _ if p.disk != 0 && !zero => gd_discard(p, s, count),
         _ => Err(-EOPNOTSUPP),
     };
     if let Err(e) = hw {
@@ -1666,36 +1666,40 @@ fn discard_part(p: &Part, mine: bool, sector: u64, count: u64, zero: bool) -> Re
     let mut done = 0;
     while done < count {
         let n = (count - done).min((BLK_CHUNK / SECTOR) as u64);
-        write_part(p, sector + done, &buf[..n as usize * SECTOR])?;
+        part_write(p, sector + done, &buf[..n as usize * SECTOR], true)?;
         done += n;
+        // (Linux の BLKDEV_ZERO_KILLABLE)
+        if crate::proc::current().killed {
+            return Err(-4);
+        }
     }
     Ok(())
 }
 
 /// NVMe の捨てる・0 にする (nvme::discard) を、queue/ の discard_max_bytes と discard_granularity を入れた上限で。
 /// 出したコマンドの数を返す
-fn nvme_discard(p: &Part, sector: u64, count: u64, zero: bool, sleep: bool) -> Result<u64, i64> {
+fn nvme_discard(p: &Part, sector: u64, count: u64, zero: bool) -> Result<u64, i64> {
     let l = limits(p);
     let max = if zero { l.zeroes_max } else { l.discard_max };
     if max == 0 {
         return Err(-95);
     }
-    nvme::discard(0, sector, count, zero, max as u64, l.discard_gran as u64 / SECTOR as u64, sleep)
+    nvme::discard(0, sector, count, zero, max as u64, l.discard_gran as u64 / SECTOR as u64)
 }
 
 /// 足したディスクの捨てる (SATA の TRIM)。上限は nvme_discard と同じに
-fn gd_discard(p: &Part, sector: u64, count: u64, sleep: bool) -> Result<u64, i64> {
+fn gd_discard(p: &Part, sector: u64, count: u64) -> Result<u64, i64> {
     let g = gendisk(p.disk).filter(|g| !g.dead).ok_or(-5)?;
     let (l, f) = (limits(p), g.discard.ok_or(-95)?);
     if l.discard_max == 0 {
         return Err(-95);
     }
-    f(g.key, sector, count, l.discard_max as u64, l.discard_gran as u64 / SECTOR as u64, sleep)
+    f(g.key, sector, count, l.discard_max as u64, l.discard_gran as u64 / SECTOR as u64)
 }
 
 /// 区画 p の sector から count セクタを捨てる (ext4 の FITRIM。空きのブロックだけなので、使っているかは見ない)。
-/// 捨てられるのは virtio-blk と NVMe、SATA (ほかは EOPNOTSUPP)。眠らない: 眠ると、そのあいだにほかが ext4 の空きを使い
-/// はじめ、まだ捨てていない空き (FITRIM の読んだビットマップ) に書いたものを捨ててしまう
+/// 捨てられるのは virtio-blk と NVMe、SATA (ほかは EOPNOTSUPP)。眠って待つ: そのあいだ、ほかの人がそこを取らないようにするのは
+/// 呼ぶ人 (ExtFs::trimming)
 pub fn discard_free(p: &Part, sector: u64, count: u64) -> Result<(), i64> {
     if sector.saturating_add(count) > p.len {
         return Err(-5);
@@ -1703,9 +1707,9 @@ pub fn discard_free(p: &Part, sector: u64, count: u64) -> Result<(), i64> {
     let _p = crate::prof::span("block:discard");
     let t0 = crate::timer::uptime_ns();
     let n = match dev() {
-        Ok(Dev::Virtio) if p.disk == 0 && !read_only(p) => virtio_blk::discard(0, p.start + sector, count, false, false),
-        Ok(Dev::Nvme) if p.disk == 0 && !read_only(p) => nvme_discard(p, p.start + sector, count, false, false),
-        _ if p.disk != 0 && !read_only(p) => gd_discard(p, p.start + sector, count, false),
+        Ok(Dev::Virtio) if p.disk == 0 && !read_only(p) => virtio_blk::discard(0, p.start + sector, count, false),
+        Ok(Dev::Nvme) if p.disk == 0 && !read_only(p) => nvme_discard(p, p.start + sector, count, false),
+        _ if p.disk != 0 && !read_only(p) => gd_discard(p, p.start + sector, count),
         _ => Err(-95),
     }
     .inspect_err(|&e| failed(p, 3, p.start + sector, e))?;
@@ -1958,8 +1962,8 @@ fn add_more(d: Dev, k: usize) {
         },
         discard: match d {
             _ if lim.discard_max == 0 => None,
-            Dev::Nvme => Some(|k, s, n, max, gran, sleep| nvme::discard(k, s, n, false, max, gran, sleep)),
-            _ => Some(|k, s, n, _, _, sleep| virtio_blk::discard(k, s, n, false, sleep)),
+            Dev::Nvme => Some(|k, s, n, max, gran| nvme::discard(k, s, n, false, max, gran)),
+            _ => Some(|k, s, n, _, _| virtio_blk::discard(k, s, n, false)),
         },
         ro_set: 0,
         wce: hw.wc,

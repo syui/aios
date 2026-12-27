@@ -1165,9 +1165,8 @@ pub fn flush(k: usize, sleep: bool) -> Result<bool, i64> {
 /// Write Zeroes で、DEAC はつけない: Linux の BLKZEROOUT の REQ_NOUNMAP。DEALLOCATE_ZEROES の装置は deallocate で)。
 /// 1 つのコマンドに 1 つの範囲で、max セクタずつ (block.rs が queue/ の discard_max_bytes も入れて渡す。0 なら装置の
 /// 上限) に分け、分けるところは gran セクタ (discard_granularity) にそろえる。範囲は LBA にそろって namespace の中で
-/// なければ EINVAL。できなければ EOPNOTSUPP、書いてよいディスクでなければ EROFS。sleep なら眠って待つ (ext4 の FITRIM は
-/// 眠らない: 眠るとそのあいだにほかが空きを使いはじめる)
-pub fn discard(k: usize, sector: u64, count: u64, zero: bool, max: u64, gran: u64, sleep: bool) -> Result<u64, i64> {
+/// なければ EINVAL。できなければ EOPNOTSUPP、書いてよいディスクでなければ EROFS。眠って待つ
+pub fn discard(k: usize, sector: u64, count: u64, zero: bool, max: u64, gran: u64) -> Result<u64, i64> {
     let Some(d) = NVME.get().get(k) else { return Err(-EIO) };
     let hw = if zero { d.zeroes_max } else { d.discard_max } as u64;
     if hw == 0 {
@@ -1195,7 +1194,7 @@ pub fn discard(k: usize, sector: u64, count: u64, zero: bool, max: u64, gran: u6
             n -= (s + n) % gran;
         }
         let (slba, nlb) = (s / spl, n / spl);
-        let r = exec(k, Span::new(s, n, true), sleep, |page| {
+        let r = exec(k, Span::new(s, n, true), true, |page| {
             if dsm {
                 // 範囲: cattr (0)、LBA の数 (1 から数える)、はじめの LBA (struct nvme_dsm_range)。ページののこりは 0 に: Linux
                 // も、範囲の数を見ずに 256 こぶん読む装置のために 4 KiB をとる

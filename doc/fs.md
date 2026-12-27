@@ -405,9 +405,13 @@ start から len バイトのうち、空いていて minlen バイト以上つ�
 virtio-blk の DISCARD、NVMe の Dataset Management の deallocate)。CAP_SYS_ADMIN がなければ EPERM、捨てられないディスクは EOPNOTSUPP、len がブロックより
 小さい、start が終わりをこえる、minlen がグループより大きければ EINVAL (len は書き戻さない)。minlen は捨てる単位
 (discard_granularity) より小さくしない。len に捨てたバイト数を返す。放したことがまだコミットされていないブロックは
-使っているものとみる (Linux の buddy と同じ)。空きをみな見たグループは覚えておき、そこで放したことがコミットされる
-まで (Cache::untrim)、前より小さい minlen でなければまた見ない (Linux の EXT4_MB_GRP_WAS_TRIMMED と
-s_last_trim_minblks)。tmpfs は ENOTTY。test/fstrim.c は root で Linux と 13 行同じ
+使っているものとみる (Linux の buddy と同じ)。ディスクが捨て終わるのは、大きなロックも ext4 のロックも持たずに眠って待つ: そのあいだ、
+そこは空いていても取らない (Cache::trimming。Linux の ext4_trim_extent の mb_mark_used)。殺されたら、そこまでで終わる。
+空きをみな見たグループは覚えておき、そこで放したことがコミットされるまで (Cache::untrim)、前より小さい minlen でなければまた
+見ない (Linux の EXT4_MB_GRP_WAS_TRIMMED と s_last_trim_minblks)。tmpfs は ENOTTY。test/fstrim.c は root で Linux と 13 行同じ。
+前は、大きなロックを持ったまま、みな捨て終わるまで回って待った: 1 回捨てるのに 0.1 秒かかるディスク (test/slowtrim.py) では、
+2 GB の空きを捨てる 11.5 秒のあいだ機械じゅうが止まった (いまは、ほかの人の待ちは 0.05 秒まで。捨てているあいだに書いた
+ファイルが、そのまま残るかも見る)
 
 ## 知らせとリース
 

@@ -1275,6 +1275,9 @@ struct Cache {
     freed: Ranges,
     /// 眠って書く書き出しがいまコミットしている、その写しの前に放したブロック (書き終わったら取れる)
     freed_wb: Ranges,
+    /// FITRIM がいまディスクに捨てさせているところ: 空いているけれど、終わるまで取らない (書いたものまで捨てられる。Linux の
+    /// ext4_trim_extent の mb_mark_used)。足すのも外すのも、ext4 のロックをひとりで持って
+    trimming: Ranges,
     /// FITRIM で空きをみな捨てたグループ (Linux の EXT4_MB_GRP_WAS_TRIMMED)。放したことがコミットされたら外す (untrim)
     trimmed: BTreeSet<u32>,
     /// 前の FITRIM の minlen (ブロック。Linux の s_last_trim_minblks): これより小さい minlen なら、捨てたグループも
@@ -2045,6 +2048,7 @@ impl ExtFs {
                 skipped_flushes: 0,
                 freed: Ranges::default(),
                 freed_wb: Ranges::default(),
+                trimming: Ranges::default(),
                 trimmed: BTreeSet::new(),
                 last_trim_min: 0,
                 fresh: Ranges::default(),
@@ -3357,13 +3361,13 @@ impl ExtFs {
         })
     }
 
-    /// グループ g の start から n までの空いているブロックを 1 つ取る。放したことがまだコミットされていないものはとばして、
-    /// あったことを held に
+    /// グループ g の start から n までの空いているブロックを 1 つ取る。まだ取らないもの (with_held。last なら、捨てている
+    /// とちゅうのものだけ) はとばして、あったことを held に
     // [lockless]
-    fn take_free(&self, g: u32, start: u32, n: u32, held: &mut bool) -> Result<Option<u32>, i64> {
+    fn take_free(&self, g: u32, start: u32, n: u32, last: bool, held: &mut bool) -> Result<Option<u32>, i64> {
         let (bm, mut from, mut many) = (self.block_bitmap(g), start, 4);
         while from < n {
-            let (some, upto) = self.held_some(g, from, n, many);
+            let (some, upto) = self.held_some(g, from, n, many, last);
             let (mut bit, mut i) = (from, 0);
             let found = self.with_block(bm, |d| {
                 loop {
@@ -3385,18 +3389,18 @@ impl ExtFs {
         Ok(None)
     }
 
-    /// グループ g の [from, to) のビットのうち、放したことがまだコミットされていないつづきを、はじめから many こほど (並んで
-    /// いるが、重なることがある) と、どこまで見たか。みなの一覧 (held_in) を作らない: たくさん消したあとは、1 ブロックとる
+    /// グループ g の [from, to) のビットのうち、まだ取らないつづき (with_held。last なら、捨てているとちゅうのものだけ) を、はじめ
+    /// から many こほど (並んでいるが、重なることがある) と、どこまで見たか。みなの一覧 (held_in) を作らない: たくさん消したあとは、1 ブロックとる
     /// たびに何百こも集めて並べなおし、大きな書きが大きなロックを何秒も持った
     // [lockless]
-    fn held_some(&self, g: u32, from: u32, to: u32, many: usize) -> (Vec<(u32, u32)>, u32) {
+    fn held_some(&self, g: u32, from: u32, to: u32, many: usize, last: bool) -> (Vec<(u32, u32)>, u32) {
         if from >= to || self.none_held() {
             return (Vec::new(), to);
         }
         let gs = self.group_start(g);
         let (mut v, mut upto): (Vec<(u32, u32)>, u32) = (Vec::new(), to);
-        self.with_held(|a, b| {
-            for r in [a, b] {
+        self.with_held(|held| {
+            for r in &held[if last { 2 } else { 0 }..] {
                 let at = v.len();
                 v.extend(r.within(gs + from as u64, gs + to as u64).take(many).map(|(s, e)| ((s - gs) as u32, (e - gs) as u32)));
                 if v.len() - at == many {
@@ -3408,41 +3412,43 @@ impl ExtFs {
         (v, upto)
     }
 
-    /// 放したことがまだコミットされていないブロック (freed と freed_wb) を見る
+    /// 空いていても、まだ取らないブロックを見る: 放したことがまだコミットされていないもの (freed と freed_wb) と、FITRIM が捨てて
+    /// いるとちゅうのもの (trimming)
     // [lockless]
-    fn with_held<T>(&self, f: impl FnOnce(&Ranges, &Ranges) -> T) -> T {
+    fn with_held<T>(&self, f: impl FnOnce([&Ranges; 3]) -> T) -> T {
         // いっしょに持っているとき、ALLOC を持っていれば帳簿のロックなしで (freed を変えるのは、いっしょに持つものは
-        // ALLOC の中 (free_blocks) だけ、freed_wb はひとりで持つ書き出しだけ)
+        // ALLOC の中 (free_blocks) だけ、freed_wb と trimming はひとりで持つもの (書き出しと FITRIM) だけ)
         if shared_here() && ALLOC.mine() {
             let c = self.cache.0.as_ptr();
-            // SAFETY: 上のとおり、ALLOC を持つあいだ、この 2 つは変わらない
-            return f(unsafe { &*core::ptr::addr_of!((*c).freed) }, unsafe { &*core::ptr::addr_of!((*c).freed_wb) });
+            // SAFETY: 上のとおり、ALLOC を持つあいだ、この 3 つは変わらない
+            return f(unsafe { [&*core::ptr::addr_of!((*c).freed), &*core::ptr::addr_of!((*c).freed_wb), &*core::ptr::addr_of!((*c).trimming)] });
         }
         let c = self.cache.borrow();
-        f(&c.freed, &c.freed_wb)
+        f([&c.freed, &c.freed_wb, &c.trimming])
     }
 
-    /// 放したことがまだコミットされていないブロックが、1 つもない
+    /// まだ取らないブロック (with_held) が、1 つもない
     // [lockless]
     fn none_held(&self) -> bool {
-        self.with_held(|a, b| a.is_empty() && b.is_empty())
+        self.with_held(|held| held.iter().all(|r| r.is_empty()))
     }
 
-    /// グループ g (はじめ gs、n ブロック) の、放したことがまだコミットされていないブロック (グループの中のビットで。
-    /// はじめの順に並べ、重なるものはまとめる)
+    /// グループ g (はじめ gs、n ブロック) の、まだ取らないブロック (with_held。グループの中のビットで。はじめの順に並べ、
+    /// 重なるものはまとめる)
     // [lockless]
     fn held_in(&self, gs: u64, n: u32) -> Vec<(u32, u32)> {
         if self.none_held() {
             return Vec::new();
         }
         let hi = gs + n as u64;
-        let mut v: Vec<(u32, u32)> = self.with_held(|a, b| a.within(gs, hi).chain(b.within(gs, hi)).map(|(s, e)| ((s - gs) as u32, (e - gs) as u32)).collect());
+        let mut v: Vec<(u32, u32)> = self.with_held(|held| held.iter().flat_map(|r| r.within(gs, hi)).map(|(s, e)| ((s - gs) as u32, (e - gs) as u32)).collect());
         merge_bits(&mut v);
         v
     }
 
     /// goal のそば (同じグループの goal 以降、なければ他のグループ) にブロックを 1 つ取る。
-    /// 放したことがまだコミットされていないブロック (Cache::freed) は、ほかに空きがないときだけ
+    /// 放したことがまだコミットされていないブロック (Cache::freed) は、ほかに空きがないときだけ。捨てているとちゅうのもの
+    /// (Cache::trimming) は取らない
     // [lockless]
     fn alloc_block(&self, goal: u64) -> Result<u64, i64> {
         self.alloc_block_run(goal, 1)
@@ -3581,7 +3587,7 @@ impl ExtFs {
             }
             let n = self.blocks_in_group(g);
             let from = if k == 0 { (goal - self.group_start(g)) as u32 } else { 0 };
-            let mut take = |s, e| if last { self.take_in(self.block_bitmap(g), s, e) } else { self.take_free(g, s, e, &mut held_any) };
+            let mut take = |s, e| self.take_free(g, s, e, last, &mut held_any);
             let mut found = take(from, n)?;
             if found.is_none() && from > 0 {
                 found = take(0, from)?;
@@ -3665,7 +3671,7 @@ impl ExtFs {
     // [lockless]
     fn free_after(&self, g: u32, from: u32, max: u32) -> u32 {
         let lim = from.saturating_add(max).min(self.blocks_in_group(g));
-        let lim = self.held_some(g, from, lim, 1).0.first().map_or(lim, |h| h.0);
+        let lim = self.held_some(g, from, lim, 1, false).0.first().map_or(lim, |h| h.0);
         self.with_block(self.block_bitmap(g), |d| {
             let mut b = from;
             while b < lim && d[(b / 8) as usize] & (1 << (b % 8)) == 0 {
@@ -3842,8 +3848,10 @@ impl ExtFs {
     }
 
     /// FITRIM (Linux の ext4_trim_fs): start から len バイトのうち、空いていて minlen バイト以上つづくところを
-    /// ディスクで捨てる。捨てたブロックの数を返す。空きをみな見たグループは、そこで放したことがコミットされる
-    /// まで (Cache::untrim)、前より小さい minlen でなければまた見ない (Linux の EXT4_MB_GRP_WAS_TRIMMED)
+    /// ディスクで捨てる。捨てたブロックの数を返す (殺されたら、そこまでの)。空きをみな見たグループは、そこで放したことが
+    /// コミットされるまで (Cache::untrim)、前より小さい minlen でなければまた見ない (Linux の EXT4_MB_GRP_WAS_TRIMMED)。
+    /// 捨てるあいだと、ビットマップを読むあいだは、何も持たずに眠る (呼ぶのは、ロックも借りているものもないところ)。前は大きな
+    /// ロックを持ったまま、みな終わるまで回って待った: 大きな SSD では、そのあいだ機械じゅうが止まった
     fn trim(&self, start: u64, len: u64, minlen: u64) -> Result<u64, i64> {
         let (bs, bpg, max) = (self.bsize as u64, self.bpg as u64, self.blocks_count());
         let mut s = start / bs;
@@ -3868,60 +3876,111 @@ impl ExtFs {
         let (g1, last) = ((end - self.first_data_block) / bpg, (end - self.first_data_block) % bpg);
         let mut trimmed = 0;
         for g in g0 as u32..=g1 as u32 {
-            let to = if g as u64 == g1 { last } else { bpg - 1 };
-            // 放したことがまだコミットされていないブロックは使っているもの (Linux の buddy にまだ戻っていない)
-            let held = self.held_in(self.group_start(g), self.blocks_in_group(g));
-            let free = (self.gd_cnt(g, 0xc, 0x2c) as u64).saturating_sub(held.iter().map(|&(a, b)| (b - a) as u64).sum());
-            let seen = {
-                let c = self.cache.borrow();
-                c.trimmed.contains(&g) && min >= c.last_trim_min
-            };
-            if free >= min && !seen {
-                trimmed += self.trim_group(g, first as u32, to as u32, min, free, &held)?;
+            crate::proc::give_way();
+            if crate::proc::current().killed {
+                return Ok(trimmed);
             }
+            let to = if g as u64 == g1 { last } else { bpg - 1 };
+            trimmed += self.trim_group(g, first as u32, to as u32, min)?;
             first = 0;
         }
+        let _e = fs_lock();
         self.cache.borrow_mut().last_trim_min = min;
         Ok(trimmed)
     }
 
     /// trim のグループ g の first から to (ビット、両はし入る) の空きを捨てる (Linux の ext4_try_to_trim_range: 空きの
     /// つづきは to をこえてグループの終わりまで捨てる。ディスクが捨てられなければ、そのグループはそこまで)
-    fn trim_group(&self, g: u32, first: u32, to: u32, min: u64, free: u64, held: &[(u32, u32)]) -> Result<u64, i64> {
-        let (gs, n) = (self.group_start(g), self.blocks_in_group(g));
-        let last = n - 1;
-        let mut d = if self.gd_flags(g) & BG_BLOCK_UNINIT != 0 { self.uninit_bitmap(g) } else { self.with_block(self.block_bitmap(g), |d| d.to_vec())? };
-        for &(a, b) in held {
-            for bit in a..b {
-                d[(bit / 8) as usize] |= 1 << (bit % 8);
+    fn trim_group(&self, g: u32, first: u32, to: u32, min: u64) -> Result<u64, i64> {
+        let (gs, n, spb) = (self.group_start(g), self.blocks_in_group(g), (self.bsize / crate::block::SECTOR) as u64);
+        // みな捨てたつもりの印は、先につける: 眠っているあいだに放したことがコミットされたら、それが外す (untrim)
+        let marked = {
+            let _e = fs_lock();
+            if (self.gd_cnt(g, 0xc, 0x2c) as u64) < min {
+                return Ok(0);
             }
-        }
-        let spb = (self.bsize / crate::block::SECTOR) as u64;
-        let mut all = first == 0 && to >= last;
-        let (mut start, mut count, mut seen) = (first, 0u64, 0u64);
-        while start <= to {
-            let Some(s) = first_zero(&d, start, to + 1) else { break };
-            let next = first_one(&d, s, n);
-            if first == 0 && next >= last {
-                all = true;
+            let mut c = self.cache.borrow_mut();
+            let new = first == 0 && c.trimmed.insert(g);
+            if !new && min >= c.last_trim_min && c.trimmed.contains(&g) {
+                return Ok(0);
             }
-            let run = (next - s) as u64;
-            if run >= min {
-                match crate::block::discard_free(&self.disk, (gs + s as u64) * spb, run * spb) {
-                    Err(e) if e != -EOPNOTSUPP => return Ok(count),
-                    _ => count += run,
+            new
+        };
+        let (mut at, mut count, mut long) = (first, 0, 0);
+        let mut all = first == 0 && to >= n - 1;
+        let r = loop {
+            // 眠っているあいだに変わるので、ビットマップは毎回見なおす
+            let (s, e) = match crate::proc::io_restart(|| self.trim_next(g, at, to, min, long)) {
+                Ok(Some((s, e, end))) => {
+                    all |= first == 0 && end >= n - 1;
+                    (at, long) = (e, end);
+                    (s, e)
                 }
+                r => break r.map(|_| ()),
+            };
+            let (from, blocks) = (gs + s as u64, (e - s) as u64);
+            let r = crate::block::discard_free(&self.disk, from * spb, blocks * spb);
+            let _e = fs_lock();
+            self.cache.borrow_mut().trimming.remove_range(from, from + blocks, |_, _| ());
+            if r.is_err_and(|e| e != -EOPNOTSUPP) {
+                all = false;
+                break Ok(());
             }
-            seen += run;
-            start = next + 1;
-            if free.saturating_sub(seen) < min {
-                break;
+            count += blocks;
+            if crate::proc::current().killed {
+                all = false;
+                break Ok(());
             }
+        };
+        if marked && (!all || r.is_err()) {
+            let _e = fs_lock();
+            self.cache.borrow_mut().trimmed.remove(&g);
         }
-        if all {
-            self.cache.borrow_mut().trimmed.insert(g);
-        }
-        Ok(count)
+        r.map(|_| count)
+    }
+
+    /// trim_group の、グループ g の at から to までにはじまる、次に捨てるところ (min ブロック以上つづく空き) をえらんで、捨てて
+    /// いるしるし (trimming) をつける: (はじめ, 終わりの次, つづきの終わりの次)。まだ取らないもの (with_held: 放したことが
+    /// コミットされていないものは、Linux の buddy にまだ戻っていない) は、使っているものと同じ。1 度に捨てるのは、のこりの空きの
+    /// 1/8 まで: そのあいだに書く人の取るところが、いつも残るように。long までは、前に切ったつづきなので、短くても捨てる
+    fn trim_next(&self, g: u32, mut at: u32, to: u32, min: u64, long: u32) -> Result<Option<(u32, u32, u32)>, i64> {
+        let _e = fs_lock();
+        let (gs, n) = (self.group_start(g), self.blocks_in_group(g));
+        let gran = (crate::block::limits(&self.disk).discard_gran as u64 / self.bsize as u64).max(1);
+        let most = (self.free_count() / 8).max(gran);
+        // (with_block は、中身を見せるあいだは帳簿を借りていない)
+        let mut next = |d: &[u8]| {
+            let upto = (to + 1).max(long);
+            while at < upto {
+                let s = first_zero(d, at, upto)?;
+                let mut e = first_one(d, s, n);
+                match self.held_some(g, s, e, 1, false).0.first() {
+                    Some(&(a, b)) if a == s => {
+                        at = b;
+                        continue;
+                    }
+                    Some(&(a, _)) => e = a,
+                    None => {}
+                }
+                if (e - s) as u64 >= min || s < long {
+                    return Some((s, e));
+                }
+                at = e;
+            }
+            None
+        };
+        let found = if self.gd_flags(g) & BG_BLOCK_UNINIT != 0 { next(&self.uninit_bitmap(g)) } else { self.with_block(self.block_bitmap(g), |d| next(d))? };
+        Ok(found.map(|(s, end)| {
+            let from = gs + s as u64;
+            let mut e = from + (end - s) as u64;
+            if e - from > most {
+                // 切るところは、捨てる大きさの単位にそろえる
+                let cut = from + most;
+                e = if cut - cut % gran > from { cut - cut % gran } else { cut };
+            }
+            self.cache.borrow_mut().trimming.insert_range(from, e);
+            (s, (e - gs) as u32, end)
+        }))
     }
 
     fn alloc_inode(&self, goal_group: u32, dir: bool) -> Result<u32, i64> {
@@ -4937,7 +4996,7 @@ impl ExtFs {
         let _e = fs_lock();
         let held = {
             let c = self.cache.borrow();
-            c.freed.0.iter().chain(&c.freed_wb.0).map(|(s, e)| e - s).sum::<u64>()
+            c.freed.blocks() + c.freed_wb.blocks()
         };
         if held > 0 && self.free_count().saturating_sub(held) < n && !self.ro && crate::proc::may_throttle() {
             let _ = crate::proc::flush_sleepable(|| self.flush());
@@ -7662,7 +7721,7 @@ impl ExtFs {
             return false;
         }
         let bm = self.block_bitmap(g);
-        if !self.cached(bm) || !self.held_some(g, gbit, gbit + k, 1).0.is_empty() {
+        if !self.cached(bm) || !self.held_some(g, gbit, gbit + k, 1, false).0.is_empty() {
             return false;
         }
         self.with_block(bm, |d| (gbit..gbit + k).all(|b| d[(b / 8) as usize] & (1 << (b % 8)) == 0)).unwrap_or(false)
@@ -9860,13 +9919,10 @@ impl Inode for ExtInode {
             return Some(Err(-EFAULT));
         }
         let at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
-        let r = {
-            let _e = fs_lock();
-            self.fs.trim(at(0), at(8), at(16))
-        };
+        let r = self.fs.trim(at(0), at(8), at(16));
         Some(r.and_then(|n| {
             b[8..16].copy_from_slice(&(n * self.fs.bsize as u64).to_le_bytes());
-            pt.copy_out(arg, &b).ok_or(-EFAULT).map(|_| 0)
+            crate::proc::current().pt().copy_out(arg, &b).ok_or(-EFAULT).map(|_| 0)
         }))
     }
 

@@ -945,8 +945,8 @@ fn flush(key: usize, sleep: bool) -> Result<(), i64> {
 }
 
 /// sector から count セクタを捨てる (TRIM: Linux の ata_scsi_write_same_xlat)。1 つのコマンドは max セクタまでで、切れ目は gran
-/// セクタにそろえる (nvme.rs の discard と同じ)。出したコマンドの数を返す
-fn discard(key: usize, sector: u64, count: u64, max: u64, gran: u64, sleep: bool) -> Result<u64, i64> {
+/// セクタにそろえる (nvme.rs の discard と同じ)。眠って待つ。出したコマンドの数を返す
+fn discard(key: usize, sector: u64, count: u64, max: u64, gran: u64) -> Result<u64, i64> {
     let i = get(key).and_then(|p| p.ident.as_ref()).ok_or(-ENODEV)?;
     if !i.trim {
         return Err(-EOPNOTSUPP);
@@ -971,7 +971,7 @@ fn discard(key: usize, sector: u64, count: u64, max: u64, gran: u64, sleep: bool
             unsafe { write_volatile((page as *mut u64).add(j as usize), v.to_le()) };
         }
         let t = Task { cmd: ATA_DSM, feature: 1, count: 1, device: 0x40, write: true, ..Default::default() };
-        r = command(key, &t, &[(v2p(page as usize) as u64, SECTOR as u32)], FLUSH_MS, sleep);
+        r = command(key, &t, &[(v2p(page as usize) as u64, SECTOR as u32)], FLUSH_MS, true);
         (s, cmds) = (s + n, cmds + 1);
     }
     crate::kalloc::free(page);

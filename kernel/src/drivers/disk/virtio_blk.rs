@@ -281,8 +281,8 @@ pub fn limits(k: usize) -> Option<Limits> {
 
 /// sector から count セクタを捨てる (T_DISCARD: Linux の blkdev_issue_discard) か、0 にする (zero: T_WRITE_ZEROES。
 /// 捨ててよいの印 (unmap) はつけない: Linux の BLKZEROOUT の BLKDEV_ZERO_NOUNMAP)。1 つの要求に 1 つの範囲で、上限の
-/// セクタ数ずつ (分けるところは discard_granularity にそろえる)。話しあっていなければ EOPNOTSUPP。sleep なら眠って待つ
-pub fn discard(k: usize, sector: u64, count: u64, zero: bool, sleep: bool) -> Result<u64, i64> {
+/// セクタ数ずつ (分けるところは discard_granularity にそろえる)。話しあっていなければ EOPNOTSUPP。眠って待つ
+pub fn discard(k: usize, sector: u64, count: u64, zero: bool) -> Result<u64, i64> {
     const EIO: i64 = 5;
     const EOPNOTSUPP: i64 = 95;
     let Some(d) = DISKS.get().get(k) else { return Err(-EIO) };
@@ -301,7 +301,7 @@ pub fn discard(k: usize, sector: u64, count: u64, zero: bool, sleep: bool) -> Re
         }
         let mut r = Range { sector: s, num: n as u32, flags: 0 };
         let range = [(&mut r as *mut Range as *mut u8, size_of::<Range>())];
-        submit(k, if zero { T_WRITE_ZEROES } else { T_DISCARD }, 0, &range, Span::new(s, n, true), sleep)?;
+        submit(k, if zero { T_WRITE_ZEROES } else { T_DISCARD }, 0, &range, Span::new(s, n, true), true)?;
         s += n;
         reqs += 1;
     }
