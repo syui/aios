@@ -2279,6 +2279,8 @@ struct Sleepy {
     stale: u8,
     /// 触ったファイルの、そのページを切っている: 終わるのを待つ (cuts.rs)
     cut: bool,
+    /// ほかのスレッドが、長い変えかたをしている: 終わるのを待つ (PageTable::alone)
+    alone: bool,
 }
 
 /// 読んだページ (使わなければ返す)
@@ -2392,7 +2394,19 @@ fn alloc_charged_fast() -> Option<*mut u8> {
 pub struct Prefork {
     pt: PageTable,
     edits: usize,
-    areas: Vec<(usize, usize, u8, bool)>,
+    areas: Vec<Area>,
+}
+
+/// PageTable::areas の 1 つ
+type Area = (usize, usize, u8, bool, bool);
+
+/// copy_ptes の答え
+enum Copied {
+    All,
+    /// まだある
+    More,
+    /// 写せなかった (at は、そのページ)
+    Stuck,
 }
 
 /// ページ表を大きなロックなしで読んでいるしるし (PageTable::reading)
@@ -2456,6 +2470,52 @@ pub struct PageTable {
     guards: usize,
     /// 写しているファイルの印 (mappers.rs)
     pub files: crate::mappers::Seat,
+    /// まるごと外したテーブル (Loose) で、まだ返していないもの (tidy)
+    loose: Vec<Loose>,
+    /// 長い変えかた (fork、mremap) を、ゆずりながらしている人の pid (Alone。0 はなし)
+    alone: AtomicU32,
+    /// その人が動かしている行き先 (mremap)
+    moving: (usize, usize),
+    /// 領域の組をかえた数 (ゆずっているあいだに変わったか)
+    shape: usize,
+    /// alone のあいだに、写しているファイルを切った人が見に来たもの (drop_file の引数: ファイル, はじめ, おわり, private に書いたものもか)
+    dropped: Vec<((usize, u64), usize, usize, bool)>,
+}
+
+/// 親から外した L3 のテーブル (2 MiB ぶん) の並び。中のページは写ったまま。TLB を消し、ロックなしでたどる CPU も待ったので、もうだれも
+/// 見ない。munmap などは、ここまでを一息にして (テーブルの数だけですむ)、中のページは、あとで大きなロックの外で返す (PageTable::tidy)
+struct Loose {
+    tables: Bag<*mut u64>,
+    /// ページを返したあとに、だれも写していなければ写しの表からも捨てるもの (release_shared_ranges)
+    keys: Bag<(FileKey, FileKey)>,
+}
+
+/// これより多いテーブルは、その場で (大きなロックを持ったまま) は返さない
+const LOOSE_NOW: usize = 8;
+/// 大きなロックを放して 1 度に返す・写すテーブルの数 (1 つが 512 ページで、数 us)
+const LOOSE_STEP: usize = 16;
+/// ロックの外の速い道 (fast_unmap、prefork) と、CPU が次にロックを放すとき (free_deferred) は、割り込みを止めたまま終わりまで進むので、
+/// これより多いページは、ゆずれる道で
+const QUICK: usize = 8192;
+
+/// まだ返していない Loose と ORPHANS の数 (0 なら tidy は何もしない)
+static LOOSE_N: AtomicUsize = AtomicUsize::new(0);
+/// 捨てられた大きなページ表の根 (Drop で。借りているものがあるかもしれないので、そこではゆずれない)
+static ORPHANS: Bkl<Vec<(usize, Bag<(FileKey, FileKey)>)>> = Bkl::new(Vec::new());
+
+/// 長い変えかたを、ひとりで (PageTable::alone)。落とすと終わり
+struct Alone {
+    pt: *const PageTable,
+    _m: Mutating,
+}
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        // SAFETY: Mutating と同じく、表はそのあいだ動かない
+        let pt = unsafe { &*self.pt };
+        pt.alone.store(0, Ordering::SeqCst);
+        crate::proc::wakeup(&raw const pt.uneven as usize);
+    }
 }
 
 /// rss の番号 (Linux の MM_ANONPAGES、MM_FILEPAGES、MM_SHMEMPAGES、MM_SWAPENTS)
@@ -2477,6 +2537,9 @@ impl Drop for Mutating {
         unsafe { (*self.0).fetch_sub(1, Ordering::SeqCst) };
     }
 }
+
+/// L3 のテーブル 1 つぶんの番地の広さ
+const L3_SPAN: usize = 1 << 21;
 
 // [lockless]
 fn index(va: usize, level: usize) -> usize {
@@ -3282,6 +3345,7 @@ pub struct Resync {
 
 /// 共有のぐあいを見て PTE を作りなおす (private で他と共有していれば COW)
 // [lockless]
+#[inline]
 fn remake_pte(e: u64, prot: u8, shared_vma: bool) -> u64 {
     let pa = pte_pa(e);
     if e & PTE_DEVICE != 0 {
@@ -3509,7 +3573,7 @@ impl PageTable {
         let root = kalloc::alloc()? as *mut u64;
         init_root(root);
         TABLES.fetch_add(1, Ordering::Relaxed);
-        Some(Self { root, vmas: BTreeMap::new(), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), edits: AtomicUsize::new(0), uneven: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0), commit: 0, guards: 0, files: crate::mappers::Seat::new() })
+        Some(Self { root, vmas: BTreeMap::new(), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), edits: AtomicUsize::new(0), uneven: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0), commit: 0, guards: 0, files: crate::mappers::Seat::new(), loose: Vec::new(), alone: AtomicU32::new(0), moving: (0, 0), shape: 0, dropped: Vec::new() })
     }
 
     /// exit で (大きなロックを持って、自分だけの表に。このあとすぐ捨てること): ページとテーブルを返すのは、この CPU が
@@ -3522,7 +3586,7 @@ impl PageTable {
         if self.mutators.load(Ordering::SeqCst) != 0 || self.fast_users.load(Ordering::SeqCst) != 0 {
             return false;
         }
-        if self.shared_ranges().any(|(lo, hi)| shared_file().range(lo..hi).next().is_some()) {
+        if self.pages() > QUICK || !self.loose.is_empty() || self.shared_ranges().any(|(lo, hi)| shared_file().range(lo..hi).next().is_some()) {
             return false;
         }
         let root = core::mem::replace(&mut self.root, core::ptr::null_mut());
@@ -3545,8 +3609,70 @@ impl PageTable {
         }
         self.files.leave();
         unload(self.root_pa());
-        free_level(core::mem::replace(&mut self.root, core::ptr::null_mut()), ROOT_LEVEL, false);
+        free_slowly(core::mem::replace(&mut self.root, core::ptr::null_mut()));
+        self.tidy_loose();
         release_shared_ranges(self.shared_ranges(), true);
+    }
+
+    /// 持っているページと、スワップのスロットの数
+    // [lockless]
+    fn pages(&self) -> usize {
+        self.rss() + self.rss_of(RSS_SWAP)
+    }
+
+    /// [start, end) にまるごと入る 2 MiB のまどの L3 のテーブルを、親から外して out へ
+    fn detach(&self, start: usize, end: usize, out: &mut Bag<*mut u64>) {
+        let mut va = start.next_multiple_of(L3_SPAN);
+        while let Some(t) = self.next_table(&mut va, end & !(L3_SPAN - 1)) {
+            let Some(slot) = self.walk_to(va, 2, false) else { break };
+            // SAFETY: この表の L2 の項目 (mutating のあいだ、ほかはだれも変えない)
+            unsafe { *slot = 0 };
+            out.push(t);
+            va += L3_SPAN;
+        }
+    }
+
+    /// 外したテーブルを TLB からも消し、ロックなしでたどる CPU を待ってから、返す。多ければとっておく: いまのシステムコールのおわりに
+    /// keys は、ページを返したあとに release_shared_ranges へ渡すもの。まだなら返す (とっておいたら空)
+    fn cast_off(&mut self, tables: Bag<*mut u64>, keys: Bag<(FileKey, FileKey)>) -> Bag<(FileKey, FileKey)> {
+        if tables.is_empty() {
+            return keys;
+        }
+        flush_all_in(self.root_pa());
+        self.quiesce();
+        if tables.len() > LOOSE_NOW && crate::proc::try_current().is_some_and(|p| !p.kthread && p.mm.is_some() && p.pt().id() == self.id()) {
+            LOOSE_N.fetch_add(1, Ordering::Relaxed);
+            self.loose.push(Loose { tables, keys });
+            Bag::new()
+        } else {
+            tables.into_iter().for_each(|t| self.free_loose(t, false));
+            keys
+        }
+    }
+
+    /// 外したテーブル 1 つの、中のページと、テーブルを返す (大きなロックの外でも)
+    fn free_loose(&self, t: *mut u64, unlocked: bool) {
+        let mut n = [0isize; RSS_KINDS];
+        free_leaf(t, unlocked, |e| {
+            if let Some(k) = rss_kind(e) {
+                n[k] += 1;
+            }
+        });
+        for (r, n) in self.rss.iter().zip(n).filter(|x| x.1 != 0) {
+            r.fetch_sub(n, Ordering::Relaxed);
+        }
+        TABLES.fetch_sub(1, Ordering::Relaxed);
+        retire_table(t as *mut u8);
+    }
+
+    /// とっておいたテーブルを、ゆずりながら返す (何も借りていないところで)
+    fn tidy_loose(&mut self) {
+        while let Some(loose) = self.loose.pop() {
+            LOOSE_N.fetch_sub(1, Ordering::Relaxed);
+            let me = &*self;
+            in_steps(loose.tables.into_iter(), |t| me.free_loose(t, true));
+            release_shared_ranges(loose.keys, true);
+        }
     }
 
     /// TTBR0 に載せる物理アドレス
@@ -3635,7 +3761,6 @@ impl PageTable {
     /// プロセスは 2 MiB ごとにテーブルをふやしていた
     // [lockless]
     fn unlink_tables(&mut self, start: usize, end: usize) -> Vec<*mut u8> {
-        const L3_SPAN: usize = 1 << 21;
         // つぎの mmap が来る 2 MiB のテーブルはとっておく。前にとっておいたものが、もうそこでなければ見なおす
         let keep = self.last_end & !(L3_SPAN - 1);
         let old = core::mem::replace(&mut self.kept, keep);
@@ -3648,7 +3773,6 @@ impl PageTable {
 
     // [lockless]
     fn unlink_tables_in(&self, start: usize, end: usize, keep: usize) -> Vec<*mut u8> {
-        const L3_SPAN: usize = 1 << 21;
         const L2_SPAN: usize = 1 << 30;
         const L1_SPAN: usize = 1 << 39;
         let empty = |t: *mut u64| (0..512).all(|i| unsafe { *t.add(i) } == 0);
@@ -3689,6 +3813,7 @@ impl PageTable {
     }
 
     /// [start, end) のページを持っている PTE ごとに f (途中のテーブルがないところは飛ばす)
+    #[inline]
     fn each_pte(&self, start: usize, end: usize, mut f: impl FnMut(usize, *mut u64)) {
         self.each_slot(start, end, |va, pte| {
             if has_page(unsafe { *pte }) {
@@ -3699,6 +3824,7 @@ impl PageTable {
 
     /// each_pte と同じだが、スワップへ追い出したページの PTE も
     // [lockless]
+    #[inline]
     fn each_entry(&self, start: usize, end: usize, mut f: impl FnMut(usize, *mut u64)) {
         self.each_slot(start, end, |va, pte| {
             let e = unsafe { *pte };
@@ -3749,6 +3875,7 @@ impl PageTable {
     /// [start, end) の L3 の PTE の場所をみな (空のものも)。L3 のテーブルは 1 度だけたどって、その中は並びのまま見る
     /// (ページごとに上から 4 段たどると、Firefox の大きな munmap が 1 回 0.5 ms かかった)
     // [lockless]
+    #[inline]
     fn each_slot(&self, start: usize, end: usize, mut f: impl FnMut(usize, *mut u64)) {
         let mut va = pg_down(start);
         while let Some(first) = self.next_table(&mut va, end) {
@@ -3859,6 +3986,7 @@ impl PageTable {
             b.cut(start, addr);
         }
         self.vmas.insert(addr, hi);
+        self.shape += 1;
     }
 
     /// 写しているファイルのページの、写しの表での鍵の範囲 (Vma::keys) をみな
@@ -3958,6 +4086,9 @@ impl PageTable {
     /// ページか、スワップ) は、cows のときだけ。のこしたら left に。引数と答えは file_some
     pub fn drop_file(&mut self, id: (usize, u64), first: usize, last: usize, from: usize, cows: bool, left: &mut bool) -> Option<usize> {
         let _m = self.mutating();
+        if self.alone.load(Ordering::SeqCst) != 0 && self.dropped.last() != Some(&(id, first, last, cows)) {
+            self.dropped.push((id, first, last, cows));
+        }
         self.update_hiwater();
         let mut g = Gather::new(self.root_pa());
         let next = self.file_some(id, &[(first, last)], from, false, |v, va, pte| unsafe {
@@ -4024,6 +4155,7 @@ impl PageTable {
                 return None;
             }
         }
+        self.shape += 1;
         self.unmap_inner(start, end, false);
         // 外したものを放すあいだに眠ると (FUSE に書き出す、閉じる)、ほかのスレッドがそこに写しているかもしれない。
         // 領域を重ねない
@@ -4087,6 +4219,7 @@ impl PageTable {
     #[inline(never)]
     fn take_areas(&mut self, start: usize, end: usize) -> Bag<(usize, Vma)> {
         let (mut gone, mut held) = (0, Bag::new());
+        self.shape += 1;
         for (s, v) in self.vmas.extract_if(start..end, |_, _| true) {
             gone += if v.acct { (v.end - s) / PGSIZE } else { 0 };
             if !v.bare() {
@@ -4115,6 +4248,8 @@ impl PageTable {
         let held = self.take_areas(start, end);
         // PTE を消して TLB を消してから、ページを返す (ほかの CPU がまだ使っているかもしれない)。GATHER 枚ずつ
         self.update_hiwater();
+        let mut loose = Bag::new();
+        self.detach(start, end, &mut loose);
         let mut g = Gather::new(self.root_pa());
         self.each_entry(start, end, |va, pte| unsafe {
             if is_swap(*pte) {
@@ -4126,8 +4261,11 @@ impl PageTable {
             *pte = 0;
         });
         g.flush(self);
+        let mut keys = Bag::new();
+        held.iter().filter_map(|(s, v)| v.keys(*s)).for_each(|k| keys.push(k));
+        let keys = self.cast_off(loose, keys);
         drop(_m);
-        release_shared_ranges(held.iter().filter_map(|(s, v)| v.keys(*s)), way);
+        release_shared_ranges(keys, way);
         drop(held);
     }
 
@@ -4143,7 +4281,9 @@ impl PageTable {
     /// [start, end) のうち own の領域のページを写しから外す (中身のあるファイルのページは、ファイルに残る)
     fn zap(&mut self, start: usize, end: usize, own: impl Fn(&Vma) -> bool) {
         let mut g = Gather::new(self.root_pa());
+        let mut loose = Bag::new();
         for (&s, v) in self.vmas_in(start, end).filter(|(_, v)| own(v)) {
+            self.detach(s.max(start), v.end.min(end), &mut loose);
             self.each_entry(s.max(start), v.end.min(end), |va, pte| unsafe {
                 if is_swap(*pte) {
                     swap::free(slot_of(*pte));
@@ -4155,6 +4295,7 @@ impl PageTable {
             });
         }
         g.flush(self);
+        self.cast_off(loose, Bag::new());
     }
 
     /// 見張りを置く (MADV_GUARD_INSTALL。Linux の madvise_guard_install): [start, end) のページを捨て、さわれば SIGSEGV に
@@ -4332,6 +4473,7 @@ impl PageTable {
     /// 写す・動かす前に)
     pub fn settled(&self) -> Result<(), i64> {
         loop {
+            self.undisturbed()?;
             if self.uneven.load(Ordering::SeqCst) != 0 {
                 crate::proc::sleep_killable(&raw const self.uneven as usize)?;
             } else if crate::cuts::meet(true, true, |id, _, _| self.maps(id)) {
@@ -4342,9 +4484,58 @@ impl PageTable {
         }
     }
 
+    /// 長い変えかた (alone) をしているほかのスレッドがいれば、その pid
+    pub fn alone_by(&self) -> Option<u32> {
+        let who = self.alone.load(Ordering::SeqCst);
+        (who != 0 && crate::proc::try_current().is_none_or(|p| p.pid != who)).then_some(who)
+    }
+
+    /// ほかのスレッドの長い変えかたが終わるまで待つ (領域を変える前と、触ったところにページを置く前に。Linux の mmap_lock)
+    pub fn undisturbed(&self) -> Result<(), i64> {
+        while self.alone_by().is_some() {
+            crate::proc::sleep_killable(&raw const self.uneven as usize)?;
+        }
+        Ok(())
+    }
+
+    /// 長い変えかたを始める (settled のあと、眠らずに): 落とすまで、ほかのスレッドのフォルトと、領域を変えるシステムコールは待ち、
+    /// ロックなしの道は入らない。だから、とちゅうでゆずってよい (outside、breathe)
+    fn alone(&mut self) -> Alone {
+        let _m = self.mutating();
+        self.dropped = Vec::new();
+        self.alone.store(crate::proc::try_current().map_or(0, |p| p.pid), Ordering::SeqCst);
+        Alone { pt: self, _m }
+    }
+
+    /// alone のあいだに、大きなロックを放して f (この表の PTE を変えてよい)。ロックを持ってこの表にさわる人 (回収、切りつめ、/proc) は、
+    /// f が終わるのを待つ (quiesce)
+    fn outside<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.read_enter();
+        crate::smp::unlocked(|| {
+            let r = f();
+            // ロックを取りなおす前に: 持っている人が、これを待っているかもしれない
+            self.fast_leave();
+            r
+        })
+    }
+
+    /// alone のあいだにゆずる。写しているファイルをだれかが切っているとちゅうなら、終わるまで待つ (もう見おわったところへ、ページを
+    /// 動かさないように)。殺されたら Err
+    fn breathe(&self) -> Result<(), i64> {
+        crate::proc::give_way();
+        while crate::cuts::meet(true, true, |id, _, _| self.maps(id)) {
+            if let Err(e) = crate::cuts::wait() {
+                crate::cuts::meet(false, true, |id, _, _| self.maps(id));
+                return Err(e);
+            }
+        }
+        if crate::proc::try_current().is_some_and(|p| p.killed) { Err(-4) } else { Ok(()) }
+    }
+
     /// 領域の終わり (brk で伸ばす)。start から始まる領域を end まで伸ばすか縮める
     pub fn resize(&mut self, start: usize, old_end: usize, new_end: usize) -> Option<()> {
         let _m = self.mutating();
+        self.shape += 1;
         if new_end > old_end {
             // 伸ばす先に別の領域があればだめ
             let pages = (new_end - old_end) / PGSIZE;
@@ -4708,9 +4899,9 @@ impl PageTable {
     /// (書いたもの、スワップへ出したもの) は PTE ごと移す。伸びたところとまだ触れていないところは、触れたときに作る。
     /// dst には何もないこと (呼ぶほうが外しておく)。古い領域は空になって残る: 外すのは呼ぶほう。keep (MREMAP_DONTUNMAP)
     /// なら残すので、mlock は外す。old_len が 0 なら、old からの共有の写しをもう 1 つ (ページはどちらからも見える)。
-    /// ページ表のメモリか約束 (commit.rs) が足りなければ None (何も変えない)
+    /// ページ表のメモリか約束 (commit.rs) が足りなければ None (何も変えない)。長ければゆずる: そのあいだ、ほかのスレッドは待つ (alone)
     pub fn move_area(&mut self, old: usize, old_len: usize, dst: usize, new_len: usize, keep: bool) -> Option<()> {
-        let _m = self.mutating();
+        let _a = self.alone();
         let (start, v) = self.find(old)?;
         let mut new = v.clone();
         new.end = dst + new_len;
@@ -4736,23 +4927,39 @@ impl PageTable {
             return None;
         }
         // 2 MiB の中の位置が同じなら、まん中はテーブルごと動かせる (Linux の move_normal_pmd)
-        const BIG: usize = 0x20_0000;
         let end = old + span;
-        let (a, b) = if dup || (old ^ dst) % BIG != 0 { (end, end) } else { (old.next_multiple_of(BIG).min(end), end & !(BIG - 1)) };
+        let (a, b) = if dup || (old ^ dst) % L3_SPAN != 0 { (end, end) } else { (old.next_multiple_of(L3_SPAN).min(end), end & !(L3_SPAN - 1)) };
         let whole = a..b.max(a);
+        // 写しをもう 1 つ (dup) は、共有のファイルだけ: 触ったときに写す (Linux も、長さ 0 はページを動かさない)
+        let parts = if dup { [(end, end); 2] } else { [(old, whole.start), (whole.end, end)] };
         // 途中で足りなくならないように、行き先の表を先に
         let mut room = true;
-        for (from, to) in [(old, whole.start), (whole.end, end)] {
-            self.each_entry(from, to, |va, _| room = room && self.walk(dst + (va - old), true).is_some());
+        for (from, to) in parts {
+            self.by_tables(from, to, |s, e, _| {
+                room = room && [s, e - PGSIZE].iter().all(|va| self.walk(dst + (va - old), true).is_some());
+                room
+            });
         }
         let mut va = whole.start;
         while room && self.next_table(&mut va, whole.end).is_some() {
             room = self.walk_to(dst + (va - old), 2, true).is_some();
-            va += BIG;
+            va += L3_SPAN;
         }
         if !room {
             return None;
         }
+        // 行き先の領域は、動かす前に置く: 回収や切りつめは、領域からページをさがす。ほかの人が触るのは、動かしおわってから (moving)
+        self.moving = (dst, new.end);
+        self.note(b'm', dst, new.end, new.prot);
+        self.last_end = new.end;
+        let acct = new.acct;
+        self.vmas.insert(dst, new);
+        self.shape += 1;
+        if acct {
+            self.charge(pages as isize);
+        }
+        let shape = self.shape;
+        let within = |s: usize, e: usize| self.find(s).is_some_and(|(_, v)| v.end >= e);
         // (行き先にあるテーブルは空: 古いところへ)
         let mut va = whole.start;
         let mut moved = false;
@@ -4762,48 +4969,33 @@ impl PageTable {
                 unsafe { core::ptr::swap(x, y) };
                 moved = true;
             }
-            va += BIG;
+            va += L3_SPAN;
         }
         if moved {
             flush_all_in(self.root_pa());
         }
-        let mut vas = [0usize; GATHER];
-        let mut n = 0;
-        let mut one = |va: usize, pte: *mut u64| unsafe {
-            let Some(to) = self.walk(dst + (va - old), false) else { return };
-            if dup {
-                let e = *pte;
-                if is_swap(e) {
-                    swap::dup(slot_of(e));
-                } else if e & PTE_DEVICE == 0 {
-                    kalloc::get(page_of(e));
+        for (from, to) in parts {
+            self.by_tables(from, to, |s, e, from| {
+                // ゆずっているあいだに、ほかのスレッド (領域を変えるとちゅうで眠っていた) がそこを外していれば、動かさない
+                if self.shape != shape && !(within(s, e) && within(dst + (s - old), dst + (e - old))) {
+                    return true;
                 }
-                self.set_pte(to, 0, e);
-                return;
-            }
-            // ほかの CPU がアクセスフラグを立てるかもしれないので、1 度に取る。ページの数 (rss) は変わらない
-            let e = AtomicU64::from_ptr(pte).swap(0, Ordering::SeqCst);
-            *to = e;
-            if e & PTE_VALID != 0 {
-                vas[n] = va;
-                n += 1;
-                if n == GATHER {
-                    flush_pages_in(self.root_pa(), &vas);
-                    n = 0;
+                for va in (s..e).step_by(PGSIZE) {
+                    // SAFETY: from は [s, e) の L3 のテーブル。行き先のテーブルは、上で作った
+                    let pte = unsafe { from.add(index(va, 3)) };
+                    let e = unsafe { *pte };
+                    if (has_page(e) || is_swap(e))
+                        && let Some(to) = self.walk(dst + (va - old), false)
+                    {
+                        // ほかの CPU がアクセスフラグを立てるかもしれないので、1 度に取る。ページの数 (rss) は変わらない
+                        unsafe { *to = AtomicU64::from_ptr(pte).swap(0, Ordering::SeqCst) };
+                    }
                 }
-            }
-        };
-        self.each_entry(old, whole.start, &mut one);
-        self.each_entry(whole.end, end, &mut one);
-        flush_pages_in(self.root_pa(), &vas[..n]);
-        pte_new();
-        self.note(b'm', dst, new.end, new.prot);
-        self.last_end = new.end;
-        let acct = new.acct;
-        self.vmas.insert(dst, new);
-        if acct {
-            self.charge(pages as isize);
+                true
+            });
         }
+        pte_new();
+        self.moving = (0, 0);
         if keep && let Some(v) = self.vmas.get_mut(&start) {
             (v.locked, v.onfault) = (false, false);
             if let Some(g) = &mut v.guard {
@@ -4811,6 +5003,33 @@ impl PageTable {
             }
         }
         Some(())
+    }
+
+    /// alone のあいだに、[from, to) の L3 のテーブルごとに f(はじめ, 終わり, テーブル) を、false までくりかえす。多ければ、大きなロックを
+    /// 放して LOOSE_STEP こずつ、あいだでゆずる。変えたところの TLB は、ここで消す
+    fn by_tables(&self, from: usize, to: usize, mut f: impl FnMut(usize, usize, *mut u64) -> bool) {
+        let (mut va, mut go) = (from, true);
+        let far = to.saturating_sub(from) > LOOSE_STEP * L3_SPAN;
+        while go && va < to {
+            let mut some = || {
+                for _ in 0..LOOSE_STEP {
+                    let Some(t) = self.next_table(&mut va, to) else { return };
+                    let e = to.min((va & !(L3_SPAN - 1)) + L3_SPAN);
+                    go = f(va, e, t);
+                    va = e;
+                    if !go {
+                        return;
+                    }
+                }
+            };
+            if far { self.outside(some) } else { some() }
+            flush_all_in(self.root_pa());
+            self.quiesce();
+            if far && va < to {
+                // 殺されても、とちゅうではやめない: 動かしたものと、まだのものが分かれたままになる
+                _ = self.breathe();
+            }
+        }
     }
 
     /// [va, end) にかかるはじめの領域の (かかるはじめ, 終わり) (mremap でいくつもの領域を動かすとき)
@@ -4831,6 +5050,7 @@ impl PageTable {
             return None;
         }
         self.vmas.get_mut(&start)?.end = new_end;
+        self.shape += 1;
         if acct {
             self.charge(pages as isize);
         }
@@ -5172,6 +5392,16 @@ impl PageTable {
                 if write && !force && crate::smp::turn() != turn && self.find(va).is_some_and(|(_, v)| v.prot & PROT_WRITE == 0) {
                     return Err(FaultErr::Access);
                 }
+                if self.alone_by().is_some() {
+                    if wait {
+                        sleepy.alone = true;
+                        return Err(FaultErr::Sleep);
+                    }
+                    // 動かしているとちゅうの行き先は、まだ写していないところ
+                    if (self.moving.0..self.moving.1).contains(&va) {
+                        return Err(FaultErr::Access);
+                    }
+                }
                 if crate::cuts::any() && self.being_cut(va, wait) {
                     sleepy.cut = true;
                     return Err(FaultErr::Sleep);
@@ -5179,6 +5409,7 @@ impl PageTable {
                 self.fault_page_inner(va, write, force, kind, sleepy)
             };
             match if wait { crate::proc::io_restart(go) } else { go() } {
+                Err(FaultErr::Sleep) if core::mem::take(&mut sleepy.alone) => self.undisturbed().map_err(|_| FaultErr::Killed)?,
                 Err(FaultErr::Sleep) => sleepy.fetch()?,
                 // 追い出しているものが書き終わるまで、眠って待つ。なければ、大きなロックを持ちつづけないように、ゆずって
                 Err(FaultErr::NoMem) if core::mem::take(&mut sleepy.again) => {
@@ -5861,7 +6092,8 @@ impl PageTable {
             // だれかが大きなロックを持って変えている途中: すぐに大きなロックの道へ行くと、こんどは自分が mutating で
             // ほかのスレッドのロックなしのフォルトを止め、行列がつづく (スレッドが多いと、ほとんどのフォルトがそうなった)。
             // しばらく (SPIN_NS まで) 終わるのを待ってからやりなおす
-            if waited || !spin_until(|| self.mutators.load(Ordering::SeqCst) == 0) {
+            // 長い変えかた (alone) なら、ふつうの道で眠って待つ
+            if waited || !spin_until(|| self.mutators.load(Ordering::SeqCst) == 0 || self.alone.load(Ordering::SeqCst) != 0) {
                 return false;
             }
             waited = true;
@@ -6279,6 +6511,15 @@ impl PageTable {
         });
         let mut swapped = false;
         if plain {
+            // 割り込みを止めたまま終わりまで進むので、テーブルが多ければ、ふつうの道で (cast_off)
+            let (mut va, mut n) = (start, 0);
+            while self.next_table(&mut va, end).is_some() {
+                n += 1;
+                if n > QUICK / 512 {
+                    return None;
+                }
+                va = (va & !(L3_SPAN - 1)) + L3_SPAN;
+            }
             self.each_entry(start, end, |_, pte| swapped |= is_swap(unsafe { *pte }));
         }
         if !plain || swapped || !self.can_unmap(start, end) {
@@ -6365,16 +6606,65 @@ impl PageTable {
 
     /// 同じ中身の新しいアドレス空間 (fork)。ページは写さずに共有し、書けるものは COW にする
     pub fn fork(&mut self) -> Option<PageTable> {
-        let _m = self.mutating();
-        let mut new = PageTable::new()?;
-        new.adopt(self.child_vmas()?, self)?;
-        let ok = self.copy_ptes(&new, &self.areas()?, false);
-        flush_all_in(self.root_pa());
-        if !ok {
-            return None;
+        // ゆずっているあいだに領域の組が変われば (ほかのスレッドが、変えるとちゅうで眠っていた)、はじめから、ゆずらずに
+        match self.fork_with(self.pages() > QUICK / 4) {
+            Err(true) => self.fork_with(false).ok(),
+            r => r.ok(),
         }
-        self.quiesce();
-        Some(new)
+    }
+
+    /// yields なら、大きなロックを放して、LOOSE_STEP テーブルずつ写す。そのあいだ、ほかのスレッドは待つ (alone): 写したところに書いて
+    /// から、まだのところに書いて、子にあとのものだけが見える、ということはない。しくじったら Err (領域の組が変わったからなら true)
+    fn fork_with(&mut self, yields: bool) -> Result<PageTable, bool> {
+        let _a = self.alone();
+        let mut new = PageTable::new().ok_or(false)?;
+        new.adopt(self.child_vmas().ok_or(false)?, self).ok_or(false)?;
+        let areas = self.areas().ok_or(false)?;
+        let shape = self.shape;
+        let mut at = (0, 0);
+        loop {
+            // 装置のページは、持ちぬしの写し (Backing::Pages の hold) と同じときに
+            let r = match yields && areas.get(at.0).is_some_and(|a| !a.4) {
+                true => match self.outside(|| self.copy_ptes(&new, &areas, &mut at, LOOSE_STEP, true)) {
+                    // スワップに出したページか、メモリが足りない: そこは、ロックの中で
+                    Copied::Stuck => self.copy_ptes(&new, &areas, &mut at, 1, false),
+                    r => r,
+                },
+                false => self.copy_ptes(&new, &areas, &mut at, LOOSE_STEP, false),
+            };
+            flush_all_in(self.root_pa());
+            self.quiesce();
+            match r {
+                Copied::Stuck => return Err(false),
+                Copied::All => break,
+                Copied::More if yields => {
+                    crate::proc::give_way();
+                    if self.shape != shape {
+                        return Err(true);
+                    }
+                    if crate::proc::try_current().is_some_and(|p| p.killed) {
+                        return Err(false);
+                    }
+                }
+                Copied::More => {}
+            }
+        }
+        // そのあいだに、写しているファイルをだれかが切った: 子は、まだだれも見に来ないので、同じところをここで外す。切っているとちゅうなら、
+        // その人がもう 1 度みなを見る
+        let mut n = 0;
+        while let Some(&(id, first, last, cows)) = self.dropped.get(n) {
+            let mut from = Some(0);
+            while let Some(at) = from {
+                from = new.drop_file(id, first, last, at, cows, &mut false);
+                crate::proc::give_way();
+            }
+            n += 1;
+        }
+        if self.shape != shape {
+            return Err(true);
+        }
+        crate::cuts::meet(false, true, |id, _, _| self.maps(id));
+        Ok(new)
     }
 
     /// fork した子の表に領域を入れて、その分も約束する (Linux の dup_mmap は領域ごとに見る: 0 と 1 なら、もう親にあるものは
@@ -6391,14 +6681,18 @@ impl PageTable {
         Some(())
     }
 
-    /// 領域ごとの (先頭, 終わり, prot, 共有か) (fork が PTE を写すときに見るもの)。fork でこわす領域 (wipe) は入れない:
+    /// 領域ごとの (先頭, 終わり, prot, 共有か, 装置などカーネルのページか) (fork が PTE を写すときに見るもの。カーネルのページのものを先に)。fork でこわす領域 (wipe) は入れない:
     /// 子は 0 のページから。共有で写したファイル (shmem も) も: 子は、さわったときに写す (Linux の vma_needs_copy)。前は写していて、
     /// fsync や穴あけと重なると、書いた印のつかない書ける写しや、もうないページが、子にのこった (test/forkmap.c)
     // [lockless]
-    fn areas(&self) -> Option<Vec<(usize, usize, u8, bool)>> {
+    fn areas(&self) -> Option<Vec<Area>> {
         let mut v = Vec::new();
         crate::heap::room_in(&mut v, self.vmas.len()).ok()?;
-        v.extend(self.vmas.iter().filter(|(_, v)| !v.wipe && !v.dontcopy && !(v.shared && matches!(v.back, Backing::File { .. }))).map(|(&s, v)| (s, v.end, v.prot, v.shared)));
+        let lent = |v: &Vma| matches!(v.back, Backing::Pages { .. });
+        let copied = || self.vmas.iter().filter(|(_, v)| !v.wipe && !v.dontcopy && !(v.shared && matches!(v.back, Backing::File { .. })));
+        for first in [true, false] {
+            v.extend(copied().filter(|(_, v)| lent(v) == first).map(|(&s, v)| (s, v.end, v.prot, v.shared, first)));
+        }
         Some(v)
     }
 
@@ -6765,70 +7059,85 @@ impl PageTable {
         Ok(())
     }
 
-    /// fork: areas の PTE を new へ写す (private の領域は両方とも COW に)。TLB は呼ぶほうが消す。unlocked (大きなロック
-    /// の外) なら、スワップへ出したページ (swap.rs は大きなロックの中) にあたったらやめる。しくじったら false (それまでに
-    /// 写したものは new を捨てれば返る)
+    /// fork: areas[at.0..] の、番地 at.1 からの PTE を、L3 のテーブル tables こぶんまで new へ写す (private の領域は両方とも COW に)。
+    /// TLB は呼ぶほうが消す。unlocked (大きなロックの外) なら、スワップへ出したページ (swap.rs は大きなロックの中) にあたったら Stuck。
+    /// それまでに写したものは new を捨てれば返る
     // [lockless]
-    fn copy_ptes(&self, new: &PageTable, areas: &[(usize, usize, u8, bool)], unlocked: bool) -> bool {
-        for &(s, e, prot, shared) in areas {
-            let mut fail = false;
-            self.each_entry(s, e, |va, pte| unsafe {
-                if fail {
-                    return;
+    fn copy_ptes(&self, new: &PageTable, areas: &[Area], at: &mut (usize, usize), tables: usize, unlocked: bool) -> Copied {
+        let mut left = tables;
+        while let Some(&(s, e, prot, shared, _)) = areas.get(at.0) {
+            let mut va = at.1.max(s);
+            while let Some(from) = self.next_table(&mut va, e) {
+                if left == 0 {
+                    at.1 = va;
+                    return Copied::More;
                 }
-                let swapped = is_swap(*pte);
-                if swapped {
-                    if unlocked {
-                        fail = true;
-                        return;
-                    }
-                    // スワップのスロットも共有する (先に読み戻した方が自分のページを作る)
-                    // lockless-ok: unlocked (prefork) ならスワップのものは上で fail。ここは大きなロックの中だけ
-                    swap::dup(slot_of(*pte));
-                } else if *pte & PTE_DEVICE != 0 {
-                } else if !shared && pins(page_of(*pte)) != 0 {
-                    // 装置に見せているページは、子のほうを今写す (Linux の copy_present_page): COW にすると、親が書いたときに
-                    // 親のページが、装置の見ているものと分かれてしまう
-                    // lockless-ok: unlocked ならやめて、大きなロックの中の fork で
-                    let mine = if unlocked { None } else { self.alloc_page(&mut Sleepy::default()).and_then(|p| charged(p).ok()) };
-                    let (Some(mine), Some(np)) = (mine, new.walk(va, true)) else {
-                        if let Some(p) = mine {
-                            kalloc::put(p);
+                left -= 1;
+                let stop = e.min((va & !(L3_SPAN - 1)) + L3_SPAN);
+                let mut to = core::ptr::null_mut::<u64>();
+                while va < stop {
+                    let i = index(va, 3);
+                    // SAFETY: from は va の L3 のテーブルで、この表を使っているあいだ (fast_users か、mutating) なくならない
+                    let pte = unsafe { from.add(i) };
+                    let e = unsafe { *pte };
+                    if has_page(e) || is_swap(e) {
+                        // 行き先のテーブルは、写すものがあってから
+                        if to.is_null() {
+                            let Some(p) = new.walk(va, true) else {
+                                at.1 = va;
+                                return Copied::Stuck;
+                            };
+                            to = unsafe { p.sub(i) };
                         }
-                        fail = true;
-                        return;
-                    };
-                    core::ptr::copy_nonoverlapping(page_of(*pte), mine, PGSIZE);
-                    if prot & PROT_EXEC != 0 {
-                        sync_icache(mine as usize, PGSIZE);
-                    }
-                    new.set_pte(np, 0, make_pte(v2p(mine as usize) as u64, prot, false));
-                    return;
-                } else {
-                    kalloc::get(page_of(*pte));
-                    // 共有の領域はそのまま (書いた印はページの表にある)。private は COW に
-                    if !shared {
-                        *pte = remake_pte(*pte, prot, false);
-                    }
-                }
-                match new.walk(va, true) {
-                    Some(np) => {
-                        new.set_pte(np, 0, *pte);
-                    }
-                    None => {
-                        if swapped {
-                            // lockless-ok: swapped は大きなロックの中だけ (上と同じ)
-                            swap::free(slot_of(*pte));
-                        } else if *pte & PTE_DEVICE == 0 {
-                            kalloc::put(page_of(*pte));
+                        if !self.copy_pte(new, pte, unsafe { to.add(i) }, prot, shared, unlocked) {
+                            at.1 = va;
+                            return Copied::Stuck;
                         }
-                        fail = true;
                     }
+                    va += PGSIZE;
                 }
-            });
-            if fail {
-                return false;
             }
+            *at = (at.0 + 1, 0);
+        }
+        Copied::All
+    }
+
+    /// ページかスロットのある PTE 1 つを、子の表の to へ
+    // [lockless]
+    #[inline]
+    fn copy_pte(&self, new: &PageTable, pte: *mut u64, to: *mut u64, prot: u8, shared: bool, unlocked: bool) -> bool {
+        // SAFETY: pte はこの表の、to は子の表の L3 の項目
+        unsafe {
+            if is_swap(*pte) {
+                if unlocked {
+                    return false;
+                }
+                // スワップのスロットも共有する (先に読み戻した方が自分のページを作る)
+                // lockless-ok: unlocked なら上でやめる。ここは大きなロックの中だけ
+                swap::dup(slot_of(*pte));
+            } else if *pte & PTE_DEVICE != 0 {
+            } else if !shared && pins(page_of(*pte)) != 0 {
+                // 装置に見せているページは、子のほうを今写す (Linux の copy_present_page): COW にすると、親が書いたときに
+                // 親のページが、装置の見ているものと分かれてしまう
+                if unlocked {
+                    return false;
+                }
+                // lockless-ok: unlocked なら上でやめる
+                let Some(mine) = self.alloc_page(&mut Sleepy::default()).and_then(|p| charged(p).ok()) else { return false };
+                core::ptr::copy_nonoverlapping(page_of(*pte), mine, PGSIZE);
+                if prot & PROT_EXEC != 0 {
+                    sync_icache(mine as usize, PGSIZE);
+                }
+                new.set_pte(to, 0, make_pte(v2p(mine as usize) as u64, prot, false));
+                return true;
+            } else {
+                kalloc::get(page_of(*pte));
+                // 共有の領域はそのまま (書いた印はページの表にある)。private は COW に
+                if !shared {
+                    *pte = remake_pte(*pte, prot, false);
+                }
+            }
+            new.set_pte(to, 0, *pte);
         }
         true
     }
@@ -6840,6 +7149,10 @@ impl PageTable {
     /// 変えたり読んだりするもの (スワップの追い出し、/proc) は、fast_users が 0 になるのを待つ (quiesce)
     // [lockless]
     pub fn prefork(&mut self) -> Option<Prefork> {
+        // 割り込みを止めたまま、ひと息に写すので、小さなものだけ。大きければ、大きなロックの道で、ゆずりながら (fork_with)
+        if self.pages() > QUICK {
+            return None;
+        }
         // 入る前に見る: このあとに変えはじめた人は、mutators のあとに edits を増やす
         let edits = self.edits.load(Ordering::SeqCst);
         if !self.fast_enter() {
@@ -6850,7 +7163,7 @@ impl PageTable {
                 return None;
             }
             let areas = self.areas()?;
-            let ok = self.copy_ptes(&new, &areas, true);
+            let ok = matches!(self.copy_ptes(&new, &areas, &mut (0, 0), usize::MAX, true), Copied::All);
             // 親の PTE を書きこみ禁止にしたので、しくじっても消す
             fence(Ordering::SeqCst);
             flush_all_in(self.root_pa());
@@ -7081,9 +7394,14 @@ impl PageTable {
         }
         // 一周したら針は先頭へ
         self.clock = if victims.len() >= want { next } else { 0 };
+        self.put_out(&victims, aged)
+    }
+
+    /// 選んだページ (番地、PTE の場所、中身) をスワップへ。空きがなくなれば、そこまで。aged は、アクセスフラグを落としたものがあるか
+    fn put_out(&self, victims: &[(usize, *mut u64, u64)], aged: bool) -> usize {
         // PTE を外してから (ほかの CPU のスレッドがもう触れないようにして) 書き出す
         let mut out = Vec::new();
-        for &(_, pte, e) in &victims {
+        for &(_, pte, e) in victims {
             let Some(slot) = swap::alloc() else { break };
             let owner = crate::memcg::owner(page_of(e));
             if !swap::charge(slot, owner) {
@@ -7108,6 +7426,64 @@ impl PageTable {
             swap::kick();
         }
         n
+    }
+
+    /// [from, end) の、共有でない領域のページを、もう使わないものとして (MADV_COLD: アクセスフラグを落とすので、回収は先にここから)。out なら
+    /// (MADV_PAGEOUT)、ほかにだれも使っていない無名のページを、いまスワップへ出す。スワップがなければ何もしない
+    pub fn cool(&mut self, from: usize, end: usize, out: bool) -> Result<(), i64> {
+        let mut at = self.cool_some(from, end, out);
+        while let Some(va) = at {
+            // 書くのを待っているものがいっぱいなら、空くまで
+            if swap::room() == 0 && !swap::wait_out() {
+                break;
+            }
+            crate::proc::give_way();
+            self.undisturbed()?;
+            at = self.cool_some(va, end, out);
+        }
+        Ok(())
+    }
+
+    /// LOOSE_STEP テーブル見たか、いま出せるだけ (swap::room) 出したら、つづきの番地
+    fn cool_some(&mut self, from: usize, end: usize, out: bool) -> Option<usize> {
+        if !swap::has_room() {
+            return None;
+        }
+        let _m = self.mutating();
+        let (room, mut victims, mut aged, mut left, mut next) = (swap::room(), Vec::new(), false, LOOSE_STEP, None);
+        'all: for (&s, v) in self.vmas_in(from, end).filter(|(_, v)| !v.shared && !v.locked) {
+            let (mut va, stop) = (s.max(from), v.end.min(end));
+            while let Some(t) = self.next_table(&mut va, stop) {
+                if left == 0 {
+                    next = Some(va);
+                    break 'all;
+                }
+                left -= 1;
+                while va < stop {
+                    // SAFETY: t は va の L3 のテーブル (mutating のあいだ、ほかはだれも変えない)
+                    let pte = unsafe { t.add(index(va, 3)) };
+                    let e = unsafe { *pte };
+                    if e & PTE_VALID != 0 && e & PTE_DEVICE == 0 {
+                        if out && kalloc::refs(page_of(e)) == 1 {
+                            if victims.len() >= room {
+                                next = Some(va);
+                                break 'all;
+                            }
+                            victims.push((va, pte, e));
+                        } else if !out && e & PTE_AF != 0 {
+                            unsafe { *pte = e & !PTE_AF };
+                            aged = true;
+                        }
+                    }
+                    va += PGSIZE;
+                    if va & (L3_SPAN - 1) == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        self.put_out(&victims, aged);
+        next
     }
 
     /// va から先の、スワップの区画 area に追い出したページのスロットを、max こまで out に。もっとあれば、次の番地 (swapoff)
@@ -7230,8 +7606,20 @@ impl Drop for PageTable {
         }
         unload(self.root_pa());
         let _m = self.mutating();
-        free_level(self.root, ROOT_LEVEL, false);
-        release_shared_ranges(self.shared_ranges(), false);
+        for loose in core::mem::take(&mut self.loose) {
+            LOOSE_N.fetch_sub(1, Ordering::Relaxed);
+            loose.tables.into_iter().for_each(|t| self.free_loose(t, false));
+            release_shared_ranges(loose.keys, false);
+        }
+        if self.pages() > QUICK && crate::smp::holding() {
+            let mut keys = Bag::new();
+            self.shared_ranges().for_each(|k| keys.push(k));
+            LOOSE_N.fetch_add(1, Ordering::Relaxed);
+            ORPHANS.get().push((self.root as usize, keys));
+        } else {
+            free_level(self.root, ROOT_LEVEL, false);
+            release_shared_ranges(self.shared_ranges(), false);
+        }
     }
 }
 
@@ -7346,14 +7734,92 @@ pub fn wait_writer(pt: usize) {
 /// 1 GiB 出したプロセスの片づけに 15 分かかっていた)
 // [lockless]
 fn free_level(table: *mut u64, level: usize, unlocked: bool) {
-    let mut swapped = false;
-    for i in 0..entries(level) {
-        let e = unsafe { *table.add(i) };
-        if level < 3 {
+    if level == 3 {
+        free_leaf(table, unlocked, |_| {});
+    } else {
+        for i in 0..entries(level) {
+            let e = unsafe { *table.add(i) };
             if e & PTE_VALID != 0 {
                 free_level(table_at(e), level + 1, unlocked);
             }
-        } else if has_page(e) {
+        }
+    }
+    kalloc::free(table as *mut u8);
+    TABLES.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// free_level を、すこしずつ、大きなロックを放して (もうだれもたどれない表に、何も借りていないところで)
+fn free_slowly(root: *mut u64) {
+    fn leaves(t: *mut u64, level: usize, step: &mut dyn FnMut(*mut u64)) {
+        for e in (0..entries(level)).map(|i| unsafe { *t.add(i) }).filter(|e| e & PTE_VALID != 0) {
+            if level == 2 { step(table_at(e)) } else { leaves(table_at(e), level + 1, step) }
+        }
+        kalloc::free(t as *mut u8);
+        TABLES.fetch_sub(1, Ordering::Relaxed);
+    }
+    let mut buf = [core::ptr::null_mut(); LOOSE_STEP];
+    let mut n = 0;
+    let some = |ts: &[*mut u64]| in_steps(ts.iter().copied(), |t| free_level(t, 3, true));
+    leaves(root, ROOT_LEVEL, &mut |t| {
+        buf[n] = t;
+        n += 1;
+        if n == buf.len() {
+            some(&buf);
+            n = 0;
+        }
+    });
+    some(&buf[..n]);
+}
+
+/// ts のテーブルを、LOOSE_STEP こずつ、大きなロックを放して f に。あいだでゆずる
+fn in_steps(mut ts: impl Iterator<Item = *mut u64>, f: impl Fn(*mut u64)) {
+    let mut more = true;
+    while more {
+        crate::smp::unlocked(|| {
+            for _ in 0..LOOSE_STEP {
+                match ts.next() {
+                    Some(t) => f(t),
+                    None => {
+                        more = false;
+                        break;
+                    }
+                }
+            }
+        });
+        crate::proc::give_way();
+    }
+}
+
+/// システムコールのおわりに (大きなロックを持って、何も借りていない): 外しておいたテーブルのページを返す
+#[inline]
+pub fn tidy() {
+    if LOOSE_N.load(Ordering::Relaxed) != 0 {
+        tidy_now();
+    }
+}
+
+#[cold]
+fn tidy_now() {
+    while let Some((root, keys)) = ORPHANS.get().pop() {
+        LOOSE_N.fetch_sub(1, Ordering::Relaxed);
+        free_slowly(root as *mut u64);
+        release_shared_ranges(keys, true);
+    }
+    if let Some(m) = crate::proc::try_current().and_then(|p| p.mm.as_ref()) {
+        m.get().pt.tidy_loose();
+    }
+}
+
+/// L3 のテーブルの中のページとスロットを返す (seen には、その項目)
+// [lockless]
+#[inline]
+fn free_leaf(table: *mut u64, unlocked: bool, mut seen: impl FnMut(u64)) {
+    let mut swapped = false;
+    for i in 0..512 {
+        let e = unsafe { *table.add(i) };
+        // lockless-ok: 渡すのは、数えるだけの閉包 (free_leaf を呼ぶところ)
+        seen(e);
+        if has_page(e) {
             if e & PTE_DEVICE == 0 {
                 kalloc::put(page_of(e));
             }
@@ -7378,6 +7844,4 @@ fn free_level(table: *mut u64, level: usize, unlocked: bool) {
             crate::smp::unlock();
         }
     }
-    kalloc::free(table as *mut u8);
-    TABLES.fetch_sub(1, Ordering::Relaxed);
 }

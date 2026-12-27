@@ -409,8 +409,8 @@ syscall.rs の sys_madvise、vm.rs の advise。Linux の do_madvise と同じ�
 (aios は捨てずに中身を残す: Linux もメモリが足りるうちは)、DONTFORK / DOFORK (Vma::dontcopy)、WIPEONFORK / KEEPONFORK
 (Vma::wipe)、POPULATE_READ / WRITE は先に写す、NORMAL / RANDOM / SEQUENTIAL は写しのフォルトの先読みの知らせ (Vma::ra:
 VM_RAND_READ と VM_SEQ_READ。smaps の VmFlags に rr と sr。先読みを自分でする FUSE が見る)、WILLNEED は写したファイルの
-そこを fadvise の WILLNEED (Inode::fadvise)、REMOVE は共有で写したファイルのそこに穴をあける (sysfile::punch)、COLD、PAGEOUT
-などは何もしない。HUGEPAGE、MERGEABLE、HWPOISON などは手本の設定にもないので EINVAL。test/madvise.c は Linux 7.4 と 8 行同じ。
+そこを fadvise の WILLNEED (Inode::fadvise)、REMOVE は共有で写したファイルのそこに穴をあける (sysfile::punch)、COLD は
+アクセスフラグを落とし (回収がそこから出す)、PAGEOUT は無名のページをいまスワップへ出す (vm.rs の cool。スワップがなければ何もしない)。HUGEPAGE、MERGEABLE、HWPOISON などは手本の設定にもないので EINVAL。test/madvise.c は Linux 7.4 と 8 行同じ。
 
 mlock をかけたところは捨てない (DONTNEED、FREE、COLD、PAGEOUT は EINVAL。DONTNEED_LOCKED なら捨てる)。装置のページの写し
 (Backing::Pages: VM_PFNMAP) も。vDSO と [vvar] (Vma::special: Linux の special mapping) は DONTNEED でも中身がなくならない (前は

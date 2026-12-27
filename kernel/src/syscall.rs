@@ -245,7 +245,10 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
     let plan = if p.audit.is_some() && !crate::security::audit_dummy_context() { crate::security::audit_names_pre(cnr, &ca) } else { None };
     // 開いたファイルの位置を使うもの (Linux の fdget_pos): 終わるまで、大きなロックなしの read などに位置を使わせない
     let _pos = pos_guard(cnr, &ca);
-    let r = call(tf, cnr, ca);
+    let r = match changes_mm(cnr) {
+        true => proc::current().pt().undisturbed().and_then(|_| call(tf, cnr, ca)),
+        false => call(tf, cnr, ca),
+    };
     tf.set_ret(r.unwrap_or_else(|e| e) as u64);
     io_account(cnr, r);
     crate::debug::trace_sys_exit(nr, r.unwrap_or_else(|e| e));
@@ -262,6 +265,8 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
     }
     // ソケットを閉じたなら、送られている途中の輪を片づける (unix.rs の gc)
     crate::file::release_deferred(false);
+    // munmap などが外しておいたページを返す
+    crate::vm::tidy();
     if r != Err(-EINTR_) {
         return None;
     }
@@ -2142,6 +2147,29 @@ pub fn fixed_ok(addr: usize, len: usize) -> Result<(), i64> {
     Ok(())
 }
 
+/// 領域を変えるもの。ほかのスレッドの長い fork や mremap (PageTable::alone) が終わってから (Linux の mmap_lock)
+fn changes_mm(nr: u64) -> bool {
+    use nr::*;
+    matches!(
+        nr,
+        MMAP | MUNMAP | MREMAP | MPROTECT | MADVISE | PROCESS_MADVISE | BRK | MLOCK | MLOCK2 | MUNLOCK | MLOCKALL | MUNLOCKALL | MSYNC | MSEAL | SHMAT | SHMDT | REMAP_FILE_PAGES | PRCTL
+    )
+}
+
+/// mremap で動かす先。2 MiB の中の位置を old と同じにする: ページ表をテーブルごと動かせる (PageTable::move_area)
+fn pick_like(m: &mut proc::Mm, old: usize, len: usize) -> Result<usize, i64> {
+    const BIG: usize = 2 << 20;
+    if len >= BIG && len < crate::vm::MAXVA - BIG {
+        let va = m.pt.free_area(m.mmap_next, len + BIG);
+        if va <= crate::vm::MAXVA - len - BIG {
+            let va = va + (old.wrapping_sub(va) & (BIG - 1));
+            m.mmap_next = va + len;
+            return Ok(va);
+        }
+    }
+    pick_area(m, 0, len, false)
+}
+
 /// len (ページの倍数) を写すところをえらぶ (Linux の arch_get_unmapped_area)。hint (MAP_FIXED でない addr。0 はなし) は、
 /// ページにそろえて (mmap_min_addr より下ならそこに)、空いていればそこ。low (MAP_32BIT) なら 2 GiB まで
 fn pick_area(m: &mut proc::Mm, hint: usize, len: usize, low: bool) -> Result<usize, i64> {
@@ -2358,7 +2386,7 @@ fn sys_mremap(old: usize, old_size: usize, new_size: usize, flags: u64, new_addr
     if flags & MREMAP_MAYMOVE == 0 || !m.pt.has_room(4) {
         return Err(-ENOMEM);
     }
-    let dst = pick_area(m, if keep { new_addr } else { 0 }, new_size, false)?;
+    let dst = if keep && new_addr != 0 { pick_area(m, new_addr, new_size, false)? } else { pick_like(m, old, new_size)? };
     remap_to(m, old, old_size, dst, new_size, keep)?;
     Ok(dst as i64)
 }
@@ -2508,8 +2536,8 @@ fn sys_mprotect(addr: usize, len: usize, prot: u64) -> R {
 ///   DONTFORK / DOFORK       fork した子に領域ごと写さない / 写す
 ///   WIPEONFORK / KEEPONFORK 私有の無名だけ (ほかは EINVAL)。子では 0 から。MAP_DROPPABLE のものは KEEPONFORK で外せない
 ///   POPULATE_READ / WRITE   ページを写しておく (読めない・書けない領域は EINVAL)
-///   NORMAL RANDOM SEQUENTIAL WILLNEED DONTDUMP DODUMP COLD PAGEOUT  何もしない (DODUMP と COLD と PAGEOUT は、ページを
-///                           持たない装置の写しなら EINVAL)
+///   COLD / PAGEOUT          回収で先に出るように / いまスワップへ出す (ページを持たない装置の写しなら EINVAL)
+///   NORMAL RANDOM SEQUENTIAL WILLNEED DONTDUMP DODUMP  先読みのほかは何もしない (DODUMP は、装置の写しなら EINVAL)
 ///   GUARD_INSTALL / REMOVE  見張りのところを置く / 外す (vm.rs の Guards: glibc のスレッドのスタックの端)
 /// HUGEPAGE、MERGEABLE、HWPOISON などは手本の Linux の設定にもないので EINVAL
 fn sys_madvise(addr: usize, len: usize, advice: u64) -> R {
@@ -2625,7 +2653,11 @@ fn madvise_in(pt: &mut crate::vm::PageTable, addr: usize, len: usize, advice: u6
             gap
         }
         DODUMP => pt.check_areas(addr, end, |v| ok_if(!v.is_special() && !v.droppable))?,
-        COLD | PAGEOUT => pt.check_areas(addr, end, |v| ok_if(droppable(v)))?,
+        COLD | PAGEOUT => {
+            let gap = pt.check_areas(addr, end, |v| ok_if(droppable(v)))?;
+            pt.cool(addr, end, advice == PAGEOUT)?;
+            gap
+        }
         // 先読みの知らせ (Linux の VM_RAND_READ と VM_SEQ_READ: 写しのフォルトの先読みが見る)
         NORMAL | RANDOM | SEQUENTIAL => {
             let ra = [0, crate::vm::RA_RANDOM, crate::vm::RA_SEQ][advice as usize];

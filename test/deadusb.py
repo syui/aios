@@ -174,8 +174,8 @@ class Machine:
         q += ["-device", {"ehci": "usb-ehci"}.get(hc, "qemu-xhci") + ",id=hc", *HUBS.get(hc, []), *disk_args]
         self.at = "/machine/peripheral/" + ("hub" if hc == "sshub" else "hc/xhci-core")
         open(self.log, "w").close()
-        # ルートの snapshot の一時ファイルはメモリに: 何 GB も書くテスト (datadisk の silent) が、この機械のディスクのつかえを数えないように
-        env = {**os.environ, "TMPDIR": "/dev/shm"} if os.access("/dev/shm", os.W_OK) else None
+        # ルートに書いたもの (snapshot) はメモリに: 外のディスクが遅いと、ルートの人の待ちに見える
+        env = dict(os.environ, TMPDIR="/dev/shm") if os.path.isdir("/dev/shm") else None
         self.p = subprocess.Popen(q, stdin=subprocess.DEVNULL, env=env)
 
     def monitor(self, cmd, **args):
