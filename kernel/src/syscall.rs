@@ -2088,7 +2088,7 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
         }
         addr
     } else {
-        pick_area(m, addr, len, flags & crate::arch::abi::MAP_32BIT != 0)?
+        pick_area(m, addr, len, flags & crate::arch::abi::MAP_32BIT != 0, matches!(back, Backing::Anon))?
     };
     // PR_SET_MDWE: 書けて実行もできる写しは作らせない (Linux の mmap_region のはじめ)
     if m.mdwe_denies(prot_bits(prot)) {
@@ -2185,12 +2185,13 @@ fn pick_like(m: &mut proc::Mm, old: usize, len: usize) -> Result<usize, i64> {
             return Ok(va);
         }
     }
-    pick_area(m, 0, len, false)
+    pick_area(m, 0, len, false, false)
 }
 
 /// len (ページの倍数) を写すところをえらぶ (Linux の arch_get_unmapped_area)。hint (MAP_FIXED でない addr。0 はなし) は、
 /// ページにそろえて (mmap_min_addr より下ならそこに)、空いていればそこ。low (MAP_32BIT) なら 2 GiB まで
-fn pick_area(m: &mut proc::Mm, hint: usize, len: usize, low: bool) -> Result<usize, i64> {
+/// anon なら、大きなページを置けるようにそろえる
+fn pick_area(m: &mut proc::Mm, hint: usize, len: usize, low: bool, anon: bool) -> Result<usize, i64> {
     let end = if low { crate::vm::LOW_AREA.1 } else { crate::vm::MAXVA };
     let hint = if hint >> 12 == 0 { 0 } else { (hint & !0xfff).max(pg_up(crate::vm::MMAP_MIN_ADDR.load(Ordering::Relaxed))) };
     if hint != 0 && len <= end && hint <= end - len && !m.pt.overlaps(hint, hint + len) {
@@ -2202,7 +2203,7 @@ fn pick_area(m: &mut proc::Mm, hint: usize, len: usize, low: bool) -> Result<usi
     if len > end {
         return Err(-ENOMEM);
     }
-    let va = m.pt.free_area(m.mmap_next, len);
+    let va = if hint == 0 && anon { m.pt.free_area_anon(m.mmap_next, len) } else { m.pt.free_area(m.mmap_next, len) };
     if va > end - len {
         return Err(-ENOMEM);
     }
@@ -2404,7 +2405,7 @@ fn sys_mremap(old: usize, old_size: usize, new_size: usize, flags: u64, new_addr
     if flags & MREMAP_MAYMOVE == 0 || !m.pt.has_room(4) {
         return Err(-ENOMEM);
     }
-    let dst = if keep && new_addr != 0 { pick_area(m, new_addr, new_size, false)? } else { pick_like(m, old, new_size)? };
+    let dst = if keep && new_addr != 0 { pick_area(m, new_addr, new_size, false, false)? } else { pick_like(m, old, new_size)? };
     remap_to(m, old, old_size, dst, new_size, keep)?;
     Ok(dst as i64)
 }
@@ -2557,7 +2558,9 @@ fn sys_mprotect(addr: usize, len: usize, prot: u64) -> R {
 ///   COLD / PAGEOUT          回収で先に出るように / いまスワップへ出す (ページを持たない装置の写しなら EINVAL)
 ///   NORMAL RANDOM SEQUENTIAL WILLNEED DONTDUMP DODUMP  先読みのほかは何もしない (DODUMP は、装置の写しなら EINVAL)
 ///   GUARD_INSTALL / REMOVE  見張りのところを置く / 外す (vm.rs の Guards: glibc のスレッドのスタックの端)
-/// HUGEPAGE、MERGEABLE、HWPOISON などは手本の Linux の設定にもないので EINVAL
+///   HUGEPAGE / NOHUGEPAGE   はじめて触ったときから大きなページで / 大きなページにしない (vm/huge.rs)
+///   COLLAPSE                いますぐ大きなページにまとめる (vm/collapse.rs)
+/// MERGEABLE、HWPOISON などは手本の Linux の設定にもないので EINVAL
 fn sys_madvise(addr: usize, len: usize, advice: u64) -> R {
     madvise_in(proc::current().pt(), addr, len, advice)
 }
@@ -2610,6 +2613,8 @@ fn madvise_in(pt: &mut crate::vm::PageTable, addr: usize, len: usize, advice: u6
     const REMOVE: u64 = 9;
     const DONTFORK: u64 = 10;
     const DOFORK: u64 = 11;
+    const HUGEPAGE: u64 = 14;
+    const NOHUGEPAGE: u64 = 15;
     const DODUMP: u64 = 17;
     const WIPEONFORK: u64 = 18;
     const KEEPONFORK: u64 = 19;
@@ -2618,9 +2623,10 @@ fn madvise_in(pt: &mut crate::vm::PageTable, addr: usize, len: usize, advice: u6
     const POPULATE_READ: u64 = 22;
     const POPULATE_WRITE: u64 = 23;
     const DONTNEED_LOCKED: u64 = 24;
+    const COLLAPSE: u64 = 25;
     const GUARD_INSTALL: u64 = 102;
     const GUARD_REMOVE: u64 = 103;
-    if !matches!(advice, 0..=4 | 8..=11 | 16..=24 | GUARD_INSTALL | GUARD_REMOVE) || addr & 0xfff != 0 {
+    if !matches!(advice, 0..=4 | 8..=11 | 14..=25 | GUARD_INSTALL | GUARD_REMOVE) || addr & 0xfff != 0 {
         return Err(crate::why::inval());
     }
     let alen = len.checked_add(0xfff).map(|l| l & !0xfff).ok_or_else(crate::why::inval)?;
@@ -2676,6 +2682,16 @@ fn madvise_in(pt: &mut crate::vm::PageTable, addr: usize, len: usize, advice: u6
             pt.cool(addr, end, advice == PAGEOUT)?;
             gap
         }
+        HUGEPAGE | NOHUGEPAGE => {
+            use crate::vm::huge::{ADVISED, REFUSED};
+            let gap = pt.advise(addr, end, |_| Ok(()), |v| v.huge = if advice == HUGEPAGE { ADVISED } else { REFUSED })?;
+            if advice == HUGEPAGE {
+                // もう小さいページのあるところは、うしろで
+                crate::vm::collapse::kick();
+            }
+            gap
+        }
+        COLLAPSE => pt.collapse_now(addr, end)?,
         // 先読みの知らせ (Linux の VM_RAND_READ と VM_SEQ_READ: 写しのフォルトの先読みが見る)
         NORMAL | RANDOM | SEQUENTIAL => {
             let ra = [0, crate::vm::RA_RANDOM, crate::vm::RA_SEQ][advice as usize];
@@ -3609,7 +3625,7 @@ fn sys_prctl(op: u64, arg: usize, arg3: usize, arg4: u64, arg5: u64) -> R {
                 return Err(crate::why::inval());
             }
         }
-        // 大きなページは aios にないが、印は持ちものごとに覚える (fork と exec で受けつぐ)
+        // 大きなページ (vm/huge.rs) を、このアドレス空間には置かない (fork と exec で受けつぐ)
         PR_SET_THP_DISABLE => {
             // PR_THP_DISABLE_EXCEPT_ADVISED (Linux 6.18 から): MADV_HUGEPAGE したところのほかだけ
             const EXCEPT_ADVISED: usize = 1 << 1;
@@ -3617,6 +3633,7 @@ fn sys_prctl(op: u64, arg: usize, arg3: usize, arg4: u64, arg5: u64) -> R {
                 return Err(crate::why::inval());
             }
             p.mm().thp_disable = (arg != 0) as u8 | arg3 as u8;
+            p.mm().pt.nohuge = p.mm().thp_disable;
         }
         // 書けて実行もできるメモリを作らせない約束 (Linux の Memory-Deny-Write-Execute。systemd の MemoryDenyWriteExecute)。
         // 一度つけたら変えられない。mmap、mprotect、shmat が見る

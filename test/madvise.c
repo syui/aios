@@ -2,7 +2,7 @@
 // DONTNEED (無名は 0 に)、FREE (無名だけ: ファイルは EINVAL)、WIPEONFORK と KEEPONFORK (私有の無名だけ: 子では 0)、
 // DONTFORK と DOFORK (子には領域がない)、NORMAL から WILLNEED、DONTDUMP と DODUMP、COLD と PAGEOUT、POPULATE_READ と
 // POPULATE_WRITE (PROT_NONE は ENOMEM、書けないものの WRITE は EFAULT)、REMOVE (私有は EINVAL)、HWPOISON (EPERM)、
-// HUGEPAGE や MERGEABLE (手本の設定にないので EINVAL)
+// MERGEABLE や HWPOISON (手本の設定にないので EINVAL)。HUGEPAGE は test/thp.c
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -47,8 +47,7 @@ int main(void) {
   printf("hints (NORMAL %d, RANDOM %d, SEQUENTIAL %d, WILLNEED %d, DONTDUMP %d, DODUMP %d, COLD %d, PAGEOUT %d)\n", adv(a, 4096, MADV_NORMAL), adv(a, 4096, MADV_RANDOM),
          adv(a, 4096, MADV_SEQUENTIAL), adv(a, 4096, MADV_WILLNEED), adv(a, 4096, MADV_DONTDUMP), adv(a, 4096, MADV_DODUMP), adv(a, 4096, MADV_COLD),
          adv(a, 4096, MADV_PAGEOUT));
-  printf("not built in (HUGEPAGE %d, NOHUGEPAGE %d, MERGEABLE %d, COLLAPSE %d, HWPOISON %d, SOFT_OFFLINE %d)\n", adv(a, 4096, MADV_HUGEPAGE), adv(a, 4096, MADV_NOHUGEPAGE),
-         adv(a, 4096, MADV_MERGEABLE), adv(a, 4096, 25), adv(a, 4096, MADV_HWPOISON), adv(a, 4096, 101));
+  printf("not built in (MERGEABLE %d, COLLAPSE %d, HWPOISON %d, SOFT_OFFLINE %d)\n", adv(a, 4096, MADV_MERGEABLE), adv(a, 4096, 25), adv(a, 4096, MADV_HWPOISON), adv(a, 4096, 101));
   int d = adv(a, 4096, MADV_DONTNEED);
   printf("DONTNEED (%d, now %d)\n", d, a[0]);
   memset(a, 7, 4096);

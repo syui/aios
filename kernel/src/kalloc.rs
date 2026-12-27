@@ -76,6 +76,12 @@ pub fn set_tag(page: *mut u8, tag: u64) {
     TAGS.get()[idx_of(page)].store(tag, Ordering::Relaxed);
 }
 
+/// 札に n を足して、足したあとの数を
+// [lockless]
+pub fn tag_add(page: *mut u8, n: i64) -> u64 {
+    TAGS.get()[idx_of(page)].fetch_add(n as u64, Ordering::AcqRel).wrapping_add(n as u64)
+}
+
 // [lockless]
 pub fn tag(page: *mut u8) -> u64 {
     TAGS.get()[idx_of(page)].load(Ordering::Relaxed)
@@ -519,6 +525,35 @@ pub fn alloc_run(n: usize) -> Option<*mut u8> {
     Some(p)
 }
 
+/// 続いた 512 ページ (2 MiB の境目にそろったもの: vm/huge.rs の大きなページ)。1 枚ずつ、使っている人 1 人で。中身は 0 にしない
+/// (alloc_dirty と同じ)。buddy にあるものからだけで、なければすぐ None (1 枚ずつの置き場は、まとめにいかない)
+// [lockless]
+pub fn alloc_huge() -> Option<*mut u8> {
+    const ORDER: usize = BLOCK_ORDER;
+    // (かたまりは RAM の先頭から数えて並ぶ: 先頭が 2 MiB の境目でない機械では、使えない)
+    if ram_base() % (PGSIZE << ORDER) != 0 || crate::debug::should_fail_alloc_page() {
+        return None;
+    }
+    let p = {
+        let mut k = KMEM.lock();
+        // いくつもの CPU が、いっしょに取りに来ても、のこりがなくならないように
+        if !plenty(1 << ORDER) {
+            return None;
+        }
+        let i = k.take(ORDER)?;
+        NFREE.store(k.nbuddy + k.nhot, Ordering::Relaxed);
+        page_of(i)
+    };
+    for i in 0..1 << ORDER {
+        let page = unsafe { p.add(i * PGSIZE) };
+        if POISON.load(Ordering::Relaxed) {
+            poison_check(page, "huge");
+        }
+        ref_slot(page).store(1, Ordering::Relaxed);
+    }
+    Some(p)
+}
+
 /// page poison (調べもの用。/proc/ai/ctl に page poison on): 返したページを 0xa5 で埋め、頭に返した人の呼び出しとしるしを
 /// 書く。出すときにしるしのあるページが変わっていれば (返したあとに書いた人) 知らせ、put で数が 0 のページをさらに放そうと
 /// すれば、返さずに知らせる (最近返した 4096 のページの、返した人も)
@@ -742,12 +777,55 @@ pub fn get(page: *mut u8) {
 /// 共有をやめる。誰も使わなくなったら返す
 // [lockless]
 pub fn put(page: *mut u8) {
+    if unref(page) {
+        free(page);
+    }
+}
+
+/// first (block のページ) からの続いた 512 ページの共有をやめる。みな誰も使わなくなったら、かたまりのまま返す (1 枚ずつの置き場を
+/// 通ると、ロックも何度も取り、かたまりにもどるのもあとになる)
+// [lockless]
+pub fn put_block(first: *mut u8) {
+    let page = |i: usize| unsafe { first.add(i * PGSIZE) };
+    let mut gone = [false; BLOCK];
+    let mut n = 0;
+    for (i, g) in gone.iter_mut().enumerate() {
+        *g = unref(page(i));
+        n += *g as usize;
+    }
+    if n < BLOCK || POISON.load(Ordering::Relaxed) {
+        // だれかがまだ使っているページだけ、のこす
+        (0..BLOCK).filter(|&i| gone[i]).for_each(|i| free(page(i)));
+        return;
+    }
+    let i = idx_of(first);
+    REFS.get()[i..i + BLOCK].iter().for_each(|r| r.store(0, Ordering::Relaxed));
+    crate::memcg::freed_run(i, BLOCK);
+    let mut k = KMEM.lock();
+    // lockless-ok: KMEM のロックの中で、空きのリストにつなぐだけ
+    k.give(i, BLOCK_ORDER);
+    NFREE.store(k.nbuddy + k.nhot, Ordering::Relaxed);
+}
+
+/// 大きなページ 1 枚のかたまり (2 MiB)
+const BLOCK_ORDER: usize = 9;
+const BLOCK: usize = 1 << BLOCK_ORDER;
+
+/// page が、かたまりの頭になれるか
+// [lockless]
+pub fn block(page: *mut u8) -> bool {
+    idx_of(page) % BLOCK == 0
+}
+
+/// 使っている人が 1 人へる。だれもいなくなったなら true (呼んだ人が返す)
+// [lockless]
+fn unref(page: *mut u8) -> bool {
     // 最後の 1 人なら返す (fetch_sub の前の値が 1 以下)
     let prev = ref_slot(page).fetch_sub(1, Ordering::AcqRel);
     if prev >= REF_SAT {
         // あふれかけたページ: 数はもう正しくないので、返さない
         ref_slot(page).store(REF_SAT + REF_SAT / 2, Ordering::Release);
-        return;
+        return false;
     }
     if prev == 0 && POISON.load(Ordering::Relaxed) {
         // 調べもの用: 数が 0 のページ (返したもの、ヒープのもの) をさらに放そうとした。返さずに知らせる
@@ -755,11 +833,31 @@ pub fn put(page: *mut u8) {
         if POISON_REPORTS.fetch_add(1, Ordering::Relaxed) < 8 {
             crate::println!("kalloc: put of a page with no references: {:#x} by {:x?}; freed before by {:x?}", page as usize, crate::heap::backtrace(), ring_find(page));
         }
-        return;
+        return false;
     }
-    if prev <= 1 {
-        free(page);
+    prev <= 1
+}
+
+/// first からの続いた n ページを使う人が、1 人ずつ増える (大きなページの fork)
+// [lockless]
+pub fn get_run(first: *mut u8, n: usize) {
+    let i = idx_of(first);
+    for r in &REFS.get()[i..i + n] {
+        if r.fetch_add(1, Ordering::AcqRel) >= REF_SAT {
+            r.store(REF_SAT + REF_SAT / 2, Ordering::Release);
+        }
     }
+}
+
+/// page を使うのをやめる。最後の 1 人だったら true で、page は呼んだ人だけのもの (返すのは、呼んだ人が: 返しかたのちがうページ表のため)
+// [lockless]
+pub fn last(page: *mut u8) -> bool {
+    let r = ref_slot(page);
+    let last = r.fetch_sub(1, Ordering::AcqRel) == 1;
+    if last {
+        r.store(1, Ordering::Relaxed);
+    }
+    last
 }
 
 /// 何人で使っているか
@@ -807,6 +905,12 @@ pub fn set_wmark_min(min: usize) {
 // [lockless]
 pub fn nfree_near() -> usize {
     NFREE.load(Ordering::Relaxed)
+}
+
+/// n ページを取っても、空きが high より十分に (その 3 倍) 上か: 急がないもの (大きなページ) のために
+// [lockless]
+pub fn plenty(n: usize) -> bool {
+    nfree_near() >= wmark_high() + 4 * n
 }
 
 /// 空きが min を割っているか。CPU ごとの列は数えない (大きなロックなしのフォルトが 1 枚ごとに見る: 数を合わせに行かない)

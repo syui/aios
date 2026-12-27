@@ -86,6 +86,18 @@ pub fn table_pte(pa: usize) -> u64 {
     pa as u64 | PTE_VALID | PTE_WRITE | PTE_USER | PTE_AF
 }
 
+/// 2 MiB ぶんの続いたページの、はじめの項目 e (境目にそろった WB のもの) から、2 段目に置く大きな 1 つの項目 (PS)
+// [lockless]
+pub fn huge_pte(e: u64) -> u64 {
+    e | 1 << 7
+}
+
+/// 2 段目の項目が、下の表でなく、大きなページか
+// [lockless]
+pub fn is_huge(e: u64) -> bool {
+    e & (PTE_VALID | 1 << 7) == PTE_VALID | 1 << 7
+}
+
 /// 写していない (P のない) 項目に入れておく番地 a (ページのところか、スワップの場所) の形: ビットをみな裏がえす。L1TF に当たる CPU は、
 /// P のない項目の番地でも、L1 キャッシュにあるものを投機で読む。裏がえせば、あるはずのない高い番地になる (Linux の
 /// pgtable-invert.h。当たらない CPU でも、いつも)

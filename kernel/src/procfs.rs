@@ -860,7 +860,7 @@ impl ProcInode {
                 let (dirty, writeback) = crate::vfs::dirty_bytes();
                 format!(
                     // Buffers から下は、Linux の道具 (free、vmstat、top、psutil) が読む行。aios にない区分は 0
-                    "MemTotal:     {:8} kB\nMemFree:      {:8} kB\nMemAvailable: {:8} kB\nBuffers:      {:8} kB\nCached:       {:8} kB\nSwapCached:   {:8} kB\nActive:       {:8} kB\nInactive:     {:8} kB\nShmem:        {:8} kB\nSlab:         {:8} kB\nSReclaimable: {:8} kB\nSwapTotal:    {:8} kB\nSwapFree:     {:8} kB\nDirty:        {:8} kB\nWriteback:    {:8} kB\nPageTables:   {:8} kB\nCommitLimit:  {:8} kB\nCommitted_AS: {:8} kB\n",
+                    "MemTotal:     {:8} kB\nMemFree:      {:8} kB\nMemAvailable: {:8} kB\nBuffers:      {:8} kB\nCached:       {:8} kB\nSwapCached:   {:8} kB\nActive:       {:8} kB\nInactive:     {:8} kB\nShmem:        {:8} kB\nSlab:         {:8} kB\nSReclaimable: {:8} kB\nSwapTotal:    {:8} kB\nSwapFree:     {:8} kB\nDirty:        {:8} kB\nWriteback:    {:8} kB\nPageTables:   {:8} kB\nCommitLimit:  {:8} kB\nCommitted_AS: {:8} kB\nAnonHugePages:{:8} kB\n",
                     total,
                     free,
                     free + crate::vm::cached_pages() * PGSIZE / 1024,
@@ -879,7 +879,8 @@ impl ProcInode {
                     writeback / 1024,
                     crate::vm::table_pages() * PGSIZE / 1024,
                     crate::commit::limit() * PGSIZE / 1024,
-                    crate::commit::committed() * PGSIZE / 1024
+                    crate::commit::committed() * PGSIZE / 1024,
+                    crate::vm::huge::pages() * PGSIZE / 1024
                 )
             }
             Node::Swaps => crate::swap::proc_swaps(),
@@ -1036,6 +1037,7 @@ impl ProcInode {
                 use core::sync::atomic::Ordering::Relaxed;
                 // ページ (4 KiB) の数と、Linux の vmstat が読む数え (ないものは 0)
                 let (free, ws) = (crate::kalloc::nfree(), crate::workingset::totals());
+                let thp = crate::vm::huge::counts();
                 let (mut rd, mut wr) = (0, 0);
                 for p in crate::block::parts().iter().filter(|p| p.num != 0) {
                     let c = crate::block::io_stats(p.num);
@@ -1043,7 +1045,7 @@ impl ProcInode {
                     wr += c[4];
                 }
                 format!(
-                    "nr_free_pages {}\nnr_inactive_anon 0\nnr_active_anon 0\nnr_inactive_file 0\nnr_active_file 0\nworkingset_refault_anon 0\nworkingset_refault_file {}\nworkingset_activate_anon 0\nworkingset_activate_file {}\nworkingset_restore_anon 0\nworkingset_restore_file {}\nnr_dirty 0\nnr_writeback 0\nnr_shmem {}\npgpgin {}\npgpgout {}\npswpin {}\npswpout {}\npgfault {}\npgmajfault {}\npgfree 0\n",
+                    "nr_free_pages {}\nnr_inactive_anon 0\nnr_active_anon 0\nnr_inactive_file 0\nnr_active_file 0\nworkingset_refault_anon 0\nworkingset_refault_file {}\nworkingset_activate_anon 0\nworkingset_activate_file {}\nworkingset_restore_anon 0\nworkingset_restore_file {}\nnr_dirty 0\nnr_writeback 0\nnr_shmem {}\npgpgin {}\npgpgout {}\npswpin {}\npswpout {}\npgfault {}\npgmajfault {}\npgfree 0\nthp_fault_alloc {}\nthp_fault_fallback {}\nthp_split_pmd {}\nthp_collapse_alloc {}\n",
                     free,
                     ws[0],
                     ws[1],
@@ -1054,7 +1056,11 @@ impl ProcInode {
                     crate::swap::PSWPIN.load(Relaxed),
                     crate::swap::PSWPOUT.load(Relaxed),
                     crate::smp::FAULTS.load(Relaxed),
-                    crate::smp::MAJFAULTS.load(Relaxed)
+                    crate::smp::MAJFAULTS.load(Relaxed),
+                    thp[0],
+                    thp[1],
+                    thp[2],
+                    crate::vm::collapse::counts().0
                 )
             }
             Node::Loadavg => {

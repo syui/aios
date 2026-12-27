@@ -2393,14 +2393,16 @@ fn root_pages() -> RootPages {
 
 fn mem_stat_text(id: u64) -> Result<String, i64> {
     use crate::memcg::*;
-    let (anon, file, kernel, stack, tables, shmem, slab, vm) = if id == ROOT {
+    let (anon, thp, file, kernel, stack, tables, shmem, slab, vm) = if id == ROOT {
         let r = root_pages();
-        (r.anon, r.file, r.kernel, r.stack, r.tables, r.shmem, r.slab, [0u64; NVM])
+        let mut vm = [0u64; NVM];
+        (vm[V_THP_FAULT], vm[V_THP_COLLAPSE]) = (crate::vm::huge::counts()[0], crate::vm::collapse::counts().0);
+        (r.anon, crate::vm::huge::pages() as u64, r.file, r.kernel, r.stack, r.tables, r.shmem, r.slab, vm)
     } else {
         let m = memcg_of(id)?;
         let st = |i: usize| m.stat[i].load(Ordering::Relaxed).max(0) as u64;
         let vm = core::array::from_fn(|i| m.vm[i].load(Ordering::Relaxed));
-        (st(S_ANON), st(S_FILE), st(S_KERNEL), st(S_KSTACK), st(S_PGTABLE), st(S_SHMEM), st(S_SLAB), vm)
+        (st(S_ANON), st(S_ANON_THP), st(S_FILE), st(S_KERNEL), st(S_KSTACK), st(S_PGTABLE), st(S_SHMEM), st(S_SLAB), vm)
     };
     let pg = crate::memlayout::PGSIZE as u64;
     let mut t = String::new();
@@ -2419,6 +2421,9 @@ fn mem_stat_text(id: u64) -> Result<String, i64> {
         ("file_dirty", 0),
         ("file_writeback", 0),
         ("swapcached", 0),
+        ("anon_thp", thp),
+        ("file_thp", 0),
+        ("shmem_thp", 0),
         ("inactive_anon", anon + shmem),
         ("active_anon", 0),
         ("inactive_file", file.saturating_sub(shmem)),
@@ -2461,6 +2466,10 @@ fn mem_stat_text(id: u64) -> Result<String, i64> {
         ("pglazyfreed", 0),
         ("swpin_zero", 0),
         ("swpout_zero", 0),
+        ("thp_fault_alloc", vm[V_THP_FAULT]),
+        ("thp_collapse_alloc", vm[V_THP_COLLAPSE]),
+        ("thp_swpout", 0),
+        ("thp_swpout_fallback", 0),
     ];
     for (k, v) in counts {
         t += &format!("{} {}\n", k, v);

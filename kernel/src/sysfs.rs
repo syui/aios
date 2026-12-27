@@ -16,6 +16,7 @@
 //   /sys/devices/system/cpu/{cpufreq,intel_pstate}  周波数 (syscpufreq.rs。決めるもののある機械だけ)
 //   /sys/devices/system/cpu/vulnerabilities/*       Spectre / Meltdown などの様子 (cpuvuln.rs。Linux 7.3 と同じ 19 のファイル)
 //   /sys/kernel/security                             securityfs をかぶせるところ (securityfs.rs)
+//   /sys/kernel/mm/transparent_hugepage/*            大きなページ (sysmm.rs)
 //   /sys/kernel/cgroup/{delegate,features}           cgroup2 の任せてよいファイルとマウントのオプション (cgroup.rs)
 //   /sys/fs/cgroup                                   cgroup2 をかぶせるところ (中は空)
 //   /sys/firmware/efi/{fw_platform_size,systab}      UEFI から起動したとき (arm64 の Linux と同じもの。systab は root だけ)
@@ -296,6 +297,8 @@ enum Node {
     Hwmon(crate::hwmon::T),
     /// misc の装置 (/sys/class/misc、/sys/devices/virtual/misc、/sys/dev/char の 10:N: sysmisc.rs が中を決める)
     Misc(crate::sysmisc::T),
+    /// /sys/kernel/mm (sysmm.rs が中を決める)
+    Mm(crate::sysmm::T),
     /// CPU の周波数 (/sys/devices/system/cpu の cpufreq と intel_pstate: syscpufreq.rs が中を決める)
     Freq(crate::syscpufreq::T),
     /// /sys/devices/virtual/input (uhid の入力の装置)
@@ -1272,6 +1275,7 @@ impl SysInode {
             Node::Tty(t) => crate::systty::ino(t),
             Node::Hwmon(t) => crate::hwmon::ino(t),
             Node::Misc(m) => crate::sysmisc::ino(m),
+            Node::Mm(m) => crate::sysmm::ino(m),
             Node::Freq(t) => crate::syscpufreq::ino(t),
             Node::QueueFile(i) => 0x200 + i as u64,
             Node::Iosched => 0x240,
@@ -1385,6 +1389,7 @@ impl SysInode {
             || matches!(self.node, Node::Tty(t) if crate::systty::is_dir(t))
             || matches!(self.node, Node::Hwmon(t) if crate::hwmon::is_dir(t))
             || matches!(self.node, Node::Misc(m) if crate::sysmisc::is_dir(m))
+            || matches!(self.node, Node::Mm(m) if crate::sysmm::is_dir(m))
             || matches!(self.node, Node::Freq(t) if crate::syscpufreq::is_dir(t))
     }
 
@@ -1475,6 +1480,7 @@ impl SysInode {
                 crate::syscpufreq::Up::Cpu => Node::Cpu,
                 crate::syscpufreq::Up::CpuN(n) => Node::CpuN(n),
             },
+            Node::Mm(m) => crate::sysmm::parent(m).map_or(Node::Kernel, Node::Mm),
             Node::Misc(m) => match crate::sysmisc::parent(m) {
                 crate::sysmisc::Up::T(p) => Node::Misc(p),
                 crate::sysmisc::Up::Class => Node::Class,
@@ -1989,6 +1995,7 @@ impl Inode for SysInode {
             Node::AcpiNs(a) => S_IFREG | crate::sysacpi::mode(a),
             Node::Tty(t) => S_IFREG | crate::systty::mode(t),
             Node::Misc(m) => S_IFREG | crate::sysmisc::mode(m),
+            Node::Mm(m) => S_IFREG | crate::sysmm::mode(m),
             Node::Freq(t) => S_IFREG | crate::syscpufreq::mode(t),
             Node::BusVirtioFile(k) | Node::BusPlatFile(k) => S_IFREG | EV_BUS_FILES[k as usize].1,
             Node::VirtioDrvFile(..) | Node::BusPciDrvFile(..) | Node::PlatDrvFile(..) => S_IFREG | 0o200,
@@ -2073,6 +2080,9 @@ impl Inode for SysInode {
         } else if let Node::Hwmon(t) = self.node {
             v = crate::hwmon::read(t)?;
             &v[..]
+        } else if let Node::Mm(m) = self.node {
+            v = crate::sysmm::read(m)?;
+            &v[..]
         } else if let Node::Misc(m) = self.node {
             v = crate::sysmisc::read(m)?;
             &v[..]
@@ -2132,6 +2142,7 @@ impl Inode for SysInode {
             Node::AcpiNs(a) => crate::sysacpi::write(a, b),
             Node::Tty(t) => crate::systty::write(t, b),
             Node::Misc(m) => crate::sysmisc::write(m, b),
+            Node::Mm(m) => crate::sysmm::write(m, b),
             Node::Freq(t) => crate::syscpufreq::write(t, b),
             // ディスクの変わったかを見に行く間 (aios は見に行かない: 受けとるだけ)
             Node::DiskFile(8) => Ok(b.len()),
@@ -2295,6 +2306,8 @@ impl Inode for SysInode {
             Node::Tty(t) => Node::Tty(crate::systty::lookup(t, name)?),
             Node::Hwmon(t) => Node::Hwmon(crate::hwmon::lookup(t, name)?),
             Node::Misc(m) => Node::Misc(crate::sysmisc::lookup(m, name)?),
+            Node::Kernel if name == "mm" => Node::Mm(crate::sysmm::T::Mm),
+            Node::Mm(m) => Node::Mm(crate::sysmm::children(m).into_iter().find(|c| c.0 == name).ok_or(-ENOENT)?.1),
             Node::Freq(t) => Node::Freq(crate::syscpufreq::lookup(t, name)?),
             Node::Cpu if let Some(c) = crate::syscpufreq::under_cpu().into_iter().find(|c| c.0 == name) => Node::Freq(c.1),
             Node::CpuN(n) if let Some(c) = crate::syscpufreq::under_cpun(n).filter(|c| c.0 == name) => Node::Freq(c.1),
@@ -2701,6 +2714,7 @@ impl Inode for SysInode {
             Node::Kernel => {
                 add("security".into(), Node::Security);
                 add("cgroup".into(), Node::KernelCgroup);
+                add("mm".into(), Node::Mm(crate::sysmm::T::Mm));
             }
             Node::Security => {}
             Node::Module => {
@@ -2971,6 +2985,11 @@ impl Inode for SysInode {
             Node::Freq(t) => {
                 for (name, c) in crate::syscpufreq::children(t) {
                     add(name, Node::Freq(c));
+                }
+            }
+            Node::Mm(m) => {
+                for (name, c) in crate::sysmm::children(m) {
+                    add(name, Node::Mm(c));
                 }
             }
             Node::Misc(m) => {

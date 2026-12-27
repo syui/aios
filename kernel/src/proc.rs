@@ -4988,6 +4988,7 @@ fn finish_exec(p: &mut Proc, mut img: Image, comm: &str) {
     if let Some(o) = old.as_ref() {
         let (thp, mdwe, filter) = (o.get().thp_disable, o.get().mdwe_child(), o.get().coredump_filter);
         p.mm().thp_disable = thp;
+        p.mm().pt.nohuge = thp;
         p.mm().mdwe = mdwe;
         p.mm().coredump_filter = filter;
         // 書けて実行もできるセグメントのあるプログラムは、もう始められない (Linux の elf_load の EACCES は SIGSEGV に)

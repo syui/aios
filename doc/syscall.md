@@ -362,8 +362,8 @@ test/procmem.c は Linux 7.4 と 12 行同じ。
 
 pagemap の ioctl の PAGEMAP_SCAN (procfs.rs の pagemap_scan、vm.rs の scan_pages): 見たい様子 (PAGE_IS_PRESENT、SWAPPED、FILE、GUARD) の
 ページを、続きごとに {はじめ, 終わり, 様子} でまとめて返す。広くて空の領域は飛ばすので、1 TiB の中の 1 ページもすぐに見つかる。
-大きなページ、ゼロのページ、soft-dirty、userfaultfd の書きこみの見張りは aios にないので、その様子は出ない (PM_SCAN_CHECK_WPASYNC は
-EPERM)。ちがい: Linux 7.4 は 512 個をこえて返すと walk_end が古いまま残る。aios は見終わったところ。test/pagemapscan.c
+大きなページ (2 MiB) で写しているところは HUGE も。ゼロのページ、soft-dirty、userfaultfd の書きこみの見張りは aios にないので、その様子は
+出ない (PM_SCAN_CHECK_WPASYNC は EPERM)。ちがい: Linux 7.4 は 512 個をこえて返すと walk_end が古いまま残る。aios は見終わったところ。test/pagemapscan.c
 
 ### io、schedstat、wchan、coredump_filter
 
@@ -410,7 +410,8 @@ syscall.rs の sys_madvise、vm.rs の advise。Linux の do_madvise と同じ�
 (Vma::wipe)、POPULATE_READ / WRITE は先に写す、NORMAL / RANDOM / SEQUENTIAL は写しのフォルトの先読みの知らせ (Vma::ra:
 VM_RAND_READ と VM_SEQ_READ。smaps の VmFlags に rr と sr。先読みを自分でする FUSE が見る)、WILLNEED は写したファイルの
 そこを fadvise の WILLNEED (Inode::fadvise)、REMOVE は共有で写したファイルのそこに穴をあける (sysfile::punch)、COLD は
-アクセスフラグを落とし (回収がそこから出す)、PAGEOUT は無名のページをいまスワップへ出す (vm.rs の cool。スワップがなければ何もしない)。HUGEPAGE、MERGEABLE、HWPOISON などは手本の設定にもないので EINVAL。test/madvise.c は Linux 7.4 と 8 行同じ。
+アクセスフラグを落とし (回収がそこから出す)、PAGEOUT は無名のページをいまスワップへ出す (vm.rs の cool。スワップがなければ何もしない)。HUGEPAGE / NOHUGEPAGE
+は大きなページ (Vma::huge、vm/huge.rs。手本の Linux の設定にはないので EINVAL) を使うか、COLLAPSE はいますぐまとめる (vm/collapse.rs の collapse_now。これも手本では EINVAL)。MERGEABLE、HWPOISON などは EINVAL。test/madvise.c は Linux 7.4 と 8 行同じ。
 
 mlock をかけたところは捨てない (DONTNEED、FREE、COLD、PAGEOUT は EINVAL。DONTNEED_LOCKED なら捨てる)。装置のページの写し
 (Backing::Pages: VM_PFNMAP) も。vDSO と [vvar] (Vma::special: Linux の special mapping) は DONTNEED でも中身がなくならない (前は

@@ -156,6 +156,7 @@ mod hwdog;
 mod hwmon;
 mod systty;
 mod sysmisc;
+mod sysmm;
 mod hwrng;
 mod devkmsg;
 mod ged;
@@ -436,6 +437,7 @@ pub extern "C" fn kmain() -> ! {
     smp::lock();
     proc::user_init();
     vfs::start_flusher();
+    vm::collapse::start();
     sysrq::start();
     efipstore::start();
     usb::start_hub();

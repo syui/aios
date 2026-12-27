@@ -76,7 +76,9 @@ pub const S_PGTABLE: usize = 3;
 pub const S_SHMEM: usize = 4;
 pub const S_KSTACK: usize = 5;
 pub const S_SLAB: usize = 6;
-pub const NSTAT: usize = 7;
+/// 大きなページで写しているもの (anon の中のもの: vm/huge.rs)
+pub const S_ANON_THP: usize = 7;
+pub const NSTAT: usize = 8;
 
 /// memory.stat の、できごとの数 (Linux の memcg_vm_event_stat と pgscan / pgsteal)
 pub const V_PGFAULT: usize = 0;
@@ -94,7 +96,10 @@ pub const V_PGPGOUT: usize = 9;
 pub const V_WS_REFAULT: usize = 10;
 pub const V_WS_ACTIVATE: usize = 11;
 pub const V_WS_RESTORE: usize = 12;
-pub const NVM: usize = 13;
+/// フォルトで置いた大きなページと、まとめたもの
+pub const V_THP_FAULT: usize = 13;
+pub const V_THP_COLLAPSE: usize = 14;
+pub const NVM: usize = 15;
 
 /// memory.events と memory.swap.events (Linux の enum memcg_memory_event の順)
 pub const E_LOW: usize = 0;
@@ -573,11 +578,40 @@ pub fn charge(page: *mut u8, kind: u16, lim: Limit) -> bool {
     }
     commit(s, page, kind);
     root_event(kind);
+    exceeded(p, s, lim);
+    true
+}
+
+/// charge の、続いた n ページ (first から) をまとめたもの: みな足すか、1 つも足さないか。足す入れものは to (None なら、いまのタスクのもの)
+// [lockless]
+pub fn charge_run(to: Option<u16>, first: *mut u8, n: usize, kind: u16, lim: Limit) -> bool {
+    if OWNER.load(Relaxed).is_null() {
+        return true;
+    }
+    let p = crate::proc::current();
+    let s = to.unwrap_or(p.memcg);
+    if s != 0 && try_charge(s, n as u64, lim).is_err() {
+        return false;
+    }
+    for i in 0..n {
+        if s != 0 {
+            commit(s, unsafe { first.add(i * crate::memlayout::PGSIZE) }, kind);
+        }
+        root_event(kind);
+    }
+    if s != 0 {
+        exceeded(p, s, lim);
+    }
+    true
+}
+
+/// s に足したあとに: 上限をこえていれば、p がユーザーへ戻る前に回収する印を
+// [lockless]
+fn exceeded(p: &mut crate::proc::Proc, s: u16, lim: Limit) {
     // high か (上限を見ない charge: ファイルのページで) max をこえたら、ユーザーへ戻る前に回収する
     if lim != Limit::High && (over_high(s) || (lim == Limit::None && over_limit(s))) {
         p.memcg_high = p.memcg_high.saturating_add(1);
     }
-    true
 }
 
 /// 箱 s のものがヒープに n バイト取った (heap.rs: ブロックに札をつけたとき)。4 KiB をまたいだら、そのページを足す (Linux の
@@ -759,6 +793,42 @@ pub fn freed(i: usize) {
         stat_add(s, e >> 12, -1);
         uncharge(s, 1);
         root_event(e >> 12);
+    }
+}
+
+/// freed の、番号 i からの続いた n ページをまとめたもの (同じ入れものの同じ種類が続くあいだは、1 度に引く)
+// [lockless]
+pub fn freed_run(i: usize, n: usize) {
+    let t = OWNER.load(Relaxed);
+    if t.is_null() {
+        return;
+    }
+    let give = |(e, n): (u16, u64)| {
+        if e != 0 {
+            stat_add(e & SLOT_MASK, e >> 12, -(n as i64));
+            uncharge(e & SLOT_MASK, n);
+            (0..n).for_each(|_| root_event(e >> 12));
+        }
+    };
+    let mut run = (0, 0);
+    for j in i..(i + n).min(OWNER_N.load(Relaxed)) {
+        // SAFETY: j は表の中
+        let s = unsafe { &*t.add(j) };
+        let e = if s.load(Relaxed) == 0 { 0 } else { s.swap(0, AcqRel) };
+        if e != run.0 {
+            give(run);
+            run = (e, 0);
+        }
+        run.1 += 1;
+    }
+    give(run);
+}
+
+/// page の入れものの anon_thp に、d ページ足す (大きなページで写した、やめた)
+// [lockless]
+pub fn thp(page: *mut u8, d: i64) {
+    for (_, m) in chain(owner(page)) {
+        m.stat[S_ANON_THP].fetch_add(d, Relaxed);
     }
 }
 

@@ -61,6 +61,18 @@ pub fn table_pte(pa: usize) -> u64 {
     pa as u64 | PTE_VALID | PTE_TABLE
 }
 
+/// 2 MiB ぶんの続いたページの、はじめの項目 e (境目にそろったもの) から、2 段目に置く大きな 1 つの項目 (block)
+// [lockless]
+pub fn huge_pte(e: u64) -> u64 {
+    e & !PTE_TABLE
+}
+
+/// 2 段目の項目が、下の表でなく、大きなページか
+// [lockless]
+pub fn is_huge(e: u64) -> bool {
+    e & (PTE_VALID | PTE_TABLE) == PTE_VALID
+}
+
 /// 写していない項目に入れておく番地 a の形 (x86_64 は裏がえす)
 pub fn absent(a: u64) -> u64 {
     a & PTE_ADDR

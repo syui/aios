@@ -44,6 +44,9 @@ use core::sync::atomic::{fence, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, 
 
 use crate::arch::paging::*;
 pub use crate::arch::paging::MAXVA;
+pub mod collapse;
+pub mod huge;
+mod hugefork;
 
 pub const PROT_READ: u8 = 1;
 pub const PROT_WRITE: u8 = 2;
@@ -2084,6 +2087,8 @@ pub struct Vma {
     /// 共有で写した tmpfs のファイル (memfd、System V の共有メモリ、共有の無名も): 書き戻すところがなく、ページはいつも
     /// ファイルシステムのものなので、写しの表 (SHARED_FILE) を通さずに写す (PTE_SHMEM)。fork した子は、さわったときに写す
     pub shmem: bool,
+    /// 大きなページの知らせ (MADV_HUGEPAGE で huge::ADVISED、MADV_NOHUGEPAGE で huge::REFUSED。0 はなし)
+    pub huge: u8,
     /// 先読みの知らせ (MADV_RANDOM で RA_RANDOM: VM_RAND_READ、MADV_SEQUENTIAL で RA_SEQ: VM_SEQ_READ、MADV_NORMAL で 0)
     pub ra: u8,
     /// static-PIE の再配置 (reloc.rs): これのあるページは、ファイルから写すときに書きかえて、自分のものにする
@@ -2547,6 +2552,10 @@ pub struct PageTable {
     moving: (usize, usize),
     /// 領域の組をかえた数 (ゆずっているあいだに変わったか)
     shape: usize,
+    /// prctl の PR_SET_THP_DISABLE (Mm::thp_disable の写し)
+    pub nohuge: u8,
+    /// 大きなページを fork で分けあうあいだ、小さくもどすときのために持っておく表 (hugefork.rs)
+    spare: hugefork::Spare,
     /// alone のあいだに、写しているファイルを切った人が見に来たもの (drop_file の引数: ファイル, はじめ, おわり, private に書いたものもか)
     dropped: Vec<((usize, u64), usize, usize, bool)>,
 }
@@ -2621,9 +2630,10 @@ fn entries(level: usize) -> usize {
     if level == ROOT_LEVEL { ROOT_ENTRIES } else { 512 }
 }
 
+/// 項目 e の下の表 (大きなページなら、影: huge.rs)
 // [lockless]
 fn table_at(e: u64) -> *mut u64 {
-    p2v((e & PTE_ADDR) as usize) as *mut u64
+    if is_huge(e) { huge::shadow(e) } else { p2v((e & PTE_ADDR) as usize) as *mut u64 }
 }
 
 /// ページを持っている PTE か (PROT_NONE で無効にしてあるものも)
@@ -3139,6 +3149,7 @@ fn rss_kind(e: u64) -> Option<usize> {
 pub const PAGE_FILE: u64 = 1 << 2;
 pub const PAGE_PRESENT: u64 = 1 << 3;
 pub const PAGE_SWAPPED: u64 = 1 << 4;
+pub const PAGE_HUGE: u64 = 1 << 6;
 pub const PAGE_GUARD: u64 = 1 << 8;
 
 /// smaps の VmFlags (Linux の show_smap_vma_flags と同じ 2 文字。aios の領域から分かるもの)
@@ -3161,6 +3172,8 @@ fn vm_flags(v: &Vma) -> alloc::string::String {
         (pages, "io"),
         (v.ra == RA_SEQ, "sr"),
         (v.ra == RA_RANDOM, "rr"),
+        (v.huge == huge::ADVISED, "hg"),
+        (v.huge == huge::REFUSED, "nh"),
         (v.dontcopy, "dc"),
         (v.is_special(), "de"),
         (v.onfault, "lf"),
@@ -3193,19 +3206,22 @@ struct Usage {
     pss_anon: u64,
     pss_shmem: u64,
     pss_locked: u64,
+    /// 大きなページで写しているぶん (huge.rs)
+    huge: u64,
 }
 
 impl Usage {
     /// s から始まる領域 v の、va の PTE e を数える。何人で写しているか (mapcount) は kalloc の参照の数から (page_use): 2 以上なら
-    /// Shared、1 なら Private。dirty は、無名のページ (と、ファイルを写した領域で COW したページ) はいつも、ファイルのページは
+    /// Shared、1 なら Private (others は、大きなページをいっしょに写しているほかの人: huge_others)。dirty は、無名のページ (と、ファイルを写した領域で COW したページ) はいつも、ファイルのページは
     /// キャッシュの dirty か書ける PTE。Referenced は PTE の AF
-    fn add(&mut self, v: &Vma, s: usize, va: usize, e: u64) {
+    fn add(&mut self, v: &Vma, s: usize, va: usize, e: u64, others: u64) {
         let pg = PGSIZE as u64;
         if is_swap(e) {
             self.swap += pg;
             return;
         }
         let (file, mapcount, dirty) = page_use(v, s, va, e);
+        let mapcount = mapcount + others;
         let share = (pg << 12) / mapcount;
         self.rss += pg;
         self.pss += share;
@@ -3248,7 +3264,7 @@ impl Usage {
             ("Anonymous:", kb(self.anon)),
             ("KSM:", 0),
             ("LazyFree:", 0),
-            ("AnonHugePages:", 0),
+            ("AnonHugePages:", kb(self.huge)),
             ("ShmemPmdMapped:", 0),
             ("FilePmdMapped:", 0),
             ("Shared_Hugetlb:", 0),
@@ -3290,7 +3306,9 @@ fn walk(mm: &Mapped, from: usize, (pages, sum): (bool, bool), mut each: impl FnM
                 }
                 if pages && !matches!(v.back, Backing::Pages { .. }) && pt.next_table(&mut va, v.end).is_some() {
                     let end = v.end.min(va + room * PGSIZE);
-                    pt.each_entry(va, end, |va, pte| u.add(v, a, va, unsafe { *pte }));
+                    let mut others = pt.huge_others();
+                    pt.each_entry(va, end, |va, pte| u.add(v, a, va, unsafe { *pte }, others(va)));
+                    u.huge += pt.huge_in(va, end);
                     room -= (end - va) / PGSIZE;
                     va = end;
                     if va < v.end {
@@ -3341,7 +3359,7 @@ pub fn smaps_text(mm: &Mapped, n: MapNames, from: usize) -> Result<(alloc::strin
                 4,
                 u.rows(false),
                 "THPeligible:",
-                0,
+                pt.huge_can(s, v) as u8,
                 vm_flags(v)
             ),
         )?;
@@ -3654,7 +3672,7 @@ impl PageTable {
         let root = kalloc::alloc()? as *mut u64;
         init_root(root);
         TABLES.fetch_add(1, Ordering::Relaxed);
-        Some(Self { root, vmas: BTreeMap::new(), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), edits: AtomicUsize::new(0), uneven: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0), commit: 0, guards: 0, files: crate::mappers::Seat::new(), loose: Vec::new(), alone: AtomicU32::new(0), moving: (0, 0), shape: 0, dropped: Vec::new() })
+        Some(Self { root, vmas: BTreeMap::new(), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), edits: AtomicUsize::new(0), uneven: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0), commit: 0, guards: 0, files: crate::mappers::Seat::new(), loose: Vec::new(), alone: AtomicU32::new(0), moving: (0, 0), shape: 0, nohuge: 0, spare: hugefork::Spare::new(), dropped: Vec::new() })
     }
 
     /// exit で (大きなロックを持って、自分だけの表に。このあとすぐ捨てること): ページとテーブルを返すのは、この CPU が
@@ -3707,10 +3725,17 @@ impl PageTable {
         while let Some(t) = self.next_table(&mut va, end & !(L3_SPAN - 1)) {
             let Some(slot) = self.walk_to(va, 2, false) else { break };
             // SAFETY: この表の L2 の項目 (mutating のあいだ、ほかはだれも変えない)
-            unsafe { *slot = 0 };
+            let e = unsafe { core::ptr::replace(slot, 0) };
+            if is_huge(e) {
+                huge::gone(t);
+                if !writable(e) {
+                    self.spare.settle();
+                }
+            }
             out.push(t);
             va += L3_SPAN;
         }
+        self.spare.trim();
     }
 
     /// 外したテーブルを TLB からも消し、ロックなしでたどる CPU を待ってから、返す。多ければとっておく: いまのシステムコールのおわりに
@@ -3733,6 +3758,11 @@ impl PageTable {
 
     /// 外したテーブル 1 つの、中のページと、テーブルを返す (大きなロックの外でも)
     fn free_loose(&self, t: *mut u64, unlocked: bool) {
+        if !kalloc::last(t as *mut u8) {
+            // fork で分けた影: ページも、のこりの人のもの (hugefork.rs)
+            self.rss[RSS_ANON].fetch_sub(512, Ordering::Relaxed);
+            return;
+        }
         let mut n = [0isize; RSS_KINDS];
         free_leaf(t, unlocked, |e| {
             if let Some(k) = rss_kind(e) {
@@ -3803,11 +3833,18 @@ impl PageTable {
     /// つないだものはそのまま使える。大きなロックを持って表を変えるもの (mutating) とは fast_users ですれちがう
     // [lockless]
     fn walk_fast(&self, va: usize) -> Option<*mut u64> {
+        self.walk_fast_to(va, 3)
+    }
+
+    /// walk_fast の、段 last までのもの (walk_to)
+    // [lockless]
+    #[inline]
+    fn walk_fast_to(&self, va: usize, last: usize) -> Option<*mut u64> {
         if va >= MAXVA {
             return None;
         }
         let mut table = self.root;
-        for level in ROOT_LEVEL..3 {
+        for level in ROOT_LEVEL..last {
             let slot = unsafe { AtomicU64::from_ptr(table.add(index(va, level))) };
             let mut e = slot.load(Ordering::Acquire);
             if e & PTE_VALID == 0 {
@@ -3832,7 +3869,7 @@ impl PageTable {
             }
             table = table_at(e);
         }
-        Some(unsafe { table.add(index(va, 3)) })
+        Some(unsafe { table.add(index(va, last)) })
     }
 
     /// munmap のあと (Linux の free_pgtables): [start, end) にかかる 2 MiB のまど (L3 のテーブル) と 1 GiB のまど (L2) の
@@ -4256,7 +4293,7 @@ impl PageTable {
         };
         let shmem = shared && matches!(&back, Backing::File { ino, .. } if !ino.mapped_writeback());
         self.map_file(&back);
-        self.vmas.insert(start, Vma { _seen: Counted::new(&back), end, prot, shared, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite, acct, noreserve, shmem, ra: 0, fix: None, guard: None, special: Special::No });
+        self.vmas.insert(start, Vma { _seen: Counted::new(&back), end, prot, shared, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite, acct, noreserve, shmem, huge: 0, ra: 0, fix: None, guard: None, special: Special::No });
         if acct {
             self.charge(pages as isize);
         }
@@ -4331,6 +4368,7 @@ impl PageTable {
         self.update_hiwater();
         let mut loose = Bag::new();
         self.detach(start, end, &mut loose);
+        self.split_edges(start, end);
         let mut g = Gather::new(self.root_pa());
         self.each_entry(start, end, |va, pte| unsafe {
             if is_swap(*pte) {
@@ -4365,6 +4403,7 @@ impl PageTable {
         let mut loose = Bag::new();
         for (&s, v) in self.vmas_in(start, end).filter(|(_, v)| own(v)) {
             self.detach(s.max(start), v.end.min(end), &mut loose);
+            self.split_edges(s.max(start), v.end.min(end));
             self.each_entry(s.max(start), v.end.min(end), |va, pte| unsafe {
                 if is_swap(*pte) {
                     swap::free(slot_of(*pte));
@@ -4487,6 +4526,7 @@ impl PageTable {
             {
                 tables += 1;
                 let stop = e.min((va & !0x1f_ffff) + 0x20_0000);
+                let t = if huge::any() { self.small(va) } else { t };
                 while va < stop {
                     // SAFETY: t は va の L3 のテーブル (mutating のあいだ、なくならない)
                     let pte = unsafe { &mut *t.add(index(va, 3)) };
@@ -4631,7 +4671,7 @@ impl PageTable {
                     }
                 }
                 _ => {
-                    self.vmas.insert(old_end, Vma { _seen: Counted(None), end: new_end, prot: PROT_RW, shared: false, back: Backing::Anon, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct: true, noreserve: false, shmem: false, ra: 0, fix: None, guard: None, special: Special::No });
+                    self.vmas.insert(old_end, Vma { _seen: Counted(None), end: new_end, prot: PROT_RW, shared: false, back: Backing::Anon, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct: true, noreserve: false, shmem: false, huge: 0, ra: 0, fix: None, guard: None, special: Special::No });
                     self.charge(pages as isize);
                 }
             }
@@ -4907,7 +4947,7 @@ impl PageTable {
             if v.file_page(file, e) {
                 out |= 1 << 61;
             }
-            if mapcount == 1 {
+            if mapcount + self.huge_others()(va) == 1 {
                 out |= 1 << 56;
             }
             if show_pfn {
@@ -4937,7 +4977,12 @@ impl PageTable {
             while at < stop {
                 let to = (at + STEP).min(stop);
                 let mut go = true;
+                // 大きなページで写しているか (いまの 2 MiB の窓が)
+                let mut huge = (usize::MAX, 0);
                 self.each_entry(at, to, |va, pte| {
+                    if huge.0 != va / L3_SPAN {
+                        huge = (va / L3_SPAN, if huge::any() && self.huge_slot(va).is_some() { PAGE_HUGE } else { 0 });
+                    }
                     if !go || at < va && !hole(&mut f, v, at, va) {
                         go = false;
                         return;
@@ -4945,7 +4990,7 @@ impl PageTable {
                     let e = unsafe { *pte };
                     let cat = match is_swap(e) {
                         true => PAGE_SWAPPED,
-                        false => PAGE_PRESENT | if v.file_page(page_use(v, s, va, e).0, e) { PAGE_FILE } else { 0 },
+                        false => PAGE_PRESENT | huge.1 | if v.file_page(page_use(v, s, va, e).0, e) { PAGE_FILE } else { 0 },
                     };
                     go = f(va, va + PGSIZE, cat);
                     at = va + PGSIZE;
@@ -5096,6 +5141,7 @@ impl PageTable {
                 for _ in 0..LOOSE_STEP {
                     let Some(t) = self.next_table(&mut va, to) else { return };
                     let e = to.min((va & !(L3_SPAN - 1)) + L3_SPAN);
+                    let t = if huge::any() { self.small(va) } else { t };
                     go = f(va, e, t);
                     va = e;
                     if !go {
@@ -5148,6 +5194,18 @@ impl PageTable {
             return va;
         }
         self.gap_from(crate::aslr::MMAP, len)
+    }
+
+    /// free_area の、無名の領域のもの: 大きなページを置けるように、2 MiB の倍数なら境目にそろえる (そろえる場所がなければ、ふつうに)
+    // [lockless]
+    pub fn free_area_anon(&self, hint: usize, len: usize) -> usize {
+        if huge::wants_aligned(len) {
+            let va = self.free_area(hint, len + huge::HUGE).next_multiple_of(huge::HUGE);
+            if va.checked_add(len).is_some_and(|e| e <= MAXVA) {
+                return va;
+            }
+        }
+        self.free_area(hint, len)
     }
 
     /// MAP_32BIT の mmap に渡せる、下から 1 GiB と 2 GiB のあいだの len のすき間 (Linux の find_start_end)。なければ None
@@ -5531,6 +5589,14 @@ impl PageTable {
             (Some(f), Backing::File { off, .. }) if f.has(off + (page_va - start)) => Some(f.clone()),
             _ => None,
         };
+        if huge::any()
+            && let Some(slot) = self.huge_slot(page_va)
+        {
+            if self.huge_fault(page_va, slot, write) {
+                return Ok(());
+            }
+            self.split_huge(page_va, page_va + 1);
+        }
         let pte = self.walk(page_va, true).ok_or(FaultErr::NoMem)?;
         let e = unsafe { *pte };
         // 読むのに眠るファイルの、まだないページ: ファイルの版 (大きさも) から、外で読んだもので
@@ -5904,7 +5970,7 @@ impl PageTable {
 
     /// user_pa。wait なら、ディスクを眠って待ってよい (fault)
     fn user_page(&mut self, va: usize, write: bool, force: bool, wait: bool) -> Option<usize> {
-        let ready = |e: u64| e & PTE_VALID != 0 && e & PTE_USER != 0 && (!write || writable(e) || (force && sharers(page_of(e)) == 1));
+        let ready = |e: u64| e & PTE_VALID != 0 && e & PTE_USER != 0 && (!write || writable(e) || (force && sharers(page_of(e)) == 1 && self.huge_others()(va) == 0));
         if !ready(self.entry(va)) {
             if force {
                 self.fault_page(va, true, true, wait).ok()?;
@@ -6176,10 +6242,19 @@ impl PageTable {
         if va >= MAXVA {
             return false;
         }
-        let mut waited = false;
+        let (mut waited, mut tried) = (false, false);
         loop {
             self.read_enter();
             if self.mutators.load(Ordering::SeqCst) == 0 {
+                if !tried && self.huge_wanted(va) {
+                    // 門から出て、2 MiB を 0 にしてから。置けなければ、やりなおし
+                    self.fast_users.fetch_sub(1, Ordering::SeqCst);
+                    if self.put_huge_at(va) {
+                        return true;
+                    }
+                    tried = true;
+                    continue;
+                }
                 let (ok, put) = self.fast_fault_inner(va, write, exec);
                 self.fast_users.fetch_sub(1, Ordering::SeqCst);
                 if let Some(old) = put {
@@ -6220,6 +6295,11 @@ impl PageTable {
         }
         // まだテーブルのないところ (mmap はいつも先へ写すので、2 MiB ごとに) も、ここで作る
         let Some(pte) = self.walk_fast(page_va) else { return (false, None) };
+        if huge::any()
+            && let Some(slot) = self.huge_slot(page_va)
+        {
+            return (self.huge_fault(page_va, slot, write), None);
+        }
         let slot = unsafe { AtomicU64::from_ptr(pte) };
         let mut e = slot.load(Ordering::Acquire);
         let mut w = Wait::new();
@@ -6328,7 +6408,7 @@ impl PageTable {
     /// 無名のメモリを下から順に触っているとき (すぐ前の AHEAD ページがみなある)、page_va (いま置いた) のうしろの、AHEAD ページの
     /// 境目までの空きにも、0 のページを置く: 順に触るものは、つぎの 15 ページのフォルトがいらない。飛び飛びに触るもの、小さいもの、
     /// 上から下へ触るもの (スタック) は、いままでどおり 1 ページずつ。触らないかもしれないので、空きの少ないときはしない
-    /// (Linux の THP は 2 MiB ずつ。大きなページのない aios の、かわりのもの)
+    /// (もっと大きくつづくものは、2 MiB ずつ: huge.rs)
     // [lockless]
     fn anon_ahead(&self, start: usize, v: &Vma, page_va: usize, pte: *mut u64) {
         use core::sync::atomic::AtomicU64;
@@ -6628,14 +6708,14 @@ impl PageTable {
     fn map_free(&mut self, hint: usize, len: usize, prot: u8, noreserve: bool, back: Backing, name: Option<alloc::rc::Rc<Spot>>) -> Result<usize, (Backing, Option<alloc::rc::Rc<Spot>>)> {
         let noreserve = noreserve && crate::commit::noreserve();
         let acct = prot & PROT_WRITE != 0 && !noreserve;
-        let va = self.free_area(hint, len);
+        let va = if matches!(back, Backing::Anon) { self.free_area_anon(hint, len) } else { self.free_area(hint, len) };
         match va.checked_add(len) {
             Some(end) if end <= MAXVA && len != 0 && self.has_room(0) && (!acct || crate::commit::surely(len / PGSIZE)) => {
                 // 空いているところなので、外すもの (unmap_inner) はない
                 self.note(b'm', va, end, prot);
                 self.last_end = end;
                 self.map_file(&back);
-                self.vmas.insert(va, Vma { _seen: Counted::new(&back), end, prot, shared: false, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct, noreserve, shmem: false, ra: 0, fix: None, guard: None, special: Special::No });
+                self.vmas.insert(va, Vma { _seen: Counted::new(&back), end, prot, shared: false, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct, noreserve, shmem: false, huge: 0, ra: 0, fix: None, guard: None, special: Special::No });
                 if acct {
                     self.charge((len / PGSIZE) as isize);
                 }
@@ -6693,7 +6773,8 @@ impl PageTable {
             let (mut va, mut n) = (start, 0);
             while self.next_table(&mut va, end).is_some() {
                 n += 1;
-                if n > QUICK / 512 {
+                // 大きなページは、ふつうの道で (表ごと外す)
+                if n > QUICK / 512 || self.huge_slot(va).is_some() {
                     return None;
                 }
                 va = (va & !(L3_SPAN - 1)) + L3_SPAN;
@@ -6853,6 +6934,7 @@ impl PageTable {
             return None;
         }
         self.files.inherit(&parent.files);
+        self.nohuge = parent.nohuge;
         self.vmas = vmas;
         self.guards = parent.guards;
         self.charge(pages as isize);
@@ -7138,7 +7220,9 @@ impl PageTable {
             while va < vend && !crate::proc::current().killed {
                 let ok = !none && {
                     let e = self.entry(va);
-                    (e & PTE_VALID != 0 && e & PTE_USER != 0 && (!write || writable(e))) || self.fault(va, write, exec).is_ok()
+                    (e & PTE_VALID != 0 && e & PTE_USER != 0 && (!write || writable(e)))
+                        || self.huge_wanted(va) && self.put_huge_at(va)
+                        || self.fault(va, write, exec).is_ok()
                 };
                 if !ok {
                     if !ignore_errors {
@@ -7181,6 +7265,8 @@ impl PageTable {
 
     /// advise の、領域の印を変えないもの (DONTNEED など): 見るだけで、分けない (くりかえす madvise で領域がふえないように)
     pub fn check_areas(&self, start: usize, end: usize, check: impl Fn(&Vma) -> Result<(), i64>) -> Result<bool, i64> {
+        // (process_madvise の相手は、大きなロックなしで領域を変えていることがある)
+        let _h = self.hold();
         let mut gap = false;
         let mut va = start;
         while va < end {
@@ -7204,6 +7290,7 @@ impl PageTable {
     /// [start, end) の、ファイルを写した領域のところ (ファイル, ファイルの off, 長さ)。MADV_WILLNEED がそのファイルに
     /// 先読みを頼む (Linux の madvise_willneed の vfs_fadvise)
     pub fn file_parts(&self, start: usize, end: usize) -> Vec<(InodeRef, usize, usize)> {
+        let _h = self.hold();
         let first = self.vmas.range(..=start).next_back().filter(|(_, v)| v.end > start).map_or(start, |(&s, _)| s);
         let mut parts = Vec::new();
         for (&s, v) in self.vmas.range(first..end) {
@@ -7222,7 +7309,7 @@ impl PageTable {
         const ENOMEM: i64 = 12;
         const EFAULT: i64 = 14;
         for va in (start..end).step_by(PGSIZE) {
-            if self.user_page(va, write, false, true).is_none() {
+            if self.user_page(va, write, false, true).is_none() && !(self.huge_wanted(va) && self.put_huge_at(va)) {
                 match self.fault(va, write, false) {
                     Ok(()) => {}
                     Err(FaultErr::Bus | FaultErr::Access | FaultErr::Guard) => return Err(-EFAULT),
@@ -7252,6 +7339,17 @@ impl PageTable {
                 }
                 left -= 1;
                 let stop = e.min((va & !(L3_SPAN - 1)) + L3_SPAN);
+                let mut from = from;
+                if huge::any()
+                    && let Some(slot) = self.huge_slot(va)
+                {
+                    // 大きなページは、大きいまま分ける (領域が窓のみなをふくむなら)
+                    if stop - va == L3_SPAN && self.share_huge(new, va, slot) {
+                        va = stop;
+                        continue;
+                    }
+                    from = self.small(va);
+                }
                 let mut to = core::ptr::null_mut::<u64>();
                 while va < stop {
                     let i = index(va, 3);
@@ -7545,29 +7643,38 @@ impl PageTable {
         let mut victims = Vec::new();
         let mut aged = false;
         let mut next = 0;
-        for (s, e) in ranges {
-            self.each_pte(s, e, |va, pte| unsafe {
+        'all: for (s, e) in ranges {
+            let mut at = s;
+            while self.next_table(&mut at, e).is_some() {
+                let s = at;
+                at = e.min((s & !(L3_SPAN - 1)) + L3_SPAN);
+                if self.age_huge(s, only) {
+                    (aged, next) = (true, at);
+                    continue;
+                }
+                self.each_pte(s, at, |va, pte| unsafe {
+                    if victims.len() >= want {
+                        return;
+                    }
+                    let e = *pte;
+                    // PROT_NONE のものや、fork や vDSO で共有しているものは追い出さない
+                    if e & PTE_VALID == 0 || kalloc::refs(page_of(e)) != 1 {
+                        return;
+                    }
+                    if only != 0 && !crate::memcg::descends(crate::memcg::owner(page_of(e)), only) {
+                        return;
+                    }
+                    if e & PTE_AF != 0 {
+                        *pte = e & !PTE_AF;
+                        aged = true;
+                    } else {
+                        victims.push((va, pte, e));
+                    }
+                    next = va + PGSIZE;
+                });
                 if victims.len() >= want {
-                    return;
+                    break 'all;
                 }
-                let e = *pte;
-                // PROT_NONE のものや、fork や vDSO で共有しているものは追い出さない
-                if e & PTE_VALID == 0 || kalloc::refs(page_of(e)) != 1 {
-                    return;
-                }
-                if only != 0 && !crate::memcg::descends(crate::memcg::owner(page_of(e)), only) {
-                    return;
-                }
-                if e & PTE_AF != 0 {
-                    *pte = e & !PTE_AF;
-                    aged = true;
-                } else {
-                    victims.push((va, pte, e));
-                }
-                next = va + PGSIZE;
-            });
-            if victims.len() >= want {
-                break;
             }
         }
         // 一周したら針は先頭へ
@@ -7637,6 +7744,11 @@ impl PageTable {
                     break 'all;
                 }
                 left -= 1;
+                if !out && stop - va >= L3_SPAN && self.cold_huge(va) {
+                    (aged, va) = (true, va + L3_SPAN);
+                    continue;
+                }
+                let t = if huge::any() { self.small(va) } else { t };
                 while va < stop {
                     // SAFETY: t は va の L3 のテーブル (mutating のあいだ、ほかはだれも変えない)
                     let pte = unsafe { t.add(index(va, 3)) };
@@ -7912,12 +8024,19 @@ pub fn wait_writer(pt: usize) {
 /// 1 GiB 出したプロセスの片づけに 15 分かかっていた)
 // [lockless]
 fn free_level(table: *mut u64, level: usize, unlocked: bool) {
+    if !kalloc::last(table as *mut u8) {
+        // fork で分けた影: ページも、のこりの人のもの (hugefork.rs)
+        return;
+    }
     if level == 3 {
         free_leaf(table, unlocked, |_| {});
     } else {
         for i in 0..entries(level) {
             let e = unsafe { *table.add(i) };
             if e & PTE_VALID != 0 {
+                if is_huge(e) {
+                    huge::gone(table_at(e));
+                }
                 free_level(table_at(e), level + 1, unlocked);
             }
         }
@@ -7930,6 +8049,9 @@ fn free_level(table: *mut u64, level: usize, unlocked: bool) {
 fn free_slowly(root: *mut u64) {
     fn leaves(t: *mut u64, level: usize, step: &mut dyn FnMut(*mut u64)) {
         for e in (0..entries(level)).map(|i| unsafe { *t.add(i) }).filter(|e| e & PTE_VALID != 0) {
+            if is_huge(e) {
+                huge::gone(table_at(e));
+            }
             if level == 2 { step(table_at(e)) } else { leaves(table_at(e), level + 1, step) }
         }
         kalloc::free(t as *mut u8);
@@ -7988,10 +8110,25 @@ fn tidy_now() {
     }
 }
 
+/// L3 のテーブルが、続いた 2 MiB をまるごと写していれば (大きなページの影か、小さくもどしたもの)、その頭のページ
+// [lockless]
+fn whole_block(table: *mut u64) -> Option<*mut u8> {
+    // SAFETY: table は、外した L3 のテーブル
+    let ram = |i: usize| Some(unsafe { *table.add(i) }).filter(|&e| has_page(e) && e & PTE_DEVICE == 0).map(page_of);
+    let first = ram(0).filter(|&p| kalloc::block(p))?;
+    (1..512).all(|i| ram(i) == Some(first.wrapping_add(i * PGSIZE))).then_some(first)
+}
+
 /// L3 のテーブルの中のページとスロットを返す (seen には、その項目)
 // [lockless]
 #[inline]
 fn free_leaf(table: *mut u64, unlocked: bool, mut seen: impl FnMut(u64)) {
+    if let Some(first) = whole_block(table) {
+        // lockless-ok: 渡すのは、数えるだけの閉包 (free_leaf を呼ぶところ)
+        (0..512).for_each(|i| seen(unsafe { *table.add(i) }));
+        kalloc::put_block(first);
+        return;
+    }
     let mut swapped = false;
     for i in 0..512 {
         let e = unsafe { *table.add(i) };
