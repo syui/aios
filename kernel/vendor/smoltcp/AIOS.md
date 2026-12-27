@@ -173,7 +173,7 @@ heapless は 0.8 でなく 0.9.4 から (0.8 には RUSTSEC-2026-0574〜0582)。
 - 落ちたのでなく遅れただけなら、窓を元に (`src/socket/tcp.rs` の `Cut`、`undo_cut`、`overtaken`): 足したもの。送りなおしたものを
   みな相手がもう持っていた (D-SACK)、送りなおしたときより古い時刻印の ACK、いちばん短い往復の 4 分の 3 より早い ACK (Linux は見ない:
   時刻印のない相手のため) のどれか。そのつながりは、それからは届いた数でなく時間で落ちを決め (`reorder_at`。戻すたびに 4 分の 1 ずつ
-  長く、往復 1 つまで。Linux は 16 回の落ちのあとに短くもどすが、しない)、穴のうしろに届いたものでも窓を増やす (tcp_may_raise_cwnd)。
+  長く、往復 1 つまで。落ちて直すのが 16 回つづいたら、はじめの長さに: `overtaken_for`)、穴のうしろに届いたものでも窓を増やす (tcp_may_raise_cwnd)。
   `test_undo_when_nothing_was_lost`、`test_far_receiver`
 - 受ける側の D-SACK (`src/socket/tcp.rs` の `twice`、`ack_reply`): 足したもの。もう持つデータがまた来たら、その範囲を SACK のはじめに
   入れて答える (RFC 2883、Linux の tcp_dsack_set)。データのあるものには、いつも (もとは 1 秒に 1 度まで。データのないものは

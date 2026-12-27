@@ -668,6 +668,8 @@ pub struct Socket<'a> {
     /// aios: how often a recovery was undone, as segments overtake one another on this path: from then on it is the time
     /// that says what is lost, not how many came past the hole (Linux's reord_seen and reo_wnd_steps)
     overtaken: u32,
+    /// aios: after as many recoveries more in which something was lost, no longer than at first (Linux's reo_wnd_persist)
+    overtaken_for: u8,
     /// aios: what just came, though we had it: the next ACK says so (a D-SACK, RFC 2883), so that the peer sees that it was
     /// wrong to send it again
     twice: Option<(TcpSeqNumber, TcpSeqNumber)>,
@@ -857,6 +859,7 @@ impl<'a> Socket<'a> {
             probe: None,
             cut: None,
             overtaken: 0,
+            overtaken_for: 0,
             twice: None,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
@@ -1462,6 +1465,7 @@ impl<'a> Socket<'a> {
         self.probe = None;
         self.cut = None;
         self.overtaken = 0;
+        self.overtaken_for = 0;
         self.twice = None;
         self.undo = None;
         self.cwnd = congestion::Window::new();
@@ -3183,6 +3187,7 @@ impl<'a> Socket<'a> {
             self.recovering = false;
             self.recover = None;
             self.overtaken = self.overtaken.saturating_add(1);
+            self.overtaken_for = 16;
             self.cut = None;
             return;
         }
@@ -3208,6 +3213,10 @@ impl<'a> Socket<'a> {
         if was_recovering && self.cwnd.prior > 0 {
             self.cwnd.cwnd = self.cwnd.ssthresh;
             self.cwnd.prior = 0;
+            self.overtaken_for = self.overtaken_for.saturating_sub(1);
+            if self.overtaken_for == 0 {
+                self.overtaken = self.overtaken.min(1);
+            }
         }
         // (where segments overtake one another, also for what came past a hole: Linux's tcp_may_raise_cwnd)
         if (advanced || self.overtaken > 0) && delivered > 0 && self.cwnd.is_limited() {
@@ -10102,6 +10111,16 @@ mod test {
         assert!(s.cut.is_none());
         send!(s, time 401, sacked(12, &[(1, 2)]));
         assert!(!undone(&s));
+        // A path where segments overtook one another is taken for one that keeps the order again after enough losses
+        for (left, then) in [(2, 5), (1, 1)] {
+            let mut s = in_a_recovery();
+            (s.overtaken, s.overtaken_for) = (5, left);
+            send!(s, time 275, ack(11));
+            assert!(!s.recovering);
+            assert_eq!((s.overtaken, s.overtaken_for), (then, left - 1));
+            send!(s, time 300, sacked(11, &[(1, 2)]));
+            assert_eq!((s.overtaken, s.overtaken_for), (then + 1, 16));
+        }
         // An ACK of the original, by its timestamp
         for (echo, undo) in [(199, true), (200, false), (0, false)] {
             let mut s = in_a_recovery();
