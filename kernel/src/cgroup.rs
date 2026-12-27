@@ -93,7 +93,7 @@ use crate::proc::{self, State};
 use crate::sched;
 use crate::vfs::*;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::rc::{Rc, Weak};
 use alloc::string::String;
@@ -260,8 +260,9 @@ struct Cg {
     /// v1 の木の番号 (v1 の cgroup の影だけ。v2 は 0)
     hid: u32,
     name: String,
-    /// 子の cgroup (作った順。消したものは外す)
-    kids: Vec<u64>,
+    /// 子の cgroup (番号は作った順。消したものは外す) と、その名前から番号 (v2 だけ)
+    kids: BTreeSet<u64>,
+    names: BTreeMap<String, u64>,
     /// cgroup.max.depth と cgroup.max.descendants (i32::MAX は max)
     max_depth: i32,
     max_desc: i32,
@@ -391,7 +392,8 @@ fn new_cg(parent: u64, name: String, uid: u32, gid: u32, mode: u32) -> Cg {
         parent,
         hid: 0,
         name,
-        kids: Vec::new(),
+        kids: BTreeSet::new(),
+        names: BTreeMap::new(),
         max_depth: i32::MAX,
         max_desc: i32::MAX,
         nr_desc: 0,
@@ -514,23 +516,27 @@ fn under(id: u64, c: u8) -> alloc::boxed::Box<dyn Iterator<Item = &'static mut p
 fn sweep() {
     // (ヒープのブロックだけが残っているものは、たまったら、まとめて親のものに)
     crate::memcg::reparent(16);
-    for g in tree().values_mut() {
-        g.mem_dying.retain(|&s| !crate::memcg::release(s));
-    }
+    DYING.get().retain(|&id| {
+        get(id).is_some_and(|g| {
+            g.mem_dying.retain(|&s| !crate::memcg::release(s));
+            !g.mem_dying.is_empty()
+        })
+    });
     V1_MEM_DYING.get().retain(|&s| !crate::memcg::release(s));
-    let gone: Vec<(u64, u64)> = tree()
-        .iter()
-        .filter(|(id, g)| g.dead && g.mem_dying.is_empty() && proc::in_cgroup(**id).next().is_none() && !tree().values().any(|k| k.parent == **id))
-        .map(|(&id, g)| (id, g.parent))
-        .collect();
-    for (id, parent) in gone {
-        if let Some(c) = tree().remove(&id).and_then(|g| g.cpu) {
-            cpu_gone(id, c);
+    // (消したものの子は、みな先に消したもの)
+    let parents: BTreeSet<u64> = DEAD.get().iter().filter_map(|&d| get(d)).map(|g| g.parent).collect();
+    DEAD.get().retain(|&id| {
+        if parents.contains(&id) || proc::in_cgroup(id).next().is_some() || get(id).is_some_and(|g| !g.mem_dying.is_empty()) {
+            return true;
         }
-        DEAD.get().retain(|&d| d != id);
-        proc::cgroup_forget(id, parent);
-    }
-    cpu_flags();
+        if let Some(g) = tree().remove(&id) {
+            if let Some(c) = g.cpu {
+                cpu_gone(id, c);
+            }
+            proc::cgroup_forget(id, g.parent);
+        }
+        false
+    });
 }
 
 /// id か、その祖先が凍らせている (Linux の e_freeze)
@@ -755,6 +761,8 @@ fn pids_chain(e: u64) -> Vec<u64> {
 
 /// 消したが、まだ木に残っている cgroup (ゾンビがいるか、memory の入れものが残っている)。親の kids にはもういない
 static DEAD: Bkl<Vec<u64>> = Bkl::new(Vec::new());
+/// 使わなくなった memory の入れもの (mem_dying) がある cgroup
+static DYING: Bkl<BTreeSet<u64>> = Bkl::new(BTreeSet::new());
 
 /// q と子孫 (消したものもふくむ: ゾンビが残っていれば数える) のタスクの数 (pids.current)
 fn count(q: u64) -> i64 {
@@ -921,6 +929,13 @@ struct CpuCg {
     self_at: Option<u64>,
 }
 
+impl CpuCg {
+    /// (止められている, cpu.max がある): cpu_flags がみなで合わせる
+    fn flags(&self) -> (bool, bool) {
+        (self.throttled_at.is_some(), self.quota.is_some() || self.active)
+    }
+}
+
 const NEW_CPU: CpuCg = CpuCg {
     g: sched::ROOT,
     shares: 1024,
@@ -990,8 +1005,9 @@ fn cpu_throttled(id: u64) -> bool {
 fn cpu_flags() {
     let (mut thr, mut bw) = (false, false);
     for c in tree().values().chain(V1MAP.get().values()).filter_map(|g| g.cpu.as_ref()) {
-        thr |= c.throttled_at.is_some();
-        bw |= c.quota.is_some() || c.active;
+        let (t, b) = c.flags();
+        thr |= t;
+        bw |= b;
     }
     THROTTLED.store(thr, Ordering::Relaxed);
     proc::CPU_MAX.store(bw, Ordering::Relaxed);
@@ -1028,7 +1044,9 @@ fn cpu_destroy(id: u64) {
 fn cpu_gone(id: u64, c: CpuCg) {
     under(id, C_CPU).for_each(proc::regroup);
     sched::group_free(c.g);
-    cpu_flags();
+    if c.flags() != (false, false) {
+        cpu_flags();
+    }
 }
 
 /// そのタスクの入る組 (proc::regroup が見る)
@@ -1833,6 +1851,7 @@ fn mem_destroy(id: u64) {
     crate::memcg::offline(g.mem);
     g.mem_dying.push(g.mem);
     g.mem = 0;
+    DYING.get().insert(id);
     PEAKS.get().retain(|w| w.0 != id);
 }
 
@@ -2805,7 +2824,7 @@ pub fn v1_create(hid: u32, id: u64, parent: u64) {
     g.hid = hid;
     V1MAP.get().insert(V1 | id, g);
     if let Some(p) = get(V1 | parent) {
-        p.kids.push(V1 | id);
+        p.kids.insert(V1 | id);
     }
     if mask & C_CPU != 0 {
         cpu_create(V1 | id);
@@ -2835,7 +2854,7 @@ pub fn v1_destroy(id: u64) {
         cpu_gone(s, c);
     }
     if let Some(p) = get(parent) {
-        p.kids.retain(|&k| k != s);
+        p.kids.remove(&s);
     }
 }
 
@@ -4433,7 +4452,7 @@ impl Inode for CgInode {
         if let Some(f) = FILES.iter().position(|(n, _, _)| *n == name).filter(|&f| file_on(id, f)) {
             return Ok(Rc::new(CgInode::new(Node::File(id, f as u8))));
         }
-        let k = g.kids.iter().copied().find(|&k| get(k).is_some_and(|c| c.name == name)).ok_or(-ENOENT)?;
+        let k = *g.names.get(name).ok_or(-ENOENT)?;
         Ok(Rc::new(CgInode::new(Node::Dir(k))))
     }
 
@@ -4465,7 +4484,7 @@ impl Inode for CgInode {
             return Err(crate::why::inval());
         }
         let p = live_cg(parent)?;
-        if FILES.iter().any(|(n, _, _)| *n == name) || p.kids.iter().any(|&k| get(k).is_some_and(|c| c.name == name)) {
+        if FILES.iter().any(|(n, _, _)| *n == name) || p.names.contains_key(name) {
             return Err(-EEXIST);
         }
         if !limits_ok(parent) {
@@ -4478,7 +4497,8 @@ impl Inode for CgInode {
         crate::psi::add(id, parent);
         let now = crate::timer::epoch_ns();
         if let Some(p) = get(parent) {
-            p.kids.push(id);
+            p.kids.insert(id);
+            p.names.insert(name.into(), id);
             p.dir.mtime = now;
             p.dir.ctime = now;
         }
@@ -4517,8 +4537,7 @@ impl Inode for CgInode {
     fn unlink(&self, name: &str, rmdir: bool) -> Result<(), i64> {
         let Node::Dir(parent) = self.node else { return Err(-ENOTDIR) };
         let p = get(parent).ok_or(-ENOENT)?;
-        let k = p.kids.iter().copied().find(|&k| get(k).is_some_and(|c| c.name == name));
-        let Some(k) = k else {
+        let Some(&k) = p.names.get(name) else {
             return Err(if FILES.iter().any(|(n, _, _)| *n == name) { if rmdir { -ENOTDIR } else { -EPERM } } else { -ENOENT });
         };
         if !rmdir {
@@ -4531,19 +4550,23 @@ impl Inode for CgInode {
             c.dead = true;
             // 期間のタイマを止める (Linux の destroy_cfs_bandwidth)
             if let Some(x) = c.cpu.as_mut() {
+                let on = x.flags() != (false, false);
                 x.quota = None;
                 x.active = false;
                 x.throttled_at = None;
                 sched::group_stop(x.g, false);
+                if on {
+                    cpu_flags();
+                }
             }
         }
         crate::psi::gone(k);
         io_destroy(k);
         mem_destroy(k);
-        cpu_flags();
         let now = crate::timer::epoch_ns();
         if let Some(p) = get(parent) {
-            p.kids.retain(|&x| x != k);
+            p.kids.remove(&k);
+            p.names.remove(name);
             p.dir.mtime = now;
             p.dir.ctime = now;
         }

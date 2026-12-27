@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::fmt;
@@ -74,7 +75,9 @@ struct Placed {
 /// sockets when creating an Interface.
 #[derive(Debug, Default)]
 pub struct SocketStorage<'a> {
-    inner: Option<Item<'a>>,
+    /// aios: boxed (an item takes 2.7 KB): thousands of sockets are no single block that every growth copies, and what
+    /// they took goes back when they are gone
+    inner: Option<Box<Item<'a>>>,
 }
 
 impl<'a> SocketStorage<'a> {
@@ -146,7 +149,7 @@ impl<'a> SocketSet<'a> {
             let mut meta = Meta::default();
             meta.handle = handle;
             *slot = SocketStorage {
-                inner: Some(Item { meta, socket, at: Placed::default() }),
+                inner: Some(Box::new(Item { meta, socket, at: Placed::default() })),
             };
             handle
         }
@@ -251,13 +254,13 @@ impl<'a> SocketSet<'a> {
         }
         self.sockets
             .iter_mut()
-            .filter_map(|x| x.inner.as_mut())
+            .filter_map(|x| x.inner.as_deref_mut())
             .map(|i| (i.meta.handle, &mut i.socket))
     }
 
     /// Iterate every socket in this set.
     pub(crate) fn items(&self) -> impl Iterator<Item = &Item<'a>> + '_ {
-        self.sockets.iter().filter_map(|x| x.inner.as_ref())
+        self.sockets.iter().filter_map(|x| x.inner.as_deref())
     }
 
     /// aios: `f` for the sockets that `which` picks (`iter_mut` looks again at every one)
@@ -407,7 +410,7 @@ impl<'a> SocketSet<'a> {
     /// aios: a socket that the interface lets send
     pub(crate) fn item_mut(&mut self, handle: SocketHandle) -> Option<&mut Item<'a>> {
         self.stale(handle.0);
-        self.sockets[handle.0].inner.as_mut()
+        self.sockets[handle.0].inner.as_deref_mut()
     }
 
     /// aios: a packet or a timer changed the socket: for `take_touched`
