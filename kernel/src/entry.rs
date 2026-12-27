@@ -387,7 +387,7 @@ fn interrupt(tf: &mut TrapFrame, raw: u32, user: bool) {
     }
     // ユーザーで走っていて、タイムスライスを使いきったなら順番をゆずる。起こされたものにゆずる印がついていても
     // (ほかの CPU からの IPI か、この CPU の割り込みで起こした)
-    if (id == timer::IRQ && proc::slice_expired(real_tick)) | proc::take_resched() {
+    if (id == timer::IRQ && (proc::slice_expired(real_tick) || real_tick && proc::crowded())) | proc::take_resched() {
         proc::yield_now();
     }
     proc::check_killed();

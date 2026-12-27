@@ -139,7 +139,7 @@ pub fn waiting(cpu: usize) -> bool {
 pub fn place(p: &Proc, used: &mut u64) {
     let r = prio(p);
     if r == 0 {
-        crate::smp::wake_idle_in(1, p.affinity);
+        crate::smp::wake_idle_in(1, p.affinity, p.cpu);
         return;
     }
     let mut low: Option<(u8, bool, usize)> = None;

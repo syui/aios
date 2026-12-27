@@ -46,11 +46,37 @@ pub struct Topo {
 /// CPU の番号ごとの Topo (起きたときに、その CPU が書く)
 static TOPO: [[AtomicI32; 4]; MAXCPU] = [const { [const { AtomicI32::new(0) }; 4] }; MAXCPU];
 
+/// CPU の番号ごとの、同じコアの CPU (自分も) のビット (Linux の cpu_smt_mask)
+static CORE: [AtomicUsize; MAXCPU] = [const { AtomicUsize::new(0) }; MAXCPU];
+
+/// 起きた cpu のいるところを書く (大きなロックを持って)
 fn init_topology(cpu: usize) {
     let t = crate::arch::topology(cpu);
     for (a, v) in TOPO[cpu].iter().zip([t.package, t.die, t.cluster, t.core]) {
         a.store(v, Ordering::Relaxed);
     }
+    let same = (0..MAXCPU).filter(|&c| CORE[c].load(Ordering::Relaxed) != 0 && topology(c) == t).fold(1 << cpu, |m, c| m | 1 << c);
+    for c in (0..MAXCPU).filter(|c| same >> c & 1 != 0) {
+        CORE[c].store(same, Ordering::Relaxed);
+    }
+}
+
+/// cpu と同じコアの CPU (自分も)
+pub fn core(cpu: usize) -> usize {
+    CORE[cpu].load(Ordering::Relaxed) | 1 << cpu
+}
+
+/// idle のうち、コアの CPU がみなそこにいるもの (まるごと空いているコア)
+fn whole(idle: usize) -> usize {
+    let (mut left, mut out) = (idle, 0);
+    while left != 0 {
+        let c = core(left.trailing_zeros() as usize);
+        if idle & c == c {
+            out |= c;
+        }
+        left &= !c;
+    }
+    out
 }
 
 /// cpu 番めの CPU のいるところ (/sys の cpuN/topology: cputopo.rs)
@@ -94,19 +120,27 @@ pub fn idle(cpu: usize) -> bool {
 /// あいだ、起こしたものが待たされる (QEMU の TCG で、起こしてから走るまでが 2.4 ms だった)。
 /// 起こした CPU の眠りの印は、ここで外す: 起きてくるまえに、また同じ CPU を選ばない (Linux の TIF_NEED_RESCHED も、ついていれば
 /// 割り込みを送らない)。前は、起きて印を自分で外すまで何度でも送ったので、眠っては起こしあう 2 人が、番号の若い CPU (cpu0) を割り込みの
-/// 中に 10 ms も閉じこめ、そのタイマも待たせた
-pub fn wake_idle_in(n: usize, mask: u64) -> bool {
-    let idle = IDLE.load(Ordering::Acquire) & !(1 << id()) & mask as usize;
+/// 中に 10 ms も閉じこめ、そのタイマも待たせた。
+/// 選ぶ順 (Linux の select_idle_sibling と select_idle_core): 1 つのコアの 2 つのスレッドは、いっしょに働くと 1 つずつが 6 割ほどの速さしか
+/// 出ないので、まるごと空いているコアを先に。どちらの中でも、near (前に走った CPU。キャッシュが温かい) から
+pub fn wake_idle_in(n: usize, mask: u64, near: usize) -> bool {
+    let idle = IDLE.load(Ordering::Acquire) & !(1 << id());
+    let ok = idle & mask as usize;
     let mut sent = 0;
-    for cpu in 0..online() {
-        if sent >= n {
-            break;
-        }
-        if idle >> cpu & 1 != 0 && wake(cpu) {
-            sent += 1;
+    for (mut left, alone) in [(whole(idle) & ok, true), (ok, false)] {
+        while left != 0 && sent < n {
+            let cpu = if left >> near.min(MAXCPU - 1) & 1 != 0 { near } else { left.trailing_zeros() as usize };
+            left &= !if alone { core(cpu) } else { 1 << cpu };
+            sent += wake(cpu) as usize;
         }
     }
     sent > 0
+}
+
+/// この CPU のコアで、ほかの CPU も働いていて、mask の中に、まるごと空いているコアがあるか。あれば、そのコアの CPU
+pub fn roomier(mask: u64) -> usize {
+    let (idle, me) = (IDLE.load(Ordering::Acquire), 1 << id());
+    if core(id()) & !(idle | me) == 0 { 0 } else { whole(idle & !me) & mask as usize }
 }
 
 /// cpu が眠っていれば起こす。起こしたら true (眠っていないか、もうだれかが起こしたなら、自分で選びなおす)

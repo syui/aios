@@ -1008,6 +1008,8 @@ pub struct Proc {
     pub nice: i8,
     /// 走ってよい CPU (sched_setaffinity。ビットごと。fork とスレッドと exec で受けつぐ: Linux の cpus_mask)
     pub affinity: u64,
+    /// つぎに走るまで、使わない CPU (crowded: こみあったコアから出るところ)
+    shun: u64,
     pub policy: u8,
     pub rt_priority: u8,
     pub reset_on_fork: bool,
@@ -1338,6 +1340,7 @@ impl Proc {
         frozen: false,
         nice: 0,
         affinity: u64::MAX,
+        shun: 0,
         policy: 0,
         rt_priority: 0,
         reset_on_fork: false,
@@ -2988,6 +2991,7 @@ pub fn scheduler() -> ! {
             open_air(false);
         }
         let t0 = crate::timer::uptime_ns();
+        CLAIMED[crate::smp::id()].store(false, Relaxed);
         if let Some(i) = rt::pick(crate::smp::id()) {
             let p = &mut procs()[i];
             p.state = State::Running;
@@ -3004,7 +3008,7 @@ pub fn scheduler() -> ! {
                 p.nr_migrations += 1;
                 cpu_sw(4);
             }
-            p.cpu = crate::smp::id();
+            (p.cpu, p.shun) = (crate::smp::id(), 0);
             crate::rseq::switch_in(p);
             crate::heap::run_as(Some(p), p.heap_common);
             unsafe {
@@ -3035,7 +3039,9 @@ pub fn scheduler() -> ! {
                 // 切りかえはいつもカーネルの中なので、走りはじめはカーネルの時間から
                 let t = crate::timer::uptime_ns().max(1);
                 (p.ran_at, p.kern_at, p.charged_at) = (t, t, t);
-                crate::timer::turn(if rt::prio(p) == 0 && sched::waiting(crate::smp::id()) { SCHED_TIMESLICE.load(Relaxed) } else { 0 });
+                let queue = rt::prio(p) == 0 && sched::waiting(crate::smp::id());
+                WAIT_SEEN[crate::smp::id()].store(if queue { t } else { 0 }, Relaxed);
+                crate::timer::turn(if queue { SCHED_TIMESLICE.load(Relaxed) } else { 0 });
                 // 走れるようになってから待った時間と、走らせた回数 (Linux の sched_info_arrive: /proc/PID/schedstat)
                 if p.queued_at != 0 {
                     p.run_delay += t.saturating_sub(p.queued_at);
@@ -3179,6 +3185,9 @@ fn sched() {
 
 pub fn yield_now() {
     let p = current();
+    if p.shun != 0 && !crate::smp::wake_idle_in(1, sched_cpus(p.slot()), p.cpu) {
+        p.shun = 0;
+    }
     make_runnable(p);
     // この CPU でほかの人を待つか、もうここでは走れない (sched_setaffinity) なら、走ってよい CPU が眠っていれば起こす (Linux は
     // tick の nohz_balancer_kick)。前は、こみあった CPU の列にならんだまま、となりの CPU が眠りつづけた。割りこまれた FIFO / RR は、
@@ -3562,9 +3571,15 @@ fn rouse(p: &mut Proc) {
 /// n こ起こした (はじめのものが woken、走ってよい CPU が cpus): 眠っている CPU があれば起こす。なければ、走っているもののうち
 /// いちばん先に進んでいるものに、ゆずらせる (Linux の check_preempt_wakeup_fair)。ふだん眠っているもの (音、入力、aiwm) が、計算しつづける
 /// ものに割りこめる。sysctl kernel.sched_wakeup_preempt で止められる。FIFO / RR のものは、ゆずらない
-fn make_way(n: usize, woken: usize, cpus: u64) {
+fn make_way(mut n: usize, woken: usize, cpus: u64) {
     use core::sync::atomic::Ordering;
-    if n == 0 || crate::smp::wake_idle_in(n, cpus) || SCHED_WAKEUP_PREEMPT.load(Ordering::Relaxed) == 0 {
+    // ひまなこの CPU が受けた割り込みで起こした: 1 つは、割り込みから戻ってすぐ自分が走らせる (Linux の select_task_rq も、前に走った CPU が
+    // ここで空いていれば、ここ)。前は、かならずほかの CPU にも割り込みを送って起こし、そちらは何も見つけずにまた眠った
+    let me = crate::smp::id();
+    if n > 0 && cur().is_none() && cpus >> me & 1 != 0 && crate::smp::roomier(cpus) == 0 && !CLAIMED[me].swap(true, Ordering::Relaxed) {
+        n -= 1;
+    }
+    if n == 0 || crate::smp::wake_idle_in(n, cpus, procs()[woken].cpu) || SCHED_WAKEUP_PREEMPT.load(Ordering::Relaxed) == 0 {
         return;
     }
     // ここで走っているものに、いままで待つものがいなかったなら、番の終わりを
@@ -3597,6 +3612,9 @@ fn make_way(n: usize, woken: usize, cpus: u64) {
         crate::smp::PREEMPTS.fetch_add(1, Ordering::Relaxed);
     }
 }
+
+/// CPU ごとの「何も走らせていないこの CPU が、起こしたものを 1 つ引きうけた」印 (選びなおすまで)
+static CLAIMED: [core::sync::atomic::AtomicBool; MAXCPU] = [const { core::sync::atomic::AtomicBool::new(false) }; MAXCPU];
 
 /// タイムスライス (ns)。走りはじめてからこれだけたったら、待つものに順番をゆずる (/proc/sys は sysctl.rs)
 pub static SCHED_TIMESLICE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(sched::SLICE);
@@ -3898,7 +3916,7 @@ pub fn rt_ent(i: usize) -> &'static mut Rt {
 }
 
 pub fn sched_cpus(i: usize) -> u64 {
-    procs()[i].affinity
+    procs()[i].affinity & !procs()[i].shun
 }
 
 pub fn at_slot(i: usize) -> &'static Proc {
@@ -3918,7 +3936,7 @@ pub fn resched_running(f: impl Fn(&Proc) -> bool) {
 pub fn kick_runnable() {
     let (n, cpus) = sched::queued();
     if n > 0 {
-        crate::smp::wake_idle_in(n, cpus);
+        crate::smp::wake_idle_in(n, cpus, 0);
     }
 }
 
@@ -5293,17 +5311,58 @@ pub fn slice_expired(real: bool) -> bool {
     turn_over(p) || real && rt::over_fair(crate::smp::id())
 }
 
-/// 走っているふつうのもの p が、番を使いきったか。番の終わりを決めていなければ (走りはじめたときは、待つものがいなかった)、決める:
-/// もう使いきっていれば、いま待ちはじめたもののために 1 ms ののちに
-fn turn_over(p: &Proc) -> bool {
-    if !sched::waiting(crate::smp::id()) {
+/// CPU ごとの、crowded がつづいた tick の数
+static CROWDED: [core::sync::atomic::AtomicU32; MAXCPU] = [const { core::sync::atomic::AtomicU32::new(0) }; MAXCPU];
+
+/// tick から: 1 つのコアの 2 つのスレッドがどちらも働いているあいだに、まるごと空いているコアがある: そちらへ移るために、ゆずるか (Linux の
+/// SMT のあいだの負荷分散: sched_balance_rq の active balance)。起こすときに空いているコアを選ぶので (smp::wake_idle_in)、これは、あとから
+/// 空いたときのもの。すこしのあいだのことなら移らない。両方が移らないように、番号の若いほうは長く待つ
+pub fn crowded() -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    let (me, n) = (crate::smp::id(), &CROWDED[crate::smp::id()]);
+    let Some(p) = cur().map(|i| &mut procs()[i]) else { return false };
+    if rt::prio(p) != 0 || crate::smp::roomier(p.affinity) == 0 {
+        n.store(0, Relaxed);
         return false;
     }
-    let left = SCHED_TIMESLICE.load(core::sync::atomic::Ordering::Relaxed).saturating_sub(crate::timer::uptime_ns().saturating_sub(p.ran_at));
-    if !crate::timer::has_turn() {
-        crate::timer::turn(left.max(1_000_000));
+    let first = crate::smp::core(me).trailing_zeros() as usize == me;
+    if n.fetch_add(1, Relaxed) < if first { 12 } else { 4 } {
+        return false;
     }
-    left == 0
+    n.store(0, Relaxed);
+    p.shun = crate::smp::core(me) as u64;
+    true
+}
+
+/// CPU ごとの、走っているもののほかに、待つものを見つけた時刻 (ns。0 はいない)
+static WAIT_SEEN: [core::sync::atomic::AtomicU64; MAXCPU] = [const { core::sync::atomic::AtomicU64::new(0) }; MAXCPU];
+/// 待つものを見つけてから、これだけは (ns) ゆずらない
+const PATIENCE: u64 = 1_000_000;
+
+/// 走っているふつうのもの p が、番を使いきったか。番の終わりを決めていなければ (走りはじめたときは、待つものがいなかった)、決める:
+/// もう使いきっていれば、いま待ちはじめたもののために PATIENCE ののちに。それより早くはゆずらない: 眠っていた CPU が起こされて、
+/// 待つものを取りにくるところかもしれない。前は、そのあいだに tick が来た CPU がみなゆずったので、だれかが起きるたびに、計算しているもの
+/// が、空いている CPU があるのに、よその CPU へ移された
+fn turn_over(p: &Proc) -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    let seen = &WAIT_SEEN[crate::smp::id()];
+    if !sched::waiting(crate::smp::id()) {
+        seen.store(0, Relaxed);
+        return false;
+    }
+    let now = crate::timer::uptime_ns();
+    let left = SCHED_TIMESLICE.load(Relaxed).saturating_sub(now.saturating_sub(p.ran_at));
+    if !crate::timer::has_turn() {
+        crate::timer::turn(left.max(PATIENCE));
+    }
+    match seen.load(Relaxed) {
+        0 => {
+            seen.store(now, Relaxed);
+            false
+        }
+        // (時計の丸めで、番の終わりがほんの少し早く見えることがある)
+        t => left == 0 && now.saturating_sub(t) >= PATIENCE - PATIENCE / 16,
+    }
 }
 
 /// sched_yield: 順番をゆずる (1 スライスぶん後ろに。FIFO / RR は、同じ優先度のもののうしろに)。この CPU で待っているものがいなければ、
