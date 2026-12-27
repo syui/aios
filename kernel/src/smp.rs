@@ -1055,6 +1055,8 @@ pub static DISK_SLEPT: AtomicU64 = AtomicU64::new(0);
 /// ディスクを、眠らずに、大きなロックを持ったまま待った数、合わせた ns、いちばん長い ns。そのあいだ、ほかの CPU はカーネルに
 /// 入れない: 答えの遅いディスク (USB) では、機械がまるごと固まって見える
 pub static DISK_HELD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// DISK_HELD の、さいごの 4 つの原因の番号 (cause_name。数を 4 で割ったあまりのところに)
+pub static DISK_HELD_BY: [AtomicU64; 4] = [const { AtomicU64::new(u64::MAX) }; 4];
 /// AF_UNIX の大きなロックなしの read / write (unix.rs の fast_rw) の数: 書いた、読んだ、ふつうの道へ
 pub static UNIX_FAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -1071,7 +1073,8 @@ pub fn disk_wait(t0: u64, sleep: bool) {
         DISK_SLEPT.fetch_add(1, Ordering::Relaxed);
     } else if crate::proc::try_current().is_some() {
         let ns = crate::timer::uptime_ns().saturating_sub(t0);
-        DISK_HELD[0].fetch_add(1, Ordering::Relaxed);
+        let n = DISK_HELD[0].fetch_add(1, Ordering::Relaxed);
+        DISK_HELD_BY[n as usize % 4].store(SEG[id()].1.load(Ordering::Relaxed), Ordering::Relaxed);
         DISK_HELD[1].fetch_add(ns, Ordering::Relaxed);
         DISK_HELD[2].fetch_max(ns, Ordering::Relaxed);
     }

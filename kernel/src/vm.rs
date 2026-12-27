@@ -168,22 +168,23 @@ impl WriteJob {
         }
     }
 
-    fn run(&self) -> Result<(), i64> {
-        let size = self.ino.meta().size as usize;
+    /// sleep なら、ページの場所 (extent の葉) が捨てられていても、大きなロックを放して読む (page_written は、読むだけなので、やりなおせる)
+    fn run(&self, sleep: bool) -> Result<(), i64> {
         let off = self.key.2 * PGSIZE;
-        let r = if off >= size {
-            Ok(())
-        } else {
-            let n = (size - off).min(PGSIZE);
-            if self.own {
-                crate::blkcg::paid(|| self.ino.write_page(off, unsafe { core::slice::from_raw_parts(self.page, n) }))
-            } else {
-                if n < PGSIZE {
-                    unsafe { core::ptr::write_bytes(self.page.add(n), 0, PGSIZE - n) };
-                }
-                self.ino.page_written(off, false)
+        let write = || {
+            let n = (self.ino.meta().size as usize).saturating_sub(off).min(PGSIZE);
+            if n == 0 {
+                return Ok(());
             }
+            if self.own {
+                return crate::blkcg::paid(|| self.ino.write_page(off, unsafe { core::slice::from_raw_parts(self.page, n) }));
+            }
+            if n < PGSIZE {
+                unsafe { core::ptr::write_bytes(self.page.add(n), 0, PGSIZE - n) };
+            }
+            self.ino.page_written(off, false)
         };
+        let r = if sleep && !self.own { crate::proc::io_restart(write) } else { write() };
         if r.is_err() {
             println!("vm: write back of a shared mapping failed");
         }
@@ -214,9 +215,9 @@ impl Drop for WriteJob {
 
 /// 読んだ写しの続いたページを 1 つの write_page で書く (FUSE の WRITE: Linux の fuse_writepages がまとめるように。大きさは
 /// ファイルの終わりまで)。入れ物がとれなければ 1 ページずつ
-fn run_batch(b: &[WriteJob]) -> Result<(), i64> {
+fn run_batch(b: &[WriteJob], sleep: bool) -> Result<(), i64> {
     if b.len() == 1 {
-        return b[0].run();
+        return b[0].run(sleep);
     }
     let size = b[0].ino.meta().size as usize;
     let off = b[0].key.2 * PGSIZE;
@@ -226,7 +227,7 @@ fn run_batch(b: &[WriteJob]) -> Result<(), i64> {
     let n = (size - off).min(b.len() * PGSIZE);
     let mut buf = Vec::new();
     if buf.try_reserve_exact(n).is_err() {
-        return b.iter().map(|j| j.run()).fold(Ok(()), |a, r| a.and(r));
+        return b.iter().map(|j| j.run(sleep)).fold(Ok(()), |a, r| a.and(r));
     }
     for j in b {
         let take = (n - buf.len()).min(PGSIZE);
@@ -270,7 +271,7 @@ fn write_back(id: (usize, u64), first: usize, last: usize, sleep: bool) -> Resul
             }
         }
         let turn = if sleep { crate::cuts::Cutting::writing(id, at, end, slow) } else { None };
-        if let Err(e) = run_jobs(take_dirty(id, &keys, turn.as_ref())) {
+        if let Err(e) = run_jobs(take_dirty(id, &keys, turn.as_ref()), sleep) {
             err.get_or_insert(e);
         }
         drop(turn);
@@ -322,7 +323,7 @@ fn take_dirty(id: (usize, u64), keys: &[FileKey], turn: Option<&crate::cuts::Cut
 
 /// 書くものを (鍵の順に) 書く。同じ口の読んだ写しの続いたページは、Inode::write_pages_max までまとめて 1 回で。しくじった
 /// ものは、まだ書いていない印にもどす (aios がえらんだちがい fsync-error-sticky と同じく、次にまた書く)。はじめのエラー
-fn run_jobs(jobs: Vec<WriteJob>) -> Result<(), i64> {
+fn run_jobs(jobs: Vec<WriteJob>, sleep: bool) -> Result<(), i64> {
     let mut err = None;
     let mut jobs = jobs.into_iter().peekable();
     while let Some(first) = jobs.next() {
@@ -334,7 +335,7 @@ fn run_jobs(jobs: Vec<WriteJob>) -> Result<(), i64> {
         {
             batch.extend(jobs.next());
         }
-        if let Err(e) = run_batch(&batch) {
+        if let Err(e) = run_batch(&batch, sleep) {
             err.get_or_insert(e);
             // 切れた FUSE (ENOTCONN、ECONNABORTED) はもう書けないので、印をもどさない
             if e == -107 || e == -103 {
@@ -1053,7 +1054,7 @@ pub fn forget_fs(fs: usize) {
         c.permits.retain(|k, _| k.0 != fs);
     }
     let keys: Vec<FileKey> = shared_file().range(all).map(|(k, _)| *k).collect();
-    release_shared(&keys);
+    release_shared(&keys, false);
 }
 
 /// ファイル (id) の中身が変わる (書く、切りつめる): 表にあるそのファイルのページを捨てる。
@@ -1814,12 +1815,12 @@ pub fn sync_shared(sleep: bool, which: impl Fn(usize) -> bool) {
     }
 }
 
-/// keys のページを書き戻し、もうだれも写していないものは捨てる
-fn release_shared(keys: &[FileKey]) {
+/// keys のページを書き戻し、もうだれも写していないものは捨てる。sleep なら、眠ってもよいところ
+fn release_shared(keys: &[FileKey], sleep: bool) {
     // 書いたものを先に (続いた読んだ写しはまとめて: run_jobs。印はそのまま: まだほかの写しが書けるように写しているかも)
     let jobs: Vec<WriteJob> = keys.iter().filter_map(|k| shared_file().get(k).filter(|c| c.dirty).and_then(|c| WriteJob::of(k, c))).collect();
     jobs.iter().for_each(|j| j.ready());
-    let _ = run_jobs(jobs);
+    let _ = run_jobs(jobs, sleep);
     keys.iter().for_each(forget_unmapped);
 }
 
@@ -1858,7 +1859,7 @@ fn release_shared_ranges(ranges: impl IntoIterator<Item = (FileKey, FileKey)>, w
             if n == 0 {
                 break;
             }
-            release_shared(&buf[..n]);
+            release_shared(&buf[..n], way);
             if way {
                 crate::proc::give_way();
             }
@@ -7320,7 +7321,7 @@ impl PageTable {
         for &(_, page) in &gone {
             kalloc::put(page);
         }
-        release_shared(&keys);
+        release_shared(&keys, false);
         drop_unmapped_pages(&gone);
         victims.is_empty() && seen >= budget
     }

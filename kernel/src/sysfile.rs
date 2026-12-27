@@ -204,13 +204,13 @@ fn learn_parent(p: &vfs::Parent) {
 
 /// 作るもの (mknod、symlink、link の新しい名前) の最後の名前: . と .. と / はもうあるもの (EEXIST)。name/ は
 /// ディレクトリでないものには使えない (Linux の filename_create: あれば EEXIST、なければ ENOENT)。あれば EEXIST
-/// (書けなくても、砂場でも: mkdir -p や create_dir_all がそれで「ある」とわかる)
-fn new_name(p: &vfs::Parent) -> Result<(), i64> {
+/// (書けなくても、砂場でも: mkdir -p や create_dir_all がそれで「ある」とわかる)。block なら、中身のブロックのいるものを作る
+fn new_name(p: &vfs::Parent, block: bool) -> Result<(), i64> {
     if p.last != vfs::Last::Norm {
         return Err(-EEXIST);
     }
     p.name_ok()?;
-    p.dir.ready(vfs::Soon::Create(&p.name, false));
+    p.dir.ready(vfs::Soon::Create(&p.name, block));
     let exists = p.dir.lookup(&p.name).is_ok();
     if exists {
         return Err(-EEXIST);
@@ -2777,7 +2777,7 @@ pub fn mknodat(dirfd: i64, pathp: usize, mode: u64, dev: u64) -> R {
     let path = user_str(pathp)?;
     let p = last_at(dirfd, &path)?;
     // あれば landlock より先に EEXIST (Linux と同じ)
-    new_name(&p)?;
+    new_name(&p, false)?;
     let full = p.full();
     let (parent, name) = (p.dir, p.name);
     vfs::check_writable(&full)?;
@@ -2807,7 +2807,7 @@ pub fn mknodat(dirfd: i64, pathp: usize, mode: u64, dev: u64) -> R {
 pub fn bind_sock(path: &str, mode: u32) -> Result<(InodeRef, InodeRef, String, String), i64> {
     const EADDRINUSE: i64 = 98;
     let p = last_at(AT_FDCWD, path)?;
-    new_name(&p).map_err(|e| if e == -EEXIST { -EADDRINUSE } else { e })?;
+    new_name(&p, false).map_err(|e| if e == -EEXIST { -EADDRINUSE } else { e })?;
     let full = p.full();
     let (parent, name) = (p.dir, p.name);
     vfs::check_writable(&full)?;
@@ -2934,8 +2934,8 @@ pub fn symlinkat(targetp: usize, dirfd: i64, pathp: usize) -> R {
     }
     let path = user_str(pathp)?;
     let p = last_at(dirfd, &path)?;
-    // Linux と同じく、あれば書けなくても (landlock でも) EEXIST
-    new_name(&p)?;
+    // Linux と同じく、あれば書けなくても (landlock でも) EEXIST。長いリンクは、inode に入らず、ブロックに書く
+    new_name(&p, target.len() >= 60)?;
     let full = p.full();
     let (parent, name) = (p.dir, p.name);
     vfs::check_writable(&full)?;
@@ -2962,7 +2962,7 @@ pub fn linkat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) ->
     // ディレクトリは最後に EPERM (vfs_link)
     let path = user_str(newp)?;
     let p = last_at(newdir, &path)?;
-    new_name(&p)?;
+    new_name(&p, false)?;
     let Some((from, ino)) = from else { return Err(-vfs::EXDEV) };
     // 同じファイルシステムでも、マウントがちがえば EXDEV (Linux の old_path.mnt != new_path.mnt)
     let src = from.here();

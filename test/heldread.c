@@ -30,13 +30,14 @@ static double now(void) {
 }
 
 // これまでに、大きなロックを持ったままディスクを待った回数 (/proc/ai/bkl)。aios でなければ -1
+static char who[1000];
 static long held(void) {
     FILE *f = fopen("/proc/bkl", "r");
     char l[1000];
     long n = -1;
     while (f && fgets(l, sizeof l, f)) {
         char *p = strstr(l, "ディスクを眠らずに待った: ");
-        if (p) n = atol(p + strlen("ディスクを眠らずに待った: "));
+        if (p) n = atol(p + strlen("ディスクを眠らずに待った: ")), snprintf(who, sizeof who, "%s", p);
     }
     if (f) fclose(f);
     return n;
@@ -212,7 +213,7 @@ int main(int argc, char **argv) {
     printf("%d + %d rounds, %d times without a cache, %ld waits for the disk with the kernel lock held\n", n[0], n[2], n[1], got);
     snprintf(cmd, sizeof cmd, "rm -rf %s", d);
     if (system(cmd)) bad++;
-    if (got > 0) bad++, printf("  FAIL the kernel lock was held\n");
+    if (got > 0) bad++, printf("  FAIL the kernel lock was held: %s", who);
     printf("heldread: %d failed\n", bad);
     return bad != 0;
 }
