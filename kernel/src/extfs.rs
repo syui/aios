@@ -4805,12 +4805,15 @@ impl ExtFs {
     /// 書いていないものの、たまりぐあい: (メタデータが、書き出しを頼む数の何倍か, 中身のブロックの数, その頼む数)。メタデータは、
     /// ジャーナルの 1/4 か 512 ブロック。時刻だけのものは急がないので、入れてもジャーナルの 1/4 (と data_limit) まで: ファイルを
     /// たくさん読むだけで、読んだ時刻の入った inode の表のブロックが、512 ブロックごとに (同じブロックを何度も) ジャーナルと
-    /// 本当の場所へ書かれていた (25 万のファイルを読むのに 24 万回、2 GB。Linux は 5 秒ためるので 72 MB)。room は足して数える数
+    /// 本当の場所へ書かれていた (25 万のファイルを読むのに 24 万回、2 GB。Linux は 5 秒ためるので 72 MB)。cpus は、いっしょに書くかも
+    /// しれない CPU の数: まだ数に見えないぶんを 1 つ 16 ずつ足して数える。ジャーナルが小さくなければ 256 まで (頼む数の 2 倍でも、
+    /// ジャーナルの半分より下なので、64 この CPU がみな足しても入る。前は CPU の数の上限で数えたので、上限を 64 にすると、
+    /// 1 つも書いていなくても 2 倍になり、ロックなしの作る・消す・書きたしがみな断られた)
     // [lockless]
-    fn backlog(&self, j: &Option<jbd2::Journal>, c: &Cache, room: usize) -> (usize, usize, usize) {
+    fn backlog(&self, j: &Option<jbd2::Journal>, c: &Cache, cpus: usize) -> (usize, usize, usize) {
         let quarter = j.as_ref().map_or(512, |j| j.capacity() / 4).max(1);
         let data_limit = data_limit(self.bsize, c.map.len());
-        let all = c.dirty.len() + room;
+        let all = c.dirty.len() + if quarter < 512 { 16 * cpus } else { (16 * cpus).min(256) };
         let limit = quarter.min(512);
         let meta = (all.saturating_sub(c.times.len()) / limit).max(all / quarter.min(data_limit).max(limit));
         (meta, c.data.len(), data_limit)
@@ -7140,8 +7143,7 @@ impl ExtFs {
     // [lockless]
     fn dirty_level(&self) -> u8 {
         let level = |j: &Option<jbd2::Journal>, c: &Cache| {
-            // いくつもの CPU がいっしょに書くので、のこりに 1 つ 16 ずつ
-            let (meta, data, data_limit) = self.backlog(j, c, 16 * crate::smp::MAXCPU);
+            let (meta, data, data_limit) = self.backlog(j, c, crate::smp::online());
             if meta >= 2 || data >= 2 * data_limit {
                 3
             } else if data > no_wait(data_limit) {
