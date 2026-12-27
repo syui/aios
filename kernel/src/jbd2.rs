@@ -1,9 +1,18 @@
 // ext4 のジャーナル (jbd2)。extfs の子モジュール
 //
 // flush のたびに、書きかえたメタデータのブロックを 1 つのトランザクションとして
-// ジャーナルに書き (記述ブロック + ブロックの写し + コミットブロック)、それから
-// 本当の場所へ書き、ジャーナルの頭を次へ進める (data=ordered: ファイルの中身は先に直接書く)。
+// ジャーナルに書く (記述ブロック + ブロックの写し + コミットブロック。data=ordered: ファイルの中身は先に直接書く)。
 // マウントのときに書きかけのトランザクションが残っていれば、それを再生する。
+//
+// 本当の場所へは、あとでまとめて書く (Linux の jbd2 の checkpoint)。fsync は、コミットがディスクに着けば戻る。前はコミットのたびに
+// 本当の場所へも書いてから戻ったので、書きの 1 回に 0.2 秒かかる USB のメモリでは、散らばった 130 ブロックのために、4 KiB の fsync が
+// 5 秒から 8 秒かかった (test/flashsync.py)。
+// - 書くのは、コミットしたいちばん新しい写し (Cache::ckpt)。書くまで、そのブロックはキャッシュから捨てない (Cache::busy)
+// - ジャーナルに残っているブロック (Cache::logged) は、放してコミットしても、ジャーナルの後ろ (trans) がそこを過ぎるまで取らない
+//   (Cache::committed)。ほかのファイルの中身を直接書いたあとで落ちると、再生が古いメタデータを上に書く。Linux は取り消しの記録
+//   (revoke) を書くが、aios はそのかわりに待つ
+// - いつ書くか: 書き出しのスレッドが、CKPT_AGE たつか、たまったとき (ckpt_pass)。すこしずつ、あいだにコミットを通して。ジャーナルに
+//   場所がなければ、コミットの前にみな (ckpt_all)。きれいに止めるときと、ジャーナルを通さずに書く前にも
 //
 // Linux と同じく、書いているあいだはずっと ext4 のスーパーブロックに回復の印 (needs_recovery) を立てておき、きれいに
 // 止めるとき (読むだけにする、電源を切る: journal_settle) に、ジャーナルを空にしてから消す。ジャーナルのスーパーブロックは、
@@ -14,7 +23,8 @@
 // ジャーナルの中はビッグエンディアン。metadata_csum のファイルシステムでは Linux と同じく
 // CSUM_V3 (crc32c) を使う。
 use super::{crc32c, ExtFs, INCOMPAT_RECOVER};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -29,6 +39,13 @@ const INCOMPAT_64BIT: u32 = 0x2;
 const INCOMPAT_CSUM_V3: u32 = 0x10;
 const KNOWN_INCOMPAT: u32 = INCOMPAT_REVOKE | INCOMPAT_64BIT | INCOMPAT_CSUM_V3;
 const CRC32C_CHKSUM: u8 = 4;
+/// 本当の場所へまだ書いていないものを、書き出しのスレッドが書きはじめるまで (tick。Linux の dirty_expire_centisecs と同じ 30 秒) と、
+/// 待たずに書きはじめる数と、コミットする人が先にみな書く数 (ブロック)
+const CKPT_AGE: u64 = 30 * crate::timer::HZ;
+const CKPT_MANY: usize = 2048;
+const CKPT_MOST: usize = 8192;
+/// 書き出しのスレッドが、コミットを待つ人に番をゆずるまで書きつづける長さ (ns)
+const CKPT_TURN: u64 = 100_000_000;
 /// いちばん短いもの (Linux の JBD2_MIN_JOURNAL_BLOCKS) と、いちばん長いもの (e2fsprogs の mke2fs が作るところまで)
 const MIN_BLOCKS: u64 = 1024;
 const MAX_BLOCKS: u32 = 10_240_000;
@@ -52,6 +69,17 @@ impl Journal {
     }
 }
 
+/// ジャーナルに残っているトランザクション
+struct Trans {
+    /// 通し番号 (Cache::ckpt と Cache::logged の。seq は 32 ビットで回る)
+    id: u64,
+    seq: u32,
+    /// はじめのところ
+    at: u32,
+    /// コミットした時刻 (tick)
+    born: u64,
+}
+
 pub struct Journal {
     /// ジャーナルの i 番目のブロックがディスクのどこか
     blocks: Vec<u64>,
@@ -70,6 +98,12 @@ pub struct Journal {
     marked: bool,
     /// コミットがとちゅうでしくじった: 前の試しののこりが head にある
     torn: bool,
+    /// 本当の場所へみなは書いていないかもしれないトランザクション (古い順)。あれば、ディスクのスーパーブロックは、はじめのものを指す
+    trans: VecDeque<Trans>,
+    /// さいごにコミットしたものの (番号, はじめのところ)
+    last: (u32, u32),
+    /// 次のトランザクションの通し番号
+    next_id: u64,
     uuid: [u8; 16],
     v3: bool,
     bit64: bool,
@@ -241,6 +275,9 @@ impl ExtFs {
             moved: false,
             marked: false,
             torn: false,
+            trans: VecDeque::new(),
+            last: (0, 0),
+            next_id: 1,
             v3: incompat & INCOMPAT_CSUM_V3 != 0,
             bit64: incompat & INCOMPAT_64BIT != 0,
             seed: crc32c(!0, &uuid),
@@ -377,6 +414,7 @@ impl ExtFs {
         };
         self.alone(|| {
             let r = (|| {
+                self.ckpt_all(&mut j, sleep)?;
                 flush()?;
                 put_be32(&mut j.sb, 0x1c, 0);
                 put_be32(&mut j.sb, 0x18, j.seq);
@@ -564,6 +602,10 @@ impl ExtFs {
             return Ok(false);
         }
         let (seq, start) = (j.seq, j.head);
+        // 場所がないか、たまりすぎている: 先にみな本当の場所へ書いて、空ける
+        if !j.trans.is_empty() && (j.live as usize + total > j.capacity() || self.cache.borrow().ckpt.len() > CKPT_MOST) {
+            self.ckpt_all(j, sleep)?;
+        }
         // 前のトランザクション (まだ再生されるかもしれない) に重なるなら、頭が進んだことを先にディスクへ
         if j.live as usize + total > j.capacity() {
             if !j.moved {
@@ -644,11 +686,12 @@ impl ExtFs {
             j.flushed();
             self.jwrite(j, j.at(start, out.len()), &commit, sleep)?;
         }
-        // コミットがディスクのキャッシュからディスクへ行ってから、本当の場所へ書く (Linux のコミットのブロックの REQ_FUA)。
+        // コミットがディスクのキャッシュからディスクへ行ってから、本当の場所へ書いてよい (Linux のコミットのブロックの REQ_FUA)。
         // トランザクションと fsync は、ここで確かになる
         self.disk.flush(sleep)?;
         j.flushed();
         j.torn = false;
+        j.last = (seq, start);
         j.live += total as u32;
         j.head = j.at(start, total);
         j.seq = seq.wrapping_add(1);
@@ -664,6 +707,7 @@ impl ExtFs {
 
     /// ジャーナルを通さずに本当の場所へ書く前に: 前のトランザクションが、そのあとに再生されて上書きしないように
     pub(super) fn journal_bypass(&self, j: &mut Journal, sleep: bool) -> Result<(), i64> {
+        self.ckpt_all(j, sleep)?;
         self.disk.flush(sleep)?;
         j.flushed();
         if j.live > 0 {
@@ -672,5 +716,146 @@ impl ExtFs {
             j.flushed();
         }
         Ok(())
+    }
+
+    // ---- 本当の場所へ (checkpoint) ----
+
+    /// いまコミットしたもの (snap) を、あとで本当の場所へ書くものに。書き出しの番の中で、snap のブロックが
+    /// まだ writeback にあるうちに (キャッシュから捨てられないように)
+    pub(super) fn ckpt_later(&self, j: &mut Journal, snap: Vec<(u64, Vec<u8>)>) {
+        let ((seq, start), id) = (j.last, j.next_id);
+        j.next_id += 1;
+        j.trans.push_back(Trans { id, seq, at: start, born: crate::timer::coarse_ticks() });
+        let mut c = self.cache.borrow_mut();
+        for (b, d) in snap {
+            c.logged.insert(b, id);
+            c.ckpt.insert(b, (id, Arc::new(d)));
+        }
+    }
+
+    /// 番号が upto より前のコミットの写しを、本当の場所へ (ブロックの番号の順に、となりあうものはまとめて)。until (ns) をすぎたら
+    /// やめる (1 つは書く)。みな書いたら true
+    fn ckpt_write(&self, upto: u64, sleep: bool, until: u64) -> Result<bool, i64> {
+        // 表 (Cache) に触るのは、ここ (ext4 のロックを持つ人) だけ: 並べて書く手つだいのスレッド (blkq の flush-io) は持っていないので、
+        // ロックなしの書きたしとぶつかる
+        let old: Vec<(u64, u64, Arc<Vec<u8>>)> = self.cache.borrow().ckpt.iter().filter(|(_, x)| x.0 < upto).map(|(&b, x)| (b, x.0, x.1.clone())).collect();
+        let spb = (self.bsize / crate::block::SECTOR) as u64;
+        let (lanes, most) = if sleep { self.lanes() } else { (1, 256) };
+        let runs = crate::blkq::runs(old.len(), most, |k| old[k].0);
+        let write = |r: usize| {
+            let run = &old[runs[r].clone()];
+            let mut buf = Vec::new();
+            if run.len() > 1 && buf.try_reserve_exact(run.len() * self.bsize).is_ok() {
+                run.iter().for_each(|x| buf.extend_from_slice(&x.2));
+                return self.disk.write(run[0].0 * spb, &buf, sleep);
+            }
+            run.iter().try_for_each(|x| self.disk.write(x.0 * spb, &x.2, sleep))
+        };
+        // (しくじったら、書けたものもまた書く)
+        let n = crate::blkq::many_while(runs.len(), lanes, &|i| i == 0 || crate::timer::uptime_ns() < until, &write)?;
+        for (b, id, d) in &old[..runs[..n].last().map_or(0, |r| r.end)] {
+            let mut c = self.cache.borrow_mut();
+            if c.ckpt.get(b).is_some_and(|x| x.0 == *id) {
+                c.ckpt.remove(b);
+            }
+            drop(c);
+            self.sb_written(*b, d);
+        }
+        Ok(n == runs.len())
+    }
+
+    /// ジャーナルの後ろを、まだ本当の場所へ書いていないものの、いちばん古いトランザクションまで進める (Linux の
+    /// jbd2_cleanup_journal_tail)。そこより前にだけあったブロックは、もう取ってよい
+    fn journal_trim(&self, j: &mut Journal, sleep: bool) -> Result<(), i64> {
+        let keep = self.cache.borrow().ckpt.values().map(|x| x.0).min().unwrap_or(j.next_id);
+        if j.trans.front().is_none_or(|t| t.id >= keep) {
+            return Ok(());
+        }
+        // 本当の場所へ書いたものがディスクへ行ってから、スーパーブロックを
+        self.disk.flush(sleep)?;
+        let n = j.trans.iter().take_while(|t| t.id < keep).count();
+        let (at, seq) = j.trans.get(n).map_or((j.head, j.seq), |t| (t.at, t.seq));
+        put_be32(&mut j.sb, 0x1c, at);
+        put_be32(&mut j.sb, 0x18, seq);
+        self.write_jsb(j, sleep)?;
+        // それもディスクへ行ってから、前のところに上書きし、放したブロックを取る
+        self.disk.flush(sleep)?;
+        j.trans.drain(..n);
+        j.moved = false;
+        j.live = match j.trans.is_empty() {
+            true => 0,
+            // (head と同じところなら、1 まわり)
+            false => match ((j.head + j.maxlen - j.first - at) as usize % j.capacity()) as u32 {
+                0 => j.capacity() as u32,
+                n => n,
+            },
+        };
+        let mut c = self.cache.borrow_mut();
+        c.logged.retain(|_, id| *id >= keep);
+        c.committed(self.first_data_block, self.bpg);
+        Ok(())
+    }
+
+    /// みな本当の場所へ書いて、ジャーナルを空にする。書き出しの番の中で
+    pub(super) fn ckpt_all(&self, j: &mut Journal, sleep: bool) -> Result<(), i64> {
+        if j.trans.is_empty() {
+            return Ok(());
+        }
+        self.ckpt_write(u64::MAX, sleep, u64::MAX)?;
+        self.journal_trim(j, sleep)
+    }
+
+    /// 書き出しの番を待って、ckpt_all (眠ってよいところで)
+    pub(super) fn ckpt_now(&self) -> Result<(), i64> {
+        while self.flushing.get() != 0 {
+            crate::proc::sleep_io(self.flush_chan());
+        }
+        let Some(mut j) = self.journal.borrow_mut().take() else { return Ok(()) };
+        self.alone(|| {
+            let r = self.ckpt_all(&mut j, true);
+            *self.journal.borrow_mut() = Some(j);
+            r
+        })
+    }
+
+    /// 本当の場所へ書きはじめるころか
+    fn ckpt_due(&self) -> bool {
+        let (j, c) = (self.journal.borrow(), self.cache.borrow());
+        let Some(t) = j.as_ref().and_then(|j| j.trans.front()) else { return false };
+        crate::timer::coarse_ticks() >= t.born + CKPT_AGE
+            || c.ckpt.len() > CKPT_MANY
+            || j.as_ref().is_some_and(|j| j.live as usize > j.capacity() / 2)
+            || crate::vfs::clean_wanted()
+    }
+
+    /// 書き出しのスレッドから: ころあいなら、ここまでのコミットを本当の場所へ。CKPT_TURN ごとに、待っているコミットを先に通す
+    pub(super) fn ckpt_pass(&self) -> Result<(), i64> {
+        if self.flushing.get() != 0 || !self.ckpt_due() {
+            return Ok(());
+        }
+        let Some(upto) = self.journal.borrow().as_ref().map(|j| j.next_id) else { return Ok(()) };
+        loop {
+            // (コミットを待つ人は、コミットしてもしなくても、終われば起こす: flush_for)
+            while self.flushing.get() != 0 || self.late_waiting() {
+                crate::proc::sleep_io(self.flush_chan());
+            }
+            if self.sealed.load(core::sync::atomic::Ordering::Relaxed) || self.no_write() {
+                return Ok(());
+            }
+            let Some(mut j) = self.journal.borrow_mut().take() else { return Ok(()) };
+            let done = self.alone(|| {
+                let r = self.ckpt_write(upto, true, crate::timer::uptime_ns() + CKPT_TURN).and_then(|all| {
+                    if all {
+                        self.journal_trim(&mut j, true)?;
+                    }
+                    Ok(all)
+                });
+                *self.journal.borrow_mut() = Some(j);
+                r
+            })?;
+            if done {
+                return Ok(());
+            }
+        }
     }
 }
