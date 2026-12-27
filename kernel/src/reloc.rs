@@ -93,10 +93,11 @@ impl Table {
 }
 
 /// 表がいまの中身のものかを見る版: ctime と大きさ (mtime は好きな時刻に決められる)。ファイルの時刻は tick の細かさなので、いまの
-/// tick で変わったばかりのものは、このあと書かれても同じ時刻かもしれない: None で、表は 1 度しか使わない
+/// tick で変わったばかりのものは、このあと書かれても同じ時刻かもしれない: None で、表は 1 度しか使わない。FAT の時刻は 2 秒ごとなので、
+/// 2 秒たつまで
 fn version(ino: &InodeRef) -> Option<(u64, u64)> {
     let m = ino.meta();
-    (m.ctime < crate::timer::coarse_epoch_ns()).then_some((m.ctime, m.size))
+    (m.ctime + 2_000_000_000 < crate::timer::coarse_epoch_ns()).then_some((m.ctime, m.size))
 }
 
 static TABLES: Bkl<BTreeMap<(usize, u64), Table>> = Bkl::new(BTreeMap::new());

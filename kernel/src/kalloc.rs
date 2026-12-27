@@ -789,6 +789,7 @@ pub fn wmark_low() -> usize {
     WMARK[1].load(Ordering::Relaxed)
 }
 
+// [lockless]
 pub fn wmark_high() -> usize {
     WMARK[2].load(Ordering::Relaxed)
 }

@@ -2858,6 +2858,10 @@ static LATER_ANY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 pub fn later(what: Rc<dyn Later>) {
     LATER.get().push(Shed { tid: crate::proc::try_current().map_or(0, |p| p.pid), at: crate::timer::ticks(), what });
     LATER_ANY.store(true, core::sync::atomic::Ordering::Relaxed);
+    if crate::proc::try_current().is_none() {
+        // (休んでいる CPU が手放した: 終わりにくる呼び出しがない)
+        kick_flusher();
+    }
 }
 
 /// later のうち、mine がはいと言うものを、時刻 until まで。みな終わったら true

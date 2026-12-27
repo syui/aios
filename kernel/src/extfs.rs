@@ -8157,6 +8157,10 @@ impl ExtInode {
 impl ExtInode {
     /// 名前のないこのファイルを返すのを、あとにまわすか (inode がキャッシュにないときも)
     fn gone_later(&self) -> bool {
+        // 休んでいる CPU が、終わったプロセスのものを返すとちゅう (いまのプロセスがない) なら、眠れる人 (書き出しのスレッド) に
+        if crate::proc::try_current().is_none() {
+            return true;
+        }
         let fs = &self.fs;
         match crate::proc::noio(|| fs.read_inode(self.ino)) {
             Ok(r) => r.links() == 0 && fs.put_off(self.ino, &r),

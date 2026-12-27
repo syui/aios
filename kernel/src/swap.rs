@@ -192,7 +192,7 @@ pub fn on(src: Source, name: String) -> Result<(), i64> {
     };
     let mut a = Area { part, map, file, kept, _hold: hold, name, key: k, refs: Vec::new(), owner: Vec::new(), size: 0, used: 0, next: 1, draining: false, give_up: false, broken: false };
     let mut h = vec![0u8; PGSIZE];
-    block::read_part(&a.part, sector_of_page(&a, 0), &mut h)?;
+    block::read_sleep(&a.part, sector_of_page(&a, 0), &mut h)?;
     if &h[PGSIZE - 10..] != b"SWAPSPACE2" || u32_at(&h, 1024) != 1 {
         return Err(crate::why::inval());
     }
@@ -626,6 +626,26 @@ pub fn load(slot: Slot) {
     fetch(lo, hi);
 }
 
+/// load の、置くページを渡してもらうもの (メモリが足りなくて、load がページをとれなかったとき)。読めなければ Err
+pub fn load_to(slot: Slot, page: *mut u8) -> Result<(), i64> {
+    let Some(a) = area(slot).filter(|_| on_disk(slot)) else {
+        // ほかの人が読んだか、もう使っていない
+        kalloc::put(page);
+        return Ok(());
+    };
+    let (part, sector) = (a.part, sector_of(a, slot));
+    // (読んでいるあいだに置き場から消えても、ページはなくならないように)
+    kalloc::get(page);
+    hold(slot, page, State::Reading);
+    // SAFETY: 参照を持っていて、読みおわるまでだれも見ない (State::Reading)
+    let r = block::read_sleep(&part, sector, unsafe { core::slice::from_raw_parts_mut(page, PGSIZE) });
+    PSWPIN.fetch_add(1, Relaxed);
+    done(slot, r.is_ok().then_some(State::Ready));
+    kalloc::put(page);
+    crate::proc::wakeup(done_chan());
+    r
+}
+
 /// [lo, hi) のスロット (どれも on_disk で、ディスクの上でつづいている) を、眠って待って置き場に読む
 fn fetch(lo: Slot, hi: Slot) {
     let Some(a) = area(lo) else { return };
@@ -742,6 +762,9 @@ impl crate::vm::Swap for Ops {
     }
     fn load(&self, slot: Slot) {
         load(slot);
+    }
+    fn load_to(&self, slot: Slot, page: *mut u8) -> Result<(), i64> {
+        load_to(slot, page)
     }
     fn has_room(&self) -> bool {
         has_room()
