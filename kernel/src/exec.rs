@@ -6,6 +6,7 @@ use crate::arch::abi::PLATFORM;
 use crate::home::Spot;
 use crate::memlayout::PGSIZE;
 use crate::vm::{pg_down, pg_up, Backing, PageTable, PROT_EXEC, PROT_READ, PROT_RW, PROT_WRITE};
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -76,8 +77,8 @@ pub struct Image {
     pub mmap: usize,
     /// personality の PER_CLEAR_ON_SETID を消す (Linux の bprm->per_clear)
     pub per_clear: bool,
-    /// 動かしているプログラムの絶対パス (/proc/PID/exe。先頭 / なし)
-    pub exe: String,
+    /// 動かしているプログラムのところ (/proc/PID/exe)
+    pub exe: Rc<Spot>,
     /// 動かしているプログラム (ELF) の inode。書くために開くと ETXTBSY (proc::executing: ファイルのページは 1 枚なので、
     /// 書けば動いているプログラムのコードが変わる。Linux と同じ)
     pub exe_id: (usize, u64),
@@ -263,7 +264,7 @@ fn exec_depth(
 ) -> Result<Image, i64> {
     let cwd = crate::proc::current_cwd();
     let (exe, ino) = (t.exe, t.ino);
-    let at = Spot::new(exe.clone());
+    let at = Rc::new(Spot::new(exe.clone()));
     ino.ready(crate::vfs::Soon::Xattr(false));
     let m = ino.meta();
     let (mut bprm, file) = match bprm {
@@ -275,7 +276,7 @@ fn exec_depth(
             if crate::vfs::mount_flags(&at.here()) & crate::vfs::ATTR_NOEXEC != 0 {
                 return Err(-EACCES);
             }
-            (b, exec_open(&exe, at.clone(), &ino)?)
+            (b, exec_open(&exe, Spot::clone(&at), &ino)?)
         }
         None => check(&exe, &ino)?,
     };
@@ -346,21 +347,21 @@ fn exec_depth(
     let per_clear = ((setuid.is_some() || setgid.is_some()) && !keep) || caps.gained;
     let lay = crate::aslr::layout(crate::proc::try_current().map_or(0, |p| p.exec_personality(per_clear)));
     let mut pt = PageTable::new().ok_or(-ENOMEM)?;
-    let main = load_elf(&mut pt, &file, &ino, size, lay.pie, &exe, Some(&head[..n]))?;
+    let main = load_elf(&mut pt, &file, &ino, size, lay.pie, (&exe, &at), Some(&head[..n]))?;
     let brk = main.end + lay.brk_gap;
     let mut held = alloc::vec![file];
     // 動的リンク: インタプリタ (ld.so) も読み、そちらから始める
     let (entry, interp_base) = match &main.interp {
         Some(ip) => {
             let (ipath, iino) = open_interp(&cwd, ip)?;
-            let iat = Spot::new(ipath.clone());
+            let iat = Rc::new(Spot::new(ipath.clone()));
             open_exec(&ipath)?;
-            let ifile = exec_open(&ipath, iat, &iino)?;
+            let ifile = exec_open(&ipath, Spot::clone(&iat), &iino)?;
             bprm.fatal |= !crate::security::bprm_mmap_file(&bprm, &ipath, iino.meta().uid);
             let im = iino.meta();
             nondump |= !crate::cred::current().may(&im, crate::cred::R, false);
             let isize = im.size as usize;
-            let i = load_elf(&mut pt, &ifile, &iino, isize, lay.interp, &ipath, None)?;
+            let i = load_elf(&mut pt, &ifile, &iino, isize, lay.interp, (&ipath, &iat), None)?;
             crate::vfs::file_accessed(&iino, &ipath, 0);
             if i.interp.is_some() {
                 return Err(-ENOEXEC);
@@ -413,12 +414,12 @@ fn exec_depth(
     }
     // img[i] は va = sp + i
     let mut img = crate::heap::try_vec(lay.stack_top - sp, true)?;
-    let mut at = base;
+    let mut to = base;
     let mut ptrs = Vec::with_capacity(argc + envc + 1);
     for s in argv.iter().chain(envp.iter()).chain(core::iter::once(&execfn.as_bytes().to_vec())).chain(core::iter::once(&PLATFORM.to_vec())) {
-        ptrs.push(at);
-        img[at - sp..at - sp + s.len()].copy_from_slice(s);
-        at += s.len() + 1;
+        ptrs.push(to);
+        img[to - sp..to - sp + s.len()].copy_from_slice(s);
+        to += s.len() + 1;
     }
     let execfn = ptrs[argc + envc];
     let platform = ptrs[argc + envc + 1];
@@ -477,7 +478,7 @@ fn exec_depth(
     // あけたところ (sp_gap) は書かない (0 のまま。ページにふれない)
     pt.copy_out(sp, &img[..random + 16 - sp]).and_then(|_| pt.copy_out(base, &img[base - sp..])).ok_or(-ENOMEM)?;
 
-    Ok(Image { euid, egid, caps, pagetable: pt, entry, sp, brk, vdso, mmap: lay.mmap, per_clear, exe, exe_id: ino.id(), args, bprm, nondump, auxv: saved, held, scripts })
+    Ok(Image { euid, egid, caps, pagetable: pt, entry, sp, brk, vdso, mmap: lay.mmap, per_clear, exe: at, exe_id: ino.id(), args, bprm, nondump, auxv: saved, held, scripts })
 }
 
 
@@ -506,7 +507,7 @@ fn load_elf(
     ino: &crate::vfs::InodeRef,
     size: usize,
     base: usize,
-    path: &str,
+    (path, at): (&str, &Rc<Spot>),
     head: Option<&[u8]>,
 ) -> Result<Loaded, i64> {
     let mut ehdr = [0u8; 64];
@@ -598,7 +599,7 @@ fn load_elf(
             // ふつう: ページはファイルから、触れたときに読む (filesz の先は 0)
             let back = Backing::File { ino: ino.clone(), off: off - (va - start), fend: va + filesz, ver };
             pt.map(start, seg_end, prot, false, back).ok_or(-ENOMEM)?;
-            pt.set_name(start, path);
+            pt.set_name(start, at.clone());
         } else {
             // 前のセグメントとページを分けあう: 残りを無名にして、中身を今読む
             whole = false;

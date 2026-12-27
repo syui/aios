@@ -2,6 +2,7 @@
 // 番号は x8、引数は x0..x5、戻り値は x0 (エラーは -errno)
 use crate::cell::Bkl;
 use crate::cred;
+use crate::home::Spot;
 use crate::proc;
 use crate::signal::{self, Restart};
 use crate::sysfile;
@@ -1935,7 +1936,7 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
         return Err(crate::why::inval());
     }
     // ファイルを写すなら、その inode (と、/proc/PID/maps に出すパス)
-    let mut path: Option<alloc::string::String> = None;
+    let mut path: Option<alloc::rc::Rc<Spot>> = None;
     let mut accessed: Option<(crate::vfs::InodeRef, u32)> = None;
     let mut dev_name: Option<alloc::string::String> = None;
     // 写しかたの型 (Linux の MAP_TYPE: 1 MAP_SHARED、2 MAP_PRIVATE、3 MAP_SHARED_VALIDATE (ファイルだけ)、8 MAP_DROPPABLE
@@ -1989,13 +1990,13 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
                     return Err(-EACCES);
                 }
                 // LSM (AppArmor): 実行して写すなら m (security_mmap_file)
-                let p = p.here();
-                crate::security::mmap_file(&p, prot, flags & MAP_SHARED == 0, ino.meta().uid)?;
+                let here = p.here();
+                crate::security::mmap_file(&here, prot, flags & MAP_SHARED == 0, ino.meta().uid)?;
                 // noexec のマウントのものは実行できるように写せない (Linux の do_mmap の path_noexec: EPERM)
-                if prot & crate::vm::PROT_EXEC as u64 != 0 && crate::vfs::mount_flags(&p) & crate::vfs::ATTR_NOEXEC != 0 {
+                if prot & crate::vm::PROT_EXEC as u64 != 0 && crate::vfs::mount_flags(&here) & crate::vfs::ATTR_NOEXEC != 0 {
                     return Err(-EPERM);
                 }
-                path = Some(p.into_owned());
+                path = Some(Spot::clone(p).into());
                 pre = Some(fr.clone());
                 // 写したファイルの atime (Linux の generic_file_mmap と shmem_mmap の file_accessed)。開いたファイルを
                 // 借りたまま書かない (ext4 は書き出しで眠ることがある) ので、あとで
@@ -2018,7 +2019,7 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
             }
             // /dev/zero は無名のメモリ (Linux の mmap_zero_prepare)。名前は maps に (共有のものは map_commit がつける)
             crate::file::Kind::Zero => {
-                path = (flags & MAP_SHARED == 0).then(|| "/dev/zero".into());
+                path = (flags & MAP_SHARED == 0).then(|| Spot::nowhere("dev/zero".into()).into());
                 Backing::Anon
             }
             _ => return Err(-ENODEV),
@@ -2037,7 +2038,7 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
         crate::file::mmap_perm(fr, off, len)?;
     }
     if let (Some((ino, fl)), Some(pp)) = (&accessed, &path) {
-        crate::vfs::file_accessed(ino, pp, *fl);
+        crate::vfs::file_accessed(ino, &pp.here(), *fl);
     }
     let p = proc::current();
     let m = p.mm();
@@ -2087,7 +2088,7 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
     let commit = if flags & MAP_NORESERVE != 0 || kind == MAP_DROPPABLE { crate::vm::Commit::NoReserve } else { crate::vm::Commit::Count };
     m.pt.map_commit(va, va + len, prot_bits(prot), shared, back, commit).ok_or(-ENOMEM)?;
     if let Some(p) = path {
-        m.pt.set_name(va, &p);
+        m.pt.set_name(va, p);
     }
     // 写しが開いたものを持つ (Linux の vm_file: 閉じるのは、fd と写しのどちらも閉じて外したとき)
     if let Some(fr) = pre {
@@ -2237,7 +2238,7 @@ fn sys_remap_file_pages(start: usize, size: usize, prot: u64, pgoff: usize, flag
         (ino.clone(), v.name.clone(), v.file.clone(), v.prot, v.locked, v.nowrite, key(v))
     };
     if let Some(n) = &name {
-        crate::security::mmap_file(n, vprot as u64, false, ino.meta().uid)?;
+        crate::security::mmap_file(&n.here(), vprot as u64, false, ino.meta().uid)?;
     }
     let mut cur = start;
     while cur < end {
@@ -2257,7 +2258,7 @@ fn sys_remap_file_pages(start: usize, size: usize, prot: u64, pgoff: usize, flag
         m.pt.set_nowrite(start);
     }
     if let Some(n) = name {
-        m.pt.set_name(start, &n);
+        m.pt.set_name(start, n);
     }
     if let Some(f) = file {
         m.pt.set_file(start, f);

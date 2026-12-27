@@ -8,12 +8,14 @@
 #include <linux/falloc.h>
 #include <net/if.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -90,13 +92,26 @@ static void cuts(void) {
         exit(2);
 }
 
+// 自分のマウントの namespace で、マウントして外す (前は、外すたびに、みなの開いているものと写しているものを見て、使っている人をさがした)
+static int own;
+static void mounts(void) {
+    if (own && (mount("crowd", "crowd.d", "tmpfs", 0, NULL) || umount("crowd.d")))
+        exit(2);
+}
+
+static void put(const char *path, const char *text) {
+    int f = open(path, O_WRONLY);
+    own &= f >= 0 && write(f, text, strlen(text)) == (ssize_t)strlen(text);
+    close(f);
+}
+
 static const struct {
     const char *what;
     void (*f)(void);
 } ops[] = {
     {"write to a pipe", pipes}, {"connect over TCP", tcp}, {"fork, exit and wait", forks}, {"signal a process group", group},
     {"waitpid without a child", waits}, {"getrusage", usage}, {"read /proc/self/stat", proc}, {"send a signal", signals},
-    {"cut a mapped file", cuts},
+    {"cut a mapped file", cuts}, {"mount and unmount", mounts},
 };
 enum { OPS = sizeof ops / sizeof *ops };
 
@@ -127,6 +142,13 @@ int main(int argc, char **argv) {
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     ioctl(s, SIOCSIFFLAGS, &lo);
     close(s);
+    // (ユーザーの namespace を作らせてもらえないところでは、マウントは測らない)
+    char map[32];
+    snprintf(map, sizeof map, "0 %d 1", getuid());
+    mkdir("crowd.d", 0755);
+    own = !unshare(CLONE_NEWUSER | CLONE_NEWNS);
+    if (own)
+        put("/proc/self/uid_map", map);
     measure(few);
 
     // 眠る人たちは、べつの親の子で、べつのセッション
@@ -173,6 +195,9 @@ int main(int argc, char **argv) {
         printf("\n");
         fprintf(stderr, "# %-26s %8.1f %8.1f us\n", ops[k].what, few[k], many[k]);
     }
+    rmdir("crowd.d");
+    if (!own)
+        fprintf(stderr, "# no user namespace: mounts were not tried\n");
     printf("crowd: %d failed\n", bad);
     return bad != 0;
 }

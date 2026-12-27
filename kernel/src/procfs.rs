@@ -1827,7 +1827,7 @@ impl Inode for ProcInode {
             let l = leader(pid).ok()?;
             let pt = &l.mm().pt;
             let _h = pt.hold();
-            return pt.file_map(&l.cred.ns.mnt, s, e).map(|m| (m.2, m.3));
+            return pt.file_map(s, e).map(|m| (m.2, m.3));
         }
         // ns のリンク: nsfs の口 (setns で入れる。開いているあいだ namespace はなくならない)
         if let Node::NsLink(pid, k) = self.node {
@@ -1892,7 +1892,7 @@ impl Inode for ProcInode {
                 let rw = leader(pid).ok().and_then(|l| {
                     let pt = &l.mm().pt;
                     let _h = pt.hold();
-                    pt.file_map(&l.cred.ns.mnt, s, e).map(|m| (m.0, m.1))
+                    pt.file_map(s, e).map(|m| (m.0, m.1))
                 });
                 let (r, w) = rw.unwrap_or((false, false));
                 S_IFLNK | if r { 0o400 } else { 0 } | if w { 0o200 } else { 0 }
@@ -2318,7 +2318,7 @@ impl Inode for ProcInode {
                 let l = leader(pid)?;
                 let pt = &l.mm().pt;
                 let _h = pt.hold();
-                pt.file_map(&l.cred.ns.mnt, s, e).map(|m| crate::vfs::seen(&m.2)).ok_or(-ENOENT)
+                pt.file_map(s, e).map(|m| crate::vfs::seen(&m.2)).ok_or(-ENOENT)
             }
             Node::Cwd(pid) => {
                 let l = leader(pid)?;
@@ -2342,7 +2342,7 @@ impl Inode for ProcInode {
                 // 消した (新しいものに置きかえた) プログラムは " (deleted)" つき (Linux の d_path)
                 Ok(match proc::exe_file(p) {
                     Some((name, i)) => crate::vfs::cwd_name(crate::vfs::seen(&name), &i),
-                    None => crate::vfs::seen(&crate::vfs::from_ns(&p.cred.ns.mnt, &p.mm().exe)),
+                    None => crate::vfs::seen(&p.mm().exe.here()),
                 })
             }
             Node::Fd(pid, n) => fd_target(pid, n),
@@ -2511,7 +2511,7 @@ impl Inode for ProcInode {
                 let l = leader(p)?;
                 let pt = &l.mm().pt;
                 let _h = pt.hold();
-                pt.file_map(&l.cred.ns.mnt, s, e).ok_or(-ENOENT)?;
+                pt.file_map(s, e).ok_or(-ENOENT)?;
                 Node::MapFile(p, s, e)
             }
             (Node::Pid(p), "net") => {
@@ -2828,7 +2828,7 @@ fn stacks_text(tgid: u32) -> alloc::string::String {
                 return None;
             }
             let (f, off) = pt.name_at(va as usize)?;
-            Some(alloc::format!("{}+{:#x}", f.rsplit('/').next().unwrap_or(&f), off))
+            Some(alloc::format!("{}+{:#x}", f.text().rsplit('/').next().unwrap_or(""), off))
         };
         // futex で待っているなら、そのアドレスと、待つときの値と、いまの値
         if p.last_sys.0 == crate::syscall::nr::FUTEX && p.state == State::Sleeping {
