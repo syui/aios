@@ -2396,12 +2396,16 @@ impl Node {
 
     /// 書き戻しのキャッシュの汚れたページを書き出す (Linux の fuse_writepages: WRITE_CACHE の WRITE を、続いたページを
     /// max_pages と max_write までまとめて、ファイルの終わりまで。fh は書ける口のいちばん新しいもの: fuse_write_file_get)。
-    /// 書けなかったものは汚れたままに (切れたら捨てる)
+    /// 書けなかったものは汚れたままに (切れたら捨てる)。同じファイルを書き出すのは 1 人ずつ: あとから来た人は、前の人の WRITE の答えを待って
+    /// から帰る (fsync の約束。Linux の fuse_sync_writes)。同じページの 2 つの WRITE も、ならばない
     fn write_dirty(&self) -> Result<(), i64> {
+        let id = self.id();
+        crate::cuts::written(|w| w == id, true);
+        let turn = crate::cuts::Cutting::writing(id, 0, usize::MAX, true);
+        turn.as_ref().map(|t| t.walked());
         let Some(fh) = self.st.borrow().wfh.last().copied() else { return Ok(()) };
         let (_, max_write, max_pages) = self.conn.limits();
         let most = max_pages.min(max_write / PAGE).max(1) as u64;
-        let id = self.id();
         loop {
             let (first, n) = {
                 let mut st = self.st.borrow_mut();

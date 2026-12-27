@@ -46,6 +46,7 @@ mod block;
 mod blkqueue;
 mod cred;
 mod cuts;
+mod mappers;
 mod security;
 mod debug;
 mod defrag;

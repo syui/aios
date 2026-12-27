@@ -247,14 +247,19 @@ fn wrote(id: (usize, u64), first: usize, last: usize, max: usize) -> Vec<FileKey
 }
 
 /// ファイル id のページ [first, last] のうち書いたものを、ファイルシステムへ書く。sleep なら、書くのに要るブロックを先に眠って読み
-/// (WriteJob::ready)、ときどきゆずる。1 度に取るのは SOME ページ: 書いた印をもどしたものは、ゆずる前に渡しおわる (とちゅうで来たほかの
-/// 人の fsync も、のこりの印か、ファイルシステムの印のどちらかを見る)。はじめのエラー
+/// (WriteJob::ready)、ときどきゆずる。1 度に取るのは SOME ページ。書いた印をもどしてから渡しおわるまでは、cuts::Cutting::writing の印がある:
+/// とちゅうで来たほかの人の fsync は、のこりの印も書くか、それが終わるのを待つ (cuts::written)。はじめのエラー
 fn write_back(id: (usize, u64), first: usize, last: usize, sleep: bool) -> Result<(), i64> {
     const SOME: usize = 2048;
     let (mut err, mut at) = (None, first);
     loop {
         let mut keys = wrote(id, at, last, SOME);
         let Some(end) = keys.last().map(|k| k.2) else { break };
+        let slow = shared_file().get(&keys[0]).is_some_and(|c| c.own && c.ino.sleeps());
+        // 同じページの前の WRITE の答えを待ってから、つぎを送る (サーバーが 2 つを逆に片づけると、古いほうがのこる)
+        if slow && sleep && crate::cuts::written(|w| w == id, true) {
+            continue;
+        }
         if sleep {
             // 印は、まだそのまま: もどしてから眠ると、そのあいだのほかの人の fsync が、まだ書いていないページを、もう書いたと思って帰る
             let own: Vec<WriteJob> = keys.iter().filter_map(|k| shared_file().get(k).filter(|c| c.own).and_then(|c| WriteJob::of(k, c))).collect();
@@ -263,9 +268,11 @@ fn write_back(id: (usize, u64), first: usize, last: usize, sleep: bool) -> Resul
                 keys = wrote(id, at, end, usize::MAX);
             }
         }
-        if let Err(e) = run_jobs(take_dirty(id, &keys)) {
+        let turn = if sleep { crate::cuts::Cutting::writing(id, at, end, slow) } else { None };
+        if let Err(e) = run_jobs(take_dirty(id, &keys, turn.as_ref())) {
             err.get_or_insert(e);
         }
+        drop(turn);
         if end >= last {
             break;
         }
@@ -277,9 +284,15 @@ fn write_back(id: (usize, u64), first: usize, last: usize, sleep: bool) -> Resul
     err.map_or(Ok(()), Err)
 }
 
+/// 眠れるところからの write_back で、ほかの人が書いているとちゅうのものも待つ (fsync、msync)。その人がしくじれば、印はもどっているので、もう 1 度
+fn write_out(id: (usize, u64), first: usize, last: usize) -> Result<(), i64> {
+    let r = write_back(id, first, last, true);
+    if crate::cuts::written(|w| w == id, true) { r.and(write_back(id, first, last, true)) } else { r }
+}
+
 /// ファイル id のページ keys (順にならんだ鍵) を、書いていないことにして (どの写しも書きこみ禁止にもどす: 次に書けばまたフォルトで
-/// 印がつく。Linux の clear_page_dirty_for_io と page_mkclean)、書くものを返す
-fn take_dirty(id: (usize, u64), keys: &[FileKey]) -> Vec<WriteJob> {
+/// 印がつく。Linux の clear_page_dirty_for_io と page_mkclean)、書くものを返す。turn があれば、ゆずりながら
+fn take_dirty(id: (usize, u64), keys: &[FileKey], turn: Option<&crate::cuts::Cutting>) -> Vec<WriteJob> {
     // 続いたページの (はじめ, おわり)。写しごとに、この数だけ見るので、たくさんに分かれていれば、さいごの 1 つにのこりをみな入れる
     const RUNS: usize = 16;
     let mut runs: Vec<(usize, usize)> = Vec::new();
@@ -296,7 +309,12 @@ fn take_dirty(id: (usize, u64), keys: &[FileKey]) -> Vec<WriteJob> {
         }
     }
     if !runs.is_empty() && mapped(id) {
-        crate::proc::each_pagetable(|pt| pt.wrprotect_file(id, &runs));
+        crate::mappers::each(id, turn.is_some(), |pt, from| pt.wrprotect_file(id, &runs, from));
+        if turn.is_some_and(|t| t.walked()) {
+            crate::mappers::each(id, false, |pt, from| pt.wrprotect_file(id, &runs, from));
+        }
+        // ゆずったあいだに切られたものは、もう書かない
+        jobs.retain(|j| shared_file().get(&j.key).is_some_and(|c| c.page == j.page));
     }
     jobs
 }
@@ -334,7 +352,7 @@ fn run_jobs(jobs: Vec<WriteJob>) -> Result<(), i64> {
 /// ファイル id の、写し (MAP_SHARED) で書いたページをみな書き出す (Linux の write_inode_now: FUSE の close の FLUSH と
 /// fsync の前)
 pub fn write_back_file(id: (usize, u64)) -> Result<(), i64> {
-    write_back(id, 0, usize::MAX, true)
+    write_out(id, 0, usize::MAX)
 }
 
 /// 書くのに眠るもの (FUSE の読んだ写し) の、写しで書いたページを書き出す (sync(2)、syncfs、ときどきの書き出し: Linux の
@@ -391,7 +409,7 @@ pub struct Msync {
 pub fn msync_finish(m: Msync) -> Result<(), i64> {
     let mut serr = None;
     for (id, first, last) in m.ranges {
-        if let Err(e) = write_back(id, first, last, true) {
+        if let Err(e) = write_out(id, first, last) {
             serr.get_or_insert(e);
         }
     }
@@ -470,7 +488,7 @@ pub fn drop_file_pages(id: (usize, u64), first: usize, last: usize, cows: bool) 
     }
     // もう、ゆずりながら外してあれば (cuts.rs)、見て回らない
     if mapped(id) && !crate::cuts::done(id, first, last, cows) {
-        crate::proc::each_pagetable(|pt| pt.drop_file_range(id, first, last, cows));
+        crate::mappers::each(id, false, |pt, from| pt.drop_file(id, first, last, from, cows, &mut false));
     }
     each_key(id, first, last, |k| {
         if let Some(c) = unshare(k) {
@@ -710,10 +728,11 @@ pub fn file_maps(id: (usize, u64), want: impl Fn(&Vma) -> bool) -> usize {
     if !mapped(id) {
         return n;
     }
-    crate::proc::each_pagetable(|pt| {
+    crate::mappers::each(id, false, |pt, _| {
         // ロックなしの mmap / munmap が領域の木を変えている途中でないように
         let _h = pt.hold();
-        n += pt.vmas_iter().filter(|(_, v)| matches!(&v.back, Backing::File { ino, .. } if ino.id() == id && want(v))).count();
+        n += pt.vmas_iter().filter(|(_, v)| v.file_id() == Some(id) && want(v)).count();
+        None
     });
     n
 }
@@ -2125,6 +2144,12 @@ impl Vma {
         self.name.is_none() && self.file.is_none() && self.guard.is_none() && matches!(self.back, Backing::Anon)
     }
 
+    /// 写しているファイル
+    fn file_id(&self) -> Option<(usize, u64)> {
+        let Backing::File { ino, .. } = &self.back else { return None };
+        Some(ino.id())
+    }
+
     /// start から始まるこの領域の中で、ファイル id のページ [first, last] にあたるところ
     fn part(&self, start: usize, id: (usize, u64), first: usize, last: usize) -> Option<(usize, usize)> {
         let Backing::File { ino, off, .. } = &self.back else { return None };
@@ -2459,6 +2484,8 @@ pub struct PageTable {
     commit: usize,
     /// 見張り (Guards) と領域の数の和の、見つもり (guard_room)
     guards: usize,
+    /// 写しているファイルの印 (mappers.rs)
+    pub files: crate::mappers::Seat,
 }
 
 /// rss の番号 (Linux の MM_ANONPAGES、MM_FILEPAGES、MM_SHMEMPAGES、MM_SWAPENTS)
@@ -3512,7 +3539,7 @@ impl PageTable {
         let root = kalloc::alloc()? as *mut u64;
         init_root(root);
         TABLES.fetch_add(1, Ordering::Relaxed);
-        Some(Self { root, vmas: BTreeMap::new(), named: 0, name_dirs: (0, [0; 4]), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), edits: AtomicUsize::new(0), uneven: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0), commit: 0, guards: 0 })
+        Some(Self { root, vmas: BTreeMap::new(), named: 0, name_dirs: (0, [0; 4]), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), edits: AtomicUsize::new(0), uneven: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0), commit: 0, guards: 0, files: crate::mappers::Seat::new() })
     }
 
     /// exit で (大きなロックを持って、自分だけの表に。このあとすぐ捨てること): ページとテーブルを返すのは、この CPU が
@@ -3546,6 +3573,7 @@ impl PageTable {
         if self.root.is_null() || self.mutators.load(Ordering::SeqCst) != 0 || self.fast_users.load(Ordering::SeqCst) != 0 {
             return;
         }
+        self.files.leave();
         unload(self.root_pa());
         free_level(core::mem::replace(&mut self.root, core::ptr::null_mut()), ROOT_LEVEL, false);
         release_shared_ranges(self.shared_ranges(), true);
@@ -3902,116 +3930,94 @@ impl PageTable {
         m
     }
 
-    /// ファイル id のページ runs (はじめ, おわり。順にならんだもの) を共有で写しているところを、書きこみ禁止にもどす (take_dirty: 書き出したページ
-    /// にまた書けばフォルトで印がつく。Linux の page_mkclean)。take_dirty から、すべてのアドレス空間に
-    fn wrprotect_file(&mut self, id: (usize, u64), runs: &[(usize, usize)]) {
-        let mut ranges = Bag::new();
-        for (&s, v) in &self.vmas {
-            if v.shared && v.part(s, id, runs[0].0, runs[runs.len() - 1].1).is_some() {
-                runs.iter().filter_map(|&(a, b)| v.part(s, id, a, b)).for_each(|r| ranges.push(r));
-            }
-        }
-        if ranges.is_empty() {
-            return;
-        }
-        let _m = self.mutating();
-        let mut vas = Vas::new();
-        for (lo, hi) in ranges {
-            self.each_entry(lo, hi, |va, pte| unsafe {
-                if *pte & PTE_VALID != 0 && writable(*pte) {
-                    *pte = read_only(*pte);
-                    vas.push(va);
-                }
-            });
-        }
-        fence(Ordering::SeqCst);
-        vas.flush(self.root_pa());
-    }
-
-    /// ファイル id のページ [first, last] を写しているところを外す (領域は残す。次に触れたら作りなおすか SIGBUS)。
-    /// drop_file_pages から、すべてのアドレス空間に
-    fn drop_file_range(&mut self, id: (usize, u64), first: usize, last: usize, cows: bool) {
-        let _m = self.mutating();
-        let mut ranges = Bag::new();
-        for (&s, v) in &self.vmas {
-            if let Some((lo, hi)) = v.part(s, id, first, last) {
-                ranges.push((lo, hi, v.shared || cows));
-            }
-        }
-        if ranges.is_empty() {
-            return;
-        }
-        self.update_hiwater();
-        let mut g = Gather::new(self.root_pa());
-        for (lo, hi, all) in ranges {
-            self.each_entry(lo, hi, |va, pte| unsafe {
-                // private に書いたもの (無名のページか、スワップ)
-                if !all && (is_swap(*pte) || *pte & PTE_KIND == 0) {
-                    return;
-                }
-                if is_swap(*pte) {
-                    swap::free(slot_of(*pte));
-                    self.recount(*pte, 0);
-                } else {
-                    g.add(self, *pte, va);
-                }
-                *pte = 0;
-            });
-        }
-        g.flush(self);
-    }
-
-    /// drop_file_range の、番地 from から SOME こほどずつ (cuts.rs が、あいだでゆずる)。つづきがあれば、そのはじめ。private に書いた
-    /// ものは外さず、あれば cows に
-    pub fn drop_file_some(&mut self, id: (usize, u64), first: usize, last: usize, from: usize, cows: &mut bool) -> Option<usize> {
+    /// ファイル id のページ runs (はじめ, おわり。順にならんだもの) を写しているところ (shared なら、共有で写したものだけ) の PTE をみな f に、番地
+    /// from から SOME こほど。つづきがあれば、そのはじめ (mappers::each が、あいだでゆずる)。変えている印を持って呼ぶ
+    fn file_some(&self, id: (usize, u64), runs: &[(usize, usize)], from: usize, shared: bool, mut f: impl FnMut(&Vma, usize, *mut u64)) -> Option<usize> {
         const SOME: usize = 4096;
-        let _m = self.mutating();
-        self.update_hiwater();
-        let mut g = Gather::new(self.root_pa());
         let start = self.vmas.range(..=from).next_back().filter(|(_, v)| v.end > from).map_or(from, |(&s, _)| s);
-        let (mut did, mut next) = (0, None);
-        'all: for (&s, v) in self.vmas.range(start..) {
+        let (mut did, mut seen) = (0, false);
+        for (&s, v) in self.vmas.range(start..) {
             if did >= SOME {
-                next = Some(s);
-                break;
+                return Some(s);
             }
             did += 1;
-            let Some((lo, hi)) = v.part(s, id, first, last) else { continue };
-            let mut va = lo.max(from);
-            // 2 MiB (1 つのテーブル) ずつ
-            while self.next_table(&mut va, hi).is_some() {
-                if did >= SOME {
-                    next = Some(va);
-                    break 'all;
-                }
-                let end = ((va | 0x1f_ffff) + 1).min(hi);
-                did += (end - va) / PGSIZE / 8 + 1;
-                self.each_entry(va, end, |va, pte| unsafe {
-                    if is_swap(*pte) || *pte & PTE_KIND == 0 {
-                        *cows |= !v.shared;
-                        // 共有なら、写したページの PTE にはかならず種類の印がある
-                        return;
+            if shared && !v.shared || v.part(s, id, runs[0].0, runs[runs.len() - 1].1).is_none() {
+                continue;
+            }
+            seen = true;
+            for (lo, hi) in runs.iter().filter_map(|&(a, b)| v.part(s, id, a, b)) {
+                let mut va = lo.max(from);
+                // 2 MiB (1 つのテーブル) ずつ
+                while self.next_table(&mut va, hi).is_some() {
+                    if did >= SOME {
+                        return Some(va);
                     }
-                    did += 1;
-                    g.add(self, *pte, va);
-                    *pte = 0;
-                });
-                va = end;
+                    let end = ((va | 0x1f_ffff) + 1).min(hi);
+                    did += (end - va) / PGSIZE / 8 + 1;
+                    self.each_entry(va, end, |va, pte| {
+                        did += 1;
+                        f(v, va, pte);
+                    });
+                    va = end;
+                }
             }
         }
+        if !seen && from == 0 {
+            self.files.only(self.vmas.values().filter_map(|v| v.file_id()));
+        }
+        None
+    }
+
+    /// 共有で写しているところを、書きこみ禁止にもどす (take_dirty: 書き出したページにまた書けばフォルトで印がつく。Linux の page_mkclean)。
+    /// 引数と答えは file_some
+    fn wrprotect_file(&mut self, id: (usize, u64), runs: &[(usize, usize)], from: usize) -> Option<usize> {
+        let _m = self.mutating();
+        let mut vas = Vas::new();
+        let next = self.file_some(id, runs, from, true, |_, va, pte| unsafe {
+            if *pte & PTE_VALID != 0 && writable(*pte) {
+                *pte = read_only(*pte);
+                vas.push(va);
+            }
+        });
+        fence(Ordering::SeqCst);
+        vas.flush(self.root_pa());
+        next
+    }
+
+    /// ファイル id のページ [first, last] を写しているところを外す (領域は残す。次に触れたら作りなおすか SIGBUS)。private に書いたもの (無名の
+    /// ページか、スワップ) は、cows のときだけ。のこしたら left に。引数と答えは file_some
+    pub fn drop_file(&mut self, id: (usize, u64), first: usize, last: usize, from: usize, cows: bool, left: &mut bool) -> Option<usize> {
+        let _m = self.mutating();
+        self.update_hiwater();
+        let mut g = Gather::new(self.root_pa());
+        let next = self.file_some(id, &[(first, last)], from, false, |v, va, pte| unsafe {
+            // 共有なら、写したページの PTE にはかならず種類の印がある
+            let own = !v.shared && (is_swap(*pte) || *pte & PTE_KIND == 0);
+            if own && !cows {
+                *left = true;
+                return;
+            }
+            if is_swap(*pte) {
+                swap::free(slot_of(*pte));
+                self.recount(*pte, 0);
+            } else {
+                g.add(self, *pte, va);
+            }
+            *pte = 0;
+        });
         g.flush(self);
         next
     }
 
     /// ファイル id を写しているか
     fn maps(&self, id: (usize, u64)) -> bool {
-        self.vmas.values().any(|v| matches!(&v.back, Backing::File { ino, .. } if ino.id() == id))
+        self.files.may_map(id) && self.vmas.values().any(|v| v.file_id() == Some(id))
     }
 
     /// 番地 va が、いま切っているファイルの、なくなるページなら、待つか (cuts::meet)
     fn being_cut(&self, va: usize, can: bool) -> bool {
         let Some((s, v)) = self.find(va) else { return false };
-        crate::cuts::meet(can, |id, first, last| v.part(s, id, first, last).is_some_and(|(lo, hi)| lo <= va && va < hi))
+        crate::cuts::meet(can, false, |id, first, last| v.part(s, id, first, last).is_some_and(|(lo, hi)| lo <= va && va < hi))
     }
 
     /// 数えている (Vma::acct) ページを足し引きする
@@ -4066,6 +4072,7 @@ impl PageTable {
             (back, None)
         };
         let shmem = shared && matches!(&back, Backing::File { ino, .. } if !ino.mapped_writeback());
+        self.map_file(&back);
         self.vmas.insert(start, Vma { _seen: Counted::new(&back), end, prot, shared, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite, acct, noreserve, shmem, ra: 0, fix: None, guard: None, special: Special::No });
         if acct {
             self.charge(pages as isize);
@@ -4357,7 +4364,7 @@ impl PageTable {
         loop {
             if self.uneven.load(Ordering::SeqCst) != 0 {
                 crate::proc::sleep_killable(&raw const self.uneven as usize)?;
-            } else if crate::cuts::any() && crate::cuts::meet(true, |id, _, _| self.maps(id)) {
+            } else if crate::cuts::meet(true, true, |id, _, _| self.maps(id)) {
                 crate::cuts::wait()?;
             } else {
                 return Ok(());
@@ -4455,6 +4462,14 @@ impl PageTable {
         let _m = self.mutating();
         if let Some(v) = self.vmas.get_mut(&start) {
             v.file = Some(file);
+        }
+    }
+
+    /// back の領域を置く前に: ファイルなら、写している印を (mappers.rs)
+    // [lockless]
+    fn map_file(&self, back: &Backing) {
+        if let Backing::File { ino, .. } = back {
+            self.files.add(ino.id());
         }
     }
 
@@ -6257,6 +6272,7 @@ impl PageTable {
                 self.note(b'm', va, end, prot);
                 self.last_end = end;
                 self.named += name.is_some() as u64;
+                self.map_file(&back);
                 self.vmas.insert(va, Vma { _seen: Counted::new(&back), end, prot, shared: false, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct, noreserve, shmem: false, ra: 0, fix: None, guard: None, special: Special::No });
                 if acct {
                     self.charge((len / PGSIZE) as isize);
@@ -6416,6 +6432,7 @@ impl PageTable {
         if !crate::commit::noreserve() && !parent.commit_ok(pages) {
             return None;
         }
+        self.files.inherit(&parent.files);
         self.vmas = vmas;
         self.guards = parent.guards;
         self.named += 1;

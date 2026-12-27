@@ -3658,6 +3658,9 @@ pub fn wait_writers(secs: u64) {
 pub fn sync_all_wait() -> SyncErrors {
     let sleep = crate::proc::try_current().is_some() && crate::smp::holding();
     crate::vm::sync_shared(sleep, |_| true);
+    if sleep && crate::cuts::written(|_| true, false) {
+        crate::vm::sync_shared(true, |_| true);
+    }
     if sleep { crate::proc::flush_sleepable(|| sync_roots(&[])) } else { sync_roots(&[]) }
 }
 
@@ -3666,8 +3669,12 @@ pub fn sync_all_wait() -> SyncErrors {
 /// (ほかのファイルの中身は待たない)
 pub fn sync_one_wait(ino: &InodeRef, file: Option<bool>) -> Result<(), i64> {
     let sleep = crate::proc::try_current().is_some() && crate::smp::holding();
-    let fs = ino.id().0;
-    crate::vm::sync_shared(sleep, |f| f == fs);
+    let id = ino.id();
+    crate::vm::sync_shared(sleep, |f| f == id.0);
+    // ほかの人が渡しているとちゅうのもの (このファイルだけの fsync なら、このファイルのものだけ待つ)
+    if sleep && crate::cuts::written(|w| w.0 == id.0 && (file.is_none() || w == id), false) {
+        crate::vm::sync_shared(true, |f| f == id.0);
+    }
     let sync = || match file {
         Some(data) => ino.sync_this(data),
         None => ino.sync(),

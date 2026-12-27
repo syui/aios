@@ -2,7 +2,8 @@
 // 自分でサーバーになってマウントする (root で)。はじめの fsync の WRITE を受けたら、答える前に、べつの子に同じページへ書かせる。
 // もう 1 度 fsync したら、サーバーにはあとから書いたものがあり、読んでもそれが見える (Linux と同じ)。
 // それから、書き戻しのキャッシュのあるなしで、いくつもの人の O_APPEND と、分けた口の write が重ならないか。短い READ の答えは
-// ファイルの終わり (書き戻しのキャッシュがなければ)
+// ファイルの終わり (書き戻しのキャッシュがなければ)。ほかの人の fsync か msync が WRITE を送っているあいだの fsync は、その答えを待ってから帰る
+// (Linux の fuse_sync_writes: 前の aios は、もう書いたと思って、すぐ帰った)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -12,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -24,7 +26,7 @@ static int bad, dev;
 static char store[1 << 20];
 static size_t size = 3 * 4096, shown;
 static int wb = 1;
-static int hits, go[2], done[2];
+static int hits, go[2], done[2], slow;
 
 static void answer(unsigned long u, int e, const void *p, size_t n) {
   struct fuse_out_header h = { .len = sizeof h + (e ? 0 : n), .error = -e, .unique = u };
@@ -34,6 +36,21 @@ static void answer(unsigned long u, int e, const void *p, size_t n) {
 
 static void attr(struct fuse_attr *a, unsigned long id) {
   *a = (struct fuse_attr){ .ino = id, .mode = id == 1 ? S_IFDIR | 0755 : S_IFREG | 0644, .nlink = 1, .blksize = 4096, .size = id == 1 ? 0 : shown ? shown : size };
+}
+
+struct late {
+  unsigned long unique, offset, size;
+  char data[];
+};
+
+static void *later(void *x) {
+  struct late *l = x;
+  usleep(300000);
+  memcpy(store + l->offset, l->data, l->size);
+  struct fuse_write_out o = { .size = l->size };
+  answer(l->unique, 0, &o, sizeof o);
+  free(l);
+  return 0;
 }
 
 static void *serve(void *x) {
@@ -99,6 +116,16 @@ static void *serve(void *x) {
         FD_ZERO(&s);
         FD_SET(done[0], &s);
         if (write(go[1], "x", 1) != 1 || select(done[0] + 1, &s, 0, 0, &t) != 1 || read(done[0], &c, 1) != 1) printf("the writer waits for the server\n");
+      }
+      if (slow) {
+        // 答えるのは、べつのスレッドで (FSYNC は、すぐに答える)
+        struct late *l = malloc(sizeof *l + w->size);
+        *l = (struct late){ h->unique, w->offset, w->size };
+        memcpy(l->data, w + 1, w->size);
+        pthread_t t;
+        pthread_create(&t, 0, later, l);
+        pthread_detach(t);
+        break;
       }
       if (!wb) usleep(200);
       memcpy(store + w->offset, w + 1, w->size);
@@ -170,6 +197,26 @@ static void many(int append) {
   close(fd);
 }
 
+// ほかの人が fsync か msync (map) で送っている WRITE の答えを、fsync は待つか
+static void waits(int map) {
+  int st, fd = open(p, O_RDWR);
+  store[7] = '.';
+  slow = 1;
+  pid_t kid = fork();
+  if (!kid) {
+    if (!map) _exit(pwrite(fd, "m", 1, 7) != 1 || fsync(fd));
+    char *m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    m[7] = 'm';
+    _exit(msync(m, 4096, MS_SYNC) != 0);
+  }
+  usleep(100000);
+  CHECK(!fsync(fd), "fsync");
+  CHECK(store[7] == 'm', "fsync came back before the WRITE of another process (map %d) was answered: %c", map, store[7]);
+  CHECK(waitpid(kid, &st, 0) == kid && !st, "the other process: %x", st);
+  close(fd);
+  slow = 0;
+}
+
 int main(void) {
   char b[4097] = { 0 }, c;
   if (unshare(CLONE_NEWNS) || mount("none", "/", 0, MS_REC | MS_PRIVATE, 0)) return perror("unshare"), 2;
@@ -196,12 +243,15 @@ int main(void) {
   close(fd);
   many(1);
   many(0);
+  waits(0);
+  waits(1);
   down();
   wb = 0;
   size = 100;
   if (up()) return 2;
   many(1);
   many(0);
+  waits(1);
   down();
   // 大きさは 5000 と言うのに、中身は 100
   size = 100;

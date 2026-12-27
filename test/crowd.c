@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <linux/falloc.h>
 #include <net/if.h>
 #include <poll.h>
 #include <signal.h>
@@ -12,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -72,12 +74,29 @@ static void proc(void) {
 static void quiet(int s) { (void)s; }
 static void signals(void) { kill(getpid(), SIGUSR1); }
 
+// だれかが写しているファイルの穴あけと切りつめ (前は、すべてのプロセスの領域を見た)
+static void cuts(void) {
+    static int f = -1;
+    static char *m;
+    if (f < 0) {
+        f = memfd_create("crowd", 0);
+        if (ftruncate(f, 65536) || (m = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0)) == MAP_FAILED)
+            exit(2);
+        // (あとで fork する眠る人たちは、写さない)
+        madvise(m, 65536, MADV_DONTFORK);
+    }
+    m[8192] = m[32768] = 1;
+    if (fallocate(f, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 8192, 4096) || ftruncate(f, 32768) || ftruncate(f, 65536) || m[8192] || m[32768])
+        exit(2);
+}
+
 static const struct {
     const char *what;
     void (*f)(void);
 } ops[] = {
     {"write to a pipe", pipes}, {"connect over TCP", tcp}, {"fork, exit and wait", forks}, {"signal a process group", group},
     {"waitpid without a child", waits}, {"getrusage", usage}, {"read /proc/self/stat", proc}, {"send a signal", signals},
+    {"cut a mapped file", cuts},
 };
 enum { OPS = sizeof ops / sizeof *ops };
 

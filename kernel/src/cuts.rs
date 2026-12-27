@@ -33,10 +33,13 @@ struct Cut {
     again: bool,
     /// private に書いたページがあった (切りつめなら外すものだが、切りつめがしくじればのこすので、ここでは外さない)
     cows: bool,
+    /// 切るのでなく、書き出す: 書いた印をもどして、写しを書きこみ禁止にもどしている (vm::take_dirty)。書きおわるまでに、答えを待って眠る
+    /// もの (FUSE) なら Some(true)
+    write: Option<bool>,
 }
 
 static CUTS: Bkl<Vec<Cut>> = Bkl::new(Vec::new());
-/// CUTS の数
+/// CUTS のうち、切っているものの数
 static N: AtomicUsize = AtomicUsize::new(0);
 
 /// いま外しているファイルがあるか。あれば、大きなロックなしのフォルトは、ファイルのページを写さない (アドレス空間を見る人は、その表を
@@ -63,29 +66,56 @@ impl Cutting {
     }
 
     fn new(id: Id, first: usize, last: usize) -> Option<Cutting> {
-        if first > last || !crate::vm::mapped(id) || !crate::smp::holding() || crate::proc::noio_on() {
+        if first > last || !crate::vm::mapped(id) {
+            return None;
+        }
+        let c = Cutting::put(id, first, last, None)?;
+        let mut cows = false;
+        crate::mappers::each(id, true, |pt, from| pt.drop_file(id, first, last, from, false, &mut cows));
+        crate::vm::forget_clean(id, first, last);
+        c.finish(cows);
+        Some(c)
+    }
+
+    /// 書き出す前に: ファイル id のページ [first, last] の、書いた印をもどす前に作り、ファイルシステムへ渡しおわるまで持つ。眠れなければ None
+    pub fn writing(id: Id, first: usize, last: usize, slow: bool) -> Option<Cutting> {
+        Cutting::put(id, first, last, Some(slow))
+    }
+
+    /// 写しをみな見おわった (writing)。とちゅうで進んだ人がいれば true: もう 1 度、ゆずらずに見る
+    pub fn walked(&self) -> bool {
+        self.finish(false)
+    }
+
+    fn put(id: Id, first: usize, last: usize, write: Option<bool>) -> Option<Cutting> {
+        if !crate::smp::holding() || crate::proc::noio_on() {
             return None;
         }
         let owner = crate::proc::try_current()?.pid;
-        static SERIAL: Bkl<u64> = Bkl::new(0);
         *SERIAL.get() += 1;
-        let c = Cutting(*SERIAL.get());
-        N.fetch_add(1, Ordering::SeqCst);
-        CUTS.get().push(Cut { serial: c.0, id, first, last, owner, since: crate::timer::uptime_ns(), done: false, again: false, cows: false });
-        let mut cows = false;
-        crate::proc::each_pagetable_way(|pt, from| pt.drop_file_some(id, first, last, from, &mut cows));
-        crate::vm::forget_clean(id, first, last);
-        if let Some(e) = CUTS.get().iter_mut().find(|e| e.serial == c.0) {
-            (e.done, e.cows) = (true, cows);
-        }
-        Some(c)
+        N.fetch_add(write.is_none() as usize, Ordering::SeqCst);
+        CUTS.get().push(Cut { serial: *SERIAL.get(), id, first, last, owner, since: crate::timer::uptime_ns(), done: false, again: false, cows: false, write });
+        Some(Cutting(*SERIAL.get()))
+    }
+
+    fn finish(&self, cows: bool) -> bool {
+        let Some(e) = CUTS.get().iter_mut().find(|e| e.serial == self.0) else { return true };
+        (e.done, e.cows) = (true, cows);
+        crate::proc::wakeup(chan());
+        e.again
     }
 }
 
+/// さいごに渡した番号
+static SERIAL: Bkl<u64> = Bkl::new(0);
+
 impl Drop for Cutting {
     fn drop(&mut self) {
-        CUTS.get().retain(|e| e.serial != self.0);
-        N.fetch_sub(1, Ordering::SeqCst);
+        CUTS.get().retain(|e| {
+            let mine = e.serial == self.0;
+            N.fetch_sub((mine && e.write.is_none()) as usize, Ordering::SeqCst);
+            !mine
+        });
         crate::proc::wakeup(chan());
     }
 }
@@ -96,15 +126,16 @@ fn chan() -> usize {
 
 /// ファイルシステムが切るとき: id のページ [first, last] を、もうみな外してあるか。cows は、private に書いたものも外すか
 pub fn done(id: Id, first: usize, last: usize, cows: bool) -> bool {
-    any() && CUTS.get().iter().any(|e| e.id == id && e.done && !e.again && e.first <= first && last <= e.last && !(cows && e.cows))
+    any() && CUTS.get().iter().any(|e| e.id == id && e.write.is_none() && e.done && !e.again && e.first <= first && last <= e.last && !(cows && e.cows))
 }
 
-/// PTE を置く・写す・動かす前に: hit (ファイルと範囲) に合うものを外しているなら、wait して (true)。眠れないなら (can が false)、印を
-/// つけて進む
-pub fn meet(can: bool, mut hit: impl FnMut(Id, usize, usize) -> bool) -> bool {
+/// PTE を置く前と、写す・動かす (moves) 前に: hit (ファイルと範囲) に合うものを外しているなら、wait して (true)。眠れないなら (can が false)、
+/// 印をつけて進む。置くのは、切りおわるまでだめで、書き出すのとはかかわりない (書けるように写せば、また書いた印がつく)。写す・動かすのは、
+/// みな見おわるまで
+pub fn meet(can: bool, moves: bool, mut hit: impl FnMut(Id, usize, usize) -> bool) -> bool {
     let (me, now) = (crate::proc::try_current().map_or(0, |p| p.pid), crate::timer::uptime_ns());
     let mut stay = false;
-    for e in CUTS.get().iter_mut().filter(|e| !e.again && hit(e.id, e.first, e.last)) {
+    for e in CUTS.get().iter_mut().filter(|e| !e.again && if moves { !e.done } else { e.write.is_none() } && hit(e.id, e.first, e.last)) {
         if can && e.owner != me && now < e.since + WAIT_NS {
             stay = true;
         } else {
@@ -117,4 +148,18 @@ pub fn meet(can: bool, mut hit: impl FnMut(Id, usize, usize) -> bool) -> bool {
 /// だれかが切りおわるまで眠る (meet が true のとき。大きなロックを放さずに続けて呼ぶ)
 pub fn wait() -> Result<(), i64> {
     crate::proc::sleep_killable_until(chan(), crate::timer::ticks() + crate::timer::HZ / 10 + 1).map(|_| ())
+}
+
+/// 書いた印をもどして、まだファイルシステムに渡しおわっていないもの (ファイルが which) を、終わるまで待つ (fsync などの前に。Linux の
+/// filemap_fdatawait)。答えを待って眠るもの (FUSE) は、slow のときだけ。待ったら true
+pub fn written(which: impl Fn(Id) -> bool, slow: bool) -> bool {
+    let mut waited = false;
+    let (me, upto) = (crate::proc::try_current().map_or(0, |p| p.pid), *SERIAL.get());
+    while CUTS.get().iter().any(|e| e.serial <= upto && e.owner != me && e.write.is_some_and(|w| slow || !w) && which(e.id)) {
+        waited = true;
+        if wait().is_err() {
+            break;
+        }
+    }
+    waited
 }
