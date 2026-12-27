@@ -371,7 +371,8 @@ jobs:
           # image の守り (test/image-guard.sh: docker/compose.yml と同じもの。cap、上限、noexec、tmpfs の大きさなど)
           python3 test/vm.py run 'fetch http://10.0.2.2:8000/image-guard.sh > /tmp/ig.sh && sh /tmp/ig.sh' -t 180 || st=$?
           # カーネルの C のテスト (test/vm-ctests.sh。clone3、execve、getdents、landlock、seccomp、namespace など)
-          python3 test/vm.py run 'fetch http://10.0.2.2:8000/vm-ctests.sh > /tmp/vm-ctests.sh && sh /tmp/vm-ctests.sh run' -t 1200 || st=$?
+          # (GitHub の機械は速いものと遅いものがあり、遅いと 1.5 倍かかる: 20 分では足りないことがあった)
+          python3 test/vm.py run 'fetch http://10.0.2.2:8000/vm-ctests.sh > /tmp/vm-ctests.sh && sh /tmp/vm-ctests.sh run' -t 1800 || st=$?
           # 落ちたプログラムの記録 (test/crash.sh: aios crash)
           python3 test/vm.py run 'fetch http://10.0.2.2:8000/crash.sh > /tmp/crash.sh && sh /tmp/crash.sh' -t 300 || st=$?
           # いつ何が起きたかの 1 本と、サービスのしくじりのわけ (test/events.sh: aios log、aios why)
