@@ -169,6 +169,7 @@ static void *receiver(void *kind) {
   return (void *)(r < 0 ? (long)-errno : r);
 }
 static void receivers(int type, int proto) {
+  int heard = 0;
   for (long k = 0; k < 2; k++) {
     pthread_t t;
     void *r;
@@ -185,8 +186,13 @@ static void receivers(int type, int proto) {
     CHECK(!getsockname(s, (void *)&a, &l), "getsockname while another thread waits");
     pthread_kill(t, SIGUSR1);
     pthread_join(t, &r);
-    CHECK((long)r == -EINTR, "the receiver: %ld", (long)r);
     close(s);
+    // 生のソケットには、この機械に来たほかの人のものもとどく: そのときはやりなおす
+    if (type == SOCK_RAW && (long)r > 0 && heard++ < 5) {
+      k--;
+      continue;
+    }
+    CHECK((long)r == -EINTR, "the receiver: %ld", (long)r);
   }
 }
 
