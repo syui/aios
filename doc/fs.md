@@ -233,6 +233,8 @@ test/fchroot.c は root で Linux と 8 行同じ。
     e2fsck は -f がなくても全部を調べて直し、直すまでは、マウントのたびに dmesg で言う。`aios health` の `fs`。
     スーパーブロックの s_errors か `errors=` が remount-ro なら、もう書かせない (EROFS)。panic のものも、機械は止めずに
     remount-ro と同じ。test/diskerr.py、test/extmount.c
+  - 「まだ使っていない」の印 (BLOCK_UNINIT、INODE_UNINIT) は、空きの数がグループの覚えている数と合い、はじめのグループでないときだけ信じる
+    (uninit_checked)。うその印を信じると、使っているブロックを配って、動いているプログラムの上にも書く。合わないグループからは取らない
   - たしかめは test/badext.py (正しい像を、チェックサムを合わせなおしながらこわして、1 つずつ起こす。落ちない、止まらない、
     区画の外に書かない。`--data` は、ルートでなく loop でマウントして、外して、もう 1 度) と、逆の test/goodext.py (mke2fs の作りかたを変えた正しい像を、こわれていると言わない。使ったあとも
     e2fsck がきれい。手で書いたジャーナルの再生が e2fsck と同じ)、test/extindex.py (e2fsck がつけた索引を、名前で引く)

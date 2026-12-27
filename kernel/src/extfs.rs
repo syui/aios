@@ -3349,10 +3349,24 @@ impl ExtFs {
         d
     }
 
+    /// uninit_bitmap を、印を信じてよいときだけ: 印がうそなら (中身のあるグループ)、使っているブロックまで空きに見えて、その上に
+    /// 書いてしまう (前は動いているプログラムの上にも: test/badext.py の uninit)。はじめのグループにはつかない印で (Linux の
+    /// ext4_read_block_bitmap_nowait)、作ったものの空きの数は、グループの覚えている数と同じはず (ext4_mb_generate_buddy)。
+    /// ちがえば EUCLEAN (とるほうは、そのグループをとばす)
+    // [lockless]
+    fn uninit_checked(&self, g: u32) -> Result<Vec<u8>, i64> {
+        let d = self.uninit_bitmap(g);
+        let free = d.iter().map(|b| b.count_zeros()).sum::<u32>();
+        if g == 0 || free != self.gd_cnt(g, 0xc, 0x2c) {
+            return Err(self.broken());
+        }
+        Ok(d)
+    }
+
     /// 未初期化 (BLOCK_UNINIT) のグループのブロックビットマップを作る
     // [lockless]
     fn init_block_bitmap(&self, g: u32) -> Result<(), i64> {
-        let bits = self.uninit_bitmap(g);
+        let bits = self.uninit_checked(g)?;
         self.whole_block(self.block_bitmap(g), &bits)?;
         self.gd_clear_flag(g, BG_BLOCK_UNINIT);
         self.adirty.borrow_mut().bb.insert(g);
@@ -3361,6 +3375,10 @@ impl ExtFs {
 
     /// 未初期化 (INODE_UNINIT) のグループの inode ビットマップを作る
     fn init_inode_bitmap(&self, g: u32) -> Result<(), i64> {
+        // (はじめのグループには、いつも使っている inode がある。uninit_checked と同じ)
+        if g == 0 || self.gd_cnt(g, 0xe, 0x2e) != self.ipg {
+            return Err(self.broken());
+        }
         let mut d = vec![0u8; self.bsize];
         for bit in self.ipg as usize..self.bsize * 8 {
             d[bit / 8] |= 1 << (bit % 8);
@@ -3527,7 +3545,10 @@ impl ExtFs {
                     continue;
                 }
                 if self.gd_flags(g) & BG_BLOCK_UNINIT != 0 {
-                    self.init_block_bitmap(g)?;
+                    match self.init_block_bitmap(g) {
+                        Err(e) if e == -EUCLEAN => continue,
+                        r => r?,
+                    }
                 } else if cached && !self.cached(self.block_bitmap(g)) {
                     if k >= CACHED_GROUPS {
                         break;
@@ -3599,7 +3620,10 @@ impl ExtFs {
                 continue;
             }
             if self.gd_flags(g) & BG_BLOCK_UNINIT != 0 {
-                self.init_block_bitmap(g)?;
+                match self.init_block_bitmap(g) {
+                    Err(e) if e == -EUCLEAN => continue,
+                    r => r?,
+                }
             } else if cached && !self.cached(self.block_bitmap(g)) {
                 continue;
             }
@@ -3914,7 +3938,7 @@ impl ExtFs {
     fn trim_group(&self, g: u32, first: u32, to: u32, min: u64, free: u64, held: &[(u32, u32)]) -> Result<u64, i64> {
         let (gs, n) = (self.group_start(g), self.blocks_in_group(g));
         let last = n - 1;
-        let mut d = if self.gd_flags(g) & BG_BLOCK_UNINIT != 0 { self.uninit_bitmap(g) } else { self.with_block(self.block_bitmap(g), |d| d.to_vec())? };
+        let mut d = if self.gd_flags(g) & BG_BLOCK_UNINIT != 0 { self.uninit_checked(g)? } else { self.with_block(self.block_bitmap(g), |d| d.to_vec())? };
         for &(a, b) in held {
             for bit in a..b {
                 d[(bit / 8) as usize] |= 1 << (bit % 8);
@@ -3956,7 +3980,10 @@ impl ExtFs {
                 continue;
             }
             if self.gd_flags(g) & BG_INODE_UNINIT != 0 {
-                self.init_inode_bitmap(g)?;
+                match self.init_inode_bitmap(g) {
+                    Err(e) if e == -EUCLEAN => continue,
+                    r => r?,
+                }
             }
             // 予約された inode (最初のグループの 1..first_ino) は飛ばす
             let from = if g == 0 { first_ino - 1 } else { 0 };

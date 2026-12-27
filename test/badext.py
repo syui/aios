@@ -5,7 +5,7 @@
 #   python3 test/badext.py KERNEL [--data] [N (形ごとに。既定 120)] [形[:こわし方][:番号]...]
 #     --data: ルートは無事なもので、こわした像は loop につないでマウントする (ルートのほかの ext4。chroot の中で同じことをして、外す)
 #     KERNEL は aarch64 の Image か x86_64 の ELF。e2fsprogs がいる。形: plain (チェックサムなし、1 KiB)、old (間接ブロック)、
-#     csum (metadata_csum、4 KiB)。番号をつければその 1 つだけで、記録と像を build/badext に残す
+#     csum (metadata_csum、4 KiB)。こわし方の uninit は、言ったときだけ。番号をつければその 1 つだけで、記録と像を build/badext に残す
 # AIOS_SECOND=1 なら、像をルートでなく 2 つめのディスク (SATA。x86_64 だけ) にして、test/second.c がマウントして chroot する。
 # しくじった数で終わる
 import atexit
@@ -168,6 +168,21 @@ def bad_sb(r, m):
 def bad_gd(r, m):
     o, n = r.choice([(0, 4), (4, 4), (8, 4), (12, 2), (14, 2), (16, 2), (18, 2), (28, 2)] + ([(0x20, 4), (0x24, 4), (0x28, 4)] if m.dsz >= 64 else []))
     return "gd " + poke(r, m, m.gd(r.randrange(m.groups)) + o, n)
+
+
+def bad_uninit(r, m):
+    """使っているグループに「まだ何も使っていない」の印 (BLOCK_UNINIT、INODE_UNINIT): 信じれば、動いている /init の上にも書く
+    (HOWS には入れない。csum:uninit:0 のように言って)"""
+    return "uninit " + ", ".join("gd %d" % g for g in range(m.groups) if m.put(m.gd(g) + 0x12, m.get(m.gd(g) + 0x12, 2) | r.choice([2, 3]), 2) is None)
+
+
+def init_blocks(m):
+    """/init の中身のブロックの番地"""
+    want = open(os.path.join(out, "root", "init"), "rb").read()
+    for i in m.used:
+        if m.mode(i) == 0x8000 and m.get(m.inode(i) + 4) == len(want) and b"".join(m.b[a:a + m.bs] for a in m.data(i))[:len(want)] == want:
+            return m.data(i)
+    sys.exit("badext: no /init in the image")
 
 
 def some_inode(r, m):
@@ -451,6 +466,10 @@ def one(job):
             f.seek(MB + SIZE)
             if d[512:] != GUARD[512:] or f.read() != GUARD:
                 why += " it wrote outside the partition"
+        if how is bad_uninit:
+            now = open(disk, "rb").read()[MB:]
+            over = [a // m.bs for a in init_blocks(m) if now[a:a + m.bs] != m.b[a:a + m.bs]]
+            why += " it wrote over the running /init: blocks %s" % over if over else ""
     if not keep:
         os.remove(disk)
         if not why:
@@ -471,7 +490,7 @@ def main():
     for a in args or SHAPES:
         shape, how, n = (a.split(":") + ["", ""])[:3]
         fs = build(shape, kernel)
-        hows = [h for h in HOWS if how in ("", h.__name__[4:])]
+        hows = [h for h in (HOWS + [bad_uninit] if how else HOWS) if how in ("", h.__name__[4:])]
         jobs += [(shape, hows[k % len(hows)], k // len(hows), kernel, fs, False) for k in range(count)] if not n else [(shape, hows[0], int(n), kernel, fs, True)]
     bad, ran, places = 0, {}, {}
     with ThreadPoolExecutor(int(os.environ.get("AIOS_BADEXT_JOBS", max(2, (os.cpu_count() or 2) * 3 // 4)))) as pool:
