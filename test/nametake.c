@@ -71,6 +71,15 @@ static void reap(pid_t *p, int n, double until) {
   for (int i = 0; i < n; i++) if (p[i] > 0) waitpid(p[i], NULL, 0);
 }
 
+// SECS 秒たっても、数えるほど (50) 進んでいなければ、進むまで待つ (ほかの仕事で混んだ機械)
+enum { ENOUGH = 50 };
+
+static void reap_enough(pid_t *p, int n) {
+  double start = now();
+  while (now() < start + SECS || ((seen[0] <= ENOUGH || seen[2] <= ENOUGH) && now() < start + 10 * SECS)) usleep(20000);
+  reap(p, n, 0);
+}
+
 // 持ち主: x を作り、しばらく、その名前がそのファイルのままかを見て、消す
 static void owner(void) {
   for (;;) {
@@ -128,8 +137,8 @@ static void fight(const char *name, int how) {
         if (r == 0) __atomic_fetch_add(&seen[2], 1, __ATOMIC_RELAXED);
       }
     }
-  reap(p, 4, now() + SECS);
-  check(name, seen[0] > 50 && seen[2] > 50 && seen[1] == 0);
+  reap_enough(p, 4);
+  check(name, seen[0] > ENOUGH && seen[2] > ENOUGH && seen[1] == 0);
 }
 
 // 消す人が 6 人、x の delegation が外れるのを待つ。外れたあと、はじめの 1 人が自分のものを消し、持ち主が作りなおす
@@ -190,8 +199,8 @@ static void create(void) {
         if (unlink("x") == 0) __atomic_fetch_add(&seen[2], 1, __ATOMIC_RELAXED);
       }
     }
-  reap(p, 4, now() + SECS);
-  check("create", seen[0] > 50 && seen[2] > 50 && seen[1] == 0);
+  reap_enough(p, 4);
+  check("create", seen[0] > ENOUGH && seen[2] > ENOUGH && seen[1] == 0);
 }
 
 int main(int argc, char **argv) {
