@@ -277,6 +277,8 @@ ext4_alloc_file_blocks)。すきまだらけなら、いま見つかる長さの
 - ext4 の索引つき (htree) のディレクトリ: 索引がいっぱいなら、葉を分ける前に索引を広げる (htree.rs の dx_grow。Linux の
   ext4_dx_add_entry)。葉は長さで半分に分ける (do_split)
 - 作るとちゅうでしくじれば、とった inode とブロックを返す。親のリンクの数は、名前がついてから
+- vfat の O_TMPFILE (Linux 7.5): 名前のないファイルに書いて、できあがってから linkat で名前を 1 度だけつける。名前がディスクにのるのは、
+  中身と FAT のあと: 起動の区画に置くファイルが、書きかけの姿で見えることがない。ほかのリンクは EPERM (FAT にハードリンクはない)
 - vfat: rename は新しい名前を作ってから古いほうを消す。mkdir は中身を先に書き、しくじればクラスタを返す。write は入る分だけ
 
 上限 (test/fslimits.c): ファイルの大きさは s_maxbytes (Inode::max_bytes: ext4 は 4 KiB のブロックで 16 TiB - 4 KiB、vfat は

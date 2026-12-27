@@ -52,6 +52,7 @@ Linux よりよくする候補をまとめる。
 - OOM killer と vfork の子 (doc/syscall.md の「oom_score_adj」。`test/oomshare.c`)
 - /proc/pressure のしらせは、改行をつけずに書いても、終わりの 1 字を落とさない (7.4 は `some 150000 1000000` を 100000 と読む。
   doc/kernel.md の「待ちの目もり」。`test/psi.c`)
+- vfat の O_TMPFILE と、それに名前をつける linkat (doc/fs.md。`test/fatfull.c` は merge window の木でも ok)
 - NVMe の物理ブロックの大きさは、2 のべきでなければ、それより小さい 2 のべきに (前の aios は論理ブロックまで下げていた)
 
 7.4 とぶつかるもの (答えが変わる) は 7.5-rc1 を手本にするときに (doc/todo.json の linux-7.5-rc1)。

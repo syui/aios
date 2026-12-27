@@ -181,8 +181,11 @@ struct Slot {
     fs: Rc<FatFs>,
     /// None はルート
     loc: Cell<Option<Loc>>,
-    /// 消したファイルのエントリ (ディスクにはもうない)。鎖は、最後の口が閉じたら空ける (Linux の fat_evict_inode)
+    /// 消したファイルと、O_TMPFILE の、まだ名前のないファイルのエントリ (ディスクにはない)。鎖は、最後の口が閉じたら空ける
+    /// (Linux の fat_evict_inode)
     gone: Cell<Option<[u8; 32]>>,
+    /// link で名前をつけられる O_TMPFILE (Linux の I_LINKABLE)
+    linkable: Cell<bool>,
     /// 番号: 場所で決まるもの (loc_ino)。それを使っているものがほかにあれば、ほかにない数
     ino: u64,
 }
@@ -382,17 +385,23 @@ impl FatFs {
             if let Some(l) = loc {
                 if !self.inos.borrow_mut().insert(ino) {
                     // そこから移ったファイルか、消したファイルがまだ使っている
-                    ino = self.next_ino.get();
-                    self.next_ino.set(ino + 1);
-                    self.inos.borrow_mut().insert(ino);
+                    ino = self.free_ino();
                 }
-                let s = Rc::new(Slot { fs: self.clone(), loc: Cell::new(loc), gone: Cell::new(None), ino });
+                let s = Rc::new(Slot { fs: self.clone(), loc: Cell::new(loc), gone: Cell::new(None), linkable: Cell::new(false), ino });
                 self.slots.borrow_mut().insert((l.dir, l.idx), Rc::downgrade(&s));
                 return s;
             }
-            Rc::new(Slot { fs: self.clone(), loc: Cell::new(None), gone: Cell::new(None), ino })
+            Rc::new(Slot { fs: self.clone(), loc: Cell::new(None), gone: Cell::new(None), linkable: Cell::new(false), ino })
         });
         Rc::new(FatNode { fs: self.clone(), slot })
+    }
+
+    /// 場所で決まる番号のどれともちがう番号
+    fn free_ino(&self) -> u64 {
+        let ino = self.next_ino.get();
+        self.next_ino.set(ino + 1);
+        self.inos.borrow_mut().insert(ino);
+        ino
     }
 
     /// (dir, idx) のエントリ e がなくなる: 使っているものがあれば、鎖ごとあずけて true。なければ、鎖は呼ぶ側が空ける
@@ -1439,8 +1448,47 @@ impl Inode for FatNode {
         Ok(self.fs.node(Some(Loc { dir, idx })))
     }
 
-    fn link(&self, _name: &str, _target: &InodeRef) -> Result<(), i64> {
-        Err(-EPERM)
+    /// O_TMPFILE (Linux 7.5 の fat_tmpfile): 消したが開いているファイルと同じ姿で始まる。電源が切れると、とったクラスタは、だれのもの
+    /// でもないままのこる (消したファイルと同じ: fsck.fat が見つける)
+    fn tmpfile(&self, _mode: u32, linkable: bool) -> Result<InodeRef, i64> {
+        let _l = self.fs.lock();
+        self.check_dir()?;
+        self.fs.check_rw()?;
+        let mut e = [0u8; 32];
+        e[11] = ATTR_ARCHIVE;
+        stamp(&mut e, crate::timer::epoch_ns() / 1_000_000_000);
+        let slot = Slot { fs: self.fs.clone(), loc: Cell::new(None), gone: Cell::new(Some(e)), linkable: Cell::new(linkable), ino: self.fs.free_ino() };
+        Ok(Rc::new(FatNode { fs: self.fs.clone(), slot: Rc::new(slot) }))
+    }
+
+    /// FAT にはハードリンクがない。O_TMPFILE の、はじめの名前だけ (Linux 7.5 の vfat_link)
+    fn link(&self, name: &str, target: &InodeRef) -> Result<(), i64> {
+        let _l = self.fs.lock();
+        let t = target.as_any().downcast_ref::<FatNode>().ok_or(-EXDEV)?;
+        let Some(e) = t.slot.gone.get() else { return Err(-EPERM) };
+        if !t.slot.linkable.get() {
+            return Err(-ENOENT);
+        }
+        let dir = self.check_dir()?;
+        if self.slot.gone.get().is_some() {
+            return Err(-ENOENT);
+        }
+        // 中身と FAT を先に (名前がディスクにのったときには、できあがっている)
+        self.fs.commit()?;
+        if self.fs.find(dir, name).is_ok() {
+            return Err(-EEXIST);
+        }
+        let idx = self.fs.add_entry(dir, name, e[11], cluster_of(&e), u32_at(&e, 28), None)?;
+        // 日時は、作ったときと書いたときのまま
+        let mut ne = self.fs.read_entry(dir, idx)?.ok_or(-EIO)?;
+        ne[13..32].copy_from_slice(&e[13..32]);
+        self.fs.write_entry(dir, idx, &ne)?;
+        self.fs.slot_changed(dir, idx);
+        t.slot.gone.set(None);
+        t.slot.linkable.set(false);
+        t.slot.loc.set(Some(Loc { dir, idx }));
+        self.fs.slots.borrow_mut().insert((dir, idx), Rc::downgrade(&t.slot));
+        self.fs.commit()
     }
 
     fn unlink(&self, name: &str, rmdir: bool) -> Result<(), i64> {

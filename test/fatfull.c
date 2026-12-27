@@ -168,6 +168,38 @@ static int run(char **v) {
   unlink("other");
   CHECK(blocks() == start, "%ld free, %ld at the start", blocks(), start);
 
+  // 名前のないファイル (O_TMPFILE。Linux 7.5 から) に、あとから 1 度だけ名前をつける
+  fd = open(".", O_RDWR | O_TMPFILE, 0644);
+  if (fd >= 0) {
+    put(fd, 9, 3 * CL + 7);
+    CHECK(!fstat(fd, &st) && st.st_nlink == 0 && st.st_size == 3 * CL + 7, "a file without a name: %ld links", (long)st.st_nlink);
+    CHECK(blocks() == start - 4, "%ld free, %ld at the start", blocks(), start);
+    ino_t i = st.st_ino;
+    make("taken", 2, 10);
+    errno = 0;
+    CHECK(linkat(fd, "", AT_FDCWD, "taken", AT_EMPTY_PATH) < 0 && errno == EEXIST, "a name that is taken");
+    CHECK(!mkdir("in", 0755) && !linkat(fd, "", AT_FDCWD, "in/A long name, at last.efi", AT_EMPTY_PATH), "give it a name");
+    CHECK(is("in/A long name, at last.efi", 9, 3 * CL + 7) && ino("in/A long name, at last.efi") == i, "it is there");
+    CHECK(!fstat(fd, &st) && st.st_nlink == 1, "%ld links", (long)st.st_nlink);
+    errno = 0;
+    CHECK(linkat(fd, "", AT_FDCWD, "twice", AT_EMPTY_PATH) < 0 && errno == EPERM, "FAT has no hard links");
+    CHECK(pwrite(fd, "more", 4, 3 * CL + 7) == 4 && !ftruncate(fd, 3 * CL + 7), "write to it");
+    close(fd);
+    again();
+    CHECK(is("in/A long name, at last.efi", 9, 3 * CL + 7) && is("taken", 2, 10), "after a mount again");
+    // 消したファイルと O_EXCL のものには、つけられない。名前のないまま閉じれば、クラスタは返る
+    fd = open("taken", O_RDWR);
+    errno = 0;
+    CHECK(!unlink("taken") && linkat(fd, "", AT_FDCWD, "back", AT_EMPTY_PATH) < 0 && errno == ENOENT, "link a removed file");
+    close(fd);
+    fd = open("in", O_RDWR | O_TMPFILE | O_EXCL, 0644);
+    put(fd, 9, 2 * CL);
+    errno = 0;
+    CHECK(linkat(fd, "", AT_FDCWD, "back", AT_EMPTY_PATH) < 0 && errno == ENOENT, "link a file made with O_EXCL");
+    close(fd);
+    CHECK(!unlink("in/A long name, at last.efi") && !rmdir("in") && blocks() == start, "%ld free, %ld at the start", blocks(), start);
+  } else CHECK(errno == EOPNOTSUPP, "O_TMPFILE");
+
   // 名前を変える
   CHECK(!mkdir("dir", 0755) && !mkdir("dir/sub", 0755) && !mkdir("two", 0755), "mkdir");
   make("dir/A long name of a file.txt", 3, 3000);
