@@ -749,7 +749,10 @@ fn health() -> Value {
     let (running, _, _) = uname();
     let pkg = installed().get("aikernel").and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
     let last = boot_last();
-    let why = last["why"].as_str().unwrap_or("");
+    // いまのパッケージを入れるより前の記録は、前のカーネルのこと
+    let put = fs::metadata(format!("/var/lib/aipkg/local/aikernel-{}/desc", pkg)).and_then(|m| m.modified()).ok();
+    let since = put.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let why = last["why"].as_str().filter(|_| last["t"].as_u64().is_some_and(|t| t >= since)).unwrap_or("");
     cs.push(if let Some((e, tries)) = trial::entry() {
         let left = tries.map_or(String::new(), |t| format!(", {} tries left", t.0));
         check("boot", "info", format!("a new kernel is on trial ({}{}): the next boot starts it, and aiosd keeps it if it comes up", e, left), "sudo reboot; aios get boot; aios install kernel --revert (to drop it)")
