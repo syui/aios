@@ -3905,8 +3905,12 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
     }
     match cmd {
         F_DUPFD | F_DUPFD_CLOEXEC => {
+            // Linux の f_dupfd: 上限より先からなら EINVAL
+            if arg as u32 as usize >= p.nofile {
+                return Err(crate::why::inval());
+            }
             let f = file.clone();
-            let n = p.add(f, cmd == F_DUPFD_CLOEXEC, arg as usize)?;
+            let n = p.add(f, cmd == F_DUPFD_CLOEXEC, arg as u32 as usize)?;
             Ok(n as i64)
         }
         F_GETFD => Ok(if entry.cloexec { FD_CLOEXEC as i64 } else { 0 }),
@@ -5264,9 +5268,9 @@ pub fn ppoll(fds: usize, nfds: usize, tmo: usize) -> R {
     poll_until(fds, nfds, deadline)
 }
 
-/// poll を、期限 (起動からの ns。None はいつまでも) まで
+/// poll を、期限 (起動からの ns。None はいつまでも) まで。数は RLIMIT_NOFILE まで (Linux の do_sys_poll)
 pub fn poll_until(fds: usize, nfds: usize, deadline: Option<u64>) -> R {
-    if nfds > proc::NOFILE {
+    if nfds > proc::current().files().nofile {
         return Err(crate::why::inval());
     }
     let mut raw = crate::heap::try_vec(nfds * 8, true)?;
@@ -5342,9 +5346,10 @@ pub fn poll_until(fds: usize, nfds: usize, deadline: Option<u64>) -> R {
 
 /// poll と select で、これだけ見るたびに、大きなロックをゆずるか見る (proc::give_way)
 const POLL_BATCH: usize = 256;
+const POLL_KEYS: usize = 32768;
 
 /// poll と select で待つ用意: 見る前に、fds みなに印をつけて (file::PollWatch)、起こす印を集める (どれかわからないものがあれば、
-/// 何でも起こしてもらう)。peek (タイムアウト 0 ののぞき見) は待たないので、何もしない
+/// 何でも起こしてもらう。印が POLL_KEYS より多くなるときも: 並べて POLLING に入れるあいだは、ゆずれない)。peek (タイムアウト 0 ののぞき見) は待たないので、何もしない
 fn poll_watch(peek: bool, fds: impl Iterator<Item = i32>) -> (file::PollWatch, proc::Poller) {
     let (mut watch, mut keys) = (file::PollWatch::new(), Some(alloc::vec::Vec::new()));
     for (i, fd) in fds.enumerate().take_while(|_| !peek) {
@@ -5357,6 +5362,7 @@ fn poll_watch(peek: bool, fds: impl Iterator<Item = i32>) -> (file::PollWatch, p
             v.extend(k);
             v
         });
+        keys = keys.filter(|k| k.len() <= POLL_KEYS);
     }
     (watch, proc::Poller::new(keys))
 }
@@ -5403,7 +5409,7 @@ impl FsPoll {
 /// pselect6(nfds, readfds, writefds, exceptfds, timeout, sigmask): ppoll と同じ待ち方を fd_set (ビットの並び) で。
 /// 読める = データがあるか相手が閉じた、書ける = 書けるか相手が閉じた。例外 (帯域外データ) はないので空にする。
 /// sigmask は ppoll と同じく signal::wait_mask で。aios がえらんだちがい (select-ebadf): nfds までに開いていない fd の
-/// ビットがあれば、どの番号でも EBADF (POSIX)。Linux は fd の表の大きさ (はじめは 64) より先のビットを見ずにすてる
+/// ビットがあれば、fd_set の大きさ (1024) までのどの番号でも EBADF (POSIX)。Linux は fd の表の大きさ (はじめは 64) より先のビットを見ずにすてる
 /// (select(2) の BUGS)
 pub fn pselect6(nfds: usize, rd: usize, wr: usize, ex: usize, tmo: usize) -> R {
     let deadline = if tmo == 0 {
@@ -5416,9 +5422,11 @@ pub fn pselect6(nfds: usize, rd: usize, wr: usize, ex: usize, tmo: usize) -> R {
 
 /// select を、期限 (起動からの ns。None はいつまでも) まで
 pub fn select_until(nfds: usize, rd: usize, wr: usize, ex: usize, deadline: Option<u64>) -> R {
-    if nfds > proc::NOFILE {
+    if (nfds as i32) < 0 {
         return Err(crate::why::inval());
     }
+    // fd_set の大きさ (1024) より先は、fd の表の大きさまで (Linux の core_sys_select)
+    let nfds = (nfds as i32 as usize).min(proc::current().files().fds.len().next_multiple_of(64).max(1024));
     let bytes = nfds.div_ceil(64) * 8;
     let load = |va: usize| -> Result<alloc::vec::Vec<u8>, i64> {
         let mut b = vec![0u8; bytes];
@@ -5562,23 +5570,30 @@ pub fn close_range(first: u64, last: u64, flags: u64) -> R {
     if flags & UNSHARE != 0 && p.files.as_ref().is_some_and(|f| !f.private()) {
         p.own_files()?;
     }
-    let files = p.files();
     let except = flags & EXCEPT != 0;
-    let mut closed = Vec::new();
-    for i in (0..files.fds.len()).rev() {
-        if (first..=last).contains(&i) == except {
-            continue;
+    let mut i = 0;
+    // 小さい番号から、少しずつ (Linux の __range_close も、1 つごとに表のロックを放す)。とちゅうで表が伸びたり縮んだりしてもよい
+    while i < p.files().fds.len() {
+        let files = p.files();
+        let mut closed = Vec::new();
+        for i in i..(i + proc::FD_BATCH).min(files.fds.len()) {
+            if (first..=last).contains(&i) == except {
+                continue;
+            }
+            let Some(f) = files.fds[i].as_mut() else { continue };
+            if flags & CLOEXEC != 0 {
+                f.cloexec = true;
+            } else if flags & CLOEXEC_ONLY == 0 || f.cloexec {
+                closed.extend(files.set(i, None));
+            }
         }
-        let Some(f) = files.fds[i].as_mut() else { continue };
-        if flags & CLOEXEC != 0 {
-            f.cloexec = true;
-        } else if flags & CLOEXEC_ONLY == 0 || f.cloexec {
-            closed.extend(files.set(i, None));
+        // 閉じたものの FLUSH (表を変えてから。答えは見ない)
+        for f in &closed {
+            let _ = flush_closed(Some(&f.file));
         }
-    }
-    // 閉じたものの FLUSH (表を変え終わってから。答えは見ない)
-    for f in &closed {
-        let _ = flush_closed(Some(&f.file));
+        drop(closed);
+        i += proc::FD_BATCH;
+        proc::fd_batch(i - 1);
     }
     Ok(0)
 }

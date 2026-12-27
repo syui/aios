@@ -474,7 +474,7 @@ pub static TABLE: &[Entry] = &[
     Entry { path: "fs/file-max", get: || format!("{}", crate::file::file_max()), set: Some(|s| Ok(crate::file::FILE_MAX.store(num(s, 0, i64::MAX as usize)?.max(1), Ordering::Relaxed))) },
     Entry { path: "fs/file-nr", get: || format!("{}\t0\t{}", crate::file::opened(), crate::file::file_max()), set: None },
     Entry { path: "fs/mount-max", get: || format!("{}", crate::vfs::MOUNT_MAX.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::vfs::MOUNT_MAX.store(num(s, 1, i32::MAX as usize)?, Ordering::Relaxed))) },
-    Entry { path: "fs/nr_open", get: || format!("{}", crate::proc::NOFILE), set: None },
+    Entry { path: "fs/nr_open", get: || format!("{}", crate::proc::NR_OPEN.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::proc::NR_OPEN.store(num(s, 64, i32::MAX as usize & !63)?, Ordering::Relaxed))) },
     fixed!("fs/overflowgid", "{}", crate::ns::OVERFLOW),
     fixed!("fs/overflowuid", "{}", crate::ns::OVERFLOW),
     Entry { path: "fs/protected_fifos", get: || format!("{}", crate::vfs::PROTECTED_FIFOS.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::vfs::PROTECTED_FIFOS.store(num(s, 0, 2)?, Ordering::Relaxed))) },

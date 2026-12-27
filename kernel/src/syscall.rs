@@ -1778,7 +1778,7 @@ fn do_prlimit(t: &mut proc::Proc, resource: u32, new: Option<[u64; 2]>) -> Resul
         if v[0] > v[1] {
             return Err(crate::why::inval());
         }
-        if r == proc::RLIMIT_NOFILE && v[1] > proc::NR_OPEN {
+        if r == proc::RLIMIT_NOFILE && v[1] > proc::NR_OPEN.load(Ordering::Relaxed) as u64 {
             return Err(-EPERM);
         }
     }

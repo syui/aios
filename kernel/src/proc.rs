@@ -22,14 +22,12 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicPtr, AtomicU32};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 /// プロセスとスレッドの数の上限 (スレッドも 1 つずつ使う)。Linux の pid_max の既定と同じ。メモリの少ない機械では、その前に
 /// max_threads (RAM の 1/8 がスタックになる数) で止まる。表の Proc もカーネルのスタックも、使う分だけ取る (slot_mem と kstack.rs)
 pub const NPROC: usize = 32768;
-/// 開けるファイルの数の上限 (RLIMIT_NOFILE のハードの上限)。fd の表は使う分だけ伸びる
-pub const NOFILE: usize = 65536;
-/// はじめのソフトの上限 (Linux と同じ 1024。setrlimit で NOFILE まで上げられる)
+/// はじめのソフトの上限 (Linux と同じ 1024。fd の表は使う分だけ伸びる)
 pub const NOFILE_SOFT: usize = 1024;
 
 /// rlimit の種類の数と番号 (Linux の RLIM_NLIMITS と RLIMIT_*)
@@ -43,8 +41,8 @@ pub const RLIMIT_NPROC: usize = 6;
 pub const RLIMIT_NOFILE: usize = 7;
 pub const RLIMIT_AS: usize = 9;
 pub const RLIMIT_SIGPENDING: usize = 11;
-/// RLIMIT_NOFILE のハードの上限の上限 (Linux の fs.nr_open の既定 1024 * 1024)。fd の表はそれでも NOFILE まで
-pub const NR_OPEN: u64 = 1024 * 1024;
+/// RLIMIT_NOFILE のハードの上限の上限 (Linux の fs.nr_open)
+pub static NR_OPEN: AtomicUsize = AtomicUsize::new(1024 * 1024);
 
 /// Linux の max_threads (set_max_threads): メモリのページ / (8 * THREAD_SIZE / PAGE_SIZE)、20 から FUTEX_TID_MASK まで。
 /// THREAD_SIZE は arm64 の 16 KiB
@@ -696,14 +694,20 @@ impl Files {
         crate::file::room(1)
     }
 
-    /// 写しを 1 つ (fork、unshare、close_range、分けていたものの exec)。cwd と根の文字を、もう 1 組持ってよいか、fd の表が取れるか
-    pub fn copy(&self) -> Result<Files, i64> {
+    /// いまのプロセスの表の写しを 1 つ (fork、unshare、close_range、分けていたものの exec)。cwd と根の文字を、もう 1 組持ってよいか、fd の
+    /// 表が取れるか。alone (ほかのスレッドと分けていない) なら、だれも変えないので、とちゅうで大きなロックをゆずる
+    pub fn copy(&self, alone: bool) -> Result<Files, i64> {
         crate::home::may_hold(self.cwd.text(), 1)?;
         crate::home::may_hold(self.root.text(), 1)?;
         // (子がはじめに開くもののために、少しゆとりを: ぴったりだと、その 1 つめで必ず表を取りなおす)
         let mut fds = Vec::new();
         crate::heap::room_in(&mut fds, (self.fds.len() | 7) + 1)?;
-        fds.extend(self.fds.iter().cloned());
+        for (i, f) in self.fds.iter().enumerate() {
+            fds.push(f.clone());
+            if alone {
+                fd_batch(i);
+            }
+        }
         let mut new = self.bare();
         new.fds = fds;
         Ok(new)
@@ -2291,7 +2295,7 @@ impl Proc {
     /// (set_user_files) もいっしょに: 言わないと、このあとこの表を分けあうスレッドの、大きなロックなしの close (file::fast_close_shared) が、
     /// 自分が読んでいる fd を外せる
     pub fn own_files(&mut self) -> Result<(), i64> {
-        let f = Shared::new(self.files().copy()?);
+        let f = Shared::new(self.files().copy(false)?);
         crate::smp::set_user_files(f.id());
         self.files = Some(f);
         Ok(())
@@ -2650,12 +2654,12 @@ pub fn set_oom_adj(p: &mut Proc, adj: i16, min: Option<i16>) {
     }
 }
 
-/// p のスレッドグループの rlimit r を変える。NOFILE のソフトは fd の表の上限 (Files::nofile。NOFILE まで) にも
+/// p のスレッドグループの rlimit r を変える。NOFILE のソフトは fd の表の上限 (Files::nofile。NR_OPEN まで) にも
 pub fn set_rlimit(p: &mut Proc, r: usize, v: [u64; 2]) {
     if r == RLIMIT_NOFILE
         && let Some(f) = p.files.as_ref()
     {
-        f.get().nofile = v[0].min(NOFILE as u64) as usize;
+        f.get().nofile = (v[0] as usize).min(NR_OPEN.load(Ordering::Relaxed));
     }
     let l = match p.thread {
         true => find_leader_any(p.tgid),
@@ -3860,14 +3864,30 @@ fn park_chan(leader: &Proc) -> usize {
     leader as *const Proc as usize + 4
 }
 
+/// fd の表をたどるとき、これだけごとに、大きなロックをゆずるか見る
+pub const FD_BATCH: usize = 256;
+
+pub fn fd_batch(i: usize) {
+    if i % FD_BATCH == FD_BATCH - 1 {
+        give_way();
+    }
+}
+
 /// fd の表を手放す。最後に持っていたなら、閉じる口の FLUSH を小さい番号から (Linux の exit_files の close_files:
 /// filp_close の f_op->flush。FUSE。答えは見ない)
 fn exit_files(p: &mut Proc) {
     if p.files.as_ref().is_some_and(|f| f.private()) {
         // (写しは 1 つずつ: 終わるときに、大きなものは取らない)
-        for i in 0..p.files().fds.len() {
+        let n = p.files().fds.len();
+        for i in 0..n {
             let f = p.files().fds.get(i).cloned().flatten().map(|e| e.file);
             let _ = crate::sysfile::flush_closed(f.as_ref());
+            fd_batch(i);
+        }
+        // たくさんなら、放すのも、とちゅうで大きなロックをゆずりながら (Linux の close_files の cond_resched)
+        for i in (0..n).skip(FD_BATCH) {
+            drop(p.files().set(i, None));
+            fd_batch(i);
         }
     }
     p.files = None;
@@ -4617,7 +4637,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         parent.files.clone().unwrap()
     } else {
         let _p = crate::debug::span("proc:fork_files");
-        let mut f = parent.files().copy()?;
+        let mut f = parent.files().copy(parent.files.as_ref().is_some_and(|f| f.private()))?;
         if has(CLONE_EMPTY_MNTNS) {
             (f.root, f.root_ino, f.cwd, f.cwd_ino) = (Chair::root(), None, Chair::root(), None);
             f.cwd_seen.set(0);

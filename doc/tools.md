@@ -422,7 +422,7 @@ Linux と同じ場所と形。書けるのは root。値の表は kernel/src/sys
 | `kernel.random.entropy_avail` `kernel.random.poolsize` | 読むだけ。乱数のもとのビット (256 なら ready) と 256。乱数は Linux と同じ作り (BLAKE2s の池と ChaCha20: kernel/src/rand.rs) |
 | `kernel.random.boot_id` `kernel.random.uuid` | 読むだけ。この起動の UUID と、読むたびに新しい UUID |
 | `fs.inotify.max_queued_events` `fs.inotify.max_user_watches` | inotify にためておくできごとの数 (こえたら IN_Q_OVERFLOW)、1 つの inotify の watch の数 |
-| `fs.nr_open` | 読むだけ (開けるファイルの数の上限) |
+| `fs.nr_open` | RLIMIT_NOFILE のハードの上限の上限 (はじめは 1048576。64 から 2147483584 まで) |
 | `fs.file-max` | みなで開けるものの数 (はじめは RAM の 10 KiB に 1 つ。こえると ENFILE、CAP_SYS_ADMIN は開ける)。`fs.file-nr` は、いまの数、0、上限 |
 | `fs.mount-max` | 1 つの namespace のマウントの数 (100000。こえると ENOSPC) |
 | `fs.protected_symlinks` `fs.protected_hardlinks` `fs.protected_fifos` `fs.protected_regular` | /tmp のような、だれでも書けて sticky なところで、ほかの人のリンクをたどらない、ほかの人のファイルにハードリンクを作らない、ほかの人の FIFO とファイルを O_CREAT で開かない (Linux の Documentation/admin-guide/sysctl/fs.rst)。既定はどれも 1 (Linux のカーネルは 0 で、systemd が 1 にする) |
