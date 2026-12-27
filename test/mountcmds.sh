@@ -80,10 +80,11 @@ cp /etc/fstab fstab.was
   echo '# comment'
   echo "$d/a.img $d/m auto defaults,nosuid 0 2"
   echo "UUID=01020304-0506-0708-090a-0b0c0d0e0f10 $d/n ext2 nofail,ro 0 2"
+  echo "$d/no.img $d/o ext4 loop,nofail 0 0"
   echo "LABEL=nothing $d/made ext4 noauto 0 0"
   echo '/dev/none none swap defaults'
 } > /etc/fstab
-rc 0 'is not here (nofail)' mount -a
+rc 0 "$d/o: $d/no.img is not here (nofail)" mount -a
 rc 0 "on $d/m type ext4 (rw,nosuid" mount
 rc 0 '' mount -a
 [ "$(mount | grep -c " on $d/m ")" = 1 ]

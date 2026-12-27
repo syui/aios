@@ -261,12 +261,17 @@ pub fn guard(dir: &str) -> Result<(), String> {
     call(MISSING, dir, "tmpfs", libc::MS_RDONLY, "size=4k,mode=555").map_err(|x| format!("{}: {}", dir, x))
 }
 
-/// つけられるか (装置がもうあるか)
+/// つけられるか (装置か、ディスクの像のファイルが、もうあるか)
 pub fn ready(e: &Entry) -> bool {
     match tag(&e.dev) {
         Some(_) => !resolve(&e.dev).is_err_and(|x| x.ends_with("no such device")),
-        None => !e.dev.starts_with("/dev/") || File::open(&e.dev).is_ok(),
+        None => !e.dev.starts_with('/') || File::open(&e.dev).is_ok(),
     }
+}
+
+/// 待てば出てくるかもしれないもの (装置) か
+pub fn device(e: &Entry) -> bool {
+    tag(&e.dev).is_some() || e.dev.starts_with("/dev/")
 }
 
 /// ファイルを空いている loop に: (名前, 口, 読むだけか)
