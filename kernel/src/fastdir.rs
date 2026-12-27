@@ -355,7 +355,7 @@ pub fn fast_unlink(me: &Proc, dirfd: i64, pathp: usize, flags: u64) -> Option<i6
     file::shelf_let_go(me, &norm[..klen], name);
     let unlink = |e: crate::smp::FsGuard| if still(epoch) { find(&e, dir.0).fast_unlink(dir, name, &me.cred) } else { FastUnlink::No };
     let mut done = unlink(crate::smp::fs_lock_shared());
-    // リンクがいくつもあるか、中身のブロックがあるもの: ext4 のロックをひとりで持って
+    // リンクがいくつもあるか、大きいもの (extfs の SHARED_FREE): ext4 のロックをひとりで持って
     if done == FastUnlink::Alone {
         done = unlink(crate::smp::fs_lock());
     }

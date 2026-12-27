@@ -1277,9 +1277,9 @@ fn watched(f: &FileRef) -> bool {
     Rc::weak_count(f) != 0 || unsafe { (*f.as_ptr()).fown.is_some() }
 }
 
-/// 大きなロックなしの close (syscall::fast): 閉じる fd が、自分だけが持っている棚にしまってよいファイル (OpenFile::reuse) で、
-/// ロック (flock / OFD、この表の POSIX のロック) も IN_OPEN / IN_CLOSE の見張りもなければ、表から外して棚に。
-/// OpenFile は落とさないので、落とすときの後片づけ (ロックを外す、IN_CLOSE) はいらない。ほかは None (ふつうの道へ)
+/// 大きなロックなしの close (syscall::fast): ロック (flock / OFD、この表の POSIX のロック) も IN_OPEN / IN_CLOSE の見張りも
+/// ないもの。自分だけが持っている、棚にしまってよいファイル (OpenFile::reuse) なら、表から外して棚に (落とさないので、
+/// 後片づけはいらない)。書いた口などは、その場で落とせるもの (put_down) だけ。ほかは None (ふつうの道へ)
 // [lockless]
 pub fn fast_close(me: &proc::Proc, fd: u64) -> Option<i64> {
     use core::sync::atomic::Ordering::Relaxed;
@@ -1294,14 +1294,23 @@ pub fn fast_close(me: &proc::Proc, fd: u64) -> Option<i64> {
     let slot = t.fds.get_mut(fd as usize)?;
     let f = &slot.as_ref()?.file;
     let of = unsafe { &*f.as_ptr() };
-    if !(of.reuse || quiet_dir(of)) || of.locked || watched(f) || t.posix_locked || CLOSED_N.load(Relaxed) >= CLOSED_MAX {
+    if of.locked || watched(f) || t.posix_locked || CLOSED_N.load(Relaxed) >= CLOSED_MAX {
         note(6);
         return None;
     }
-    if of.writable()
-        && let Kind::Inode(ino, _) = &of.kind
-    {
-        ino.write_closed();
+    if !(of.reuse || quiet_dir(of)) {
+        // 書いた口など: 棚にはしまわず、その場で落とせるものだけ
+        let Some(_e) = put_down(f) else {
+            note(6);
+            return None;
+        };
+        let file = {
+            let _s = t.shelf.0.lock();
+            take_last(t.fds.get_mut(fd as usize)?)?
+        };
+        t.freed(fd as usize);
+        put_away(file);
+        return Some(0);
     }
     let mut shelf = t.shelf.0.lock();
     // reuse と、自分だけが持っていることは棚のロックの中で見る (ファイルを消すとき、shelf_forget がこのロックの中で
@@ -1370,27 +1379,59 @@ fn put_away(file: FileRef) {
 /// 3 秒のときと 20 秒のときがあった)
 // [lockless]
 fn fast_drop(file: FileRef) -> Result<(), FileRef> {
-    use core::sync::atomic::Ordering::{Acquire, Relaxed};
-    if Rc::strong_count(&file) != 1 || Rc::weak_count(&file) != 0 {
-        return Err(file);
-    }
-    // 数を 1 まで減らした人 (大きなロックの中) が、その前にしたことを見る
-    core::sync::atomic::fence(Acquire);
-    let of = unsafe { &*file.as_ptr() };
-    let Kind::Inode(ino, _) = &of.kind else { return Err(file) };
-    if of.locked || of.label.is_some() || of.fown.is_some() || of.fifo.is_some() || LEASES.load(Relaxed) != 0 || OPEN_WATCHED.load(Relaxed) != 0 || Rc::strong_count(ino) != 1 || Rc::weak_count(ino) != 0 {
-        return Err(file);
-    }
-    // 消した名前の最後の口 (vfs::notify::node_closed の gone) も、ここで断る
-    let Some(guard) = ino.fast_release() else { return Err(file) };
+    let Some(guard) = droppable(&file) else { return Err(file) };
     // lockless-ok: 上で確かめたので、Drop for OpenFile と、ExtInode や TmpInode の Drop は、数 (atomic か帳簿のロックの中) とヒープだけ
     drop(file);
     drop(guard);
     Ok(())
 }
 
+/// fast_drop で落としてよいか。よければ、落とし終わるまで持つロック (Inode::fast_release)
+// [lockless]
+fn droppable(file: &FileRef) -> Option<crate::smp::FsGuard> {
+    use core::sync::atomic::Ordering::{Acquire, Relaxed};
+    if Rc::strong_count(file) != 1 || Rc::weak_count(file) != 0 {
+        return None;
+    }
+    // 数を 1 まで減らした人 (大きなロックの中) が、その前にしたことを見る
+    core::sync::atomic::fence(Acquire);
+    let of = unsafe { &*file.as_ptr() };
+    let Kind::Inode(ino, _) = &of.kind else { return None };
+    if of.locked || of.label.is_some() || of.fown.is_some() || of.fifo.is_some() || LEASES.load(Relaxed) != 0 || OPEN_WATCHED.load(Relaxed) != 0 || Rc::strong_count(ino) != 1 || Rc::weak_count(ino) != 0 {
+        return None;
+    }
+    // 消した名前の最後の口 (vfs::notify::node_closed の gone) も、ここで断る
+    ino.fast_release()
+}
+
+/// 大きなロックなしで閉じるもののうち、棚にしまわないもの (書ける口、消さずに開きなおしたもの): 表から外したらすぐ落とせる
+/// (droppable) ものだけ。書ける口なら、閉じるときの仕事 (先取りを返す。Linux の ext4_release_file) もここで。前は書いて閉じると
+/// いつも大きなロックを取り、4 つの CPU が小さいファイルを作るとそこに並んだ
+// [lockless]
+fn put_down(f: &FileRef) -> Option<crate::smp::FsGuard> {
+    // F_NOTIFY の見張りは、閉じると外れる (ふつうの道で)
+    if crate::vfs::notify::DNOTIFY.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        return None;
+    }
+    let e = droppable(f)?;
+    let of = unsafe { &*f.as_ptr() };
+    if of.writable()
+        && let Kind::Inode(ino, _) = &of.kind
+    {
+        ino.write_closed();
+    }
+    Some(e)
+}
+
+/// slot のファイルを、持っているのが表だけなら外す (棚のロックの中で: ほかのプロセスの表を読む人は、その中で数を足す)
+// [lockless]
+fn take_last(slot: &mut Option<proc::Fd>) -> Option<FileRef> {
+    let last = slot.as_ref().is_some_and(|s| Rc::strong_count(&s.file) == 1);
+    if last { slot.take().map(|s| s.file) } else { None }
+}
+
 /// スレッドで分けた表の大きなロックなしの close の数: [0] 閉じた、ふつうの道へ: [1] 同じ表のスレッドが大きなロックを
-/// 持っている、[2] ほかの人が表を変えている途中、[3] 閉じられない形 (読むだけの口のふつうのファイルでない、ロック、
+/// 持っている、[2] ほかの人が表を変えている途中、[3] 閉じられない形 (その場で落とせない、ロック、
 /// 開いていない fd)、[4] 落とすのを待つものがたまった。[5] 閉じたもの (分けていない表のものも) のうち、その場で落とした
 /// (fast_drop)。/proc/bkl に出す
 pub static FAST_CLOSE_SHARED: crate::cell::Tally<6> = crate::cell::Tally::new();
@@ -1441,8 +1482,8 @@ pub fn fast_fstat(me: &proc::Proc, fd: u64, va: usize) -> Option<i64> {
     me.pt().copy_out_nofault(va, &st.to_bytes()).then_some(0)
 }
 
-/// スレッドで分けた表の close (fast_close から): 読むだけの口の ext4 のふつうのファイル (reuse の印) を、表から外して
-/// CLOSED に移す。表を読む人とは:
+/// スレッドで分けた表の close (fast_close から): 読むだけの口のふつうのファイル (reuse の印) か、その場で落とせるもの (put_down)
+/// を、表から外して落とす (put_away)。表を読む人とは:
 /// - 大きなロックの中で読む人 (同じ表のスレッド。file_of で OpenFile を写す: 門を通らない) とは、表の箱
 ///   (smp::FILES_WRITING) に印を立ててから、大きなロックの持ち主の表 (smp::bkl_files) が自分の表なら入らない。大きなロックの
 ///   側は、持ち主の表を置いてから箱の印が消えるのを待つ (vm::PageTable::write_enter と同じ形)
@@ -1481,15 +1522,25 @@ fn fast_close_shared(files: &proc::Shared<proc::Files>, fd: u64) -> Option<i64> 
         match t.gate.try_write() {
             None => note(2),
             Some(w) => {
+                // 借りずに見る (ほかのスレッドが大きなロックなしで読んでいたかもしれないが、もう門の外)
+                let (mut ok, mut last) = (false, None);
+                if let Some(s) = t.get(fd)
+                    && !t.posix_locked
+                {
+                    let of = unsafe { &*s.as_ptr() };
+                    ok = !of.locked && !watched(s);
+                    if ok && !(of.reuse || quiet_dir(of)) {
+                        last = put_down(s);
+                        ok = last.is_some();
+                    }
+                }
                 let taken = {
                     let _s = t.shelf.0.lock();
-                    let slot = t.fds.get_mut(fd as usize);
-                    // 借りずに見る (ほかのスレッドが大きなロックなしで読んでいたかもしれないが、もう門の外)
-                    let ok = slot.as_ref().and_then(|s| s.as_ref()).is_some_and(|s| {
-                        let of = unsafe { &*s.file.as_ptr() };
-                        (of.reuse || quiet_dir(of)) && !of.locked && !watched(&s.file) && !t.posix_locked
-                    });
-                    let f = if ok { slot.and_then(|s| s.take()) } else { None };
+                    let f = match t.fds.get_mut(fd as usize) {
+                        Some(slot) if ok && last.is_some() => take_last(slot),
+                        Some(slot) if ok => slot.take().map(|s| s.file),
+                        _ => None,
+                    };
                     if f.is_some() {
                         t.freed(fd as usize);
                     }
@@ -1498,7 +1549,7 @@ fn fast_close_shared(files: &proc::Shared<proc::Files>, fd: u64) -> Option<i64> 
                 drop(w);
                 match taken {
                     Some(f) => {
-                        put_away(f.file);
+                        put_away(f);
                         FAST_CLOSE_SHARED.count(0);
                         Some(0)
                     }

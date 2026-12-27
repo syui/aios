@@ -276,6 +276,8 @@ impl ExtFs {
     /// inode を空けた
     // [lockless]
     pub(super) fn late_gone(&self, ino: u32) {
+        // (3 つの表を、1 度のロックで)
+        let _b = book();
         if self.late.rewrites.borrow_mut().remove(&ino) {
             self.late.rewriting.fetch_sub(1, Ordering::Relaxed);
         }

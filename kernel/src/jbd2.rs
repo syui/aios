@@ -531,6 +531,7 @@ impl ExtFs {
         let mut sb = vec![0u8; 1024];
         self.disk.first_read(2, &mut sb)?;
         *self.sb.borrow_mut() = sb;
+        self.note_sizes();
         Ok(())
     }
 

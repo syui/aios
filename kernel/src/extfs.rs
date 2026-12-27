@@ -145,16 +145,21 @@ enum Mark {
 
 const MARKS_MAX: usize = 48;
 
+/// 印といっしょにためる、放したブロックのつづきの数 (根だけの extent の木は 4 つまで)
+const GONE_MAX: usize = 4;
+
 struct Marks {
     on: bool,
     n: usize,
     m: [Mark; MARKS_MAX],
+    /// 放したブロック (free_blocks): キャッシュの片づけも、印をつけたあとに、同じ 1 度の BOOK で
+    gone: (usize, [(u64, u64); GONE_MAX]),
 }
 
 /// CPU ごとのためた印 (その CPU だけが、割り込みを止めて、いっしょに持っているあいだにさわる)
 struct CpuMarks(core::cell::UnsafeCell<Marks>);
 unsafe impl Sync for CpuMarks {}
-static MARKS: [CpuMarks; crate::smp::MAXCPU] = [const { CpuMarks(core::cell::UnsafeCell::new(Marks { on: false, n: 0, m: [Mark::Data(0); MARKS_MAX] })) }; crate::smp::MAXCPU];
+static MARKS: [CpuMarks; crate::smp::MAXCPU] = [const { CpuMarks(core::cell::UnsafeCell::new(Marks { on: false, n: 0, m: [Mark::Data(0); MARKS_MAX], gone: (0, [(0, 0); GONE_MAX]) })) }; crate::smp::MAXCPU];
 
 // [lockless]
 fn my_marks() -> &'static mut Marks {
@@ -185,10 +190,11 @@ impl Drop for MarkBatch<'_> {
     fn drop(&mut self) {
         let m = my_marks();
         m.on = false;
-        if m.n > 0 {
+        if m.n + m.gone.0 > 0 {
             let mut c = self.0.cache.borrow_mut();
             m.m[..m.n].iter().for_each(|&x| c.apply(x));
-            m.n = 0;
+            m.gone.1[..m.gone.0].iter().for_each(|&(s, e)| c.freed_all(s, e));
+            (m.n, m.gone.0) = (0, 0);
         }
     }
 }
@@ -211,8 +217,9 @@ impl Drop for BookGuard {
     }
 }
 
-/// この CPU が ext4 のロックをいっしょに持っている (そのあいだは、ブロックのキャッシュの表から捨てない。足すのは
-/// 大きなロックなしの書きたし (fast_append) が新しくとったブロックだけで、map_edit の中で)
+/// この CPU が ext4 のロックをいっしょに持っている。そのあいだブロックのキャッシュの表を変えるのは、map_edit の中で、足すのが
+/// 大きなロックなしの書きたし (fast_append) の新しくとったブロック、捨てるのがだれも使っていないファイルを消したとき
+/// (fast_unlink) の中身のブロックだけ: ほかの CPU が引いて使っているページは、なくならない
 // [lockless]
 fn shared_here() -> bool {
     crate::smp::fs_shared_here()
@@ -278,6 +285,15 @@ impl<T> Shared<T> {
     fn borrow_mut(&self) -> SharedMut<'_, T> {
         let b = self.1.take();
         SharedMut { r: self.0.borrow_mut(), _b: b, _c: crate::heap::common() }
+    }
+
+    /// 帳簿のロックなしで見る: 変えるのがひとりで持つものだけの表 (orphans、linkable、swapfiles、cutting) を、ext4 のロックを
+    /// (いっしょにでも) 持って
+    // [lockless]
+    fn still(&self) -> &T {
+        debug_assert!(shared_here() || crate::smp::fs_owned_here());
+        // SAFETY: 上のとおり、持っているあいだは変わらない
+        unsafe { &*self.0.as_ptr() }
     }
 
     /// borrow_mut と同じだが、だれかが借りている途中なら None (ExtFs::shrink: メモリを空けるところは、ext4 の中から
@@ -499,6 +515,8 @@ const EXT_INIT_MAX_LEN: u32 = 32768;
 /// で Linux の 4〜5 倍おそかった)
 pub const FAST_APPEND_MAX: usize = 1024 * 1024;
 
+/// 大きなロックなしの unlink が、ext4 のロックをいっしょに持ったまま返すファイルの大きさ (KiB まで)
+const SHARED_FREE: u64 = 512;
 /// ファイルの先取り (Linux の mballoc の inode の preallocation): 大きなロックなしの書きたし (fast_append) が ALLOC を取って
 /// ブロックをとるとき、書く分のすぐあとにつづく空きも RESV_BLOCKS までビットマップでとっておき (グループとスーパーブロック
 /// の空きの数も減らす)、次の書きたしはそこから ALLOC なしで使う (4 つの CPU が書きたすと、ALLOC を待つのが CPU の 17%
@@ -1053,6 +1071,14 @@ impl Cache {
         self.release_page(b, p);
     }
 
+    /// 放した [start, end) は、まだコミットしたことのないものでも、先に書くものでもない。覚えからも外す
+    // [lockless]
+    fn freed_all(&mut self, start: u64, end: u64) {
+        self.fresh.remove_range(start, end, |_, _| ());
+        self.must.remove_range(start, end, |_, _| ());
+        self.forget_blocks(start, end);
+    }
+
     /// 放したブロック [start, end) を覚えから外す: 書き出さない (印を消す。data に残すと、flush がディスクの古い中身を
     /// 読んで書き戻す) し、表のページも捨てる。覚えているものだけ
     // [lockless]
@@ -1338,6 +1364,8 @@ pub struct ExtFs {
     sparse_super: bool,
     /// スーパーブロックとグループディスクリプタ (いっしょに持つときは ALLOC で: 場所の欄は gd_blk が帳簿なしで読む)
     sb: Shared<Vec<u8>>,
+    /// sb の中の、root の分と空きのブロックの数 (note_sizes。空きを変えるのは ALLOC の中で)
+    sizes: [AtomicU64; 2],
     gdt: Shared<Vec<u8>>,
     adirty: Shared<AllocDirty>,
     cache: Shared<Cache>,
@@ -1832,6 +1860,19 @@ fn free_run(d: &[u8], start: u32, n: u32, want: u32, held: &[(u32, u32)], align:
     best
 }
 
+/// はじめの順に並べて、重なるものと、すぐつづくものを 1 つに (free_run の held の形)
+// [lockless]
+fn merge_bits(v: &mut Vec<(u32, u32)>) {
+    v.sort_unstable();
+    v.dedup_by(|x, last| {
+        let joins = x.0 <= last.1;
+        if joins {
+            last.1 = last.1.max(x.1);
+        }
+        joins
+    });
+}
+
 // [lockless]
 fn ftype(mode: u32) -> u8 {
     match mode & S_IFMT {
@@ -1973,6 +2014,7 @@ impl ExtFs {
             first_ino: u32_at(&sb, 84).max(11),
             sb_disk: Shared::new(sb.clone()),
             sb: Shared::with(sb, &ALLOC),
+            sizes: [const { AtomicU64::new(0) }; 2],
             gdt: Shared::with(Vec::new(), &ALLOC),
             adirty: Shared::with(AllocDirty { sb: false, gd: BTreeSet::new(), bb: BTreeSet::new(), ib: BTreeSet::new() }, &ALLOC),
             cache: Shared::new(Cache {
@@ -2052,6 +2094,7 @@ impl ExtFs {
             resv: [const { Cell::new(Resv { ino: 0, start: 0, end: 0 }) }; RESV_SLOTS],
             small: [const { AtomicU64::new(0) }; 16],
         });
+        fs.note_sizes();
         *fs.gdt.borrow_mut() = vec![0u8; (groups as usize * desc_size).div_ceil(bsize) * bsize];
         fs.read_groups()?;
         let _ = fs.zone.set(fs.meta_zone()?);
@@ -2285,7 +2328,7 @@ impl ExtFs {
             self.users.borrow().len(),
             self.orphans.borrow().len(),
             self.blocks_count(),
-            self.sb_u64(12, 0x158),
+            self.free_count(),
             u32_at(&sb, 0),
             u32_at(&sb, 16)
         )
@@ -2699,8 +2742,8 @@ impl ExtFs {
         self.cache.borrow().map.contains_key(&b)
     }
 
-    /// いっしょに持っているあいだの、キャッシュの表の引き (表はひとりで持つものだけが変える。ほかの CPU が帳簿の中で
-    /// 書く Cache のほかの欄にはさわらない)
+    /// いっしょに持っているあいだの、キャッシュの表の引き (表は、ひとりで持つものか、map_edit の中のものだけが変える。ほかの CPU
+    /// が帳簿の中で書く Cache のほかの欄にはさわらない)
     // [lockless]
     fn shared_lookup(&self, b: u64) -> Option<*mut u8> {
         // 表を変えている (map_edit) あいだは待つ。自分の CPU の印を立ててから表の印を見る (map_edit は表の印を立ててから
@@ -2833,20 +2876,36 @@ impl ExtFs {
 
     // ---- スーパーブロックとグループディスクリプタ ----
 
-    // [lockless]
     fn sb_u64(&self, lo: usize, hi: usize) -> u64 {
         let sb = self.sb.borrow();
         u32_at(&sb, lo) as u64 | if self.desc_size >= 64 { (u32_at(&sb, hi) as u64) << 32 } else { 0 }
     }
 
     // [lockless]
+    #[inline]
     fn blocks_count(&self) -> u64 {
-        self.sb_u64(4, 0x150)
+        self.blocks
+    }
+
+    /// 空いているブロックの数 (スーパーブロックのもの)
+    // [lockless]
+    #[inline]
+    fn free_count(&self) -> u64 {
+        self.sizes[1].load(Ordering::Relaxed)
+    }
+
+    /// スーパーブロックの、ブロックをとるたびに見る数を写しておく (ALLOC を取らずに読めるように: 4 つの CPU が小さいファイルを
+    /// 作ると、変わらない数を読むだけの人が ALLOC に並んで、CPU の 19% をそこで使った)
+    pub(super) fn note_sizes(&self) {
+        for (i, (lo, hi)) in [(8, 0x154), (12, 0x158)].into_iter().enumerate() {
+            self.sizes[i].store(self.sb_u64(lo, hi), Ordering::Relaxed);
+        }
     }
 
     // [lockless]
     fn sb_add_free_blocks(&self, delta: i64) {
-        let v = (self.sb_u64(12, 0x158) as i64 + delta) as u64;
+        let v = (self.free_count() as i64 + delta) as u64;
+        self.sizes[1].store(v, Ordering::Relaxed);
         let mut sb = self.sb.borrow_mut();
         put32(&mut sb, 12, v as u32);
         if self.desc_size >= 64 {
@@ -3186,7 +3245,7 @@ impl ExtFs {
     /// root のためにとってあるブロックの数 (mkfs の -m。既定は 5%)
     // [lockless]
     fn root_blocks(&self) -> u64 {
-        self.sb_u64(8, 0x154)
+        self.sizes[0].load(Ordering::Relaxed)
     }
 
     /// Linux が自分のためにとっておくぶん (ext4_calculate_resv_clusters: 2% か 4096 の小さいほう)。未初期化の extent に書くときの木の
@@ -3220,7 +3279,7 @@ impl ExtFs {
     // [lockless]
     fn spare(&self) -> u64 {
         const PLENTY: u64 = 1 << 16;
-        let (free, most) = (self.sb_u64(12, 0x158), self.root_blocks() * 2 + self.own_blocks());
+        let (free, most) = (self.free_count(), self.root_blocks() * 2 + self.own_blocks());
         // たくさんあれば、だれかは見ない
         if free >= most + PLENTY { free - most } else { free.saturating_sub(self.keep(false)) }
     }
@@ -3323,30 +3382,39 @@ impl ExtFs {
         if from >= to || self.none_held() {
             return (Vec::new(), to);
         }
-        let (gs, c) = (self.group_start(g), self.cache.borrow());
+        let gs = self.group_start(g);
         let (mut v, mut upto): (Vec<(u32, u32)>, u32) = (Vec::new(), to);
-        for r in [&c.freed, &c.freed_wb] {
-            let at = v.len();
-            v.extend(r.within(gs + from as u64, gs + to as u64).take(many).map(|(s, e)| ((s - gs) as u32, (e - gs) as u32)));
-            if v.len() - at == many {
-                upto = upto.min(v[v.len() - 1].1);
+        self.with_held(|a, b| {
+            for r in [a, b] {
+                let at = v.len();
+                v.extend(r.within(gs + from as u64, gs + to as u64).take(many).map(|(s, e)| ((s - gs) as u32, (e - gs) as u32)));
+                if v.len() - at == many {
+                    upto = upto.min(v[v.len() - 1].1);
+                }
             }
-        }
+        });
         v.sort_unstable();
         (v, upto)
+    }
+
+    /// 放したことがまだコミットされていないブロック (freed と freed_wb) を見る
+    // [lockless]
+    fn with_held<T>(&self, f: impl FnOnce(&Ranges, &Ranges) -> T) -> T {
+        // いっしょに持っているとき、ALLOC を持っていれば帳簿のロックなしで (freed を変えるのは、いっしょに持つものは
+        // ALLOC の中 (free_blocks) だけ、freed_wb はひとりで持つ書き出しだけ)
+        if shared_here() && ALLOC.mine() {
+            let c = self.cache.0.as_ptr();
+            // SAFETY: 上のとおり、ALLOC を持つあいだ、この 2 つは変わらない
+            return f(unsafe { &*core::ptr::addr_of!((*c).freed) }, unsafe { &*core::ptr::addr_of!((*c).freed_wb) });
+        }
+        let c = self.cache.borrow();
+        f(&c.freed, &c.freed_wb)
     }
 
     /// 放したことがまだコミットされていないブロックが、1 つもない
     // [lockless]
     fn none_held(&self) -> bool {
-        // いっしょに持っているとき、ALLOC を持っていれば帳簿のロックなしで (freed を変えるのは、いっしょに持つものは
-        // ALLOC の中の放すところ (fast_unlink) だけ、freed_wb はひとりで持つ書き出しだけ)
-        if shared_here() && ALLOC.mine() {
-            let c = unsafe { &*self.cache.0.as_ptr() };
-            return c.freed.is_empty() && c.freed_wb.is_empty();
-        }
-        let c = self.cache.borrow();
-        c.freed.is_empty() && c.freed_wb.is_empty()
+        self.with_held(|a, b| a.is_empty() && b.is_empty())
     }
 
     /// グループ g (はじめ gs、n ブロック) の、放したことがまだコミットされていないブロック (グループの中のビットで。
@@ -3356,18 +3424,10 @@ impl ExtFs {
         if self.none_held() {
             return Vec::new();
         }
-        let c = self.cache.borrow();
         let hi = gs + n as u64;
-        let mut v: Vec<(u32, u32)> = c.freed.within(gs, hi).chain(c.freed_wb.within(gs, hi)).map(|(s, e)| ((s - gs) as u32, (e - gs) as u32)).collect();
-        v.sort_unstable();
-        let mut out: Vec<(u32, u32)> = Vec::with_capacity(v.len());
-        for (s, e) in v {
-            match out.last_mut() {
-                Some(last) if s <= last.1 => last.1 = last.1.max(e),
-                _ => out.push((s, e)),
-            }
-        }
-        out
+        let mut v: Vec<(u32, u32)> = self.with_held(|a, b| a.within(gs, hi).chain(b.within(gs, hi)).map(|(s, e)| ((s - gs) as u32, (e - gs) as u32)).collect());
+        merge_bits(&mut v);
+        v
     }
 
     /// goal のそば (同じグループの goal 以降、なければ他のグループ) にブロックを 1 つ取る。
@@ -3606,7 +3666,7 @@ impl ExtFs {
     }
 
     /// グループ g のビットマップの [bit, bit + k) を使っている印にして、数を減らす (fast_append: 空いていることは
-    /// 確かめてある。キャッシュのページは adopt_fresh で)。はじめのブロック
+    /// 確かめてある。まだコミットしたことがない印 (fresh) とキャッシュのページは adopt_fresh で)。はじめのブロック
     // [lockless]
     fn take_bits(&self, g: u32, bit: u32, k: u32) -> Result<u64, i64> {
         self.may_take(g, bit, k)?;
@@ -3614,16 +3674,18 @@ impl ExtFs {
         self.gd_add_cnt(g, 0xc, 0x2c, -(k as i32));
         self.sb_add_free_blocks(-(k as i64));
         self.adirty.borrow_mut().bb.insert(g);
-        let b = self.group_start(g) + bit as u64;
-        self.cache.borrow_mut().fresh.insert_range(b, b + k as u64);
-        Ok(b)
+        Ok(self.group_start(g) + bit as u64)
     }
 
     /// take_bits でとった [b, b + pages.len()) のブロックのキャッシュのページを、0 のページ (kalloc::alloc) にする (took の
-    /// キャッシュのところ。先読みで覚えていた古い中身があれば捨てる)。表に足すのは map_edit の中で 1 度に
+    /// キャッシュのところ。先読みで覚えていた古い中身があれば捨てる)。いまとったものなら、そのあとの先取り (ahead) も入れて、
+    /// まだコミットしたことがない印を。表に足すのは map_edit の中で 1 度に
     // [lockless]
-    fn adopt_fresh(&self, b: u64, pages: &[*mut u8]) {
+    fn adopt_fresh(&self, b: u64, pages: &[*mut u8], ahead: Option<u32>) {
         let mut c = self.cache.borrow_mut();
+        if let Some(n) = ahead {
+            c.fresh.insert_range(b, b + pages.len() as u64 + n as u64);
+        }
         // 前の中身 (表の外で片づける)。ページの数は FAST_APPEND_MAX まで (表はヒープに: カーネルのスタックは 16 KiB)
         let mut old: Vec<Option<*mut u8>> = Vec::new();
         old.resize(pages.len(), None);
@@ -3705,6 +3767,10 @@ impl ExtFs {
         for g in group(start)..=group(end - 1) {
             self.with_block(self.block_bitmap(g), |_| ())?;
         }
+        // いっしょに持っているとき (fast_unlink) は、ビットマップと数だけ ALLOC の中で。空けたと言う前に、まだ取らないもの
+        // (freed) に入れる: キャッシュの片づけは、そのあとゆっくりできる
+        let a = ALLOC.take();
+        self.cache.borrow_mut().freed.insert_range(start, end);
         let mut b = start;
         while b < end {
             let rel = b - self.first_data_block;
@@ -3717,17 +3783,22 @@ impl ExtFs {
             self.adirty.borrow_mut().bb.insert(g);
             b += run;
         }
+        drop(a);
+        let m = my_marks();
+        if m.on && m.gone.0 < GONE_MAX {
+            m.gone.1[m.gone.0] = (start, end);
+            m.gone.0 += 1;
+            return Ok(());
+        }
         let mut c = self.cache.borrow_mut();
-        // 放したことがコミットされるまで、また取らない (alloc_block)
-        c.freed.insert_range(start, end);
-        c.fresh.remove_range(start, end, |_, _| ());
-        c.must.remove_range(start, end, |_, _| ());
         // 切りつめのあいだ: キャッシュの片づけは、ext4 のロックを放してから (drain_forgets)
         if c.defer_forget {
+            c.fresh.remove_range(start, end, |_, _| ());
+            c.must.remove_range(start, end, |_, _| ());
             c.forget_later.push((start, end));
             return Ok(());
         }
-        c.forget_blocks(start, end);
+        c.freed_all(start, end);
         Ok(())
     }
 
@@ -3739,6 +3810,7 @@ impl ExtFs {
         let rel = b - self.first_data_block;
         let (g, bit) = ((rel / self.bpg as u64) as u32, (rel % self.bpg as u64) as usize);
         let bm = self.block_bitmap(g);
+        let _a = ALLOC.take();
         self.modify_block(bm, |d| d[bit / 8] &= !(1 << (bit % 8)))?;
         self.gd_add_cnt(g, 0xc, 0x2c, 1);
         self.sb_add_free_blocks(1);
@@ -3865,7 +3937,7 @@ impl ExtFs {
                 self.fresh_inode_block(g, near)?;
                 bit = near;
             }
-            return Ok(self.inode_taken(g, bit, dir));
+            return Ok(self.renewed(self.inode_taken(g, bit, dir)));
         }
         Err(-ENOSPC)
     }
@@ -4465,9 +4537,13 @@ impl ExtFs {
         }
         self.sb_add_free_inodes(-1);
         self.adirty.borrow_mut().ib.insert(g);
-        let ino = g * self.ipg + bit + 1;
-        // 前にこの番号だったファイルのページがページキャッシュに残っていたら捨てる (大きなロックなしの read は、
-        // 表にあるページと大きさをいまのものとして読む)
+        g * self.ipg + bit + 1
+    }
+
+    /// 前にこの番号だったファイルのページがページキャッシュに残っていたら捨てる (大きなロックなしの read は、表にある
+    /// ページと大きさをいまのものとして読む)。番号を取ってから、だれかが引けるようになる前に
+    // [lockless]
+    fn renewed(&self, ino: u32) -> u32 {
         crate::vm::file_changed((self.fs, ino as u64));
         ino
     }
@@ -4482,6 +4558,7 @@ impl ExtFs {
         crate::vm::file_changed((self.fs, ino as u64));
         let (g, bit) = ((ino - 1) / self.ipg, ((ino - 1) % self.ipg) as usize);
         let bm = self.inode_bitmap(g);
+        let _a = ALLOC.take();
         self.modify_block(bm, |d| d[bit / 8] &= !(1 << (bit % 8)))?;
         self.gd_add_cnt(g, 0xe, 0x2e, 1);
         if dir {
@@ -4851,7 +4928,7 @@ impl ExtFs {
             let c = self.cache.borrow();
             c.freed.0.iter().chain(&c.freed_wb.0).map(|(s, e)| e - s).sum::<u64>()
         };
-        if held > 0 && self.sb_u64(12, 0x158).saturating_sub(held) < n && !self.ro && crate::proc::may_throttle() {
+        if held > 0 && self.free_count().saturating_sub(held) < n && !self.ro && crate::proc::may_throttle() {
             let _ = crate::proc::flush_sleepable(|| self.flush());
         }
     }
@@ -5672,7 +5749,9 @@ impl ExtFs {
         if gbit + k <= self.blocks_in_group(g) && self.goal_free(g, gbit, k) {
             return Some((g, gbit));
         }
-        self.first_free(g, gbit, SMALL_RUN)
+        // ほかの人がこれから置くところ (その SMALL_RUN) はさけて (Linux の mb_group_prealloc は、CPU ごとにとってしまう)。さけ
+        // なければ、同じつづきの中で 4 人がたがいのすぐあとをとりあい、作るたびにグループをなめて、ファイルも互いちがいに並んだ
+        self.first_free(g, gbit, SMALL_RUN, Some(k)).or_else(|| self.first_free(g, gbit, k, None))
     }
 
     // ---- 直接/間接ブロック (ext2) ----
@@ -7225,11 +7304,17 @@ impl ExtFs {
             0 => Some(false),
             3.. => None,
             n => {
-                if !self.flush_kicked.swap(true, Ordering::Relaxed) {
-                    crate::vfs::kick_flusher_lockless();
-                }
+                self.kick();
                 Some(n == 2)
             }
+        }
+    }
+
+    /// 書き出しのスレッドを、1 度だけ起こす (次の書き出しが始まるまで)
+    // [lockless]
+    fn kick(&self) {
+        if !self.flush_kicked.swap(true, Ordering::Relaxed) {
+            crate::vfs::kick_flusher_lockless();
         }
     }
 
@@ -7271,7 +7356,7 @@ impl ExtFs {
         let Some(r) = crate::proc::noio(|| self.read_inode(ino).ok()) else { return refuse(1) };
         let size = r.size() as usize;
         let off = off.unwrap_or(size);
-        if r.mode() & S_IFMT != S_IFREG || r.mode() & 0o6000 != 0 || self.has_xattrs(&r) || r.links() == 0 || off != size || r.flags() & (IMMUTABLE_FL | APPEND_FL | INLINE_DATA_FL) != 0 || r.flags() & EXTENTS_FL == 0 || !self.cached(self.inode_loc(ino).0) || [&self.swapfiles, &self.cutting].iter().any(|s| unsafe { &*s.0.as_ptr() }.contains(&ino)) {
+        if r.mode() & S_IFMT != S_IFREG || r.mode() & 0o6000 != 0 || self.has_xattrs(&r) || r.links() == 0 || off != size || r.flags() & (IMMUTABLE_FL | APPEND_FL | INLINE_DATA_FL) != 0 || r.flags() & EXTENTS_FL == 0 || !self.cached(self.inode_loc(ino).0) || [&self.swapfiles, &self.cutting].iter().any(|s| s.still().contains(&ino)) {
             // スワップの印 (swapfiles) と切りつめの印 (cutting) を変えるのはひとりで持つときだけなので、帳簿のロックなしで見る
             return refuse(1);
         }
@@ -7320,7 +7405,7 @@ impl ExtFs {
             let plan = plan.and_then(|(g, gbit, k, first)| match () {
                 _ if k == 0 || mine => Some((g, gbit, k, false)),
                 _ if first && k < SMALL => self.small_free(k).map(|(g, b)| (g, b, k, true)),
-                _ if first => self.first_free(g, gbit, k).map(|(g, b)| (g, b, k, true)),
+                _ if first => self.first_free(g, gbit, k, None).map(|(g, b)| (g, b, k, true)),
                 _ => self.goal_free(g, gbit, k).then_some((g, gbit, k, false)),
             });
             let Some((g, gbit, k, first)) = plan else {
@@ -7338,6 +7423,7 @@ impl ExtFs {
                 // ALLOC の中はビットマップと数だけ (fast_create の inode と同じ)。とったブロックはもうこの inode のもの
                 // なので、0 のページをキャッシュに入れる (took と同じ) のと、map と同じく i_blocks を足して最後の
                 // extent を伸ばす (根か葉をその場で) のは外で: ほかの書きたしや作る・消すといっしょに進む
+                let mut ahead = None;
                 let took = if k == 0 {
                     Ok(0)
                 } else if mine {
@@ -7354,6 +7440,7 @@ impl ExtFs {
                     let want_extra = (k * 32).clamp(RESV_BLOCKS, RESV_MAX);
                     let extra = if first && k < RESV_BLOCKS { 0 } else { self.free_after(g, gbit + k, want_extra.min(self.gd_cnt(g, 0xc, 0x2c).saturating_sub(k)).min((spare - k as u64).min(u32::MAX as u64) as u32)) };
                     let b = self.take_bits(g, gbit, k + extra);
+                    ahead = Some(extra);
                     if let Ok(b) = b {
                         if first && k < SMALL {
                             self.small_at().store(b + k as u64, Ordering::Relaxed);
@@ -7371,7 +7458,7 @@ impl ExtFs {
                 drop(a);
                 let took = match took {
                     Ok(b) if k > 0 => {
-                        self.adopt_fresh(b, pages);
+                        self.adopt_fresh(b, pages, ahead);
                         self.add_blocks(&mut r, (self.bsize / 512) as i64 * k as i64);
                         self.ext_insert_run(ino, &mut r, nb as u32, b, k)
                     }
@@ -7501,30 +7588,52 @@ impl ExtFs {
     /// from から (そのあとグループのはじめから from まで)、それから次のグループ (RUN_GROUPS こまで) のはじめから、k こ
     /// つづいて空いたところ (放したばかり (held) でないもの) をさがす (ALLOC の中で。何も変えない)。答えはグループと、その
     /// 中のはじめのビット。空きの数が足りないグループはとばし、ビットマップが初期化されていないかキャッシュにないグループに
-    /// 来たらやめる (None: ふつうの道が読んでさがす)
+    /// 来たらやめる (None: ふつうの道が読んでさがす)。small があれば小さいファイルのため: ほかのプロセスが次の小さいファイルを置く
+    /// ところをさけて、k つづくところがどこにもなければ、いちばん長いところ (small こから) を (細切れのディスクでも、そこがうまる
+    /// までは、さがさずに置ける)
     // [lockless]
-    fn first_free(&self, gg: u32, from: u32, k: u32) -> Option<(u32, u32)> {
+    fn first_free(&self, gg: u32, from: u32, k: u32, small: Option<u32>) -> Option<(u32, u32)> {
+        let mut best: Option<(u32, u32, u32)> = None;
+        let need = small.unwrap_or(k);
         for i in 0..RUN_GROUPS.min(self.groups) {
             let g = (gg + i) % self.groups;
-            if self.gd_cnt(g, 0xc, 0x2c) < k {
+            if self.gd_cnt(g, 0xc, 0x2c) < need {
                 continue;
             }
             let bm = self.block_bitmap(g);
             if self.gd_flags(g) & BG_BLOCK_UNINIT != 0 || !self.cached(bm) {
                 return None;
             }
-            let n = self.blocks_in_group(g);
-            let held = self.held_in(self.group_start(g), n);
+            let (gs, n) = (self.group_start(g), self.blocks_in_group(g));
+            let mut held = self.held_in(gs, n);
+            if small.is_some() {
+                let mine = self.small_at();
+                let near = self.small.iter().filter(|s| !core::ptr::eq(*s, mine)).map(|s| s.load(Ordering::Relaxed)).filter(|&at| at >= gs && at < gs + n as u64);
+                held.extend(near.map(|at| ((at - gs) as u32, ((at - gs) as u32 + SMALL_RUN).min(n))));
+                merge_bits(&mut held);
+            }
             let start = if i == 0 { from.min(n) } else { 0 };
             let found = self
-                .with_block(bm, |d| free_run(d, start, n, k, &held, false).filter(|&(_, l)| l >= k).or_else(|| free_run(d, 0, start, k, &held, false).filter(|&(_, l)| l >= k)))
+                .with_block(bm, |d| {
+                    let a = free_run(d, start, n, k, &held, false);
+                    if a.is_some_and(|a| a.1 >= k) || start == 0 {
+                        return a;
+                    }
+                    a.into_iter().chain(free_run(d, 0, start, k, &held, false)).max_by_key(|x| x.1)
+                })
                 .ok()
                 .flatten();
-            if let Some((b, _)) = found {
-                return Some((g, b));
+            match found {
+                Some((b, l)) if l >= k => return Some((g, b)),
+                Some((b, l)) if l >= need && best.is_none_or(|x| l > x.2) => best = Some((g, b, l)),
+                _ => {}
             }
         }
-        None
+        // 小さいファイルを置くところもない: 消したばかりのものがあれば、早くコミットして、また取れるように
+        if best.is_none() && small.is_none() && k < SMALL && !self.none_held() {
+            self.kick();
+        }
+        best.map(|x| (x.0, x.1))
     }
 
     /// append_fits の goal から k ブロックが、とれるか (ALLOC の中で。何も変えない): グループの空きの数が足り、ビット
@@ -7535,7 +7644,7 @@ impl ExtFs {
             return false;
         }
         let bm = self.block_bitmap(g);
-        if !self.cached(bm) || self.held_in(self.group_start(g), self.blocks_in_group(g)).iter().any(|&(s, e)| s <= gbit + k && gbit <= e) {
+        if !self.cached(bm) || !self.held_some(g, gbit, gbit + k, 1).0.is_empty() {
             return false;
         }
         self.with_block(bm, |d| (gbit..gbit + k).all(|b| d[(b / 8) as usize] & (1 << (b % 8)) == 0)).unwrap_or(false)
@@ -7577,6 +7686,7 @@ impl ExtFs {
                     Some(self.inode_taken(g, bit, false))
                 })?
             };
+            self.renewed(ino);
             self.fast_write(|| {
                 let mode = S_IFREG | (mode & 0o7777);
                 let mut r = self.new_raw(mode, &pr);
@@ -7627,10 +7737,10 @@ impl ExtFs {
             if r.mode() & S_IFMT != S_IFREG || r.flags() & (IMMUTABLE_FL | APPEND_FL) != 0 || r.links() == 0 {
                 return FastUnlink::No;
             }
-            // いっしょに持っているときは、リンクが 1 つで中身のブロックがないものだけ: ほかの名前があれば、ほかの
-            // ディレクトリで同時に消されて、リンクの数を取りあう。ブロックを返すと、キャッシュの表から捨てる (いっしょに
-            // 持っているものは、表を帳簿のロックなしで引く)。ほかはひとりで持ちなおして
-            if !alone && (r.links() != 1 || r.blocks512(self.bsize) != 0) {
+            // いっしょに持っているときは、リンクが 1 つで小さいものだけ: ほかの名前があれば、ほかのディレクトリで同時に消されて、
+            // リンクの数を取りあう。拡張属性のブロックは、ほかのファイルも指す。大きいと、キャッシュの表から外すあいだ
+            // (map_edit)、ほかの CPU が引けない。ほかはひとりで持ちなおして
+            if !alone && (r.links() != 1 || Self::xa_block_of(&r) != 0 || r.blocks512(self.bsize) > 2 * SHARED_FREE) {
                 return FastUnlink::Alone;
             }
             // 中身を返すのに時間がかかるものは、ふつうの道で (すこしずつ返す)
@@ -7642,11 +7752,8 @@ impl ExtFs {
             if dm.mode & crate::cred::S_ISVTX != 0 && c.fsuid != dm.uid && r.perm_meta().uid != c.fsuid {
                 return FastUnlink::No;
             }
-            {
-                let _b = book();
-                if self.users.borrow().get(&child).is_some_and(|&n| n > 0) || self.orphans.borrow().contains(&child) || self.linkable.borrow().contains(&child) || self.swapfiles.borrow().contains(&child) || self.cutting.borrow().contains(&child) {
-                    return FastUnlink::No;
-                }
+            if [&self.orphans, &self.linkable, &self.swapfiles, &self.cutting].iter().any(|s| s.still().contains(&child)) || self.users.borrow().get(&child).is_some_and(|&n| n > 0) {
+                return FastUnlink::No;
             }
             if r.links() == 1 && !self.release_cached(child, &r) {
                 return FastUnlink::No;
@@ -7665,8 +7772,7 @@ impl ExtFs {
                 r.set_links(r.links() - 1);
                 r.set_time(CTIME, now_ns());
                 let done = if r.links() == 0 {
-                    // inode とブロックを返す (ビットマップと数は ALLOC の中で)
-                    let _a = ALLOC.take();
+                    // inode とブロックを返す (ビットマップと数は、その中で ALLOC を取って)
                     self.release(child, &mut r)
                 } else {
                     self.write_inode(child, &r)
@@ -9077,9 +9183,7 @@ impl Inode for ExtInode {
     // [lockless]
     fn fast_release(&self) -> Option<crate::smp::FsGuard> {
         let e = fs_lock_shared();
-        // 表は先に返しておく (1 つの式にすると、答えが None のとき、ロックを放してから表を返す)
-        let gone = self.fs.orphans.borrow().contains(&self.ino);
-        (!gone).then_some(e)
+        (!self.fs.orphans.still().contains(&self.ino)).then_some(e)
     }
 
     // [lockless]
@@ -9985,7 +10089,7 @@ impl Inode for ExtInode {
     fn statfs(&self) -> [u8; 120] {
         let _e = fs_lock();
         // Linux の ext4_statfs と同じ: 全部の数から使えないぶんを引き、一般のユーザーの空き (f_bavail) から root のぶんを引く
-        let (blocks, free) = (self.fs.blocks_count().saturating_sub(self.fs.overhead()), self.fs.sb_u64(12, 0x158));
+        let (blocks, free) = (self.fs.blocks_count().saturating_sub(self.fs.overhead()), self.fs.free_count());
         let avail = free.saturating_sub(self.fs.keep(true));
         let sb = self.fs.sb.borrow();
         let mut b = statfs_bytes(MAGIC as u64, self.fs.bsize as u64, blocks, free, u32_at(&sb, 0) as u64, u32_at(&sb, 16) as u64);
