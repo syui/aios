@@ -312,7 +312,9 @@ pub fn account_discard(disk: u8, bytes: u64, ios: u64) {
     }
 }
 
-/// ファイルに書いたものを、汚したときに数えるタスクの入れもの (でなければ 0)
+/// ファイルに書いたものを、汚したときに数えるタスクの入れもの (でなければ 0)。v2 は +memory もあるもの (Linux の cgroup writeback)、v1 は
+/// いつも: Linux の v1 は fsync した人が書き出すので、その人に数える。aios では先に書き出しのスレッドが出していることが多く、出したときに
+/// 数えると、だれのものにもならない (上限も効かない)
 // [lockless]
 pub fn dirtier() -> u16 {
     crate::proc::try_current().map_or(0, |p| early(p))
@@ -320,7 +322,7 @@ pub fn dirtier() -> u16 {
 
 // [lockless]
 fn early(p: &crate::proc::Proc) -> u16 {
-    if p.memcg != 0 && !p.kthread && get(p.iocg).is_some_and(|b| !b.v1.load(Relaxed)) { p.iocg } else { 0 }
+    if !p.kthread && get(p.iocg).is_some_and(|b| p.memcg != 0 || b.v1.load(Relaxed)) { p.iocg } else { 0 }
 }
 
 /// いまのタスクが、ディスク disk (か NO_DISK) のきれいだったブロック block (bytes バイト) を汚した: /proc/PID/io の write_bytes (Linux の

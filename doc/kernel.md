@@ -569,7 +569,8 @@ cgroup。fork とスレッドで受けつぐ)。
   まで、値が読めなければ EINVAL、ディスクの番号は io.max と同じ。根にもある)。上限は自分のものだけ (Linux の v1 は平ら:
   親の上限は子に効かない)。io_service_bytes と io_serviced (Read、Write、Sync、Async、Discard、Total の行と Total) と
   _recursive (子孫の和)、blkio.reset_stats、blkio.prio.class (Linux の ioprio_files: v2 の io.prio.class と同じ)。数えるのは、どこかでディスクの上限を書いてから (Linux の blk_throtl_init の
-  あと)。aios の読み書きはみな Sync (Linux も読みと fsync の書き出しは REQ_SYNC。Async は書き出しのスレッドのもので根に)
+  あと)。aios の読み書きはみな Sync (Linux も読みと fsync の書き出しは REQ_SYNC。Async は書き出しのスレッドのもので根に)。
+  ファイルに書いたものは、v2 と同じく、汚したときに書いた人の入れものへ (Linux の v1 は、fsync しないものを根に数えて、上限をかけない)
 - cpuacct (Linux の kernel/sched/cpuacct.c。v2 にはない: cgroup.controllers に出ず、+cpuacct は EINVAL。いつでも v1 へ
   移せる): cpuacct.usage、usage_user、usage_sys (ns)、usage_percpu (_user、_sys: CPU ごとに空白で)、usage_all ("cpu user
   system" と CPU ごとの行)、stat (user と system: USER_HZ。走った時間に合わせ、前に見せたものより減らさない: Linux の
