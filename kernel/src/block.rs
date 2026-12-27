@@ -395,6 +395,15 @@ impl core::ops::Deref for FsDisk {
     }
 }
 
+/// p への 1 つの書き出しが、並べて出してよい書きの数 (blkq::many と、swap.rs の kswapd)。並べられないディスク (USB の BOT、SD、キューのない
+/// SATA) と、ファイルに載っているもの (loop) は 1
+pub fn lanes(p: &Part) -> usize {
+    if on_file(p) || p.disk == 0 && dev() == Ok(Dev::Sd) {
+        return 1;
+    }
+    crate::blkq::lanes(queue_hw(p.disk).depth)
+}
+
 impl FsDisk {
     pub fn root() -> FsDisk {
         FsDisk { p: root(), lost: 0, nap: false, _hold: None }
@@ -523,13 +532,8 @@ impl FsDisk {
         flush(&self.p, sleep)
     }
 
-    /// 1 つの書き出しが、並べて出してよい書きの数 (blkq::many)。並べられないディスク (USB の BOT、SD、キューのない SATA) と、ファイルに
-    /// 載っているもの (loop) は 1
     pub fn lanes(&self) -> usize {
-        if on_file(&self.p) || self.p.disk == 0 && dev() == Ok(Dev::Sd) {
-            return 1;
-        }
-        crate::blkq::lanes(queue_hw(self.p.disk).depth)
+        lanes(&self.p)
     }
 
     /// 書く。sleep なら眠って待つ (眠って書く書き出し: extfs の flush_sleeping。buf はそのあいだ呼ぶ側のもの)

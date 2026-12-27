@@ -1048,7 +1048,7 @@ impl ProcInode {
                     wr += c[4];
                 }
                 format!(
-                    "nr_free_pages {}\nnr_inactive_anon 0\nnr_active_anon 0\nnr_inactive_file 0\nnr_active_file 0\nworkingset_refault_anon 0\nworkingset_refault_file {}\nworkingset_activate_anon 0\nworkingset_activate_file {}\nworkingset_restore_anon 0\nworkingset_restore_file {}\nnr_dirty 0\nnr_writeback 0\nnr_shmem {}\npgpgin {}\npgpgout {}\npswpin {}\npswpout {}\npgfault {}\npgmajfault {}\npgfree 0\nthp_fault_alloc {}\nthp_fault_fallback {}\nthp_split_pmd {}\nthp_collapse_alloc {}\n",
+                    "nr_free_pages {}\nnr_inactive_anon 0\nnr_active_anon 0\nnr_inactive_file 0\nnr_active_file 0\nworkingset_refault_anon 0\nworkingset_refault_file {}\nworkingset_activate_anon 0\nworkingset_activate_file {}\nworkingset_restore_anon 0\nworkingset_restore_file {}\nnr_dirty 0\nnr_writeback 0\nnr_shmem {}\npgpgin {}\npgpgout {}\npswpin {}\npswpout {}\npgfault {}\npgmajfault {}\npgfree 0\nthp_fault_alloc {}\nthp_fault_fallback {}\nthp_split_pmd {}\nthp_collapse_alloc {}\nswap_ra {}\nswap_ra_hit {}\n",
                     free,
                     ws[0],
                     ws[1],
@@ -1063,7 +1063,9 @@ impl ProcInode {
                     thp[0],
                     thp[1],
                     thp[2],
-                    crate::vm::collapse::counts().0
+                    crate::vm::collapse::counts().0,
+                    crate::swap::RA.load(Relaxed),
+                    crate::swap::RA_HIT.load(Relaxed),
                 )
             }
             Node::Loadavg => {

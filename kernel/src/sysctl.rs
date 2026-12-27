@@ -507,6 +507,7 @@ pub static TABLE: &[Entry] = &[
             Ok(crate::commit::RATIO.store(0, Ordering::Relaxed))
         }),
     },
+    Entry { path: "vm/page-cluster", get: || format!("{}", crate::swap::PAGE_CLUSTER.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::swap::PAGE_CLUSTER.store(num(s, 0, 31)?, Ordering::Relaxed))) },
     // 0 から 200 (Linux の MAX_SWAPPINESS)
     Entry {
         path: "vm/swappiness",

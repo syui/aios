@@ -15,8 +15,8 @@
 // ディスクを待つあいだ、大きなロックは持たない。PTE から外したページは、書き終わるまで、スロットごとの置き場 (CACHE: Linux の
 // swap cache) が持つ:
 //   書く      vm.rs の swap_out が置き (put)、カーネルのスレッド kswapd0 が、つづいたスロットをまとめて (RUN ページまで)、
-//             眠って待って書き、終わったら放す。そのあいだに触れた人は、置き場のページをそのまま写す (find)
-//   読む      フォルトの前に (vm.rs の read_first)、まわりのスロット (CLUSTER。Linux の page_cluster) といっしょに、眠って
+//             眠って待って書き、終わったら放す。並べて受けとれるディスク (NVMe、SATA、virtio) なら、何人かで (block::lanes)。そのあいだに触れた人は、置き場のページをそのまま写す (find)
+//   読む      フォルトの前に (vm.rs の read_first)、まわりのスロット (window。Linux の swapin_nr_pages) といっしょに、眠って
 //             待って読み、置き場に置く (load)。写されないまま READY_MAX をこえたものと、足りないとき (shrink) は、捨てる
 //   待つ      空くのを待つ人は wait_out (眠る)。フォルトは、ページ表から手をはなして外で (vm.rs の fault_page_awake)。眠れない
 //             ところ (ほかの人のメモリに触れるとき、fork のとちゅう) で取れなければ、書いていないものを、その場で書く (push_now)。
@@ -32,7 +32,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 pub const MAX_AREAS: usize = 4;
 
@@ -40,8 +40,8 @@ pub const MAX_AREAS: usize = 4;
 const RUN: usize = 256;
 /// 書き終わるのを待つページの上限 (4 MiB)
 const ROOM: usize = 1024;
-/// いちどに読むページの数 (Linux の page_cluster の 3)
-const CLUSTER: u64 = 8;
+/// いちどに読むページの数の上限 (Linux の page_cluster: 2 の何乗か。既定は 3)
+pub static PAGE_CLUSTER: AtomicUsize = AtomicUsize::new(3);
 /// 読んだまま、まだ写していないページの上限
 const READY_MAX: usize = 512;
 
@@ -104,6 +104,8 @@ enum State {
 struct Held {
     page: *mut u8,
     state: State,
+    /// 先読みしたもので、まだだれも使っていない
+    ahead: bool,
 }
 
 static CACHE: Bkl<BTreeMap<Slot, Held>> = Bkl::new(BTreeMap::new());
@@ -113,7 +115,8 @@ static READY: Bkl<VecDeque<Slot>> = Bkl::new(VecDeque::new());
 static HAND: Bkl<Slot> = Bkl::new(0);
 /// Queued と Writing の数
 static OUT: AtomicUsize = AtomicUsize::new(0);
-static KSWAPD: AtomicU32 = AtomicU32::new(0);
+/// kswapd のスレッドの数
+static KSWAPD: AtomicUsize = AtomicUsize::new(0);
 
 /// kswapd0 の眠るところと、書き終わりや読み終わりを待つところ
 fn work_chan() -> usize {
@@ -216,8 +219,13 @@ pub fn on(src: Source, name: String) -> Result<(), i64> {
         // 見出しを読んでいるあいだに、ほかの人が
         return Err(-EBUSY);
     }
-    if KSWAPD.load(Relaxed) == 0 {
-        KSWAPD.store(crate::proc::kthread(b"kswapd0", kswapd).ok_or(-ENOMEM)?, Relaxed);
+    // ディスクが並べて受けとれるだけ (少なくとも 1 人)
+    while KSWAPD.load(Relaxed) < block::lanes(&a.part) {
+        match crate::proc::kthread(if KSWAPD.load(Relaxed) == 0 { b"kswapd0" } else { b"kswapd0-io" }, kswapd) {
+            Some(_) => KSWAPD.fetch_add(1, Relaxed),
+            None if KSWAPD.load(Relaxed) == 0 => return Err(-ENOMEM),
+            None => break,
+        };
     }
     if let Some(f) = swap_file(&a) {
         f.set_swapfile(true);
@@ -269,7 +277,7 @@ fn unuse(i: usize) -> Result<(), i64> {
                 while let Some(&lo) = slots.first() {
                     let n = (1..slots.len().min(RUN / 4)).find(|&k| slots[k] != lo + k as u64 || !follows(slots[k])).unwrap_or(slots.len().min(RUN / 4));
                     if slots[..n].iter().all(|&s| on_disk(s)) {
-                        fetch(lo, lo + n as u64);
+                        fetch(lo, lo + n as u64, None);
                     } else {
                         slots[..n].iter().for_each(|&s| load(s));
                     }
@@ -410,6 +418,9 @@ fn sector_of(a: &Area, slot: Slot) -> u64 {
 /// スワップから読んだページと書いたページの数 (/proc/vmstat の pswpin、pswpout)
 pub static PSWPIN: AtomicU64 = AtomicU64::new(0);
 pub static PSWPOUT: AtomicU64 = AtomicU64::new(0);
+/// 先読みしたページの数と、そのうち使われたもの (swap_ra、swap_ra_hit)
+pub static RA: AtomicU64 = AtomicU64::new(0);
+pub static RA_HIT: AtomicU64 = AtomicU64::new(0);
 
 /// スロットからページ (カーネルの仮想アドレス) へ、眠らずに読む (置き場にないもの: find)
 pub fn read(slot: Slot, page: *mut u8) -> Result<(), i64> {
@@ -429,7 +440,7 @@ pub fn has_room() -> bool {
 /// 置き場に 1 つ。スロットの参照を 1 つふやし、ページの参照は渡してもらう
 fn hold(slot: Slot, page: *mut u8, state: State) {
     dup(slot);
-    if let Some(h) = CACHE.get().insert(slot, Held { page, state }) {
+    if let Some(h) = CACHE.get().insert(slot, Held { page, state, ahead: false }) {
         println!("swap: slot {:#x} was held already", slot);
         kalloc::put(h.page);
         free(slot);
@@ -481,9 +492,9 @@ pub fn put(slot: Slot, page: *mut u8) {
     hold(slot, page, State::Queued);
 }
 
-/// kswapd0 を起こす
+/// kswapd を 1 人起こす。その人が、書くものを 1 つ取ったら、もう 1 人を (書くものがなければ、そこで止まる)
 pub fn kick() {
-    crate::proc::wakeup(work_chan());
+    crate::proc::wakeup_one(work_chan());
 }
 
 /// 追い出しているものが書き終わるのを、すこし待つ (何も借りていないところから。眠る)。待つものがないか、殺されたなら false
@@ -557,6 +568,7 @@ extern "C" fn kswapd() -> ! {
             crate::proc::sleep_nointr(work_chan());
             continue;
         };
+        kick();
         let pages: Vec<*mut u8> = run.iter().map(|r| r.1).collect();
         let r = block::write_pages_wait(&part, sector, &pages, PGSIZE);
         PSWPOUT.fetch_add(run.len() as u64, Relaxed);
@@ -569,7 +581,13 @@ extern "C" fn kswapd() -> ! {
 
 /// 置き場にある slot のページと、それをそのまま自分のものにしてよいか (ほかに slot を使う人がいない)
 pub fn find(slot: Slot) -> Option<(*mut u8, bool)> {
-    let h = CACHE.get().get(&slot).filter(|h| h.state != State::Reading)?;
+    let h = CACHE.get().get_mut(&slot).filter(|h| h.state != State::Reading)?;
+    if core::mem::take(&mut h.ahead) {
+        RA_HIT.fetch_add(1, Relaxed);
+        if let Some(p) = crate::proc::try_current() {
+            p.swapin.hits += 1;
+        }
+    }
     Some((h.page, area(slot)?.refs.get(slot as u32 as usize)? == &2))
 }
 
@@ -601,6 +619,24 @@ fn follows(s: Slot) -> bool {
     s as u32 > 0 && area(s).is_some_and(|a| sector_of(a, s) == sector_of(a, s - 1) + SECTORS)
 }
 
+/// slot といっしょに読むかたまりのページの数 (Linux の swapin_nr_pages)。先読みしたものが使われていれば広げ、使われていなければ、前に読んだ
+/// ものの隣りなら 2 つ、飛び飛びなら 1 つだけ。急には縮めない。Linux は機械に 1 つ (回らないディスクなら、VMA ごと) の覚えで、
+/// ここではスレッドごと: 前は、いつも 8 つ読んだので、飛び飛びにさわる人は、使わないページを 7 つずつ読んでは捨てた
+fn window(slot: Slot) -> u64 {
+    let most = 1u32 << PAGE_CLUSTER.load(Relaxed).min(5);
+    let w = &mut crate::proc::current().swapin;
+    let hits = core::mem::take(&mut w.hits);
+    let n = match hits {
+        0 if w.prev.iter().any(|&p| p.abs_diff(slot) == 1) => 2,
+        0 => 1,
+        h => (h + 2).next_power_of_two().max(4),
+    };
+    w.prev.rotate_right(1);
+    w.prev[0] = slot;
+    w.win = n.min(most).max((w.win / 2).min(most));
+    w.win as u64
+}
+
 /// slot を、眠って待って置き場に読む (何も借りていないところから。フォルトの前に)。足りていれば、まわりのスロットも
 /// (Linux の swap_cluster_readahead)。読めなければ何もしない: フォルトがまた読んで、しくじりを知る
 pub fn load(slot: Slot) {
@@ -615,15 +651,16 @@ pub fn load(slot: Slot) {
         return;
     }
     let (mut lo, mut hi) = (slot, slot + 1);
-    if kalloc::nfree() > kalloc::wmark_high() + CLUSTER as usize {
-        while lo % CLUSTER != 0 && on_disk(lo - 1) && follows(lo) {
+    let n = window(slot);
+    if n > 1 && kalloc::nfree() > kalloc::wmark_high() + n as usize {
+        while lo % n != 0 && on_disk(lo - 1) && follows(lo) {
             lo -= 1;
         }
-        while hi % CLUSTER != 0 && on_disk(hi) && follows(hi) {
+        while hi % n != 0 && on_disk(hi) && follows(hi) {
             hi += 1;
         }
     }
-    fetch(lo, hi);
+    fetch(lo, hi, Some(slot));
 }
 
 /// load の、置くページを渡してもらうもの (メモリが足りなくて、load がページをとれなかったとき)。読めなければ Err
@@ -646,8 +683,8 @@ pub fn load_to(slot: Slot, page: *mut u8) -> Result<(), i64> {
     r
 }
 
-/// [lo, hi) のスロット (どれも on_disk で、ディスクの上でつづいている) を、眠って待って置き場に読む
-fn fetch(lo: Slot, hi: Slot) {
+/// [lo, hi) のスロット (どれも on_disk で、ディスクの上でつづいている) を、眠って待って置き場に読む。want があれば、ほかは先読み
+fn fetch(lo: Slot, hi: Slot, want: Option<Slot>) {
     let Some(a) = area(lo) else { return };
     let mut buf: Vec<u8> = Vec::new();
     if buf.try_reserve_exact((hi - lo) as usize * PGSIZE).is_err() {
@@ -661,6 +698,14 @@ fn fetch(lo: Slot, hi: Slot) {
             return;
         };
         hold(s, page, State::Reading);
+        if want.is_some_and(|w| w != s)
+            && let Some(h) = CACHE.get().get_mut(&s)
+        {
+            h.ahead = true;
+        }
+    }
+    if want.is_some() {
+        RA.fetch_add(hi - lo - 1, Relaxed);
     }
     let (part, sector) = (a.part, sector_of(a, lo));
     let r = block::read_sleep(&part, sector, &mut buf);

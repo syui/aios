@@ -2,8 +2,9 @@
 # 1 つの fsync が、離れたところへの書きを、いくつも並べて出すか (test/widewrite.c、kernel/src/blkq.rs の many)。x86_64 のカーネルを QEMU で、
 # 書きに 1 回 MS ms かかるが、いくつでもいっしょにできるディスク (この中の小さな NBD のサーバー) につないで: virtio-blk、NVMe、SATA、
 # USB のストレージ
-#   python3 test/widewrite.py [virtio] [nvme] [sata] [usb]     先に python3 test/x86-vm.py build (busybox)
+#   python3 test/widewrite.py [virtio] [nvme] [sata] [usb] [swap]     先に python3 test/x86-vm.py build (busybox)
 #     AIOS_KERNEL に ELF があればそれを。しくじった数を終了コードで
+# swap は、スワップへの追い出し (test/swapwide.c。virtio-blk で)。何も書かなければ、みな
 # 見るもの: 並んだ数 (USB の BOT は、決まりで 1 つずつ。ほかは 4 つより多く、16 まで)、FLUSH が、出した書きのみな終わる前に出ないこと
 # (data=ordered: 中身がディスクに着く前に、それを指すものをコミットしない)、中身
 import importlib.util
@@ -29,10 +30,10 @@ INIT = """#!/bin/sh
 export PATH=/bin
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t tmpfs tmpfs /tmp
 mkdir -p /w; sync
-/t/widewrite /w %d
+/t/%s
 echo "latecut: done"
 poweroff -f
-""" % ROUNDS
+"""
 
 
 class Disk:
@@ -107,13 +108,14 @@ class Disk:
 
 
 def main():
-    names = sys.argv[1:] or list(fw.DEVS)
+    names = sys.argv[1:] or [*fw.DEVS, "swap"]
     os.makedirs(out, exist_ok=True)
     kernel, bad = vm.kernel(), 0
-    lc.out, lc.INIT = out, INIT
-    img = lc.build("widewrite", junk=0)
+    lc.out = out
     for n in names:
-        dev, root = fw.DEVS[n]
+        prog, dev, root = ("swapwide", *fw.DEVS["virtio"]) if n == "swap" else ("widewrite", *fw.DEVS[n])
+        lc.INIT = INIT % (prog + " /w" + ("" if n == "swap" else " %d" % ROUNDS))
+        img = lc.build(prog, junk=0)
         disk, sock = os.path.join(out, "disk.img"), os.path.join("/tmp", "widewrite-%d" % os.getpid())
         shutil.copy(img, disk)
         d = Disk(sock, disk)
@@ -127,6 +129,12 @@ def main():
         os.unlink(sock)
         os.remove(disk)
         open(os.path.join(out, n + ".log"), "w").write(text)
+        if n == "swap":
+            took = re.findall(r"^round \d+: (\d+) ms", text, re.M)
+            ok = "swapwide: 0 bad" in text and 4 < d.most <= 16
+            print("%s swap: %d writes at once, %s ms%s" % ("ok" if ok else "FAIL", d.most, " ".join(took), "" if "swapwide: 0 bad" in text else ": " + " / ".join(text.strip().split("\n")[-3:])), flush=True)
+            bad += not ok
+            continue
         took = [int(x) for x in re.findall(r"pages apart: (\d+) ms", text)]
         ok = "widewrite: 0 failed" in text and len(took) == ROUNDS and not d.early and (d.most == 1 if n == "usb" else 4 < d.most <= 16)
         print("%s %s: %d writes at once, fsync took %s ms, %d flushes before the writes ended%s" % (

@@ -761,6 +761,14 @@ impl Files {
     }
 }
 
+/// スワップの先読みの覚え (スレッドごと。swap.rs の window): 先読みしたもののうち、使った数、前の数、前に読んだスロット
+#[derive(Clone, Copy)]
+pub struct Swapin {
+    pub hits: u32,
+    pub win: u32,
+    pub prev: [u64; 4],
+}
+
 /// Proc::cred_work の印
 pub const CRED_SECCOMP: u8 = 1;
 pub const CRED_SANDBOX: u8 = 2;
@@ -1076,6 +1084,8 @@ pub struct Proc {
     pub iocg: u16,
     /// io.max の上限をこえて読み書きした: ユーザーへ戻るときに、この時刻 (起動からの ns) まで待つ (blkcg::wait)
     pub io_until: u64,
+    /// スワップの先読みの数を決めるもの (swap.rs の window)
+    pub swapin: Swapin,
     /// さいごに汚した ext4 のブロック (blkcg::dirtied: つづきか) と、いま書いているのは汚したときに数えたものか (blkcg::paid)
     pub io_dirtied: u64,
     pub io_paid: bool,
@@ -1417,6 +1427,7 @@ impl Proc {
         kstack_memcg: 0,
         iocg: 0,
         io_until: 0,
+        swapin: Swapin { hits: 0, win: 0, prev: [0; 4] },
         io_dirtied: 0,
         io_paid: false,
         freezing: false,
