@@ -173,7 +173,7 @@ def run(args):
                 n = buf.index(b"\n", shown)
                 line = buf[shown:n].decode(errors="replace")
                 shown = n + 1
-                if re.match(r"(ok|FAIL) [\w-]+|x86-vm:|ctests:|sysdiff-ci:|smp:|panic|borrowed: |  ", line):
+                if re.match(r"(ok|FAIL) [\w-]+|x86-vm:|ctests:|slow:|sysdiff-ci:|smp:|panic|borrowed: |  ", line):
                     print(line, flush=True)
             if b"\nx86-vm: done\n" in buf:
                 break

@@ -38,7 +38,7 @@ run)
   [ $# -gt 1 ] && shift && TESTS="$*"
   dir=/tmp/ctests
   mkdir -p "$dir" && cd "$dir" || exit 2
-  fail=0 seen=0
+  fail=0 seen=0 slow=
   for t in $TESTS; do
     # 前のテストで落ちたものの記録 (aios crash) を、aiosd はあとから書く。空きのブロックや inode を数えるテスト (fullroot、fsfull、
     # orphan など) がそれを自分のもれと見ないように、いちばん新しいものが残るまで待つ (10 秒まで。同じものは 2 度待たない)
@@ -163,8 +163,9 @@ run)
     # closewatch (リースと見張りを置くのと、大きなロックなしの close) も ext4 (ホーム) で。カーネルのログも見るので root で
     closewatch) cmd="sudo -n ./$t $HOME 5" ;;
     # forkmap (fork と、写しているファイルの fsync / 穴あけ / 切りつめ) は ext4 で
-    # cutmap (たくさん写しているファイルの穴あけと切りつめ) も
-    forkmap | cutmap) cmd="./$t $HOME" ;;
+    forkmap) cmd="./$t $HOME" ;;
+    # cutmap (たくさん写しているファイルの穴あけと切りつめ) も。まちがっていれば 1 度めで見える。KVM のない QEMU では 1 回 1.5 秒
+    cutmap) cmd="./$t $HOME 8" ;;
     # togglerace (大きなロックなしの道と、それを止める印を付けたり外したりする人) も
     togglerace) cmd="sudo -n ./$t $HOME 8" ;;
     # リースと、大きなロックなしの open がぶつかるとき (6 つの組を 1 秒ずつ)
@@ -274,6 +275,7 @@ run)
     ( sleep 290 & echo $! > "$t.dog"; wait $! && grep "\"name\":\"$t\"" /proc/ai/threads > "$t.hang" 2>/dev/null ) &
     # (sudo のものは、timeout も root で: root になったものは、ほかの人には殺せない)
     case $cmd in "sudo -n "*) cmd="sudo -n timeout 300 ${cmd#sudo -n }" ;; *) cmd="timeout 300 $cmd" ;; esac
+    began=$(date +%s)
     if $cmd > "$t.out" 2>&1 && { [ -z "$root" ] || sudo -n timeout 300 ${root#sudo -n } >> "$t.out" 2>&1; }; then
       echo "ok $t"
       # 通っても見せたいもの
@@ -287,7 +289,11 @@ run)
       fail=$((fail + 1))
     fi
     kill "$(cat "$t.dog" 2>/dev/null)" 2>/dev/null
+    took=$(($(date +%s) - began))
+    [ $took -lt 10 ] || slow="$slow $t $took"
   done
+  # 10 秒より長くかかったもの (名前 秒): CI の時間切れに近づいたときに、どれをみじかくするか
+  [ -z "$slow" ] || echo "slow:$slow"
   echo "ctests: $fail failed"
   [ "$fail" = 0 ]
   ;;

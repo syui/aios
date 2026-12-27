@@ -174,6 +174,10 @@ static void files(int root, int long_, int power) {
     sync();
     kill(tick, SIGKILL), waitpid(tick, 0, 0);
     printf("deadusb: the others waited %d ms at most\n", (int)(*gap * 1000));
+    // aios なら、カーネルが大きなロックを持ったままだったか (なければ、止まったのは QEMU: 装置のリセットは、だまった読み書きの終わりを待つ)
+    FILE *f = fopen("/proc/bkl", "r");
+    for (char l[1000]; f && fgets(l, sizeof l, f);) if (strstr(l, "放さずに持ちつづけた") || strstr(l, "眠らずに待った")) printf("deadusb: held: %s", l);
+    if (f) fclose(f);
     if (!root && umount(d)) bad++, printf("deadusb: umount: %s\n", strerror(errno));
     printf("deadusb: files: %d failed in %d ms\n", bad, (int)((now() - t) * 1000));
 }
