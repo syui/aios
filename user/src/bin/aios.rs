@@ -320,7 +320,6 @@ fn send(req: serde_json::Value, as_json: bool) {
     std::process::exit(if r["ok"] == true { 0 } else { 1 });
 }
 
-/// aios diff: そろえる手順 (動かさない)
 /// aios tune NAME=V1,V2,... [-n N] [--apply] [--json] -- CMD...
 /// sysctl の値ごとに CMD を N 回動かして、かかった時間のまんなか (ms) でくらべる
 fn tune(args: &[String]) {
@@ -352,6 +351,19 @@ fn tune(args: &[String]) {
         die("no values".into());
     }
     let orig = sysctl::get(name).unwrap_or_else(|e| die(e));
+    // とちゅうで止められても (Ctrl-C など)、元の値に戻してから終わる (動かしている CMD では、exec でふつうにもどる)
+    static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    extern "C" fn stop(_: libc::c_int) {
+        STOPPED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: stop は印を立てるだけ
+        unsafe {
+            if libc::signal(sig, stop as *const () as libc::sighandler_t) == libc::SIG_IGN {
+                libc::signal(sig, libc::SIG_IGN);
+            }
+        }
+    }
     let mut rows = Vec::new();
     for v in &vals {
         if let Err(e) = sysctl::set(name, v) {
@@ -363,8 +375,12 @@ fn tune(args: &[String]) {
         for _ in 0..n {
             let t0 = std::time::Instant::now();
             let st = std::process::Command::new("sh").arg("-c").arg(&cmd).stdout(std::process::Stdio::null()).status();
-            if !st.is_ok_and(|s| s.success()) {
+            let stopped = STOPPED.load(std::sync::atomic::Ordering::Relaxed);
+            if stopped || !st.is_ok_and(|s| s.success()) {
                 let _ = sysctl::set(name, &orig);
+                if stopped {
+                    die(format!("stopped; back to {} = {}", name, orig));
+                }
                 die(format!("the command failed with {}={}", name, v));
             }
             ms.push(t0.elapsed().as_millis() as u64);
@@ -405,6 +421,7 @@ fn tune(args: &[String]) {
     }
 }
 
+/// aios diff: そろえる手順 (動かさない)
 fn diff() {
     let cfg = match config::load(config::PATH) {
         Ok(c) => c,
