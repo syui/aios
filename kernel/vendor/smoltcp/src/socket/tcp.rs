@@ -1364,8 +1364,8 @@ impl<'a> Socket<'a> {
     }
 
     /// aios: data went out (Linux's tcp_cwnd_validate): remember whether the window was all used in this round trip,
-    /// else the most that was out, so that it grows only while it is used
-    fn cwnd_validate(&mut self, mss: usize) {
+    /// else the most that was out, so that it grows only while it is used, and shrinks when it is not
+    fn cwnd_validate(&mut self, now: Instant, mss: usize) {
         let packets_out = self.packets_out(mss);
         let limited = self.packets_in_flight(mss) >= self.cwnd.cwnd;
         let w = &mut self.cwnd;
@@ -1377,6 +1377,9 @@ impl<'a> Socket<'a> {
             w.max_packets_out = packets_out;
             w.usage_seq = self.aios.snd_max;
         }
+        let open = !self.recovering && !w.loss && w.sacked_out == 0 && self.board.is_empty() && !self.tx_buffer.is_full();
+        let rto = self.rtte.retransmission_timeout().total_millis();
+        w.starved(packets_out, congestion::ms(now), rto, open);
     }
 
     /// aios: measure the round trip and how much the application reads in one (called when data has arrived).
@@ -3976,7 +3979,7 @@ impl<'a> Socket<'a> {
                 .on_send(cx.now(), repr.seq_number + segment_len);
         }
         if plen > 0 {
-            self.cwnd_validate(mss);
+            self.cwnd_validate(cx.now(), mss);
             if self.recovering {
                 self.cwnd.out += 1;
             }

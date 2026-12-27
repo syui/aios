@@ -111,13 +111,15 @@ padding (Pad1 と PadN) は続けて 7 バイトまでで中は 0、ほかのオ
 Linux に同じことをする。
 
 まだ: 相手の MAC をまだ知らないときの RST と echo の答え
-(Linux は arp_queue で待たせる。aios は捨てて、次のものから)。送らないあいだに窓をちぢめること
-(tcp_cwnd_application_limited)、送る間隔をあけること (Linux の fq の pacing)。
+(Linux は arp_queue で待たせる。aios は捨てて、次のものから)。送る間隔をあけること
+(Linux の fq の pacing)。
 
 輻輳制御は Linux の CUBIC と同じ式 (kernel/vendor/smoltcp の congestion/cubic.rs) で、slow start は HyStart で終わる: 1 往復ぶんの ACK が往復の
 半分より長くつづけて来るか、往復の時間が 8 分の 1 (4〜16 ms) のびたら、倍々にふやすのをやめる。往復の時間は、1 往復に 1 度 µs で測る
 ものと、ACK ごとの TCP の timestamp (ms) から。前は落ちるまでふやしたので、道のためおき場があふれて、まとめて落ちた: 80 Mbit/s、
 往復 40 ms、ためおき場 400 個の道 (smoltcp のテストの far_link) で 20 MB を送ると、送りなおしが 1938 → 44 個、2 度届くものが 130 → 0 個。
+窓を使いきらないまま RTO がすぎるたびに、窓を、使っていたところまで半分ずつちぢめる (tcp_cwnd_application_limited): すこしずつしか送らない人が、
+むかし大きくした窓で、急にまとめて出さないように。
 
 この機械の中どうしの TCP を閉じたあとの TIME_WAIT (60 秒) は、同じ組 (番地とポート) に 1 つ、全部で net.ipv4.tcp_max_tw_buckets まで
 (既定は Linux と同じく RAM 256 KiB に 1 つほど。4 GiB で 16384)。こえた分は、残らずに終わる (inet.rs の WAITS、test/timewait.c)。

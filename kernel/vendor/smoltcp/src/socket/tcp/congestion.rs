@@ -31,6 +31,10 @@ pub(super) struct Window {
     pub is_cwnd_limited: bool,
     pub max_packets_out: u32,
     pub usage_seq: Option<TcpSeqNumber>,
+    /// Linux's snd_cwnd_used and snd_cwnd_stamp: the most that was out since the window was last all used, or last looked
+    /// at, and when that was (ms)
+    pub used: u32,
+    pub stamp: Option<u64>,
     /// Linux's sacked_out for a peer without SACK (tcp_add_reno_sack): the duplicate ACKs, each a segment that left
     pub sacked_out: u32,
     /// In Linux's TCP_CA_Loss: sending again after the timer ran out
@@ -52,6 +56,8 @@ impl Window {
             is_cwnd_limited: false,
             max_packets_out: 0,
             usage_seq: None,
+            used: 0,
+            stamp: None,
             sacked_out: 0,
             loss: false,
             prior: 0,
@@ -148,6 +154,34 @@ impl Window {
             cwnd >>= 1;
         }
         self.cwnd = cwnd.max(restart);
+        self.used = 0;
+        self.stamp = None;
+    }
+
+    /// The end of Linux's tcp_cwnd_validate, and tcp_cwnd_application_limited (RFC 2861): `packets_out` are out at `now`
+    /// (ms). Not all of the window was used for an RTO: go half the way down to what was, as nobody knows whether the path
+    /// still holds the rest. `open`: nothing is missing, and the application does not wait for room (Linux's TCP_CA_Open
+    /// and SOCK_NOSPACE).
+    pub fn starved(&mut self, packets_out: u32, now: u64, rto: u64, open: bool) {
+        let since = *self.stamp.get_or_insert(now);
+        if self.is_limited() {
+            self.used = 0;
+            self.stamp = Some(now);
+            return;
+        }
+        self.used = self.used.max(packets_out);
+        if now.saturating_sub(since) < rto {
+            return;
+        }
+        if open {
+            let used = self.used.max(INIT_CWND);
+            if used < self.cwnd {
+                self.ssthresh = self.current_ssthresh();
+                self.cwnd = (self.cwnd + used) >> 1;
+            }
+            self.used = 0;
+        }
+        self.stamp = Some(now);
     }
 }
 
@@ -328,6 +362,33 @@ mod test {
         assert_eq!(w.cwnd, 18 + 6);
         w.reduce(69, 9, true);
         assert_eq!(w.cwnd, 70);
+    }
+
+    #[test]
+    fn a_window_not_used() {
+        let mut w = Window::new();
+        (w.cwnd, w.ssthresh, w.max_packets_out) = (100, 50, 3);
+        w.starved(3, 1000, 200, true);
+        w.starved(20, 1100, 200, true);
+        assert_eq!(w.cwnd, 100);
+        // An RTO with at most 20 out
+        w.starved(3, 1200, 200, true);
+        assert_eq!((w.cwnd, w.ssthresh), (60, 75));
+        // The next one with 3 out, which counts as the initial window
+        w.starved(3, 1399, 200, true);
+        assert_eq!(w.cwnd, 60);
+        w.starved(3, 1400, 200, true);
+        assert_eq!((w.cwnd, w.ssthresh), (35, 75));
+        // The application waits for room
+        w.starved(3, 1600, 200, false);
+        assert_eq!(w.cwnd, 35);
+        // All used: from here on again
+        w.is_cwnd_limited = true;
+        w.starved(35, 1750, 200, true);
+        w.is_cwnd_limited = false;
+        (w.ssthresh, w.max_packets_out) = (30, 3);
+        w.starved(3, 1900, 200, true);
+        assert_eq!(w.cwnd, 35);
     }
 
     #[test]
