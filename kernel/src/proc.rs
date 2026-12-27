@@ -4105,6 +4105,10 @@ fn exit_status(status: i32) -> ! {
         }
         let p = current();
         exit_files(p);
+        // アドレス空間も、ここで離れる (Linux の exit_mm)。さいごのスレッドなら、写しで書いたものを書き出すのに眠ることがある。前は
+        // スケジューラがスロットを空けるときまで持っていて、ページで持たないファイルシステム (FUSE、vfat、小さなブロックの ext4) の
+        // 書き出しが、いまのプロセスのないところで始まり、カーネルが panic した
+        drop_mm(p);
         uncharge_kstack(p);
         p.xstatus = find(p.tgid).and_then(|l| l.group_exit).unwrap_or(status);
         // ptrace されていれば、終わりを tracer に知らせ、受けとるまでゾンビで残る (Linux の exit_notify。tracer が SIGCHLD を
@@ -4117,10 +4121,6 @@ fn exit_status(status: i32) -> ! {
                 }
                 None => p.ptracer = 0,
             }
-        }
-        if p.ptracer != 0 {
-            // アドレス空間は残さない
-            drop_mm(p);
         }
         p.state = State::Zombie;
         recount(p);

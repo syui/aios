@@ -2,11 +2,14 @@
 // 同じ中身が見えるか (Linux と同じ答え)。mapmix.c のほか、mapmix.c を動かせない小さな VM の badext.c と fatfull.c も使う
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define MIX_MAX (64 << 10)
@@ -49,7 +52,41 @@ static int mix_look(struct mix *m) {
   return ok;
 }
 
-// しくじった数 (0 か 1: はじめの食いちがいでやめる)
+static volatile int mix_spin;
+static void *mix_late(void *forever) {
+  while (forever) mix_spin = 1;
+  usleep(20000);
+  syscall(SYS_exit, 0);
+  return 0;
+}
+
+// 写しに書いたまま、はじめのスレッドが先に終わり、ほかのスレッドが最後に終わる: 書いたものがファイルに残るか
+static int mix_last(const char *path, int forever) {
+  int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600), st = 0;
+  static unsigned char b[3 * MIX_PG];
+  memset(b, 'a', sizeof b);
+  if (fd < 0 || write(fd, b, sizeof b) != sizeof b) return printf("FAIL mapmix %s: %s\n", path, strerror(errno)), 1;
+  pid_t k = fork();
+  if (!k) {
+    pthread_t t;
+    unsigned char *m = mmap(NULL, sizeof b, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) _exit(1);
+    m[1] = 'y', m[2 * MIX_PG + 5] = 'z';
+    close(fd);
+    if (pthread_create(&t, 0, mix_late, forever ? "" : 0)) _exit(2);
+    while (forever && !mix_spin) usleep(100);
+    if (forever) _exit(0);
+    syscall(SYS_exit, 0);
+  }
+  waitpid(k, &st, 0);
+  fsync(fd);
+  int ok = !st && pread(fd, b, sizeof b, 0) == sizeof b && b[0] == 'a' && b[1] == 'y' && b[2 * MIX_PG + 5] == 'z';
+  if (!ok) printf("FAIL mapmix %s: the last thread left: status %x, %c %c %c\n", path, st, b[0], b[1], b[2 * MIX_PG + 5]);
+  close(fd), unlink(path);
+  return !ok;
+}
+
+// しくじった数
 static int mapmix(const char *dir, unsigned seed, int ops) {
   static struct mix mix;
   struct mix *m = &mix;
@@ -121,5 +158,6 @@ static int mapmix(const char *dir, unsigned seed, int ops) {
   ok = ok && mix_same(m, "read", m->got, 0, n);
   close(m->fd);
   unlink(path);
+  for (int i = 0; ok && i < 4; i++) ok = !mix_last(path, i & 1);
   return !ok;
 }

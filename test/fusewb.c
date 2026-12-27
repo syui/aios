@@ -19,6 +19,7 @@
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "mapmix.h"
 
 static int bad, dev;
 #define CHECK(x, ...) do { if (!(x)) { bad++; printf("FAIL %d: ", __LINE__); printf(__VA_ARGS__); printf(" (errno %d)\n", errno); fflush(stdout); } } while (0)
@@ -217,6 +218,14 @@ static void waits(int map) {
   slow = 0;
 }
 
+// 写しに書いたものが、最後に終わるスレッドといっしょに消えず、サーバーにとどくか
+static void lasts(void) {
+  for (int i = 0; i < 6; i++) {
+    CHECK(!mix_last(p, i & 1), "the last thread (writeback %d)", wb);
+    CHECK(store[1] == 'y' && store[8197] == 'z', "the server has %c %c (writeback %d)", store[1], store[8197], wb);
+  }
+}
+
 int main(void) {
   char b[4097] = { 0 }, c;
   if (unshare(CLONE_NEWNS) || mount("none", "/", 0, MS_REC | MS_PRIVATE, 0)) return perror("unshare"), 2;
@@ -245,6 +254,7 @@ int main(void) {
   many(0);
   waits(0);
   waits(1);
+  lasts();
   down();
   wb = 0;
   size = 100;
@@ -252,6 +262,7 @@ int main(void) {
   many(1);
   many(0);
   waits(1);
+  lasts();
   down();
   // 大きさは 5000 と言うのに、中身は 100
   size = 100;

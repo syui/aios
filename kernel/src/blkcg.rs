@@ -363,7 +363,7 @@ pub fn paid<T>(f: impl FnOnce() -> T) -> T {
 /// ディスク disk のファイルに書くまえに (何も借りていないところ): 入れものが、もう 1 スライスより多く先まで使っていれば、そこまで待つ。1 度の大きな write
 /// が、上限よりずっと多く汚さないように (Linux の balance_dirty_pages)
 pub fn pace(disk: u8) {
-    if crate::proc::current().io_paid || !crate::proc::may_throttle() {
+    if !crate::proc::may_throttle() || crate::proc::current().io_paid {
         return;
     }
     let limit = |b: &Blkg, k: usize, max| if b.lim[k].load(Relaxed) < max { b.next[k].load(Relaxed) } else { 0 };
