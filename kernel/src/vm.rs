@@ -1084,7 +1084,7 @@ pub fn file_writing(id: (usize, u64)) {
 
 /// write_fast の数: [0] 書いた、ふつうの道へ行ったわけ: [1] 許しがない・古い、[2] 大きさの外かページが表にない、
 /// [3] ユーザーのページが写っていない、[4] 書いたページの列が長いか古い (ファイルシステムに書き出させる)。/proc/bkl に出す
-pub static WRITE_FAST: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+pub static WRITE_FAST: crate::cell::Tally<5> = crate::cell::Tally::new();
 
 /// IN_MODIFY の見張りが置かれるたびに増える: それより前の write_fast の許しは使わない
 static WRITE_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -1144,7 +1144,7 @@ pub fn write_fast(pt: &PageTable, id: (usize, u64), off: usize, va: usize, len: 
     let end = off.checked_add(len)?;
     // ユーザーのところが写っていなければ、ページにさわる前にふつうの道へ (フォルトで写す)
     if !pt.readable_nofault(va, len) {
-        WRITE_FAST[3].fetch_add(1, Ordering::Relaxed);
+        WRITE_FAST.count(3);
         return None;
     }
     // ext4 の時刻も粗い時計: 進んでいなければ、ふつうの道が書いても時刻は変わらない (時計は読まない)
@@ -1166,16 +1166,16 @@ pub fn write_fast(pt: &PageTable, id: (usize, u64), off: usize, va: usize, len: 
         let c = &mut *g;
         let ok = c.permits.get(&id).is_some_and(|w| w.at == at && w.ino == ino && w.epoch == WRITE_EPOCH.load(Ordering::SeqCst));
         if !ok {
-            WRITE_FAST[1].fetch_add(1, Ordering::Relaxed);
+            WRITE_FAST.count(1);
             return None;
         }
         if !c.written.is_empty() && (c.written.len() >= WRITTEN_MAX || now >= c.written_since + WRITTEN_AGE) {
-            WRITE_FAST[4].fetch_add(1, Ordering::Relaxed);
+            WRITE_FAST.count(4);
             return None;
         }
         let have = c.pages.range((id.0, id.1, first)..=(id.0, id.1, last)).filter(|(_, p)| p.owned).count();
         if c.vers.get(&id).is_none_or(|v| (v.1 as usize) < end) || have != last - first + 1 || have > WRITE_PAGES {
-            WRITE_FAST[2].fetch_add(1, Ordering::Relaxed);
+            WRITE_FAST.count(2);
             return None;
         }
         for (k, p) in c.pages.range_mut((id.0, id.1, first)..=(id.0, id.1, last)) {
@@ -1236,10 +1236,10 @@ pub fn write_fast(pt: &PageTable, id: (usize, u64), off: usize, va: usize, len: 
         }
     }
     if !copied {
-        WRITE_FAST[3].fetch_add(1, Ordering::Relaxed);
+        WRITE_FAST.count(3);
         return None;
     }
-    WRITE_FAST[0].fetch_add(1, Ordering::Relaxed);
+    WRITE_FAST.count(0);
     Some(len)
 }
 
@@ -1565,7 +1565,7 @@ pub fn fast_mmap_file(me: &crate::proc::Proc, fd: u64, len: usize, prot: u64, of
         return None;
     }
     // 実行できるように写すなら、noexec のマウントのものか (EPERM) はふつうの道で
-    if prot & PROT_EXEC as u64 != 0 && crate::vfs::NOEXEC_SEEN.load(core::sync::atomic::Ordering::Relaxed) {
+    if prot & PROT_EXEC as u64 != 0 && ino.marks().is_none_or(|m| m.load(Ordering::Relaxed) & crate::vfs::MARK_NOEXEC != 0) {
         return None;
     }
     // 写すと atime を変えるかもしれなければ、ふつうの道 (file_accessed) へ

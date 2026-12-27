@@ -233,7 +233,8 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
   ままでも mtime と ctime をいまに。ext4 は truncate(2) もいつも変える)。O_CREAT で作ったばかりのものは切りつめず、
   mtime と ctime は作った時刻のまま (持ち主をつけても ctime は変えない: inode_init_owner)。test/trunctime.c でたしかめる
 - ディレクトリを読む位置: ext4 (dir_index) はハッシュの順で `(hash >> 1) << 32 | minor_hash` (終わりは i64::MAX)、tmpfs は
-  simple_offset (3 から、新しいものから、終わりは S32_MAX。それより先への lseek の getdents64 は 0)
+  simple_offset (3 から、新しいものから、終わりは S32_MAX。それより先への lseek の getdents64 は 0)。1 回に返すのは
+  32 KiB まで (Linux は入れ物に入るだけ。長くいてもゆずれるので: ここは割り込みを止めて読む。doc/perf.md)
 - ふつうのファイルの FIONREAD は、終わりより先なら負、int に入らなければ INT_MIN か INT_MAX
 - パイプは 4 KiB の箱 16 こで数え、PIPE_BUF までの write は分けない (test/pipeslots.c)。pipe(2) のパイプは書いても時刻が
   変わらない (名前つきの FIFO は変わる)。tmpfs のディレクトリの大きさは 40 + 名前ごとに 20

@@ -1094,7 +1094,7 @@ pub static OPEN_WATCHED: core::sync::atomic::AtomicUsize = core::sync::atomic::A
 /// 大きなロックなしの書きたし (fast_write_file と ExtFs::fast_append) の数: [0] 書いた、ふつうの道へ: [1] ファイルの形
 /// (大きさの終わりでない、ふつうのファイルでない、フラグ、inode がキャッシュにない)、[2] 書き出すころ、[3] 最後の extent の
 /// つづきにならない・ブロックがキャッシュにない (append_fits)、[4] 見張りか copy-append のあいだ、ほか。/proc/bkl に出す
-pub static FAST_WRITE: [core::sync::atomic::AtomicU64; 5] = [const { core::sync::atomic::AtomicU64::new(0) }; 5];
+pub static FAST_WRITE: crate::cell::Tally<5> = crate::cell::Tally::new();
 
 /// 大きなロックの中で O_APPEND の終わりを読んでから書くもの (splice.rs の copy-append) の数。0 でなければ大きなロックなしの
 /// 書きたし (Inode::fast_append) はふつうの道へ (読んだ終わりのあとに書きたされると、その上に書いてしまう)
@@ -1125,11 +1125,11 @@ pub static MODIFY_WATCHED: core::sync::atomic::AtomicUsize = core::sync::atomic:
 /// 大きなロックなしの open / close の数: [0] 棚から開いた、[1] ない (ENOENT) と答えた、[2] 棚にしまった、
 /// ふつうの道へ: [3] statc の表にない・古い、[4] 棚になく、新しくも開けない、[5] 開けない形 (フラグ、fd の表、見張り)、
 /// [6] しまえない (分けている、ロック、棚がいっぱい)。[7] 棚になく、ext4 の名前と inode から新しく開いた。/proc/bkl に出す
-pub static FAST_OPEN: [core::sync::atomic::AtomicU64; 8] = [const { core::sync::atomic::AtomicU64::new(0) }; 8];
+pub static FAST_OPEN: crate::cell::Tally<8> = crate::cell::Tally::new();
 
 // [lockless]
 fn note(i: usize) {
-    FAST_OPEN[i].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    FAST_OPEN.count(i);
 }
 
 /// 大きなロックなしの openat (syscall::fast): O_RDONLY か O_WRONLY か O_RDWR (と O_CLOEXEC / O_LARGEFILE / O_NOCTTY)
@@ -1353,7 +1353,7 @@ fn put_away(file: FileRef) {
     use core::sync::atomic::Ordering::Relaxed;
     match fast_drop(file) {
         Ok(()) => {
-            FAST_CLOSE_SHARED[5].fetch_add(1, Relaxed);
+            FAST_CLOSE_SHARED.count(5);
         }
         Err(file) => {
             CLOSED.lock().0.push(file);
@@ -1364,7 +1364,7 @@ fn put_away(file: FileRef) {
 
 /// 開いたファイルを、大きなロックなしで落とす (Linux の __fput も、大きなロックはない)。落とせるのは、参照がこれだけ (もう表に
 /// ないので、増やせる人はいない) で、落とすときにすること (Drop for OpenFile) が、数を減らすのとメモリを返すのだけのもの:
-/// ロックもリースも見張りも持ち主 (F_SETOWN) もない、ext4 の、消されていないファイルとディレクトリ。だめならそのまま返す。
+/// ロックもリースも見張りも持ち主 (F_SETOWN) もない、ext4 と tmpfs の、消されていないファイルとディレクトリ。だめならそのまま返す。
 /// 前は 256 こまでためて、大きなロックの中でまとめて落としていた: 落としているあいだ (0.2 ms ほど)、同じ表のほかのスレッドの
 /// close が待ちきれずに大きなロックに並び、それをまたほかの close が待った (4 つのスレッドが 25 万のファイルを開いて閉じると、
 /// 3 秒のときと 20 秒のときがあった)
@@ -1383,7 +1383,7 @@ fn fast_drop(file: FileRef) -> Result<(), FileRef> {
     }
     // 消した名前の最後の口 (vfs::notify::node_closed の gone) も、ここで断る
     let Some(guard) = ino.fast_release() else { return Err(file) };
-    // lockless-ok: 上で確かめたので、Drop for OpenFile と Drop for ExtInode は、数 (atomic か帳簿のロックの中) とヒープだけ
+    // lockless-ok: 上で確かめたので、Drop for OpenFile と、ExtInode や TmpInode の Drop は、数 (atomic か帳簿のロックの中) とヒープだけ
     drop(file);
     drop(guard);
     Ok(())
@@ -1393,7 +1393,7 @@ fn fast_drop(file: FileRef) -> Result<(), FileRef> {
 /// 持っている、[2] ほかの人が表を変えている途中、[3] 閉じられない形 (読むだけの口のふつうのファイルでない、ロック、
 /// 開いていない fd)、[4] 落とすのを待つものがたまった。[5] 閉じたもの (分けていない表のものも) のうち、その場で落とした
 /// (fast_drop)。/proc/bkl に出す
-pub static FAST_CLOSE_SHARED: [core::sync::atomic::AtomicU64; 6] = [const { core::sync::atomic::AtomicU64::new(0) }; 6];
+pub static FAST_CLOSE_SHARED: crate::cell::Tally<6> = crate::cell::Tally::new();
 
 /// 表から大きなロックなしで外したが、その場で落とせなかった (fast_drop) OpenFile (Linux の fput の task_work と delayed_fput)。Rc の数は
 /// 大きなロックの中でしか変えないので、ここに移して (数は変えずに)、次に大きなロックを取ったシステムコールのはじめに
@@ -1410,7 +1410,7 @@ static CLOSED_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsi
 /// 落とすのを待つものの上限 (大きなロックを取らずに close しつづけても、これ以上はためない)
 const CLOSED_MAX: usize = 256;
 
-/// opendir で開いた ext4 のディレクトリ (O_DIRECTORY の読むだけの口): 閉じるときにすることがなく、表から外しておいて
+/// opendir で開いた ext4 と tmpfs のディレクトリ (O_DIRECTORY の読むだけの口): 閉じるときにすることがなく、表から外しておいて
 /// あとで落とせばよいもの (CLOSED)。F_NOTIFY の見張り (閉じると外れる) があればふつうの道へ。木をたどるもの (find、du、
 /// UE のアセットさがし) は、フォルダの数だけ閉じる
 // [lockless]
@@ -1421,7 +1421,7 @@ fn quiet_dir(of: &OpenFile) -> bool {
         && crate::vfs::notify::DNOTIFY.load(core::sync::atomic::Ordering::Relaxed) == 0
 }
 
-/// 大きなロックなしの fstat と、newfstatat の AT_EMPTY_PATH (syscall::fast): ext4 のものだけ。開いているあいだ inode は
+/// 大きなロックなしの fstat と、newfstatat の AT_EMPTY_PATH (syscall::fast): ext4 と tmpfs のものだけ。開いているあいだ inode は
 /// なくならない (門の中か、自分だけの表)。Linux の fstat も、fd から inode を読むだけ
 // [lockless]
 pub fn fast_fstat(me: &proc::Proc, fd: u64, va: usize) -> Option<i64> {
@@ -1437,7 +1437,7 @@ pub fn fast_fstat(me: &proc::Proc, fd: u64, va: usize) -> Option<i64> {
     if of.fifo.is_some() || !ino.fast_stat() {
         return None;
     }
-    let st = crate::fastdir::open_stat(ino.id())?;
+    let st = Stat::of_meta(&ino.fast_meta()?, ino.id().0);
     me.pt().copy_out_nofault(va, &st.to_bytes()).then_some(0)
 }
 
@@ -1453,7 +1453,7 @@ pub fn fast_fstat(me: &proc::Proc, fd: u64, va: usize) -> Option<i64> {
 fn fast_close_shared(files: &proc::Shared<proc::Files>, fd: u64) -> Option<i64> {
     use core::sync::atomic::Ordering::{Relaxed, SeqCst};
     let note = |i: usize| {
-        FAST_CLOSE_SHARED[i].fetch_add(1, Relaxed);
+        FAST_CLOSE_SHARED.count(i);
         None
     };
     if CLOSED_N.load(Relaxed) >= CLOSED_MAX {
@@ -1499,7 +1499,7 @@ fn fast_close_shared(files: &proc::Shared<proc::Files>, fd: u64) -> Option<i64> 
                 match taken {
                     Some(f) => {
                         put_away(f.file);
-                        FAST_CLOSE_SHARED[0].fetch_add(1, Relaxed);
+                        FAST_CLOSE_SHARED.count(0);
                         Some(0)
                     }
                     None => note(3),
@@ -2000,7 +2000,7 @@ pub struct Stat {
 
 impl Stat {
     pub fn of_inode(i: &InodeRef) -> Stat {
-        Stat { blksize: i.blksize(), ..Stat::of_meta(&i.meta(), i.id().0) }
+        Stat { blksize: i.blksize(), ..Stat::of_meta(&i.stat_meta(), i.id().0) }
     }
 
     /// fs はファイルシステムの番号 (InodeRef::id の .0。st_dev になる)
@@ -2879,12 +2879,12 @@ pub fn round_pipe(n: u32) -> Result<usize, i64> {
 /// 大きなロックなしの read/write (Pipe::fast_rw) の数: [0] はうまくいったもの、ほかはふつうの道へ行ったわけ
 /// (2 大きさ、3 fd の表をほかのスレッドが変えている途中、4 パイプでない、5 6 ... は fast_rw_inner を見よ)。7 は、うまくいった
 /// もののうち空のパイプで終わり (0) か EAGAIN を返したもの。13 は名前つきのパイプ (FIFO)。/proc/bkl に出す
-pub static FAST_RW: [core::sync::atomic::AtomicU64; 14] = [const { core::sync::atomic::AtomicU64::new(0) }; 14];
+pub static FAST_RW: crate::cell::Tally<14> = crate::cell::Tally::new();
 /// 大きなロックなしのファイルの read (fast_read_file) の数: [0] うまくいったもの、ほかはふつうの道へ行ったわけ
 /// (1 大きさか、わざとしくじらせる決まりがある、2 IN_ACCESS の見張り、3 fd の表をほかのスレッドが変えている途中、4 ほかの人がその開いたファイルの
 /// 位置を使っている途中 (pos_slow)、5 ext4 のファイルでない、6 ページキャッシュにない、7 atime を変えるかもしれない
 /// (vfs::atime_fresh))。/proc/bkl に出す
-pub static FAST_READ: [core::sync::atomic::AtomicU64; 8] = [const { core::sync::atomic::AtomicU64::new(0) }; 8];
+pub static FAST_READ: crate::cell::Tally<8> = crate::cell::Tally::new();
 
 /// 新しいパイプの大きさ (Linux の alloc_pipe_info: pipe-max-size のほうが小さければ、それ)
 fn pipe_size() -> usize {
@@ -3088,7 +3088,7 @@ pub struct Pipe {
 // [lockless]
 pub fn fast_read_file(me: &proc::Proc, fd: u64, va: usize, len: usize) -> Option<i64> {
     let r = fast_read_file_inner(me, fd, va, len);
-    FAST_READ[r.err().unwrap_or(0)].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    FAST_READ.count(r.err().unwrap_or(0));
     r.ok()
 }
 
@@ -3110,13 +3110,15 @@ pub fn fast_lseek(me: &proc::Proc, fd: u64, off: i64, whence: u64) -> Option<i64
     let _pos = pos_fast(f)?;
     let of = unsafe { &mut *f.as_ptr() };
     let Kind::Inode(ino, _) = &of.kind else { return None };
-    if of.flags & O_PATH != 0 || !ino.page_cacheable() {
+    let cached = ino.page_cacheable();
+    if of.flags & O_PATH != 0 || !cached && !ino.fast_stat() {
         return None;
     }
     let base = match whence {
         0 => 0,
         1 => of.offset as i64,
-        2 => crate::vm::cached_size(ino.id())? as i64,
+        2 if cached => crate::vm::cached_size(ino.id())? as i64,
+        2 => ino.peek_meta().filter(|m| m.mode & S_IFMT == vfs::S_IFREG)?.size as i64,
         _ => return None,
     };
     let new = base.checked_add(off).filter(|&n| (0..1 << 42).contains(&n))?;
@@ -3232,6 +3234,20 @@ pub fn fast_dev(me: &proc::Proc, fd: u64, va: usize, len: usize, write: bool) ->
     }
 }
 
+/// いまメモリにある中身を、ユーザーの va へ (ページキャッシュから。tmpfs は自分のページから)。写せなければ None
+// [lockless]
+fn read_now(me: &proc::Proc, ino: &InodeRef, off: usize, va: usize, len: usize) -> Option<usize> {
+    if ino.page_cacheable() {
+        return crate::vm::read_fast(me.pt(), ino.id(), off, va, len);
+    }
+    // 終わりの先は 0 だが、番地がユーザーのものでないか、位置と長さがあふれていれば、しくじり (ふつうの道が答える)
+    if off.saturating_add(len) > i64::MAX as usize {
+        return None;
+    }
+    crate::sysfile::access_ok(va, len).ok()?;
+    ino.fast_read(me.pt(), off, va, len)
+}
+
 /// fast_read_file の中身。Err はふつうの道へ行ったわけ (FAST_READ の番号)
 // [lockless]
 fn fast_read_file_inner(me: &proc::Proc, fd: u64, va: usize, len: usize) -> Result<i64, usize> {
@@ -3256,14 +3272,14 @@ fn fast_read_file_inner(me: &proc::Proc, fd: u64, va: usize, len: usize) -> Resu
         return Err(5);
     }
     let Kind::Inode(ino, _) = &of.kind else { return Err(5) };
-    if !ino.page_cacheable() {
+    if !ino.page_cacheable() && !ino.fast_stat() {
         return Err(5);
     }
     // 読むと atime を変えるかもしれなければ、ふつうの道 (file_accessed) へ
     if !crate::vfs::atime_fresh(ino, of.flags) {
         return Err(7);
     }
-    let n = crate::vm::read_fast(me.pt(), ino.id(), of.offset, va, len).ok_or(6usize)?;
+    let n = read_now(me, ino, of.offset, va, len).ok_or(6usize)?;
     of.offset += n;
     Ok(n as i64)
 }
@@ -3348,26 +3364,30 @@ pub fn pos_fast(f: &FileRef) -> Option<PosFast> {
 /// 見張り、fail)、[2] ext4 が読めない (ハッシュの順に読まない、キャッシュにない、消した、ディレクトリでない)、[3] 位置を
 /// 使っている途中、[4] はじめの項目が入らない (EINVAL) かユーザーのページが写っていない、[5] atime を変えるかもしれない
 /// (vfs::atime_fresh)。/proc/bkl に出す
-pub static FAST_DENTS: [core::sync::atomic::AtomicU64; 6] = [const { core::sync::atomic::AtomicU64::new(0) }; 6];
+pub static FAST_DENTS: crate::cell::Tally<6> = crate::cell::Tally::new();
 
-/// 大きなロックなしの getdents64 (syscall::fast): ルートの ext4 のディレクトリを、ふつうの道 (OpenFile::getdents) と
-/// 同じ位置と並び (ハッシュの順。d_off は次の項目の位置、終わりは i64::MAX) で。開いた口の位置の札を取って (ほかの人が
+/// getdents64 が 1 回に返すバイトの上限: 名前がいくつあっても、1 回の呼び出しは短く (前は入れ物の大きさだけ読み、10 万の名前を 16 MiB の
+/// 入れ物で並べるあいだ、割り込みを止めて、ファイルシステムのロックを持っていた)。読む側はどれも、0 が返るまでくり返す
+pub const DENTS_MAX: usize = 32 * 1024;
+
+/// 大きなロックなしの getdents64 (syscall::fast): ext4 と tmpfs のディレクトリを、ふつうの道 (OpenFile::getdents) と
+/// 同じ位置と並び (ext4 はハッシュの順、tmpfs は新しい順。d_off は次の項目の位置、終わりは FastFs::dir_end) で。開いた口の位置の札を取って (ほかの人が
 /// この口の位置を使っていればふつうの道へ)、写せたぶんだけ位置を進める。git status、du、rg はディレクトリごとに 2 度
-/// ずつ呼ぶ (2 度目は 0 で終わり)。ふつうの道の覚え (OpenFile の dirents) にはさわらない: 位置はハッシュなので、どちらで
+/// ずつ呼ぶ (2 度目は 0 で終わり)。ふつうの道の覚え (OpenFile の dirents) にはさわらない: 位置は名前ごとに決まっているので、どちらで
 /// 読みついでも同じ並び。ext4 を読んで写すあいだは門の外で (門の中で読むと、そのあいだ、同じ表のほかのスレッドの close が
 /// みな待ち、close を待つほかのスレッドの open や stat も待った)。Linux の __fget と同じく、表を見ているのは引くときだけ
 // [lockless]
 pub fn fast_getdents(me: &proc::Proc, fd: u64, va: usize, len: usize) -> Option<i64> {
     let r = fast_getdents_inner(me, fd, va, len);
-    FAST_DENTS[r.err().unwrap_or(0)].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    FAST_DENTS.count(r.err().unwrap_or(0));
     r.ok()
 }
 
 /// fast_getdents の中身。Err はふつうの道へ行ったわけ (FAST_DENTS の番号)
 // [lockless]
 fn fast_getdents_inner(me: &proc::Proc, fd: u64, va: usize, len: usize) -> Result<i64, usize> {
+    let len = len.min(DENTS_MAX);
     use core::sync::atomic::Ordering::Relaxed;
-    const END: u64 = i64::MAX as u64;
     if len == 0 || crate::debug::FAIL_ON.load(Relaxed) || crate::vfs::notify::ACCESS_WATCHED.load(Relaxed) != 0 {
         return Err(1);
     }
@@ -3388,20 +3408,20 @@ fn fast_getdents_inner(me: &proc::Proc, fd: u64, va: usize, len: usize) -> Resul
     if !crate::vfs::atime_fresh(ino, of.flags) {
         return Err(5);
     }
-    let ((fs, dir), serial, pos) = (ino.id(), of.serial, of.offset as u64);
+    let (dir, serial, pos) = (ino.id(), of.serial, of.offset as u64);
     drop(g);
     // 読み終えた口 (2 度目の呼び出し) は、ディレクトリを読みなおさない
-    if pos >= END && crate::fastdir::dir_alive(fs, dir) {
+    if pos >= i64::MAX as u64 && crate::fastdir::dir_alive(dir) {
         return Ok(0);
     }
     let mut names = Vec::new();
-    let list = crate::fastdir::readdir(fs, dir, pos, len, &mut names).ok_or(2usize)?;
-    let mut out: Vec<u8> = Vec::with_capacity(len.min(32 * 1024));
-    // 終わりまで返したら位置は終わり
-    let mut next_pos = END;
+    let (list, end) = crate::fastdir::readdir(dir, pos, len, &mut names).ok_or(2usize)?;
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    // 終わりまで返したら位置は終わり (もっと先にいたなら、そのまま)
+    let mut next_pos = end.max(pos);
     for (k, &(_, ino, mode, at, nlen)) in list.iter().enumerate() {
         let name = &names[at as usize..at as usize + nlen as usize];
-        let next = list.get(k + 1).map_or(END, |e| e.0);
+        let next = list.get(k + 1).map_or(end, |e| e.0);
         let reclen = (19 + name.len() + 1 + 7) & !7;
         if out.len() + reclen > len {
             if out.is_empty() {
@@ -3411,7 +3431,7 @@ fn fast_getdents_inner(me: &proc::Proc, fd: u64, va: usize, len: usize) -> Resul
             break;
         }
         let start = out.len();
-        out.extend_from_slice(&(ino as u64).to_le_bytes());
+        out.extend_from_slice(&ino.to_le_bytes());
         out.extend_from_slice(&(next as i64).to_le_bytes());
         out.extend_from_slice(&(reclen as u16).to_le_bytes());
         out.push(dtype(mode));
@@ -3451,10 +3471,10 @@ pub fn fast_pread(me: &proc::Proc, fd: u64, va: usize, len: usize, off: i64) -> 
         return None;
     }
     let Kind::Inode(ino, _) = &of.kind else { return None };
-    if !ino.page_cacheable() || !crate::vfs::atime_fresh(ino, of.flags) {
+    if !ino.page_cacheable() && !ino.fast_stat() || !crate::vfs::atime_fresh(ino, of.flags) {
         return None;
     }
-    crate::vm::read_fast(me.pt(), ino.id(), off as usize, va, len).map(|n| n as i64)
+    read_now(me, ino, off as usize, va, len).map(|n| n as i64)
 }
 
 /// 大きなロックなしの pwrite64 (syscall::fast): ext4 のファイルの、ページキャッシュにある (ブロックのキャッシュのページ
@@ -3478,14 +3498,17 @@ pub fn fast_pwrite(me: &proc::Proc, fd: u64, va: usize, len: usize, off: i64) ->
         return None;
     }
     let Kind::Inode(ino, _) = &of.kind else { return None };
-    if !ino.page_cacheable() {
+    let paged = ino.page_cacheable();
+    if !paged && !ino.fast_stat() {
         return None;
     }
-    if let Some(n) = crate::vm::write_fast(me.pt(), ino.id(), off as usize, va, len) {
+    if paged
+        && let Some(n) = crate::vm::write_fast(me.pt(), ino.id(), off as usize, va, len)
+    {
         return Some(n as i64);
     }
     // ちょうど終わりからの pwrite (ファイルを伸ばす) は、write の書きたしと同じ道で (Inode::fast_append: いまの終わりで
-    // なければ何もせずにふつうの道へ)。O_APPEND で開いたものも off に (aios がえらんだちがい pwrite-append: pwrite_flags
+    // なければ何もせずにふつうの道へ。tmpfs は、どの位置でも)。O_APPEND で開いたものも off に (aios がえらんだちがい pwrite-append: pwrite_flags
     // と同じ)。位置は変えない
     if of.label.is_some() || MODIFY_WATCHED.load(core::sync::atomic::Ordering::Relaxed) != 0 {
         return None;
@@ -3495,12 +3518,12 @@ pub fn fast_pwrite(me: &proc::Proc, fd: u64, va: usize, len: usize, off: i64) ->
         return None;
     }
     let (n, _) = ino.fast_append(Some(off as usize), &data)?;
-    FAST_WRITE[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    FAST_WRITE.count(0);
     Some(n as i64)
 }
 
 /// 大きなロックなしの write (syscall::fast): ふつうのファイルの終わりへの書きたし (Inode::fast_append: ext4 の、最後の
-/// extent がそのまま伸びるもの)。fd の表が自分だけで、開いたファイルを持っているのが自分だけ (dup も fork もしていない:
+/// extent がそのまま伸びるもの。tmpfs は、どの位置でも)。fd の表が自分だけで、開いたファイルを持っているのが自分だけ (dup も fork もしていない:
 /// 位置を変えるので)、1 バイトから FAST_WRITE_MAX (ext4 の FAST_APPEND_MAX と同じ 1 MiB) まで。中身はロックを取る前にカーネルの入れ物に写す (ページが写って
 /// いなければふつうの道へ)。O_DSYNC / O_SYNC / O_DIRECT、開いたときの LSM のラベルのあるもの (file_permission)、IN_MODIFY
 /// の見張りがあるとき (ふつうの道ができごとを出す)、わざとしくじらせる決まりのあるとき (fail.rs) は、ふつうの道へ
@@ -3536,7 +3559,7 @@ pub fn fast_write_file(me: &proc::Proc, fd: u64, va: usize, len: usize) -> Optio
     }
     let off = if of.flags & O_APPEND != 0 { None } else { Some(of.offset) };
     let (n, end) = ino.fast_append(off, &data)?;
-    FAST_WRITE[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    FAST_WRITE.count(0);
     of.offset = end;
     Some(n as i64)
 }
@@ -3841,7 +3864,7 @@ impl Pipe {
     // [lockless]
     pub fn fast_rw(me: &proc::Proc, fd: u64, buf: usize, len: usize, write: bool) -> Option<i64> {
         let r = Pipe::fast_rw_inner(me, fd, buf, len, write);
-        FAST_RW[r.err().unwrap_or(0)].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        FAST_RW.count(r.err().unwrap_or(0));
         r.ok()
     }
 
@@ -3891,7 +3914,7 @@ impl Pipe {
             drop(pp);
             // 待っている人がいれば、起こすのは大きなロックを持っている CPU に頼む (入れたあとで)
             if wake {
-                FAST_RW[6].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                FAST_RW.count(6);
                 crate::smp::defer_wake(Rc::as_ptr(p) as usize);
             }
             Ok(len as i64)
@@ -3905,7 +3928,7 @@ impl Pipe {
                 // pipe_read と同じ)。イベントループは起こしの印のパイプを EAGAIN まで読むので、それがみな大きなロックを
                 // 取っていた (Firefox で 3000 回、1 回 160 µs)。待つものだけふつうの道で眠る
                 if pp.writers == 0 || unsafe { core::ptr::read_volatile(&of.flags) } & O_NONBLOCK != 0 {
-                    FAST_RW[7].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    FAST_RW.count(7);
                     return Ok(if pp.writers == 0 { 0 } else { -11 }); // EAGAIN
                 }
                 return Err(10);
@@ -3923,7 +3946,7 @@ impl Pipe {
             let wake = pp.sleepers > 0 || pp.watchers > 0 || pp.epolled;
             drop(pp);
             if wake {
-                FAST_RW[6].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                FAST_RW.count(6);
                 crate::smp::defer_wake(Rc::as_ptr(p) as usize);
             }
             Ok(n as i64)

@@ -597,9 +597,28 @@ pub fn hoard(inside: impl Fn(u16) -> bool) -> Hoard {
 // の cached がその分)。大きさの組は、取るときと返すときの Layout から同じに決まる (返すときにヘッダを読まない)。
 // heap trace (TRACE) と、わざとしくじらせる (fail.rs) あいだ、予備のブロック、取ったところの番号のあるものは通らない。
 // 足りなくなったら (reclaim) 自分の CPU の分を TLSF に返す
+// 大きいものは、中身がちょうど 1、2、4 KiB のもの (読み書きの入れ物と、伸びる Vec) だけを、PCPU_BIG こまで: 前は 4 KiB の
+// write や getdents が 1 回ごとに HEAP のロックを 2 度取り、4 つの CPU でも 1 つ分しか進まなかった
 const PCPU_MAX: usize = 512;
-const PCPU_CLASSES: usize = PCPU_MAX / ALIGN + 1;
+const PCPU_SMALL: usize = PCPU_MAX / ALIGN + 1;
+const PCPU_CLASSES: usize = PCPU_SMALL + 3;
 const PCPU_DEPTH: usize = 16;
+const PCPU_BIG: usize = 4;
+
+/// need バイト (ヘッダこみ) の置き場の番号と、持つ数。置き場のない大きさなら None
+#[inline]
+fn class(need: usize) -> Option<(usize, usize)> {
+    if need <= PCPU_MAX {
+        return Some((need / ALIGN, PCPU_DEPTH));
+    }
+    let k = match need - HDR {
+        0x400 => 0,
+        0x800 => 1,
+        0x1000 => 2,
+        _ => return None,
+    };
+    Some((PCPU_SMALL + k, PCPU_BIG))
+}
 
 struct Pcpu {
     /// いま取るものの札 (common の中では 0)。OWN なら、いま走っているもの (Open の own)
@@ -635,10 +654,7 @@ fn pcpu() -> Option<(&'static mut Pcpu, &'static AtomicUsize)> {
 /// 置き場から need バイトのブロック (中身の頭)
 #[inline]
 fn pcpu_take(need: usize) -> Option<*mut u8> {
-    let c = need / ALIGN;
-    if c >= PCPU_CLASSES {
-        return None;
-    }
+    let (c, _) = class(need)?;
     let (pc, bytes) = pcpu()?;
     let n = pc.n[c] as usize;
     if n == 0 {
@@ -661,13 +677,10 @@ fn pcpu_take(need: usize) -> Option<*mut u8> {
 /// 返された need バイトのブロック (ヘッダの頭) を置き場に。いっぱいなら false (TLSF に返す)
 #[inline]
 fn pcpu_put(b: *mut u8, need: usize) -> bool {
-    let c = need / ALIGN;
-    if c >= PCPU_CLASSES {
-        return false;
-    }
+    let Some((c, depth)) = class(need) else { return false };
     let Some((pc, bytes)) = pcpu() else { return false };
     let n = pc.n[c] as usize;
-    if n == PCPU_DEPTH {
+    if n == depth {
         return false;
     }
     pc.blocks[c][n] = b;

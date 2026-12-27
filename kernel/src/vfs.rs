@@ -252,6 +252,10 @@ pub trait Inode {
     /// (ファイルシステムの番号, inode 番号)
     fn id(&self) -> (usize, u64);
     fn meta(&self) -> Meta;
+    /// meta と同じもの。stat の答えに (tmpfs は、見られた時刻と同じものを、つぎに変えたときにつけない)
+    fn stat_meta(&self) -> Meta {
+        self.meta()
+    }
     fn as_any(&self) -> &dyn Any;
 
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64>;
@@ -409,29 +413,47 @@ pub trait Inode {
         false
     }
 
-    /// 大きなロックなしの read と getdents (vfs::atime_fresh) から: いまの Meta (ext4 だけ。ディスクを待つなら None)
+    /// ファイルシステムごとの、マウントのしかたの印 (MARK_*。立てるだけ)。大きなロックなしの道が、マウントを見ずにすむか
+    // [lockless]
+    fn marks(&self) -> Option<&core::sync::atomic::AtomicU8> {
+        None
+    }
+
+    /// stat_meta を、大きなロックなしの fstat から (ext4 と tmpfs。ディスクを待つなら None)
     // [lockless]
     fn fast_meta(&self) -> Option<Meta> {
         None
     }
+    /// meta を、大きなロックなしの read と getdents (vfs::atime_fresh) と lseek から
+    // [lockless]
+    fn peek_meta(&self) -> Option<Meta> {
+        self.fast_meta()
+    }
     /// 大きなロックなしの mmap (vm::fast_mmap_file) から: 同じファイルをさす新しい InodeRef と、いまの Meta。返す Rc は
     /// だれとも分けていない新しいもの (大きなロックなしの道で、分けている Rc の数を変えないため)。作れなければ None
-    /// (ふつうの道で)。ext4 だけ (tmpfs の inode はそれ 1 つしかない)
+    /// (ふつうの道で)。ext4 だけ
     // [lockless]
     fn fast_dup(&self) -> Option<(InodeRef, Meta)> {
         None
     }
 
     /// 大きなロックなしの write (file::fast_write_file) から: off (None は O_APPEND: いまの終わり) がファイルの終わりのとき、
-    /// buf を書きたす。(書いた数, 書いたあとの位置)。ふつうの道と同じ答えになるときだけ (ext4 だけ)。ほかは None
-    /// (なにも変えずに: ふつうの道が書く)
+    /// buf を書きたす。(書いた数, 書いたあとの位置)。ふつうの道と同じ答えになるときだけ (ext4 と、どの位置でも書く tmpfs)。
+    /// ほかは None (なにも変えずに: ふつうの道が書く)
     // [lockless]
     fn fast_append(&self, _off: Option<usize>, _buf: &[u8]) -> Option<(usize, usize)> {
         None
     }
 
+    /// 大きなロックなしの read と pread (file::read_now) から: off から len バイト (終わりまで) を、ユーザーの va へ。ページキャッシュを
+    /// 通らない tmpfs だけ。写っていないページがあれば None (はじめのほうは書いたかもしれない)
+    // [lockless]
+    fn fast_read(&self, _pt: &crate::vm::PageTable, _off: usize, _va: usize, _len: usize) -> Option<usize> {
+        None
+    }
+
     /// 開いたファイルを大きなロックなしで落としてよいか (file::fast_drop)。よければ、落とし終わるまで持つロック (そのあいだ、
-    /// 答えは変わらない)。ext4 の、消したが使われていたもの (最後の 1 つが片づける) でないものだけ
+    /// 答えは変わらない)。ext4 と tmpfs の、消したが使われていたもの (最後の 1 つが片づける) でないものだけ
     // [lockless]
     fn fast_release(&self) -> Option<crate::smp::FsGuard> {
         None
@@ -1086,11 +1108,14 @@ pub fn fs_dev(fs: usize) -> (u32, u32) {
     }
 }
 
-/// st_dev が dev の、ブロックデバイスの上のファイルシステムの番号 (いちばん新しいもの)
+/// st_dev が dev のファイルシステムの番号 (ブロックデバイスの上のものは、いちばん新しいもの)
 // [lockless]
 pub fn dev_fs(dev: u64) -> Option<usize> {
     use core::sync::atomic::Ordering::{Acquire, Relaxed};
     let (ma, mi) = decode_dev(dev);
+    if ma == 0 {
+        return mi.checked_sub(ANON_MINOR).map(|fs| fs as usize);
+    }
     let want = ma << 20 | mi & 0xfffff;
     FS_DEV[..FS_DEVS.load(Acquire)].iter().map(|a| a.load(Relaxed)).find(|v| *v as u32 == want).map(|v| (v >> 32) as usize)
 }
@@ -2490,25 +2515,23 @@ pub fn check_mnt(path: &str) -> Result<(), i64> {
     if locate(&current_mnt().list.borrow(), path, false).is_some() { Ok(()) } else { Err(crate::why::inval()) }
 }
 
-/// atime を覚えるファイルシステム (ext4) を strictatime でマウントしたことがあるか (あれば file_accessed は覚え
-/// (statc::atime_fresh) を使わず、毎回マウントを見る。覚えは inode ごとで、どのマウントから読んだかを持たないので)
-pub static STRICT_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// どれかのファイルシステムを strictatime でマウントしたことがあるか (なければ、relatime の決まりで変えなくてよいものは
-/// マウントを見ずにすむ)
+/// Inode::marks の印: strictatime でマウントしたことがある (file_accessed は覚え (statc::atime_fresh) を使わず、毎回マウントを
+/// 見る。覚えは inode ごとで、どのマウントから読んだかを持たないので)
+pub const MARK_STRICT: u8 = 1;
+/// noexec でマウントしたことがある (実行できるように写すのは、マウントを見るふつうの道で: vm::fast_mmap_file)
+pub const MARK_NOEXEC: u8 = 2;
+/// 印を持たないファイルシステムのどれかを、strictatime でマウントしたことがあるか
 static STRICT_ANY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// ext4 のものを noexec でマウントしたことがあるか (あれば、実行できるように写すのは、マウントを見るふつうの道で:
-/// vm::fast_mmap_file)
-pub static NOEXEC_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
 fn note_attrs(attrs: u32, root: &InodeRef) {
-    if attrs & ATTR_NOEXEC != 0 && root.fast_stat() {
-        NOEXEC_SEEN.store(true, core::sync::atomic::Ordering::Relaxed);
-    }
-    if attrs & ATTR_ATIME == ATTR_STRICTATIME {
-        STRICT_ANY.store(true, core::sync::atomic::Ordering::Relaxed);
-        if root.page_cacheable() {
-            STRICT_SEEN.store(true, core::sync::atomic::Ordering::Relaxed);
+    use core::sync::atomic::Ordering::Relaxed;
+    let strict = attrs & ATTR_ATIME == ATTR_STRICTATIME;
+    match root.marks() {
+        Some(m) => {
+            m.fetch_or(strict as u8 * MARK_STRICT | (attrs & ATTR_NOEXEC != 0) as u8 * MARK_NOEXEC, Relaxed);
+        }
+        None => {
+            STRICT_ANY.fetch_or(strict, Relaxed);
         }
     }
 }
@@ -2532,8 +2555,15 @@ fn relatime_until(m: &Meta, now: u64) -> Option<u64> {
     }
 }
 
+/// ino のファイルシステムに、strictatime のマウントがあったか (なければ、relatime の決まりで変えなくてよいものは、マウントを見ずにすむ)
+// [lockless]
+fn strict_seen(ino: &InodeRef) -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    ino.marks().map_or_else(|| STRICT_ANY.load(Relaxed), |m| m.load(Relaxed) & MARK_STRICT != 0)
+}
+
 /// 大きなロックなしの read と getdents: 読んでも atime を変えなくてよいか (O_NOATIME で開いた、atime を持たない、
-/// file_accessed が覚えた「変えなくてよい」がいまも正しい、覚えになければ inode の時刻 (fast_meta) が relatime の決まりで
+/// file_accessed が覚えた「変えなくてよい」がいまも正しい、覚えになければ inode の時刻 (peek_meta) が relatime の決まりで
 /// 変えなくてよい: それを覚える)。わからなければふつうの道へ (そこで file_accessed)
 // [lockless]
 pub fn atime_fresh(ino: &InodeRef, flags: u32) -> bool {
@@ -2541,7 +2571,7 @@ pub fn atime_fresh(ino: &InodeRef, flags: u32) -> bool {
     if flags & O_NOATIME != 0 || gran == 0 {
         return true;
     }
-    if STRICT_SEEN.load(core::sync::atomic::Ordering::Relaxed) {
+    if strict_seen(ino) {
         return false;
     }
     let now = crate::timer::coarse_epoch_ns();
@@ -2551,7 +2581,7 @@ pub fn atime_fresh(ino: &InodeRef, flags: u32) -> bool {
         return true;
     }
     let ver = crate::statc::ino_ver(id);
-    match ino.fast_meta().and_then(|m| relatime_until(&m, now)) {
+    match ino.peek_meta().and_then(|m| relatime_until(&m, now)) {
         Some(until) => {
             crate::statc::atime_learn(id, ver, until);
             true
@@ -2572,17 +2602,18 @@ pub fn file_accessed(ino: &InodeRef, path: &str, flags: u32) {
     if flags & O_NOATIME != 0 || gran == 0 {
         return;
     }
-    // ext4 は、ext4 が書く時刻 (粗い時計) と同じもので
-    let now = if gran >= SEC || ino.page_cacheable() { crate::timer::coarse_epoch_ns() } else { crate::timer::stamp_ns() };
+    // ext4 と tmpfs は、書くときの時刻と同じ粗い時計で (Linux の touch_atime の current_time): 書いてすぐ読んでも、同じ tick の中なら
+    // 変えない
+    let now = if gran >= SEC || ino.page_cacheable() || ino.fast_stat() { crate::timer::coarse_epoch_ns() } else { crate::timer::stamp_ns() };
     let now = now - now % gran;
     let id = ino.id();
-    let strict_seen = if ino.page_cacheable() { STRICT_SEEN.load(core::sync::atomic::Ordering::Relaxed) } else { STRICT_ANY.load(core::sync::atomic::Ordering::Relaxed) };
+    let strict_seen = strict_seen(ino);
     let cached = ino.page_cacheable() && !strict_seen;
     if cached && crate::statc::atime_fresh(id, now / SEC) {
         return;
     }
     let ver = crate::statc::ino_ver(id);
-    let m = ino.meta();
+    let m = if ino.page_cacheable() { None } else { ino.peek_meta() }.unwrap_or_else(|| ino.meta());
     let learn = |until: u64| {
         if cached {
             crate::statc::atime_learn(id, ver, until);

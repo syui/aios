@@ -354,6 +354,7 @@ fn whole(f: &FileRef) -> bool {
 }
 
 /// Linux の access_ok: 入れ物 (len バイト) がユーザーの番地からはみ出すなら EFAULT (中身のしらべより前に)
+// [lockless]
 pub fn access_ok(buf: usize, len: usize) -> Result<(), i64> {
     if buf.checked_add(len).is_none_or(|e| e > crate::arch::paging::MAXVA) { Err(-EFAULT) } else { Ok(()) }
 }
@@ -2682,7 +2683,7 @@ pub fn readlinkat(dirfd: i64, pathp: usize, buf: usize, len: usize) -> R {
 }
 
 pub fn getdents64(fd: u64, buf: usize, len: usize) -> R {
-    let v = dents(fd, len)?;
+    let v = dents(fd, len.min(file::DENTS_MAX))?;
     out(buf, &v)?;
     Ok(v.len() as i64)
 }

@@ -18,20 +18,22 @@
 //   - fd は、大きなロックなしの open (file::fast_open) と同じく、表ごとのスピンロックの中で、いちばん小さい空いたところに
 // ふつうの道へ行くもの (答えはふつうの道が出す: しくじりのわけも /proc/ai/why に): 作るもの・消すもののできごとを待つ
 // inotify の見張りがいまある (inotify::count の数)、砂場 (landlock)、読むだけのマウントの中、fail の決まりがある、fd の表を
-// ほかと分けている、ext4 でない、パスが statc の表で引けない (.. のあるもの、/dev や /proc、開いたディレクトリからのもの)、
+// ほかと分けている、ext4 でも tmpfs でもない、パスが statc の表で引けない (.. のあるもの、/dev や /proc、開いたディレクトリからのもの)、
 // 名前がもうある (O_CREAT だけなら開く)、ないものを消す、ディレクトリ、索引 (htree) のあるディレクトリ、いま使われている
 // もの (開いている、パスの覚えにある、棚にある)、読むブロックがキャッシュにない、そろそろ書き出すころ
+// tmpfs (tmpfs::Fast) も同じ道で: ext4 のロックのかわりのものはないので、同じファイルシステムのロックをいっしょに持って (ふつうの道の
+// tmpfs は、名前を変えるあいだ、ひとりで持つ)、ディレクトリのロックの中で
 use crate::file::{self, Kind};
 use crate::proc::Proc;
 use crate::statc::Id;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::Ordering::Relaxed;
 
 /// 数: [0] 作った、[1] 消した、ふつうの道へ: [2] 形 (フラグ、見張り、砂場、マウント、fd の表)、[3] 親が statc の表にない、
 /// [4] ext4 が断った (名前がある / ない、すき間、キャッシュにない、使われている、許し ...)。/proc/bkl に出す
-pub static FAST_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+pub static FAST_NS: crate::cell::Tally<5> = crate::cell::Tally::new();
 
 fn note(i: usize) {
-    FAST_NS[i].fetch_add(1, Relaxed);
+    FAST_NS.count(i);
 }
 
 const O_ACCMODE: u64 = 0o3;
@@ -42,32 +44,41 @@ const O_TRUNC: u64 = 0o1000;
 const O_LARGEFILE: u64 = crate::arch::abi::O_LARGEFILE as u64;
 const O_CLOEXEC: u64 = 0o2000000;
 
-/// ロックなしの作る・消す・開く・stat の相手 (ext4 1 つ。extfs.rs がルートをマウントしたときに、さがしかたを register でつなぐ。
-/// Linux の RCU-walk と、そこから呼ぶファイルシステムの i_op にあたる)。ext4 の中は ext4 のロックをいっしょに持って
+/// ロックなしの作る・消す・開く・stat の相手 (ext4 は 1 つずつ: extfs.rs がルートをマウントしたときに、さがしかたを register で
+/// つなぐ。tmpfs はみなで 1 つ: tmpfs::Fast。Linux の RCU-walk と、そこから呼ぶファイルシステムの i_op にあたる)。どちらも、
+/// ファイルシステムのロック (smp::fs_lock_shared) をいっしょに持って。番号 (Id) は (ファイルシステム, inode)
 pub trait FastFs {
     /// dir に name を作る (作ったもの、その stat、inode の版)。できなければ None (ふつうの道へ)
     // [lockless]
-    fn fast_create(&self, dir: u32, name: &str, mode: u32, c: &crate::cred::Cred) -> Option<(crate::vfs::InodeRef, file::Stat, u64)>;
+    fn fast_create(&self, dir: Id, name: &str, mode: u32, c: &crate::cred::Cred) -> Option<(crate::vfs::InodeRef, file::Stat, u64)>;
     /// dir の name を消す
     // [lockless]
-    fn fast_unlink(&self, dir: u32, name: &str, c: &crate::cred::Cred) -> FastUnlink;
+    fn fast_unlink(&self, dir: Id, name: &str, c: &crate::cred::Cred) -> FastUnlink;
     /// 覚えている inode の様子
-    fn cached_meta(&self, ino: u32) -> Option<crate::vfs::Meta>;
+    fn cached_meta(&self, ino: Id) -> Option<crate::vfs::Meta>;
     /// 開いているもの (なくならない inode) の様子。覚えになければ inode から
     // [lockless]
-    fn inode_meta(&self, ino: u32) -> Option<crate::vfs::Meta>;
+    fn inode_meta(&self, ino: Id) -> Option<crate::vfs::Meta>;
     /// dir の name が ino をさすことを dir のロックの中で確かめて、その様子
-    fn fast_meta(&self, dir: u32, name: &str, ino: u32) -> Option<crate::vfs::Meta>;
+    fn fast_meta(&self, dir: Id, name: &str, ino: u64) -> Option<crate::vfs::Meta>;
     /// dir の name を引く (ないなら Some(None)、あれば Some((inode の番号, 様子, 版)))
-    fn fast_lookup(&self, dir: u32, name: &str, c: &crate::cred::Cred) -> Option<Option<(u32, crate::vfs::Meta, u64)>>;
+    fn fast_lookup(&self, dir: Id, name: &str, c: &crate::cred::Cred) -> Option<Option<(u64, crate::vfs::Meta, u64)>>;
     /// dir の name (ino) を開く (want_dir ならディレクトリを、でなければふつうのファイルを)
     // [lockless]
-    fn fast_open(&self, dir: u32, name: &str, ino: u32, perm: u32, want_dir: bool, c: &crate::cred::Cred) -> Option<crate::vfs::InodeRef>;
+    fn fast_open(&self, dir: Id, name: &str, ino: u64, perm: u32, want_dir: bool, c: &crate::cred::Cred) -> Option<crate::vfs::InodeRef>;
     /// dir の位置 pos から先の項目 ((位置, inode, mode, 名前の始まり, 名前の長さ)、名前は names に。max バイトに入るぶんと、
     /// 入らなかったはじめの 1 つ)
     // [lockless]
-    fn fast_readdir(&self, dir: u32, pos: u64, max: usize, names: &mut alloc::vec::Vec<u8>) -> Option<alloc::vec::Vec<(u64, u32, u32, u32, u8)>>;
+    fn fast_readdir(&self, dir: Id, pos: u64, max: usize, names: &mut alloc::vec::Vec<u8>) -> Option<Entries>;
+    /// 終わりまで読んだディレクトリの位置
+    // [lockless]
+    fn dir_end(&self) -> u64 {
+        i64::MAX as u64
+    }
 }
+
+/// ディレクトリの項目: (位置, inode, mode, 名前の始まり, 名前の長さ)
+pub type Entries = alloc::vec::Vec<(u64, u64, u32, u32, u8)>;
 
 /// FastFs::fast_unlink の答え
 #[derive(Clone, Copy, PartialEq)]
@@ -91,9 +102,10 @@ pub fn register(find: Find) {
     }
 }
 
+/// 番号 fs のファイルシステム。ext4 でなければ tmpfs に聞く (tmpfs でもなければ、何を聞いても None)
 // [lockless]
-fn find(e: &crate::smp::FsGuard, fs: usize) -> Option<&dyn FastFs> {
-    FIND.get()?(e, fs)
+fn find(e: &crate::smp::FsGuard, fs: usize) -> &dyn FastFs {
+    FIND.get().and_then(|f| f(e, fs)).unwrap_or(&crate::tmpfs::Fast)
 }
 
 /// 作る・消すに要るもの (ロックの外で見られるもの)
@@ -194,7 +206,7 @@ pub fn fast_create(me: &Proc, dirfd: i64, pathp: usize, flags: u64, mode: u64) -
     let before = crate::statc::box_ver(crate::statc::name_box(dir, crate::vfs::name_hash(name)));
     let guard = crate::smp::fs_lock_shared();
     // 引いてから、だれも名前を変えはじめていないか (vfs::renaming): 引いたパスが、この親の名前のままなら、作ったものの名前にしてよい
-    let made = if still(epoch) && crate::vfs::mounts_ver() == seen { find(&guard, dir.0).and_then(|fs| fs.fast_create(dir.1 as u32, name, mode, &me.cred)) } else { None };
+    let made = if still(epoch) && crate::vfs::mounts_ver() == seen { find(&guard, dir.0).fast_create(dir, name, mode, &me.cred) } else { None };
     let Some((ino, st, ver)) = made else {
         drop(guard);
         note(4);
@@ -257,7 +269,7 @@ pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], at: (u64, u64), flags:
     }
     // O_DIRECTORY (opendir) はディレクトリを (呼ぶ側の file::fast_open が、表でディレクトリと確かめたもの)
     let want_dir = flags & crate::arch::abi::O_DIRECTORY as u64 != 0;
-    let ino = find(&e, id.0)?.fast_open(dir.1 as u32, name, id.1 as u32, perm, want_dir, &me.cred)?;
+    let ino = find(&e, id.0).fast_open(dir, name, id.1, perm, want_dir, &me.cred)?;
     let f = file::new(Kind::Inode(ino, crate::home::Spot::fast(alloc::string::String::from(path), mnt, crate::vfs::mnt_tag(me), seen)), crate::sysfile::file_flags(flags));
     // 閉じたら棚にしまってよいのは、読むだけの口のふつうのファイル (ふつうの道の open_found と同じ)
     if !write && !want_dir {
@@ -273,15 +285,10 @@ pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], at: (u64, u64), flags:
 // [lockless]
 pub fn fresh_stat(dir: Id, name: &str, id: Id) -> Option<file::Stat> {
     let e = crate::smp::fs_lock_shared();
-    let fs = find(&e, id.0).filter(|_| dir.0 == id.0)?;
-    fs.fast_meta(dir.1 as u32, name, id.1 as u32).map(|m| file::Stat::of_meta(&m, id.0))
-}
-
-/// 大きなロックなしの fstat (file::fast_fstat): 開いているファイルの inode id が ext4 のものなら、いまの stat
-// [lockless]
-pub fn open_stat(id: Id) -> Option<file::Stat> {
-    let e = crate::smp::fs_lock_shared();
-    find(&e, id.0)?.inode_meta(id.1 as u32).map(|m| file::Stat::of_meta(&m, id.0))
+    if dir.0 != id.0 {
+        return None;
+    }
+    find(&e, id.0).fast_meta(dir, name, id.1).map(|m| file::Stat::of_meta(&m, id.0))
 }
 
 /// 表の答えの stat が古いもの (inode を書いたあと) を、ext4 の inode の覚え (metas) から (覚えになければ None)。名前が
@@ -289,24 +296,25 @@ pub fn open_stat(id: Id) -> Option<file::Stat> {
 // [lockless]
 pub fn cached_stat(id: Id) -> Option<file::Stat> {
     let e = crate::smp::fs_lock_shared();
-    find(&e, id.0)?.cached_meta(id.1 as u32).map(|m| file::Stat::of_meta(&m, id.0))
+    find(&e, id.0).cached_meta(id).map(|m| file::Stat::of_meta(&m, id.0))
 }
 
-/// ext4 (fs がその番号) の dir が、いまもある (消されていない) ディレクトリか: 読み終えた口の getdents64 (0 を返すだけ。
-/// 消したディレクトリなら ENOENT をふつうの道で) に
+/// dir が、いまもある (消されていない) ディレクトリか: 読み終えた口の getdents64 (0 を返すだけ。消したディレクトリなら ENOENT を
+/// ふつうの道で) に
 // [lockless]
-pub fn dir_alive(fs: usize, dir: u64) -> bool {
-    open_stat((fs, dir)).is_some_and(|s| s.nlink != 0 && s.mode & 0o170000 == 0o040000)
-}
-
-/// 大きなロックなしの getdents64 (file::fast_getdents): ext4 (fs がその番号) のディレクトリ dir の、位置 pos
-/// から先の項目 ((位置, inode, mode, 名前の始まり, 名前の長さ)。名前は names に続けて。linux_dirent64 で max バイトに
-/// 入るぶんと、入らなかったはじめの 1 つ)。ext4 のロック (いっしょに) と dir のロックの中で (ExtFs::fast_readdir)。
-/// 読めなければ None (ふつうの道へ)
-// [lockless]
-pub fn readdir(fs: usize, dir: u64, pos: u64, max: usize, names: &mut alloc::vec::Vec<u8>) -> Option<alloc::vec::Vec<(u64, u32, u32, u32, u8)>> {
+pub fn dir_alive(dir: Id) -> bool {
     let e = crate::smp::fs_lock_shared();
-    find(&e, fs)?.fast_readdir(u32::try_from(dir).ok()?, pos, max, names)
+    find(&e, dir.0).inode_meta(dir).is_some_and(|m| m.nlink != 0 && m.mode & 0o170000 == 0o040000)
+}
+
+/// 大きなロックなしの getdents64 (file::fast_getdents): ディレクトリ dir の、位置 pos から先の項目 (名前は names に続けて。
+/// linux_dirent64 で max バイトに入るぶんと、入らなかったはじめの 1 つ) と、終わりの位置。ファイルシステムのロック (いっしょに) と
+/// dir のロックの中で (FastFs::fast_readdir)。読めなければ None (ふつうの道へ)
+// [lockless]
+pub fn readdir(dir: Id, pos: u64, max: usize, names: &mut alloc::vec::Vec<u8>) -> Option<(Entries, u64)> {
+    let e = crate::smp::fs_lock_shared();
+    let fs = find(&e, dir.0);
+    fs.fast_readdir(dir, pos, max, names).map(|l| (l, fs.dir_end()))
 }
 
 /// 表にない名前を 1 つ引く (statc::learn_lookup: 親のディレクトリ dir は表で確かめたもの): ext4 のロック (いっしょに) と
@@ -315,7 +323,7 @@ pub fn readdir(fs: usize, dir: u64, pos: u64, max: usize, names: &mut alloc::vec
 // [lockless]
 pub fn lookup_name(me: &Proc, dir: Id, name: &str) -> Option<Option<(u64, file::Stat, u64)>> {
     let e = crate::smp::fs_lock_shared();
-    find(&e, dir.0)?.fast_lookup(dir.1 as u32, name, &me.cred).map(|r| r.map(|(ino, m, ver)| (ino as u64, file::Stat::of_meta(&m, dir.0), ver)))
+    find(&e, dir.0).fast_lookup(dir, name, &me.cred).map(|r| r.map(|(ino, m, ver)| (ino, file::Stat::of_meta(&m, dir.0), ver)))
 }
 
 /// syscall::fast の unlinkat (flags が 0 のもの)
@@ -345,7 +353,7 @@ pub fn fast_unlink(me: &Proc, dirfd: i64, pathp: usize, flags: u64) -> Option<i6
         return None;
     }
     file::shelf_let_go(me, &norm[..klen], name);
-    let unlink = |e: crate::smp::FsGuard| if still(epoch) { find(&e, dir.0).map_or(FastUnlink::No, |fs| fs.fast_unlink(dir.1 as u32, name, &me.cred)) } else { FastUnlink::No };
+    let unlink = |e: crate::smp::FsGuard| if still(epoch) { find(&e, dir.0).fast_unlink(dir, name, &me.cred) } else { FastUnlink::No };
     let mut done = unlink(crate::smp::fs_lock_shared());
     // リンクがいくつもあるか、中身のブロックがあるもの: ext4 のロックをひとりで持って
     if done == FastUnlink::Alone {

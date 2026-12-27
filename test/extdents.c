@@ -20,7 +20,7 @@ static int fails;
 #define OK(c, ...) do { if (!(c)) { fails++; printf("FAIL " __VA_ARGS__); puts(""); } } while (0)
 
 struct ent { unsigned long ino; long off; unsigned short len; unsigned char type; char name[]; };
-static char dir[256], buf[1 << 16], seen[N];
+static char dir[256], buf[4 << 20], seen[N];
 static long at[N + 3];
 
 static long dents(int fd, void *b, long n) { return syscall(SYS_getdents64, fd, b, n); }
@@ -83,8 +83,9 @@ int main(int argc, char **argv) {
   OK(n == made + 2 && !twice && !none, "%ld of %d names, %d twice, %d never", n, made + 2, twice, none);
   static long was[N + 3];
   memcpy(was, at, sizeof was);
-  for (int s = 0; s < 3; s++) {
-    long size = (long[]){64, 2048, 9999}[s];
+  // 4 MiB は、みな入る大きさ (Linux は 1 回で、aios は 32 KiB ずつ: file::DENTS_MAX)
+  for (int s = 0; s < 4; s++) {
+    long size = (long[]){64, 2048, 9999, sizeof buf}[s];
     OK(all(size, &sum2) == n && sum == sum2 && !memcmp(was, at, n * sizeof *at), "the same with %ld bytes at a time", size);
   }
   // 入らない大きさは EINVAL で、位置は動かない

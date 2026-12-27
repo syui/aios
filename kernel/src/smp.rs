@@ -16,6 +16,7 @@
 // 起きた CPU は boot.rs と同じページ表で MMU を入れ、自分のスタックでスケジューラに入る。
 // TPIDR_EL1 (x86_64 は GS の指すところ) に CPU の番号を入れておく。
 use alloc::vec::Vec;
+use crate::cell::Line;
 use crate::lastwords::Wait;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -515,15 +516,14 @@ pub fn unlock_at(now: u64) {
 // (ひとりで持っているものが、いっしょにと頼めば、重ねて取ったことに)。いっしょに持ったまま、ひとりで持とうとしては
 // いけない (panic)。fd の表の門 (proc::Gate) より内側: 門の中でこのロックを待つのはよいが、このロックを持ったまま門を
 // 待ってはいけない (file::gate_wait)。
-static FS_OWNER: AtomicUsize = AtomicUsize::new(0);
+static FS_OWNER: Line<AtomicUsize> = Line(AtomicUsize::new(0));
 /// 重ねて取った数 (持ち主だけが書く)
 static FS_DEPTH: AtomicUsize = AtomicUsize::new(0);
-/// いっしょに持っている CPU の数
-static FS_READERS: AtomicUsize = AtomicUsize::new(0);
 /// ひとりで持とうとして待っているものの数
 static FS_WANT: AtomicUsize = AtomicUsize::new(0);
-/// CPU ごとの、いっしょに持っている重ねた数 (その CPU だけが書く)
-static FS_SHARED: [AtomicUsize; MAXCPU] = [const { AtomicUsize::new(0) }; MAXCPU];
+/// CPU ごとの、いっしょに持っている重ねた数 (その CPU だけが書く)。ひとりで持つ人は、みなが 0 になるのを待つ: 入るたびに同じ行を
+/// 取りあわない
+static FS_SHARED: [Line<AtomicUsize>; MAXCPU] = [const { Line(AtomicUsize::new(0)) }; MAXCPU];
 /// 待った回数と時間 (ns。SAMPLE 回に 1 回測った見つもり) (/proc/bkl)
 pub static FS_WAIT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
@@ -538,11 +538,11 @@ pub struct FsGuard(bool);
 /// ひとりで持つ
 pub fn fs_lock() -> FsGuard {
     let me = fs_me();
-    if FS_OWNER.load(Ordering::Relaxed) == me {
+    if FS_OWNER.0.load(Ordering::Relaxed) == me {
         FS_DEPTH.store(FS_DEPTH.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
         return FsGuard(false);
     }
-    if FS_SHARED[id()].load(Ordering::Relaxed) != 0 {
+    if FS_SHARED[id()].0.load(Ordering::Relaxed) != 0 {
         panic!("extfs: the ext4 lock is wanted alone while this CPU holds it shared");
     }
     fs_acquire(me);
@@ -553,18 +553,17 @@ pub fn fs_lock() -> FsGuard {
 /// いっしょに持つ (fastdir の作る・消すと、ExtInode を落とすところ)。ひとりで持っていれば、それを重ねて
 // [lockless]
 pub fn fs_lock_shared() -> FsGuard {
-    if FS_OWNER.load(Ordering::Relaxed) == fs_me() {
+    if FS_OWNER.0.load(Ordering::Relaxed) == fs_me() {
         FS_DEPTH.store(FS_DEPTH.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
         return FsGuard(false);
     }
     #[cfg(aios_yield)]
     crate::debug::race_wait();
-    let c = &FS_SHARED[id()];
-    let n = c.load(Ordering::Relaxed);
-    if n == 0 {
-        fs_acquire_shared();
+    let c = &FS_SHARED[id()].0;
+    match c.load(Ordering::Relaxed) {
+        0 => fs_acquire_shared(c),
+        n => c.store(n + 1, Ordering::Relaxed),
     }
-    c.store(n + 1, Ordering::Relaxed);
     FsGuard(true)
 }
 
@@ -590,13 +589,13 @@ pub fn sev() {
 
 fn fs_acquire(me: usize) {
     let mut t0 = None;
-    if FS_OWNER.compare_exchange(0, me, Ordering::SeqCst, Ordering::Relaxed).is_err() {
+    if FS_OWNER.0.compare_exchange(0, me, Ordering::SeqCst, Ordering::Relaxed).is_err() {
         t0 = Some(wait_begin());
         FS_WANT.fetch_add(1, Ordering::SeqCst);
         let mut w = Wait::new();
         loop {
             w.rest();
-            if FS_OWNER.load(Ordering::Relaxed) == 0 && FS_OWNER.compare_exchange(0, me, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+            if FS_OWNER.0.load(Ordering::Relaxed) == 0 && FS_OWNER.0.compare_exchange(0, me, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
                 break;
             }
         }
@@ -604,7 +603,7 @@ fn fs_acquire(me: usize) {
     }
     // いっしょに持っているものが出るのを待つ (FS_OWNER を立てたので、新しくは入らない。入りかけたものは FS_OWNER を見て出る)
     let mut w = Wait::new();
-    while FS_READERS.load(Ordering::SeqCst) != 0 {
+    while FS_SHARED[..online()].iter().any(|c| c.0.load(Ordering::SeqCst) != 0) {
         if t0.is_none() {
             t0 = Some(wait_begin());
         }
@@ -616,17 +615,18 @@ fn fs_acquire(me: usize) {
 }
 
 // [lockless]
-fn fs_acquire_shared() {
+fn fs_acquire_shared(mine: &AtomicUsize) {
     let mut t0 = None;
     let mut w = Wait::new();
     loop {
-        if FS_OWNER.load(Ordering::SeqCst) == 0 && FS_WANT.load(Ordering::SeqCst) == 0 {
-            FS_READERS.fetch_add(1, Ordering::SeqCst);
-            if FS_OWNER.load(Ordering::SeqCst) == 0 {
+        if FS_OWNER.0.load(Ordering::SeqCst) == 0 && FS_WANT.load(Ordering::SeqCst) == 0 {
+            // 自分の印を立ててから持ち主を見る (ひとりで持つ人は、持ち主を書いてから印を見る: どちらかがかならず気づく)
+            mine.store(1, Ordering::SeqCst);
+            if FS_OWNER.0.load(Ordering::SeqCst) == 0 {
                 break;
             }
             // ひとりで持とうとするものが先だった
-            FS_READERS.fetch_sub(1, Ordering::SeqCst);
+            mine.store(0, Ordering::SeqCst);
             sev();
         }
         if t0.is_none() {
@@ -641,18 +641,17 @@ fn fs_acquire_shared() {
 
 fn fs_release() {
     FS_DEPTH.store(0, Ordering::Relaxed);
-    FS_OWNER.store(0, Ordering::Release);
+    FS_OWNER.0.store(0, Ordering::Release);
     sev();
 }
 
 impl Drop for FsGuard {
     fn drop(&mut self) {
         if self.0 {
-            let c = &FS_SHARED[id()];
+            let c = &FS_SHARED[id()].0;
             let n = c.load(Ordering::Relaxed);
-            c.store(n - 1, Ordering::Relaxed);
+            c.store(n - 1, Ordering::Release);
             if n == 1 {
-                FS_READERS.fetch_sub(1, Ordering::Release);
                 sev();
             }
             return;
@@ -668,10 +667,10 @@ impl Drop for FsGuard {
 
 /// 眠る前 (proc::sched): いまのスレッドが ext4 のロックを持っていれば手放し、重ねた数を返す (0 なら持っていない)
 pub fn fs_unlock_for_sleep() -> usize {
-    if FS_SHARED[id()].load(Ordering::Relaxed) != 0 {
+    if FS_SHARED[id()].0.load(Ordering::Relaxed) != 0 {
         panic!("extfs: sleeping while holding the ext4 lock shared");
     }
-    if FS_OWNER.load(Ordering::Relaxed) != fs_me() {
+    if FS_OWNER.0.load(Ordering::Relaxed) != fs_me() {
         return 0;
     }
     let d = FS_DEPTH.load(Ordering::Relaxed);
@@ -691,10 +690,10 @@ pub fn fs_relock_after_sleep(d: usize) {
 /// (そのままでは ext4 に入るものがみな止まる)
 // [lockless]
 pub fn fs_check_released() {
-    if FS_OWNER.load(Ordering::Relaxed) == fs_me() {
+    if FS_OWNER.0.load(Ordering::Relaxed) == fs_me() {
         panic!("extfs: the ext4 lock is still held on the way out (depth {})", FS_DEPTH.load(Ordering::Relaxed));
     }
-    if FS_SHARED[id()].load(Ordering::Relaxed) != 0 {
+    if FS_SHARED[id()].0.load(Ordering::Relaxed) != 0 {
         panic!("extfs: the ext4 lock is still held shared on the way out");
     }
 }
@@ -702,13 +701,13 @@ pub fn fs_check_released() {
 /// この CPU が、ファイルシステムのロックをいっしょに持っている
 // [lockless]
 pub fn fs_shared_here() -> bool {
-    FS_SHARED[id()].load(Ordering::Relaxed) != 0
+    FS_SHARED[id()].0.load(Ordering::Relaxed) != 0
 }
 
 /// いまのスレッドが、ファイルシステムのロックをひとりで持っている
 // [lockless]
 pub fn fs_owned_here() -> bool {
-    FS_OWNER.load(Ordering::Relaxed) == fs_me()
+    FS_OWNER.0.load(Ordering::Relaxed) == fs_me()
 }
 
 // ---- 大きなロックなしの道からの「起こす」 ----
@@ -1058,7 +1057,7 @@ pub static DISK_HELD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// DISK_HELD の、さいごの 4 つの原因の番号 (cause_name。数を 4 で割ったあまりのところに)
 pub static DISK_HELD_BY: [AtomicU64; 4] = [const { AtomicU64::new(u64::MAX) }; 4];
 /// AF_UNIX の大きなロックなしの read / write (unix.rs の fast_rw) の数: 書いた、読んだ、ふつうの道へ
-pub static UNIX_FAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+pub static UNIX_FAST: crate::cell::Tally<3> = crate::cell::Tally::new();
 
 /// DEV_WAIT に 1 回分を足す
 pub fn dev_wait(i: usize, t0: u64) {
