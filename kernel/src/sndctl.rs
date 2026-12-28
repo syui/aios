@@ -596,9 +596,6 @@ impl crate::file::FileOps for SndCtlFile {
     fn lockable(&self) -> bool {
         true
     }
-    fn stream(&self) -> bool {
-        true
-    }
     fn stat(&self) -> crate::file::Stat {
         crate::file::Stat::dev(crate::vfs::S_IFCHR | 0o660, (sound::MAJOR as u64) << 8 | (self.card as u64 * 32)).group(crate::fs::AUDIO)
     }

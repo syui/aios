@@ -4594,6 +4594,7 @@ impl PageTable {
     /// ほかのスレッドの mprotect のとちゅうでも、写しているファイルを切っているとちゅう (cuts.rs) でもなくなるまで待つ (PTE をそのまま
     /// 写す・動かす前に)
     pub fn settled(&self) -> Result<(), i64> {
+        crate::cell::may_sleep("may wait for the address space");
         loop {
             self.undisturbed()?;
             if self.uneven.load(Ordering::SeqCst) != 0 {
@@ -4614,6 +4615,7 @@ impl PageTable {
 
     /// ほかのスレッドの長い変えかたが終わるまで待つ (領域を変える前と、触ったところにページを置く前に。Linux の mmap_lock)
     pub fn undisturbed(&self) -> Result<(), i64> {
+        crate::cell::may_sleep("may wait for the address space");
         while self.alone_by().is_some() {
             crate::proc::sleep_killable(&raw const self.uneven as usize)?;
         }

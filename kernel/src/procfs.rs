@@ -1004,7 +1004,7 @@ impl ProcInode {
             Node::FdInfo(pid, n) => {
                 let p = leader(pid)?;
                 let (f, cloexec) = p.files().get_other(n as u64).ok_or(-ENOENT)?;
-                let s = f.borrow().fdinfo(cloexec)?;
+                let s = crate::file::fdinfo(&f, cloexec)?;
                 s
             }
             // 開くときに mm_access (permission)

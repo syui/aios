@@ -282,9 +282,6 @@ impl FileOps for Uhid {
     fn opened(&self) -> bool {
         true
     }
-    fn stream(&self) -> bool {
-        true
-    }
     fn lockable(&self) -> bool {
         true
     }

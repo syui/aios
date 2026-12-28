@@ -93,7 +93,7 @@ fn splice(fd_in: u64, off_in: usize, fd_out: u64, off_out: usize, len: usize, fl
             }
             // O_APPEND で開いた、ふつうのファイルでないもの (ソケットや装置) へは EINVAL (Linux の do_splice。ふつうの
             // ファイルへは aios がえらんだちがい copy-append で書く)
-            if fo.borrow().flags & file::O_APPEND != 0 && fo.borrow().stat().mode & S_IFMT != vfs::S_IFREG {
+            if fo.borrow().flags & file::O_APPEND != 0 && fo.borrow().stat_bare().mode & S_IFMT != vfs::S_IFREG {
                 return Err(crate::why::inval());
             }
             let mut pos = at_out.unwrap_or(fo.borrow().offset as i64);
@@ -491,7 +491,7 @@ fn copy_file_range(fd_in: u64, off_in: usize, fd_out: u64, off_out: usize, len: 
     if flags as u32 != 0 {
         return Err(crate::why::inval());
     }
-    let (mi, mo) = (fi.borrow().stat().mode & S_IFMT, fo.borrow().stat().mode & S_IFMT);
+    let (mi, mo) = (fi.borrow().stat_bare().mode & S_IFMT, fo.borrow().stat_bare().mode & S_IFMT);
     if mi == vfs::S_IFDIR || mo == vfs::S_IFDIR {
         return Err(-EISDIR);
     }
@@ -596,7 +596,7 @@ fn do_sendfile(out_fd: u64, in_fd: u64, ppos: Option<&mut i64>, count: usize) ->
         return Err(-EBADF);
     }
     // O_APPEND で開いた、ふつうのファイルでもパイプでもないもの (ソケットや装置) へは EINVAL (Linux の do_splice_direct)
-    if fo.borrow().flags & file::O_APPEND != 0 && pipe_in(&fo).is_none() && fo.borrow().stat().mode & S_IFMT != vfs::S_IFREG {
+    if fo.borrow().flags & file::O_APPEND != 0 && pipe_in(&fo).is_none() && fo.borrow().stat_bare().mode & S_IFMT != vfs::S_IFREG {
         return Err(crate::why::inval());
     }
     // aios がえらんだちがい (copy-append): O_APPEND で開いたファイルへは、write と同じく終わりに足す (書きおわるまで、

@@ -1,6 +1,7 @@
 // 1 つの開いたファイルを、長くかかる呼び出しのあいだに、ほかのスレッドも使う (Linux ではみな、そのまま動く)。前の aios は、
 // memory.reclaim と memory.high の write と、pidfd の name_to_handle_at が、開いたファイルを借りたまま眠ったので、そのあいだの
-// fcntl や lseek で、カーネルごと止まった
+// fcntl や lseek で、カーネルごと止まった。見張り (inotify) がいるときの read と write も: 知らせるのに親のディレクトリを
+// たどり、覚えていなければ、開いたファイルを借りたままディスクを読んだ
 //   ./sharedfd [DIR]   (root で。DIR は ext4 の上)
 #define _GNU_SOURCE
 #include <errno.h>
@@ -10,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -43,6 +45,40 @@ static void *user(void *a) {
     if (a) lseek(f, 0, SEEK_CUR);
   }
   return 0;
+}
+
+static void put(const char *p, const char *v) {
+  int f = open(p, O_WRONLY);
+  if (f < 0 || write(f, v, strlen(v)) < 0) perror(p);
+  close(f);
+}
+
+// 見張りのある木の深いところのファイルを読み書きする。ディスクの覚えも、たどったパスの覚えも、毎回捨てる
+static void watched(const char *dir) {
+  char d[400], from[300], to[300], b[100] = {0}, ev[8192];
+  snprintf(d, sizeof d, "%s/sharedfd.d", dir), mkdir(d, 0755);
+  for (int i = 0; i < 6; i++) snprintf(d + strlen(d), sizeof d - strlen(d), "/d%d", i), mkdir(d, 0755);
+  int n = inotify_init1(IN_NONBLOCK), w = inotify_add_watch(n, d, IN_MODIFY | IN_ACCESS);
+  snprintf(from, sizeof from, "%s/sharedfd.d/x", dir), snprintf(to, sizeof to, "%s/sharedfd.d/y", dir), mkdir(from, 0755);
+  strcat(d, "/f");
+  fd = open(d, O_RDWR | O_CREAT | O_TRUNC, 0600), stop = 0, used = 0;
+  if (n < 0 || w < 0 || fd < 0 || pwrite(fd, b, sizeof b, 0) != sizeof b || fsync(fd)) perror(d), bad++;
+  pthread_t th[2];
+  for (int i = 0; i < 2; i++) pthread_create(&th[i], 0, user, 0);
+  long good = 0, all = 0, told = 0;
+  for (double t0 = now(); now() - t0 < 4; all++) {
+    rename(all & 1 ? to : from, all & 1 ? from : to), sync(), put("/proc/sys/vm/drop_caches", "3");
+    good += lseek(fd, 0, SEEK_SET) == 0 && (all & 2 ? read(fd, b, 10) : write(fd, b, 10)) == 10 && lseek(fd, 0, SEEK_CUR) == 10;
+    for (ssize_t g; (g = read(n, ev, sizeof ev)) > 0;)
+      for (char *q = ev; q < ev + g; q += sizeof(struct inotify_event) + ((struct inotify_event *)q)->len) told += !strcmp(((struct inotify_event *)q)->name, "f");
+  }
+  stop = 1;
+  for (int i = 0; i < 2; i++) pthread_join(th[i], 0);
+  check("a watched file is read and written with nothing cached", good == all && all > 0 && used > 0, all);
+  check("  and every one is told", told >= all, told);
+  close(fd), close(n), unlink(d);
+  for (int i = 0; i < 7; i++) *strrchr(d, '/') = 0, rmdir(d);
+  rmdir(from), rmdir(to), *strrchr(from, '/') = 0, rmdir(from);
 }
 
 int main(int argc, char **argv) {
@@ -87,6 +123,8 @@ int main(int argc, char **argv) {
     if (k) check("  and it reads back", pread(fd, v, 31, 0) == 4 && !strcmp(v, "max\n"), strlen(v));
     close(fd);
   }
+
+  watched(argc > 1 ? argv[1] : ".");
 
   // ハンドルの入れ物が、まだディスクにあるページ
   pthread_t th;

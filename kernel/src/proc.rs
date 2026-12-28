@@ -5315,6 +5315,7 @@ pub fn give_way() {
     if !crate::smp::holding() || cur().is_none() || noio_on() || awake_on() {
         return;
     }
+    crate::cell::may_sleep("may give way");
     // 1 回の呼び出しがたくさん使うなら、cgroup の上限はそのとちゅうでも守らせる (Linux の try_charge_memcg の終わりの
     // __mem_cgroup_handle_over_high と、読みの中で待つ blk-throttle)。ユーザーへ戻る前だけ (entry::pay) だと、64 MiB の write や
     // sendfile 1 回で、16 MiB の箱が 80 〜 130 MiB まで持てた
@@ -5897,6 +5898,7 @@ pub fn may_throttle() -> bool {
 /// f のあいだ、書き出し (ext4 の flush) はディスクを眠って待つ (ほかの CPU は大きなロックと ext4 のロックを使える)。
 /// 呼ぶのは、RefCell も ext4 の中のものも持っていないところ (fsync、sync、RWF_SYNC の書きのあと、reboot)
 pub fn flush_sleepable<R>(f: impl FnOnce() -> R) -> R {
+    crate::cell::may_sleep("may write back");
     current().flush_sleep += 1;
     let r = f();
     current().flush_sleep -= 1;
@@ -5969,6 +5971,7 @@ impl Drop for Starved {
 /// 書きかえたものもないところ。f は何度動いても同じもの
 pub fn io_restart<R>(mut f: impl FnMut() -> R) -> R {
     let Some(fetch) = io_fetch().filter(|_| cur().is_some_and(|i| procs()[i].io_want.is_none() && procs()[i].noio == 0 && procs()[i].awake == 0)) else { return f() };
+    crate::cell::may_sleep("may read the disk");
     let mut starved = None;
     for i in 0..IO_RESTARTS {
         if i == 32 {

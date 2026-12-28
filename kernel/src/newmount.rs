@@ -201,7 +201,9 @@ impl FsCtx {
             return Err(-EPERM);
         }
         let p = core::mem::take(&mut *self.p.borrow_mut());
-        if let Some(r) = self.root.borrow().as_ref() {
+        // (付けなおすあいだに眠ることがあるので、借りずに)
+        let root = self.root.borrow().clone();
+        if let Some(r) = &root {
             crate::tmpfs::reconfigure(r, &p.tmpfs)?;
             p.proc.change(r)?;
             if !p.data.is_empty() {

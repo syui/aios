@@ -10113,9 +10113,6 @@ impl file::FileOps for InetFile {
     fn class(&self) -> usize {
         4
     }
-    fn stream(&self) -> bool {
-        true
-    }
     fn read(&self, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
         read(&self.0, dst, nonblock)
     }

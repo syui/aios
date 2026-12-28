@@ -176,9 +176,6 @@ impl FileOps for Dev {
     fn opened(&self) -> bool {
         true
     }
-    fn stream(&self) -> bool {
-        true
-    }
     /// Linux の noop_llseek
     fn noop_seek(&self) -> bool {
         true

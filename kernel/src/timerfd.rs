@@ -403,9 +403,6 @@ impl file::FileOps for TimerFile {
     fn class(&self) -> usize {
         8
     }
-    fn stream(&self) -> bool {
-        true
-    }
     fn read(&self, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
         read(&self.0, dst, nonblock)
     }

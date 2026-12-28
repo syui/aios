@@ -22,6 +22,15 @@ pub use core::cell::{Ref, RefCell, RefMut};
 use core::panic::Location;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
+/// ここから先は眠ることがある (Linux の might_sleep): 試し用のビルド (AIOS_YIELD=1) は、何か借りていれば、こんどは眠らなくても
+/// 知らせる。中身を覚えているとき、ほかに待つ人がいないとき、長くかからなかったときは眠らないので、眠ったときだけ見ても、たまにしか
+/// 見つからない。ふつうのビルドでは何もしない
+#[inline(always)]
+pub fn may_sleep(_what: &str) {
+    #[cfg(aios_yield)]
+    crate::borrows::may_sleep(_what);
+}
+
 /// 大きなロック (BKL) が守るもの
 pub struct Bkl<T>(UnsafeCell<T>);
 

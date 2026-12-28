@@ -280,7 +280,7 @@ fn backing_write(f: &FileRef, pos: usize, src: &[u8]) -> Result<(), i64> {
 /// loop_info64 (232 バイト)
 fn info64(d: &Dev) -> Result<[u8; 232], i64> {
     let f = d.file.clone().ok_or(-ENXIO)?;
-    let st = f.borrow().stat();
+    let st = crate::file::stat(&f);
     let mut b = [0u8; 232];
     b[0..8].copy_from_slice(&st.dev.to_le_bytes());
     b[8..16].copy_from_slice(&st.ino.to_le_bytes());
@@ -629,11 +629,11 @@ impl FileOps for LoopFile {
     /// それをもう 1 度書き出すことになる
     fn fsync(&self) -> Result<(), i64> {
         let Some(f) = self.dev.borrow().file.clone() else { return Ok(()) };
-        let i = match &f.borrow().kind {
-            Kind::Inode(i, _) => i.clone(),
-            Kind::Ops(o) => return o.fsync(),
-            _ => return Ok(()),
-        };
+        // (ディスクを待って眠るので、口は借りずに)
+        if let Some(o) = crate::sysfile::ops_of(&f) {
+            return o.fsync();
+        }
+        let Some(i) = f.borrow().node().map(|(i, _)| i.clone()) else { return Ok(()) };
         if crate::proc::awake_on() {
             return i.sync_this(false);
         }

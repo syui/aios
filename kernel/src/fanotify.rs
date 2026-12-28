@@ -495,19 +495,18 @@ type Target = (Option<(InodeRef, String)>, (u64, u32));
 fn find(dfd: i32, pathp: usize, flags: u32) -> Result<Target, i64> {
     let target: Target = if pathp == 0 {
         let f = crate::sysfile::file_of(dfd as u32 as u64)?;
-        let b = f.borrow();
-        match &b.kind {
-            Kind::Inode(i, p) => {
+        match crate::sysfile::inode_path(&f) {
+            Some((i, p)) => {
                 if flags & FAN_MARK_ONLYDIR != 0 && !i.meta().is_dir() {
                     return Err(-ENOTDIR);
                 }
-                (Some((i.clone(), p.here().trim_start_matches('/').into())), (0, 0))
+                (Some((i, p.trim_start_matches('/').into())), (0, 0))
             }
-            _ => {
+            None => {
                 if flags & FAN_MARK_ONLYDIR != 0 {
                     return Err(-ENOTDIR);
                 }
-                let st = b.stat();
+                let st = file::stat(&f);
                 (None, (st.ino, st.dev as u32))
             }
         }
@@ -1769,9 +1768,6 @@ impl file::FileOps for FanotifyFile {
     }
     fn fasync_key(&self) -> Option<usize> {
         Some(chan(&self.0))
-    }
-    fn stream(&self) -> bool {
-        true
     }
     fn read(&self, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
         read(&self.0, dst, nonblock)

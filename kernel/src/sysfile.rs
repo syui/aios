@@ -1025,12 +1025,13 @@ fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
             break;
         }
     }
-    if let Some(i) = &ino
-        && done > 0
+    if done > 0
+        && ino.is_some()
+        && inotify::active()
         && !f.borrow().nonotify
-        && let Kind::Inode(_, path) = &f.borrow().kind
+        && let Some((i, path)) = inode_path(&f)
     {
-        inotify::file_event(&path.here(), i, inotify::IN_MODIFY);
+        inotify::file_event(&path, &i, inotify::IN_MODIFY);
     }
     write_sync(&f, flags, done)?;
     Ok(done as i64)
@@ -1157,7 +1158,7 @@ pub fn cachestat(fd: u64, range: usize, to: usize, flags: u32) -> R {
             Some(i) => may_see_cache(i),
             // inode のないもの (パイプの読むほう、/dev/null など)
             None => {
-                let (st, c) = (f.borrow().stat(), cred::current());
+                let (st, c) = (file::stat(&f), cred::current());
                 let m = vfs::Meta { mode: st.mode, uid: st.uid, gid: st.gid, ..vfs::Meta::default() };
                 c.owns(&m) || c.check(&m, cred::W).is_ok()
             }
@@ -1570,10 +1571,11 @@ fn atomic_write(f: &FileRef, v: &[(usize, usize)], total: usize, pos: u64, flags
     if let Some((i, _)) = inode_path(f) {
         let append = flags & RWF_APPEND != 0 || (!positional && o_append && flags & RWF_NOAPPEND == 0);
         let r = i.write_atomic(pos, v.len(), addr, total, direct, append, &|| vfs::drop_privs(&i), &mut fill)?;
-        if !f.borrow().nonotify
-            && let Kind::Inode(_, path) = &f.borrow().kind
+        if inotify::active()
+            && !f.borrow().nonotify
+            && let Some((i, path)) = inode_path(f)
         {
-            inotify::file_event(&path.here(), &i, inotify::IN_MODIFY);
+            inotify::file_event(&path, &i, inotify::IN_MODIFY);
         }
         return Ok(r);
     }
@@ -1768,7 +1770,7 @@ fn open_same(f: FileRef, flags: u64) -> R {
     // ソケットは開けない (sock_no_open)。名前のない inode (eventfd、epoll、pidfd など) は root のもので、ほかの人には
     // 許しがなく (EACCES)、root も開けない
     if flags & O_PATH == 0 {
-        match f.borrow().stat().mode & S_IFMT {
+        match f.borrow().stat_bare().mode & S_IFMT {
             vfs::S_IFSOCK => return Err(-ENXIO),
             0 => return Err(if crate::cred::current().capable(crate::cred::CAP_DAC_OVERRIDE) { -ENXIO } else { -EACCES }),
             _ => {}
@@ -2171,7 +2173,7 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
             };
             inotify::file_event(&full, &ino, inotify::IN_OPEN);
             let f = file::new(Kind::Inode(ino, at), file_flags(flags));
-            rw_hint_forget(&f.borrow());
+            rw_hint_forget(&f);
             f.borrow_mut().lsm_deny = lsm_deny;
             f.borrow_mut().created = true;
             let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0)?;
@@ -2433,7 +2435,7 @@ pub fn fstat(fd: u64, st: usize) -> R {
     let f = file_of(fd)?;
     lsm_file(PathOp::Getattr, &f)?;
     refresh(&f)?;
-    let s = f.borrow().stat();
+    let s = file::stat(&f);
     out(st, &s.to_bytes())?;
     Ok(0)
 }
@@ -2444,7 +2446,7 @@ pub fn newfstatat(dirfd: i64, pathp: usize, st: usize, flags: u64) -> R {
         return fstat(dirfd as u64, st);
     }
     if flags & AT_SYMLINK_NOFOLLOW == 0 && let Some(f) = fd_link(dirfd, &path) {
-        let s = f.borrow().stat();
+        let s = file::stat(&f);
         out(st, &s.to_bytes())?;
         return Ok(0);
     }
@@ -2506,10 +2508,14 @@ pub fn statx(dirfd: i64, pathp: usize, flags: u64, mask: u32, buf: usize) -> R {
     }
     let of_file = |f: &FileRef| {
         refresh(f)?;
-        let b = f.borrow();
-        let mg = b.node().is_some_and(|(i, _)| mgtime(i));
-        let ext4 = b.node().filter(|(i, _)| fs_magic(i) == EXT4_SUPER_MAGIC).map(|(i, _)| i.clone());
-        Ok::<_, i64>((b.stat(), mg, b.mount(), ext4))
+        // (ファイルシステムには、借りずに聞く: 眠ることがある)
+        let s = file::stat(f);
+        let (mnt, ino) = {
+            let b = f.borrow();
+            (b.mount(), b.node().map(|(i, _)| i.clone()))
+        };
+        let mg = ino.as_ref().is_some_and(mgtime);
+        Ok::<_, i64>((s, mg, mnt, ino.filter(|i| fs_magic(i) == EXT4_SUPER_MAGIC)))
     };
     let (s, mg, mnt, ext4) = if path.is_empty() {
         if dirfd == AT_FDCWD {
@@ -2554,8 +2560,12 @@ pub fn statx(dirfd: i64, pathp: usize, flags: u64, mask: u32, buf: usize) -> R {
 
 const EXT4_SUPER_MAGIC: u64 = 0xef53;
 
-/// ファイルシステムの印 (statfs の f_type)
+/// ファイルシステムの印 (statfs の f_type)。ext4 か tmpfs かを見るだけなので、眠るもの (どちらでもない) は 0: NTFS は、答えるのに
+/// 空きの表をぜんぶ読む
 fn fs_magic(ino: &InodeRef) -> u64 {
+    if ino.sleeps() {
+        return 0;
+    }
     u64::from_le_bytes(ino.statfs()[0..8].try_into().unwrap())
 }
 
@@ -3274,8 +3284,8 @@ pub fn ftruncate(fd: u64, len: i64) -> R {
     if ino.meta().mtime == before {
         ino.set_times(None, Some(crate::timer::stamp_ns()))?;
     }
-    if let Kind::Inode(_, p) = &f.borrow().kind {
-        inotify::change_event(&p.here(), &ino, inotify::IN_MODIFY);
+    if let Some((_, path)) = inode_path(&f) {
+        inotify::change_event(&path, &ino, inotify::IN_MODIFY);
     }
     Ok(0)
 }
@@ -3330,7 +3340,7 @@ pub fn fallocate(fd: u64, mode: u64, off: i64, len: i64) -> R {
     if (mode & !KEEP_SIZE != 0 && guard & 0x20 != 0) || guard & 0x10 != 0 {
         return Err(-vfs::EPERM);
     }
-    match f.borrow().stat().mode & S_IFMT {
+    match f.borrow().stat_bare().mode & S_IFMT {
         vfs::S_IFIFO => return Err(-file::ESPIPE),
         vfs::S_IFDIR => return Err(-EISDIR),
         vfs::S_IFREG => {}
@@ -3535,10 +3545,12 @@ fn notify_parent(full: &str) -> Option<(InodeRef, String)> {
 }
 
 fn attrib_file(f: &FileRef) {
+    // (親をたどるのに眠ることがあるので、写してから)
+    let node = || f.borrow().node().map(|(i, p)| (i.clone(), p.here().into_owned()));
     if inotify::active()
-        && let Some((ino, p)) = f.borrow().node()
+        && let Some((ino, p)) = node()
     {
-        attrib(Some(&p.here()), ino);
+        attrib(Some(&p), &ino);
     }
 }
 
@@ -3727,7 +3739,7 @@ pub fn utimens(dirfd: i64, pathp: usize, t: Option<[(i64, i64); 2]>, flags: u64)
             if t.is_some_and(|t| !ns_ok(t[0].1) || !ns_ok(t[1].1)) {
                 return Err(crate::why::inval());
             }
-            let s = f.borrow().stat();
+            let s = f.borrow().stat_bare();
             let mut m = vfs::Meta::default();
             (m.mode, m.uid, m.gid) = (s.mode, s.uid, s.gid);
             let c = cred::current();
@@ -3842,11 +3854,11 @@ pub fn fstatfs(fd: u64, buf: usize) -> R {
 
 fn statfs_of(f: &FileRef, buf: usize) -> R {
     // マウントの表にいないもの (パイプ、ソケット、memfd など) は、マウントの印なし
-    let (own, dev, node) = {
+    let (own, node) = {
         let f = f.borrow();
-        let node = f.node().map(|(i, p)| (i.clone(), if p.mnt() != 0 { vfs::mount_st(&p.here()) } else { vfs::ST_VALID }));
-        (f.own_fs(), if node.is_none() { f.stat().dev } else { 0 }, node)
+        (f.own_fs(), f.node().map(|(i, p)| (i.clone(), if p.mnt() != 0 { vfs::mount_st(&p.here()) } else { vfs::ST_VALID })))
     };
+    let dev = if node.is_none() { file::stat(f).dev } else { 0 };
     if let Some(magic) = own {
         let mut b = crate::tmpfs::statfs_bytes(magic, 4096, 0, 0, 0, 0);
         b[56..64].copy_from_slice(&dev.to_le_bytes());
@@ -4022,21 +4034,16 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
         // 書き込みの寿命の見こみ (Linux の inode->i_write_hint: 中だけで覚える)。たしかめる順は Linux の
         // fcntl_set_rw_hint: 変えられない印 (+i)、持ち主か CAP_FOWNER (EPERM)、読む (EFAULT)、値 (EINVAL)
         F_GET_RW_HINT => {
-            let h = rw_hint(&file.borrow());
+            let h = rw_hint(&file);
             out(arg as usize, &h.to_le_bytes())?;
             Ok(0)
         }
         F_SET_RW_HINT => {
             // 写すあいだは借りない (フォルトで眠ることがある)
-            let st = {
-                let f = file.borrow();
-                if let Kind::Inode(i, _) = &f.kind
-                    && i.immutable()
-                {
-                    return Err(-cred::EPERM);
-                }
-                f.stat()
-            };
+            if matches!(&file.borrow().kind, Kind::Inode(i, _) if i.immutable()) {
+                return Err(-cred::EPERM);
+            }
+            let st = file::stat(&file);
             let c = cred::current();
             if st.uid != c.fsuid && !c.capable(cred::CAP_FOWNER) {
                 return Err(-cred::EPERM);
@@ -4093,17 +4100,16 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
 /// 書き込みの寿命の見こみ (F_SET_RW_HINT): (装置, inode の番号) ごと。0 (NOT_SET) のものは置かない
 static RW_HINTS: crate::cell::Bkl<alloc::collections::BTreeMap<(u64, u64), u64>> = crate::cell::Bkl::new(alloc::collections::BTreeMap::new());
 
-fn rw_hint(f: &file::OpenFile) -> u64 {
-    let st = f.stat();
+fn rw_hint(f: &FileRef) -> u64 {
+    let st = file::stat(f);
     RW_HINTS.get().get(&(st.dev, st.ino)).copied().unwrap_or(0)
 }
 
 /// 作ったファイルの見こみを消す (同じ番号の前のファイルのものが残らないように)
-fn rw_hint_forget(f: &file::OpenFile) {
-    let hints = RW_HINTS.get();
-    if !hints.is_empty() {
-        let st = f.stat();
-        hints.remove(&(st.dev, st.ino));
+fn rw_hint_forget(f: &FileRef) {
+    if !RW_HINTS.get().is_empty() {
+        let st = file::stat(f);
+        RW_HINTS.get().remove(&(st.dev, st.ino));
     }
 }
 
@@ -4334,7 +4340,7 @@ fn vfs_ioctl(f: &FileRef, req: u64, arg: usize) -> Option<R> {
             fiemap(ino, arg)
         }
         FIGETBSZ => {
-            let size = f.borrow().stat().blksize as i32;
+            let size = f.borrow().stat_bare().blksize as i32;
             out(arg, &size.to_le_bytes()).map(|_| 0)
         }
         // ディスクの上でとっている大きさ (Linux の inode_get_bytes)
@@ -4360,7 +4366,7 @@ fn vfs_ioctl(f: &FileRef, req: u64, arg: usize) -> Option<R> {
             if fs(&a) != fs(&b) {
                 return Err(-vfs::EXDEV);
             }
-            let (am, bm) = (a.stat().mode & S_IFMT, b.stat().mode & S_IFMT);
+            let (am, bm) = (a.stat_bare().mode & S_IFMT, b.stat_bare().mode & S_IFMT);
             if am == vfs::S_IFDIR || bm == vfs::S_IFDIR {
                 return Err(-EISDIR);
             }
@@ -4484,7 +4490,7 @@ pub fn ioctl(fd: u64, req: u64, arg: usize) -> R {
         return r;
     }
     // ソケットの持ち主 (Linux の sock_ioctl): FIOSETOWN と SIOCSPGRP は F_SETOWN、FIOGETOWN と SIOCGPGRP は F_GETOWN
-    if (0x8901..=0x8904).contains(&req) && f.borrow().stat().mode & S_IFMT == vfs::S_IFSOCK {
+    if (0x8901..=0x8904).contains(&req) && f.borrow().stat_bare().mode & S_IFMT == vfs::S_IFSOCK {
         if req == 0x8901 || req == 0x8902 {
             let mut v = [0u8; 4];
             proc::current().pt().copy_in(&mut v, arg).ok_or(-EFAULT)?;
@@ -5788,7 +5794,7 @@ fn xattr_file(f: &FileRef) -> Result<Xt, i64> {
         return Ok(Xt::Ino(i.clone()));
     }
     if let Kind::PidFd(p) = f.borrow().kind {
-        let s = f.borrow().stat();
+        let s = f.borrow().stat_bare();
         (m.mode, m.uid, m.gid) = (vfs::S_IFREG | s.mode & 0o7777, s.uid, s.gid);
         return Ok(Xt::Pid(m, p));
     }
@@ -5803,7 +5809,7 @@ fn xattr_file(f: &FileRef) -> Result<Xt, i64> {
         }
         // 名前のない inode (inotify、eventfd ...: Linux の anon_inode_inode)。xattr はないが許しは見る
         _ if f.borrow().anon() => {
-            let s = f.borrow().stat();
+            let s = f.borrow().stat_bare();
             (m.mode, m.uid, m.gid) = (s.mode, s.uid, s.gid);
             None
         }

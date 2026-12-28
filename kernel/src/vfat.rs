@@ -182,6 +182,9 @@ struct Slot {
     fs: Rc<FatFs>,
     /// None はルート
     loc: Cell<Option<Loc>>,
+    /// 場所 loc のエントリの、いまの中身 (書くのは write_entry だけなので、いつも同じ)。meta は、これを見るだけで、眠らない:
+    /// 開いたファイルを借りたまま聞くところがたくさんある (ディスクを読んで眠ると、そのあいだに close した人が panic させる)
+    ent: Cell<[u8; 32]>,
     /// 消したファイルと、O_TMPFILE の、まだ名前のないファイルのエントリ (ディスクにはない)。鎖は、最後の口が閉じたら空ける
     /// (Linux の fat_evict_inode)
     gone: Cell<Option<[u8; 32]>>,
@@ -375,11 +378,11 @@ impl FatFs {
     }
 
     pub fn root(self: &Rc<Self>) -> InodeRef {
-        self.node(None)
+        self.node(None, [0; 32])
     }
 
-    /// 場所 loc のファイル。もう使っているものなら、その Slot を
-    fn node(self: &Rc<Self>, loc: Option<Loc>) -> InodeRef {
+    /// 場所 loc (いまの中身は e) のファイル。もう使っているものなら、その Slot を
+    fn node(self: &Rc<Self>, loc: Option<Loc>, e: [u8; 32]) -> InodeRef {
         let old = loc.and_then(|l| self.slots.borrow().get(&(l.dir, l.idx)).and_then(|w| w.upgrade()));
         let slot = old.unwrap_or_else(|| {
             let mut ino = loc.map_or(1, loc_ino);
@@ -388,11 +391,11 @@ impl FatFs {
                     // そこから移ったファイルか、消したファイルがまだ使っている
                     ino = self.free_ino();
                 }
-                let s = Rc::new(Slot { fs: self.clone(), loc: Cell::new(loc), gone: Cell::new(None), linkable: Cell::new(false), ino });
+                let s = Rc::new(Slot { fs: self.clone(), loc: Cell::new(loc), ent: Cell::new(e), gone: Cell::new(None), linkable: Cell::new(false), ino });
                 self.slots.borrow_mut().insert((l.dir, l.idx), Rc::downgrade(&s));
                 return s;
             }
-            Rc::new(Slot { fs: self.clone(), loc: Cell::new(None), gone: Cell::new(None), linkable: Cell::new(false), ino })
+            Rc::new(Slot { fs: self.clone(), loc: Cell::new(None), ent: Cell::new(e), gone: Cell::new(None), linkable: Cell::new(false), ino })
         });
         Rc::new(FatNode { fs: self.clone(), slot })
     }
@@ -415,26 +418,28 @@ impl FatFs {
         true
     }
 
-    /// (dir, idx) のエントリが (ndir, nidx) に移った
-    fn slot_moved(&self, dir: u32, idx: usize, ndir: u32, nidx: usize) {
+    /// (dir, idx) のエントリが (ndir, nidx) に移って、e になった
+    fn slot_moved(&self, dir: u32, idx: usize, ndir: u32, nidx: usize, e: &[u8; 32]) {
         let w = self.slots.borrow_mut().remove(&(dir, idx));
         match w.and_then(|w| w.upgrade()) {
             Some(s) => {
                 s.loc.set(Some(Loc { dir: ndir, idx: nidx }));
+                s.ent.set(*e);
                 self.slots.borrow_mut().insert((ndir, nidx), Rc::downgrade(&s));
             }
             None => self.slot_changed(dir, idx),
         }
     }
 
-    /// 2 つの場所のエントリが入れかわった (RENAME_EXCHANGE)
-    fn slots_swapped(&self, a: Loc, b: Loc) {
+    /// 2 つの場所のエントリが入れかわって、a は ea に、b は eb になった (RENAME_EXCHANGE)
+    fn slots_swapped(&self, a: Loc, b: Loc, ea: &[u8; 32], eb: &[u8; 32]) {
         let take = |l: Loc| self.slots.borrow_mut().remove(&(l.dir, l.idx)).and_then(|w| w.upgrade());
         let (at_a, at_b) = (take(a), take(b));
-        for (s, from, to) in [(at_a, a, b), (at_b, b, a)] {
+        for (s, from, to, e) in [(at_a, a, b, eb), (at_b, b, a, ea)] {
             match s {
                 Some(s) => {
                     s.loc.set(Some(to));
+                    s.ent.set(*e);
                     self.slots.borrow_mut().insert((to.dir, to.idx), Rc::downgrade(&s));
                 }
                 None => self.slot_changed(from.dir, from.idx),
@@ -450,6 +455,7 @@ impl FatFs {
 
     /// ファイルシステムの操作を 1 つずつに (読み書きを待って眠るあいだも)。同じプロセスは重ねてとれる
     fn lock(&self) -> Held<'_> {
+        crate::cell::may_sleep("may wait for a FAT disk");
         let me = crate::proc::try_current().map_or(0, |p| p.pid);
         while self.depth.get() != 0 && self.owner.get() != me {
             crate::proc::sleep_io(self.chan());
@@ -653,6 +659,7 @@ impl FatFs {
 
     /// ディレクトリのセクタ s の中身に f を (覚えていなければ読む)。f が真を返せば、書いていない印をつける
     fn dir_sector<R>(&self, s: u64, f: impl FnOnce(&mut [u8; SECTOR]) -> (R, bool)) -> Result<R, i64> {
+        crate::cell::may_sleep("may read a FAT directory");
         let known = self.dirs.borrow().contains_key(&s);
         let _l = if known { None } else { Some(self.lock()) };
         if !self.dirs.borrow().contains_key(&s) {
@@ -820,7 +827,12 @@ impl FatFs {
         self.dir_sector(s, |sec| {
             sec[o..o + 32].copy_from_slice(e);
             ((), true)
-        })
+        })?;
+        let slot = self.slots.borrow().get(&(dir, idx)).and_then(|w| w.upgrade());
+        if let Some(s) = slot {
+            s.ent.set(*e);
+        }
+        Ok(())
     }
 
     /// ディレクトリの中身: (名前, 短い名前のエントリの位置, その 32 バイト, LFN を含めた最初の位置)
@@ -1105,15 +1117,9 @@ fn fat_to_epoch(date: u16, time: u16) -> u64 {
 }
 
 impl FatNode {
-    /// 自分のエントリ (ルートは None)
-    fn entry(&self) -> Result<Option<[u8; 32]>, i64> {
-        if let Some(e) = self.slot.gone.get() {
-            return Ok(Some(e));
-        }
-        match self.slot.loc.get() {
-            None => Ok(None),
-            Some(l) => self.fs.read_entry(l.dir, l.idx)?.map(Some).ok_or(-EIO),
-        }
+    /// 自分のエントリ (ルートは None)。眠らない
+    fn entry(&self) -> Option<[u8; 32]> {
+        self.slot.gone.get().or_else(|| self.slot.loc.get().map(|_| self.slot.ent.get()))
     }
 
     fn save(&self, e: &[u8; 32]) -> Result<(), i64> {
@@ -1127,7 +1133,7 @@ impl FatNode {
 
     /// ディレクトリとしての番号 (子のエントリの dir に入る): 最初のクラスタ、ルートは 0
     fn dir_id(&self) -> Result<u32, i64> {
-        match self.entry()? {
+        match self.entry() {
             None => Ok(0),
             Some(e) if e[11] & ATTR_DIR != 0 => Ok(cluster_of(&e)),
             Some(_) => Err(-ENOTDIR),
@@ -1148,7 +1154,7 @@ impl Inode for FatNode {
     }
 
     fn meta(&self) -> Meta {
-        let e = self.entry().ok().flatten();
+        let e = self.entry();
         let (dir, size, mtime) = match &e {
             None => (true, 0, 0),
             Some(e) => (e[11] & ATTR_DIR != 0, u32_at(e, 28) as u64, fat_to_epoch(u16_at(e, 24), u16_at(e, 22)) * 1_000_000_000),
@@ -1225,7 +1231,7 @@ impl Inode for FatNode {
 
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
         let _l = self.fs.lock();
-        let e = self.entry()?.ok_or(-EISDIR)?;
+        let e = self.entry().ok_or(-EISDIR)?;
         if e[11] & ATTR_DIR != 0 {
             return Err(-EISDIR);
         }
@@ -1254,7 +1260,7 @@ impl Inode for FatNode {
         // 中身が変わる: ページキャッシュ (vm.rs) にある分を、前と後に捨てる
         crate::vm::file_changed(self.id());
         let r = (|| -> Result<usize, i64> {
-        let mut e = self.entry()?.ok_or(-EISDIR)?;
+        let mut e = self.entry().ok_or(-EISDIR)?;
         if e[11] & ATTR_DIR != 0 {
             return Err(-EISDIR);
         }
@@ -1352,7 +1358,7 @@ impl Inode for FatNode {
         // 中身が変わる: ページキャッシュ (vm.rs) にある分を、前と後に捨てる
         crate::vm::file_changed(self.id());
         let r = (|| -> Result<(), i64> {
-        let mut e = self.entry()?.ok_or(-EISDIR)?;
+        let mut e = self.entry().ok_or(-EISDIR)?;
         if e[11] & ATTR_DIR != 0 {
             return Err(-EISDIR);
         }
@@ -1407,8 +1413,8 @@ impl Inode for FatNode {
         if name == "." {
             return Ok(Rc::new(FatNode { fs: self.fs.clone(), slot: self.slot.clone() }));
         }
-        let (idx, ..) = self.fs.find(dir, name)?;
-        Ok(self.fs.node(Some(Loc { dir, idx })))
+        let (idx, e, _) = self.fs.find(dir, name)?;
+        Ok(self.fs.node(Some(Loc { dir, idx }), e))
     }
 
     fn readdir(&self) -> Result<Vec<DirEntry>, i64> {
@@ -1462,7 +1468,8 @@ impl Inode for FatNode {
         };
         self.fs.slot_changed(dir, idx);
         self.fs.commit()?;
-        Ok(self.fs.node(Some(Loc { dir, idx })))
+        let e = self.fs.read_entry(dir, idx)?.ok_or(-EIO)?;
+        Ok(self.fs.node(Some(Loc { dir, idx }), e))
     }
 
     /// O_TMPFILE (Linux 7.5 の fat_tmpfile): 消したが開いているファイルと同じ姿で始まる。電源が切れると、とったクラスタは、だれのもの
@@ -1474,7 +1481,7 @@ impl Inode for FatNode {
         let mut e = [0u8; 32];
         e[11] = ATTR_ARCHIVE;
         stamp(&mut e, crate::timer::epoch_ns() / 1_000_000_000);
-        let slot = Slot { fs: self.fs.clone(), loc: Cell::new(None), gone: Cell::new(Some(e)), linkable: Cell::new(linkable), ino: self.fs.free_ino() };
+        let slot = Slot { fs: self.fs.clone(), loc: Cell::new(None), ent: Cell::new(e), gone: Cell::new(Some(e)), linkable: Cell::new(linkable), ino: self.fs.free_ino() };
         Ok(Rc::new(FatNode { fs: self.fs.clone(), slot: Rc::new(slot) }))
     }
 
@@ -1504,6 +1511,7 @@ impl Inode for FatNode {
         t.slot.gone.set(None);
         t.slot.linkable.set(false);
         t.slot.loc.set(Some(Loc { dir, idx }));
+        t.slot.ent.set(ne);
         self.fs.slots.borrow_mut().insert((dir, idx), Rc::downgrade(&t.slot));
         self.fs.commit()
     }
@@ -1578,7 +1586,7 @@ impl Inode for FatNode {
         set_cluster(&mut ne, cluster_of(&e));
         self.fs.write_entry(ndir, ni, &ne)?;
         let open = gone.is_some_and(|g| self.fs.slot_gone(ndir, ni, &g));
-        self.fs.slot_moved(dir, idx, ndir, ni);
+        self.fs.slot_moved(dir, idx, ndir, ni, &ne);
         self.fs.put_fat()?;
         self.fs.put_dirs()?;
         self.fs.remove_entries(dir, first, idx)?;
@@ -1619,9 +1627,10 @@ impl Inode for FatNode {
             e[13..].copy_from_slice(&what[13..]);
             e
         };
-        self.fs.write_entry(dir, ia, &with(&a, &b))?;
-        self.fs.write_entry(ndir, ib, &with(&b, &a))?;
-        self.fs.slots_swapped(Loc { dir, idx: ia }, Loc { dir: ndir, idx: ib });
+        let (na, nb) = (with(&a, &b), with(&b, &a));
+        self.fs.write_entry(dir, ia, &na)?;
+        self.fs.write_entry(ndir, ib, &nb)?;
+        self.fs.slots_swapped(Loc { dir, idx: ia }, Loc { dir: ndir, idx: ib }, &na, &nb);
         if dir != ndir {
             self.fs.set_dotdot(&a, ndir)?;
             self.fs.set_dotdot(&b, dir)?;
@@ -1633,7 +1642,7 @@ impl Inode for FatNode {
     fn set_mode(&self, mode: u32) -> Result<(), i64> {
         let _l = self.fs.lock();
         // 書けるかどうかだけを読み取り専用の印に
-        if let Some(mut e) = self.entry()? {
+        if let Some(mut e) = self.entry() {
             if mode & 0o222 == 0 { e[11] |= ATTR_RO } else { e[11] &= !ATTR_RO }
             self.save(&e)?;
         }
@@ -1650,7 +1659,7 @@ impl Inode for FatNode {
 
     fn set_mtime(&self, ns: u64) -> Result<(), i64> {
         let _l = self.fs.lock();
-        if let Some(mut e) = self.entry()? {
+        if let Some(mut e) = self.entry() {
             let (date, time) = fat_datetime(ns / 1_000_000_000);
             e[22..24].copy_from_slice(&time.to_le_bytes());
             e[24..26].copy_from_slice(&date.to_le_bytes());

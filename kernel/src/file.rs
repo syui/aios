@@ -228,10 +228,6 @@ pub trait FileOps: core::any::Any {
     fn class(&self) -> usize {
         CLASSES.len() - 1
     }
-    /// 待つかもしれないもの (読み書きは read と write で。O_NONBLOCK を見る)
-    fn stream(&self) -> bool {
-        false
-    }
     /// 読み書き (ないものは EINVAL: Linux の f_op に read も read_iter もないもの。口が読めなければ、呼ぶ前に EBADF)
     fn read(&self, _dst: &mut [u8], _nonblock: bool) -> Result<usize, i64> {
         Err(crate::why::inval())
@@ -741,6 +737,65 @@ struct Made {
     more: Option<usize>,
 }
 type Text = Option<alloc::boxed::Box<Made>>;
+
+/// 開いた口 f の stat。デバイスは /dev のノードと同じ ino を見せる (musl の ttyname はそれを比べる)。ノードは名前でたどり、ディスクを
+/// 待って眠ることがあるので、口は借りずに
+pub fn stat(f: &FileRef) -> Stat {
+    let node = {
+        let b = f.borrow();
+        let dev = match &b.kind {
+            _ if b.fifo.is_some() => false,
+            // 部屋の端末は、名前でたどらない: 機械の端末を部屋の中から見たとき、同じ番号の部屋のものとまちがえない
+            Kind::Tty(t) | Kind::PtyMaster(t) => tty::group_inode(t, matches!(b.kind, Kind::PtyMaster(_))).is_none(),
+            Kind::Null | Kind::Zero | Kind::Random => true,
+            Kind::Ops(o) => o.opened(),
+            _ => false,
+        };
+        dev.then(|| b.describe())
+    };
+    match node.map(|name| vfs::resolve("", &name, true)) {
+        Some(Ok(i)) if !i.own_dev() => Stat::of_inode(&i),
+        _ => f.borrow().stat_bare(),
+    }
+}
+
+/// /proc/PID/fdinfo/N の中身 (Linux の seq_show と、ものごとの show_fdinfo)。cloexec はその fd の FD_CLOEXEC
+pub fn fdinfo(f: &FileRef, cloexec: bool) -> Result<String, i64> {
+    const O_CLOEXEC: u32 = 0o2000000;
+    let ino = stat(f).ino;
+    let (mut s, ops) = {
+        let b = f.borrow();
+        let flags = b.linux_flags() | if cloexec { O_CLOEXEC } else { 0 };
+        let mut s = alloc::format!("pos:\t{}\nflags:\t0{:o}\nmnt_id:\t{}\nino:\t{}\n", b.offset, flags, b.mount().0, ino);
+        if let Kind::PidFd(pid) = &b.kind {
+            s.push_str(&crate::pidfd::fdinfo(*pid, b.flags & PIDFD_THREAD != 0));
+        }
+        (s, if let Kind::Ops(o) = &b.kind { Some(o.clone()) } else { None })
+    };
+    // (epoll は、見張っているものの stat も聞く)
+    if let Some(o) = ops {
+        crate::heap::line(&mut s, format_args!("{}", o.fdinfo()?))?;
+    }
+    Ok(s)
+}
+
+/// 開いた口 f を読み書きした知らせ。口は放してから: 親のディレクトリをたどるのに、ディスクを待って眠ることがあり、そのあいだに
+/// ほかの人が同じ口を読む、閉じる
+fn tell(f: &FileRef, ev: u32) {
+    if !vfs::notify::active() {
+        return;
+    }
+    let node = {
+        let b = f.borrow();
+        match &b.kind {
+            Kind::Inode(ino, path) if !b.nonotify => Some((ino.clone(), path.here().into_owned())),
+            _ => None,
+        }
+    };
+    if let Some((ino, path)) = node {
+        vfs::notify::file_event(&path, &ino, ev);
+    }
+}
 
 /// 文字で作るファイル (Inode::text_part) の off から want バイト (か、終わりまで) を text に。前の読みのつづきなら、そのとき作った
 /// ものを使う: 読むたびに作ると、大きいもの (たくさん写しているプロセスの maps や smaps) は、読む回数だけ時間がかかる。ほかの位置
@@ -1756,7 +1811,7 @@ pub fn read_opt(f: &FileRef, dst: &mut [u8], dontwait: bool) -> Result<usize, i6
         Some((Kind::PipeWrite(_), _)) => Err(-EBADF),
         Some((k, nonblock)) => {
             let n = read_stream(&k, dst, nonblock || dontwait)?;
-            fifo_used(&f.borrow(), n, false);
+            fifo_used(f, n, false);
             Ok(n)
         }
         None => {
@@ -1774,10 +1829,11 @@ pub fn read_opt(f: &FileRef, dst: &mut [u8], dontwait: bool) -> Result<usize, i6
                     if let Some(o) = placed(f) {
                         return if f.borrow().readable() { at_offset(f, |off| o.read_at(off, dst)) } else { Err(-EBADF) };
                     }
-                    // 文字で作る中身は、口を借りずに先に作る (ほかのプロセスのメモリを読むものは眠ることがある)
-                    let _pos = if matches!(f.borrow().kind, Kind::Inode(..)) { Some(pos_hold(f)?) } else { None };
-                    text_ahead(f, dst.len())?;
-                    f.borrow_mut().read(dst)
+                    let ino = f.borrow().node().map(|(i, _)| i.clone());
+                    match ino {
+                        Some(ino) => read_node(f, &ino, dst),
+                        None => f.borrow_mut().read(dst),
+                    }
                 }
             }
         }
@@ -1796,18 +1852,33 @@ pub fn hold_pos(f: &FileRef, g: impl FnOnce()) {
     proc::wakeup(Rc::as_ptr(f) as *const u8 as usize);
 }
 
-/// /proc などの文字の中身を、いまの位置から want バイトの分、先に作って、開いた口に持たせておく (read_text がそのまま切って渡す)
-fn text_ahead(f: &FileRef, want: usize) -> Result<(), i64> {
-    let (ino, off, mut text) = {
-        let b = &mut *f.borrow_mut();
-        match &b.kind {
-            Kind::Inode(ino, _) => (ino.clone(), b.offset, b.text.take()),
-            _ => return Ok(()),
-        }
+/// ディスクのほかの inode (tmpfs、/proc、/sys など) を、開いたファイル f の位置から読む。口は借りずに: ほかのプロセスのメモリを
+/// 読むものや、機械の答えを待つものは眠り、長いものはゆずる。順番は pos_hold が守る
+fn read_node(f: &FileRef, ino: &InodeRef, dst: &mut [u8]) -> Result<usize, i64> {
+    let _pos = pos_hold(f)?;
+    let off = f.borrow().offset;
+    let n = pread_inode(f, ino, off, dst)?;
+    let flags = {
+        let mut b = f.borrow_mut();
+        b.offset = off + n;
+        b.flags
     };
-    let r = fill(&mut text, &ino, off, want);
-    f.borrow_mut().text = text;
-    r.unwrap_or(Ok(()))
+    if dst.is_empty() {
+        return Ok(n);
+    }
+    if let Some((ev, _)) = ino.poll_event()
+        && ino.poll_seen(off, n)
+    {
+        f.borrow_mut().seen_event = ev;
+    }
+    if n > 0 {
+        tell(f, vfs::notify::IN_ACCESS);
+    }
+    let path = f.borrow().node().map(|(_, p)| p.here().into_owned());
+    if let Some(path) = path {
+        vfs::file_accessed(ino, &path, flags);
+    }
+    Ok(n)
 }
 
 /// 開いたファイル f の位置で io をして、できた分だけ進める。借りずにするので、io は眠ってよい。同じ開いたファイルの位置を使う
@@ -1866,6 +1937,7 @@ fn pos_hold(f: &FileRef) -> Result<PosHeld<'_>, i64> {
 
 /// ほかの人が f の位置を使っていれば、終わるまで待つ
 pub fn pos_wait(f: &FileRef) -> Result<(), i64> {
+    crate::cell::may_sleep("may wait for the file position");
     while f.borrow().reading {
         proc::sleep(Rc::as_ptr(f) as *const u8 as usize)?;
     }
@@ -1921,7 +1993,7 @@ pub fn write_opt2(f: &FileRef, src: &[u8], dontwait: bool, append: Option<bool>)
         Some((k, nonblock)) => {
             let flags = f.borrow().flags;
             let n = write_stream(&k, src, nonblock || dontwait, flags)?;
-            fifo_used(&f.borrow(), n, true);
+            fifo_used(f, n, true);
             Ok(n)
         }
         None => {
@@ -1938,23 +2010,53 @@ pub fn write_opt2(f: &FileRef, src: &[u8], dontwait: bool, append: Option<bool>)
             if let Some(o) = placed(f) {
                 return at_offset(f, |off| o.write_at(off, src));
             }
-            let _pos = if matches!(f.borrow().kind, Kind::Inode(..)) { Some(pos_hold(f)?) } else { None };
-            // 書くのに要るブロックを、開いたファイルを借りる前に
-            let ahead = match &*f.borrow() {
-                o => match &o.kind {
-                    Kind::Inode(ino, _) if ino.page_cacheable() => Some((ino.clone(), (!append.unwrap_or(o.flags & O_APPEND != 0)).then_some(o.offset))),
-                    _ => None,
-                },
-            };
-            if let Some((ino, off)) = ahead {
-                ino.ready(vfs::Soon::Write(off, src.len()));
+            let ino = f.borrow().node().map(|(i, _)| i.clone());
+            match ino {
+                Some(ino) => write_node(f, &ino, src, append),
+                None => f.borrow_mut().write(src),
             }
-            f.borrow_mut().write_append(src, append)
         }
     }
 }
 
-/// 眠る inode に書く (OpenFile::write_append と同じ決まりで、開いたファイルを借りずに)
+/// ふつうの inode に、開いたファイル f の位置から書く。口は借りずに: 長い書きはゆずり、知らせは親のディレクトリをたどる。順番は
+/// pos_hold が守る
+fn write_node(f: &FileRef, ino: &InodeRef, src: &[u8], append: Option<bool>) -> Result<usize, i64> {
+    let _pos = pos_hold(f)?;
+    let (flags, off) = {
+        let b = f.borrow();
+        (b.flags, b.offset)
+    };
+    let end = append.unwrap_or(flags & O_APPEND != 0);
+    // 書くのに要るブロックを先に
+    if ino.page_cacheable() {
+        ino.ready(vfs::Soon::Write((!end).then_some(off), src.len()));
+    }
+    // 0 バイトは何もしない (終わりのずっと先にいても伸ばさない。O_APPEND でも動かない: Linux の generic_write_checks)
+    if src.is_empty() && !ino.writes_empty() {
+        return Ok(0);
+    }
+    // 足すだけのもの (chattr +a) に RWF_NOAPPEND は EPERM (Linux の kiocb_set_rw_flags)
+    if append == Some(false) && ino.append_only() {
+        return Err(-crate::cred::EPERM);
+    }
+    f.borrow_mut().text = None;
+    let off = if end { ino.meta().size as usize } else { off };
+    let src = &src[..vfs::fsize_write(ino, off, src.len())?];
+    let src = &src[..vfs::write_sealed(ino, off, src.len())?];
+    vfs::drop_privs(ino)?;
+    // O_APPEND の書きはじめはファイルシステムが書くときに決める (大きなロックなしの書きたしが、そのあいだに終わりを伸ばして
+    // いるかもしれない)
+    let (n, off) = if end { ino.write_append(src)? } else { (ino.write_at(off, src)?, off) };
+    f.borrow_mut().offset = off + n;
+    // (Linux の vfs_write: 1 バイトでも書いたときだけ)
+    if n > 0 {
+        tell(f, vfs::notify::IN_MODIFY);
+    }
+    Ok(n)
+}
+
+/// 眠る inode に書く (write_node と同じ決まりで)
 fn write_sleepy(f: &FileRef, ino: &InodeRef, path: &str, src: &[u8], append: Option<bool>) -> Result<usize, i64> {
     if src.is_empty() && !ino.writes_empty() {
         return Ok(0);
@@ -1989,14 +2091,15 @@ fn read_stream(k: &Kind, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
 /// 名前つきのパイプ (FIFO) を n バイト読み書きした: その inode の時刻と知らせ (Linux の fifo_pipe_read の
 /// file_accessed、fifo_pipe_write の file_update_time、vfs_read / vfs_write の fsnotify_access /
 /// fsnotify_modify)。FIFO でなければ何もしない
-fn fifo_used(f: &OpenFile, n: usize, write: bool) {
-    let Some((ino, path)) = &f.fifo else { return };
-    if n == 0 {
-        return;
-    }
-    let path = &*path.here();
+fn fifo_used(f: &FileRef, n: usize, write: bool) {
+    // (知らせは眠ることがあるので、写してから)
+    let (node, flags, nonotify) = {
+        let b = f.borrow();
+        (b.fifo.as_ref().filter(|_| n > 0).map(|(i, p)| (i.clone(), p.here().into_owned())), b.flags, b.nonotify)
+    };
+    let Some((ino, path)) = &node else { return };
     if !write {
-        vfs::file_accessed(ino, path, f.flags);
+        vfs::file_accessed(ino, path, flags);
     } else {
         // mtime と ctime が、いま (そのファイルシステムの細かさで) でなければ (Linux の need_cmtime_update)。読むだけの
         // マウントでは変えない (mnt_get_write_access がしくじれば 0)
@@ -2009,7 +2112,7 @@ fn fifo_used(f: &OpenFile, n: usize, write: bool) {
             let _ = ino.set_times(None, Some(now));
         }
     }
-    if !f.nonotify {
+    if !nonotify {
         vfs::notify::file_event(path, ino, if write { vfs::notify::IN_MODIFY } else { vfs::notify::IN_ACCESS });
     }
 }
@@ -2165,7 +2268,8 @@ impl OpenFile {
         self.flags & O_PATH == 0 && matches!(self.flags & O_ACCMODE, O_WRONLY | O_RDWR)
     }
 
-    pub fn read(&mut self, dst: &mut [u8]) -> Result<usize, i64> {
+    /// inode と、待つかもしれないもの (stream) のほかを読む (そちらは、口を借りずに: read_opt)
+    fn read(&mut self, dst: &mut [u8]) -> Result<usize, i64> {
         if !self.readable() {
             return Err(-EBADF);
         }
@@ -2180,44 +2284,10 @@ impl OpenFile {
                 crate::rand::fill(dst);
                 Ok(dst.len())
             }
-            Kind::Inode(ino, path) => {
-                // ext4 のふつうのファイルはページキャッシュを通す (次からロックなしで読めるように)
-                let off = self.offset;
-                let n = if ino.page_cacheable() {
-                    crate::vm::read_cached(ino, self.offset, dst)?
-                } else {
-                    read_text(&mut self.text, ino, self.offset, dst).unwrap_or_else(|| ino.read_at(self.offset, dst))?
-                };
-                self.offset += n;
-                if !dst.is_empty()
-                    && let Some((ev, _)) = ino.poll_event()
-                    && ino.poll_seen(off, n)
-                {
-                    self.seen_event = ev;
-                }
-                if n > 0 && !self.nonotify {
-                    crate::vfs::notify::file_event(&path.here(), ino, crate::vfs::notify::IN_ACCESS);
-                }
-                // atime (ext4 はふつう read_inode_file で。ここは開いたファイルを借りたままなので、書くと眠るかもしれない
-                // ext4 は見ない: module.rs の finit_module)
-                if !dst.is_empty() && !ino.page_cacheable() {
-                    vfs::file_accessed(ino, &path.here(), self.flags);
-                }
-                Ok(n)
-            }
-            Kind::Ops(o) if o.seekable() => {
-                let n = o.read_at(self.offset, dst)?;
-                self.offset += n;
-                Ok(n)
-            }
             Kind::PipeWrite(_) => Err(-EBADF),
             // landlock の決まりの束: 読み書きできる口だが、読めない (Linux の fop_dummy_read)
             Kind::Landlock(_) => Err(crate::why::inval()),
-            k => {
-                let n = read_stream(k, dst, self.flags & O_NONBLOCK != 0)?;
-                fifo_used(self, n, false);
-                Ok(n)
-            }
+            k => read_stream(k, dst, self.flags & O_NONBLOCK != 0),
         }
     }
 
@@ -2225,14 +2295,15 @@ impl OpenFile {
     fn stream(&self) -> Option<(Kind, bool)> {
         let k = match &self.kind {
             Kind::Tty(_) | Kind::PtyMaster(_) | Kind::PipeRead(_) | Kind::PipeWrite(_) | Kind::PipeRw(_) => self.kind.clone(),
-            Kind::Ops(o) if o.stream() => self.kind.clone(),
+            // 位置のある装置は placed で
+            Kind::Ops(o) if !o.seekable() => self.kind.clone(),
             _ => return None,
         };
         Some((k, self.flags & O_NONBLOCK != 0))
     }
 
-    /// append: write_opt2 と同じ (None なら開いたときの O_APPEND のとおり)
-    pub fn write_append(&mut self, src: &[u8], append: Option<bool>) -> Result<usize, i64> {
+    /// inode と、待つかもしれないもの (stream) のほかに書く (そちらは、口を借りずに: write_opt2)
+    fn write(&mut self, src: &[u8]) -> Result<usize, i64> {
         if !self.writable() {
             return Err(-EBADF);
         }
@@ -2243,70 +2314,23 @@ impl OpenFile {
                 crate::rand::mix(src);
                 Ok(src.len())
             }
-            Kind::Inode(ino, path) => {
-                // 0 バイトは何もしない (終わりのずっと先にいても伸ばさない。O_APPEND でも動かない: Linux の
-                // generic_write_checks)
-                if src.is_empty() && !ino.writes_empty() {
-                    return Ok(0);
-                }
-                // 足すだけのもの (chattr +a) に RWF_NOAPPEND は EPERM (Linux の kiocb_set_rw_flags)
-                if append == Some(false) && ino.append_only() {
-                    return Err(-crate::cred::EPERM);
-                }
-                self.text = None;
-                let append = append.unwrap_or(self.flags & O_APPEND != 0);
-                if append {
-                    self.offset = ino.meta().size as usize;
-                }
-                let src = &src[..vfs::fsize_write(ino, self.offset, src.len())?];
-                let src = &src[..vfs::write_sealed(ino, self.offset, src.len())?];
-                vfs::drop_privs(ino)?;
-                // O_APPEND の書きはじめはファイルシステムが書くときに決める (大きなロックなしの書きたしが、そのあいだに
-                // 終わりを伸ばしているかもしれない)
-                let n = if append {
-                    let (n, at) = ino.write_append(src)?;
-                    self.offset = at;
-                    n
-                } else {
-                    ino.write_at(self.offset, src)?
-                };
-                self.offset += n;
-                if !self.nonotify {
-                    crate::vfs::notify::file_event(&path.here(), ino, crate::vfs::notify::IN_MODIFY);
-                }
-                Ok(n)
-            }
-            Kind::Ops(o) if o.seekable() => {
-                let n = o.write_at(self.offset, src)?;
-                self.offset += n;
-                Ok(n)
-            }
             Kind::PipeRead(_) => Err(-EBADF),
             Kind::Landlock(_) => Err(crate::why::inval()),
-            k => {
-                let n = write_stream(k, src, self.flags & O_NONBLOCK != 0, self.flags)?;
-                fifo_used(self, n, true);
-                Ok(n)
-            }
+            k => write_stream(k, src, self.flags & O_NONBLOCK != 0, self.flags),
         }
     }
 
-    pub fn stat(&self) -> Stat {
+    /// 口だけでわかる分の stat: 種類と大きさは同じだが、装置の持ち主や番号は、ノードのもの (file::stat) とちがうことがある
+    pub fn stat_bare(&self) -> Stat {
         // 名前つきのパイプ (FIFO) はそのファイルシステムの inode (Linux の FIFO の file_inode は ext4 や tmpfs のもの)
         if let Some((i, _)) = &self.fifo {
             return Stat::of_inode(i);
         }
-        // デバイスは /dev のノードと同じ ino を見せる (musl の ttyname はそれを比べる)
-        if matches!(self.kind, Kind::Tty(_) | Kind::PtyMaster(_) | Kind::Null | Kind::Zero | Kind::Random) || matches!(&self.kind, Kind::Ops(o) if o.opened()) {
-            // 部屋の端末 (devpts) は、そこのもの。機械の端末を部屋の中から見たとき、同じ番号の部屋のものとまちがえない
-            if let Kind::Tty(t) | Kind::PtyMaster(t) = &self.kind
-                && let Some(i) = tty::group_inode(t, matches!(self.kind, Kind::PtyMaster(_)))
-            {
-                return Stat::of_inode(&i);
-            }
-            if let Ok(i) = vfs::resolve("", &self.describe(), true).map_err(|_| ()).and_then(|i| if i.own_dev() { Err(()) } else { Ok(i) }) {
-                return Stat::of_inode(&i);
-            }
+        // 部屋の端末 (devpts) は、そこのもの
+        if let Kind::Tty(t) | Kind::PtyMaster(t) = &self.kind
+            && let Some(i) = tty::group_inode(t, matches!(self.kind, Kind::PtyMaster(_)))
+        {
+            return Stat::of_inode(&i);
         }
         match &self.kind {
             Kind::Tty(t) => Stat::dev(vfs::S_IFCHR | 0o620, tty::rdev(t, false)),
@@ -2358,19 +2382,6 @@ impl OpenFile {
             // デバイスは /dev のノードのあるところ
             _ => vfs::mount_of(self.describe().trim_start_matches('/')),
         }
-    }
-
-    /// /proc/PID/fdinfo/N の中身 (Linux の seq_show と、ものごとの show_fdinfo)。cloexec はその fd の FD_CLOEXEC
-    pub fn fdinfo(&self, cloexec: bool) -> Result<String, i64> {
-        const O_CLOEXEC: u32 = 0o2000000;
-        let flags = self.linux_flags() | if cloexec { O_CLOEXEC } else { 0 };
-        let mut s = alloc::format!("pos:\t{}\nflags:\t0{:o}\nmnt_id:\t{}\nino:\t{}\n", self.offset, flags, self.mount().0, self.stat().ino);
-        match &self.kind {
-            Kind::PidFd(pid) => s.push_str(&crate::pidfd::fdinfo(*pid, self.flags & PIDFD_THREAD != 0)),
-            Kind::Ops(o) => crate::heap::line(&mut s, format_args!("{}", o.fdinfo()?))?,
-            _ => {}
-        }
-        Ok(s)
     }
 
     /// 状態が変わるたびに増える数 (epoll の EPOLLET 用)。数えていないものは 0

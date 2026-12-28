@@ -134,11 +134,11 @@ def main():
     time.sleep(0.5)
     p.kill()
     p.wait()
-    lines = [l for l in text().split("\n") if l.startswith(("ok ", "FAIL", "at ", "badntfs:", "panic", "backtrace"))]
+    lines = [l for l in text().split("\n") if l.startswith(("ok ", "FAIL", "at ", "badntfs:", "borrowed:", "panic", "backtrace"))]
     moved = digest() != was
     if moved:
         lines.append("FAIL something was written to the NVMe disk")
-    good = "badntfs: 0 failed" in lines and not moved
+    good = "badntfs: 0 failed" in lines and not moved and not any(l.startswith("borrowed:") for l in lines)
     show = [l for l in lines if not l.startswith("at ")] if good else lines
     print("\n".join(show[-400:] if not good else show))
     if good:

@@ -3206,9 +3206,6 @@ impl file::FileOps for SockFile {
     fn class(&self) -> usize {
         4
     }
-    fn stream(&self) -> bool {
-        true
-    }
     fn read(&self, dst: &mut [u8], _nonblock: bool) -> Result<usize, i64> {
         smol_recv(&self.0, dst, false, false).map(|(n, ..)| n)
     }
