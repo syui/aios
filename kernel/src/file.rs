@@ -2591,217 +2591,247 @@ impl OpenFile {
             _ => return None,
         })
     }
-
-    pub fn lseek(&mut self, off: i64, whence: u32) -> Result<usize, i64> {
-        // ディレクトリ: ext4 は htree のハッシュの位置なので終わりは i64::MAX (ext4_dir_llseek)、ほか (tmpfs) は
-        // SEEK_SET と SEEK_CUR だけ (dcache_dir_lseek)
-        if let Kind::Inode(ino, _) = &self.kind
-            && ino.meta().is_dir()
-        {
-            const EXT4_SUPER_MAGIC: u64 = 0xef53;
-            let st = ino.statfs();
-            let ext4 = u64::from_le_bytes(st[0..8].try_into().unwrap()) == EXT4_SUPER_MAGIC;
-            // 消した (rmdir) ext4 のディレクトリは大きさ 0 のふつうのもの (ext4_rmdir が i_size を 0 にし、索引の
-            // ないディレクトリとして ext4_llseek): 終わりは 0、位置は s_maxbytes まで。nullfs は . と .. の 2 つで、終わりも
-            // 位置の終わりも 2 (nullfs_dir_llseek)
-            let flat = if crate::nullfs::is(ino) {
-                Some((2, 2))
-            } else if ext4 && ino.meta().nlink == 0 {
-                Some((u32::MAX as i64 * i64::from_le_bytes(st[8..16].try_into().unwrap()).max(1024), 0))
-            } else {
-                None
-            };
-            // Linux の generic_file_llseek_size
-            if let Some((maxbytes, eof)) = flat {
-                let new = match whence {
-                    0 => Some(off),
-                    1 if off == 0 => return Ok(self.offset),
-                    1 => (self.offset as i64).checked_add(off),
-                    2 => off.checked_add(eof),
-                    3 | 4 if off < 0 || off >= eof => return Err(-6),
-                    3 => Some(off),
-                    4 => Some(eof),
-                    _ => None,
-                };
-                let new = new.filter(|&n| n >= 0 && n <= maxbytes).ok_or_else(|| crate::why::inval())?;
-                self.offset = new as usize;
-                return Ok(self.offset);
-            }
-            let new = match whence {
-                0 => Some(off),
-                1 => (self.offset as i64).checked_add(off),
-                2 if ext4 => i64::MAX.checked_add(off),
-                // 終わり (i64::MAX) から先と負は ENXIO (generic_file_llseek_size は u64 にしてくらべる)
-                3 if ext4 => return if off < 0 || off == i64::MAX { Err(-6) } else { self.offset = off as usize; Ok(self.offset) },
-                4 if ext4 => return if off < 0 || off == i64::MAX { Err(-6) } else { self.offset = i64::MAX as usize; Ok(self.offset) },
-                _ => None,
-            };
-            let new = new.filter(|&n| n >= 0).ok_or_else(|| crate::why::inval())?;
-            self.offset = new as usize;
-            return Ok(self.offset);
-        }
-        // /dev/null、zero、urandom、full は、いつも 0 (Linux の null_lseek と、位置の進まない noop_llseek)
-        if matches!(&self.kind, Kind::Null | Kind::Zero | Kind::Random) || matches!(&self.kind, Kind::Ops(o) if o.noop_seek() && o.seekable()) {
-            self.offset = 0;
-            return Ok(0);
-        }
-        if let Kind::Ops(o) = &self.kind
-            && let Some(r) = o.llseek(off, whence)
-        {
-            return r;
-        }
-        if let Kind::Ops(o) = &self.kind
-            && o.noop_seek()
-        {
-            return Ok(self.offset);
-        }
-        let size = match &self.kind {
-            Kind::Inode(ino, _) => ino.meta().size as i64,
-            Kind::Ops(o) => match o.size() {
-                Some(s) => s,
-                // 大きさのない位置のあるもの (usbfs) は SEEK_SET と SEEK_CUR だけ (Linux の usbdev_lseek)
-                None if o.seekable() && whence <= 1 => 0,
-                None if o.seekable() => return Err(crate::why::inval()),
-                None => return Err(-ESPIPE),
-            },
-            _ => return Err(-ESPIPE),
-        };
-        const SEEK_DATA: u32 = 3;
-        const SEEK_HOLE: u32 = 4;
-        const ENXIO: i64 = 6;
-        // 穴を知っているもの (ext4 の extent)
-        if (whence == SEEK_DATA || whence == SEEK_HOLE)
-            && off >= 0
-            && off < size
-            && let Kind::Inode(ino, _) = &self.kind
-            && let Some(r) = ino.seek_data(off as u64, whence == SEEK_HOLE)
-        {
-            self.offset = r? as usize;
-            return Ok(self.offset);
-        }
-        let base = match whence {
-            0 => 0,
-            1 => self.offset as i64,
-            2 => size,
-            // 穴はないので、データは末尾まで続き、穴は末尾にだけある
-            SEEK_DATA | SEEK_HOLE if off < 0 || off >= size => return Err(-ENXIO),
-            SEEK_DATA => 0,
-            SEEK_HOLE => return Ok({
-                self.offset = size as usize;
-                self.offset
-            }),
-            _ => return Err(crate::why::inval()),
-        };
-        // ファイルの大きさの上限 (s_maxbytes) まで (Linux の vfs_setpos。いまの位置を聞くだけならよい)
-        let max = match &self.kind {
-            Kind::Inode(ino, _) => ino.max_bytes() as i64,
-            _ => i64::MAX,
-        };
-        let new = base.checked_add(off).filter(|&n| n >= 0 && (n <= max || n == self.offset as i64)).ok_or_else(|| crate::why::inval())?;
-        self.offset = new as usize;
-        Ok(self.offset)
-    }
-
-    /// linux_dirent64 を詰める。offset は次に読む位置 (名前のハッシュか、並びの番号)
-    pub fn getdents(&mut self, out: &mut Vec<u8>, max: usize) -> Result<(), i64> {
-        let Kind::Inode(dir, path) = &self.kind else { return Err(-ENOTDIR) };
-        if !dir.meta().is_dir() {
-            return Err(-ENOTDIR);
-        }
-        // 開いたまま消された (rmdir) ディレクトリは ENOENT (Linux の iterate_dir の IS_DEADDIR)
-        if dir.meta().nlink == 0 {
-            return Err(-vfs::ENOENT);
-        }
-        // 位置から読めるものは、全部をコピーせずに
-        let (d, p) = (dir.clone(), path.here().into_owned());
-        if let Some(r) = self.getdents_stream(d, p, out, max) {
-            return r;
-        }
-        let Kind::Inode(dir, path) = &self.kind else { return Err(-ENOTDIR) };
-        if self.offset == 0 || self.dirents.is_none() {
-            let up = vfs::dotdot(&path.here(), dir);
-            let dot = |name: &str, i: &InodeRef| vfs::DirEntry { name: String::from(name), ino: i.meta().ino, mode: vfs::S_IFDIR };
-            let mut list = dir.readdir()?;
-            list.splice(0..0, [dot(".", dir), dot("..", &up)]);
-            self.dirents = Some(Rc::new(list));
-        }
-        let list = self.dirents.clone().unwrap();
-        while let Some(e) = list.get(self.offset) {
-            if !put_dirent(out, max, e.ino, &e.name, e.mode, self.offset as u64 + 1) {
-                return if out.is_empty() { Err(crate::why::inval()) } else { Ok(()) };
-            }
-            self.offset += 1;
-        }
-        Ok(())
-    }
 }
 
-impl OpenFile {
-    fn getdents_stream(&mut self, dir: InodeRef, path: String, out: &mut Vec<u8>, max: usize) -> Option<Result<(), i64>> {
-        // 使えるか (終わりの位置で読んでみる)。hashed は . と .. もふくむ
-        let (hashed, end) = match dir.readdir_offsets(crate::tmpfs::DIR_OFFSET_EOD, &mut |_, _, _, _| false) {
-            Some(_) => (false, crate::tmpfs::DIR_OFFSET_EOD),
-            None => {
-                let _ = dir.readdir_hashed(i64::MAX as u64, &mut |_, _, _, _| false)?;
-                (true, i64::MAX as u64)
-            }
+/// 開いたファイル f の位置を動かす (lseek)。getdents と同じく、開いたファイルは借りずに (前は、ディレクトリの statfs が NTFS の空きの表を読んで
+/// 眠った)。位置はひとりずつ使う (Linux の fdget_pos)
+pub fn lseek(f: &FileRef, off: i64, whence: u32) -> Result<usize, i64> {
+    let _pos = pos_hold(f)?;
+    let (kind, mut at) = match &*f.borrow() {
+        b => (b.kind.clone(), b.offset),
+    };
+    let r = seek(&kind, &mut at, off, whence);
+    f.borrow_mut().offset = at;
+    r
+}
+
+/// lseek の中身: at はいまの位置で、動かしたら新しい位置に
+fn seek(kind: &Kind, at: &mut usize, off: i64, whence: u32) -> Result<usize, i64> {
+    // ディレクトリ: ext4 は htree のハッシュの位置なので終わりは i64::MAX (ext4_dir_llseek)、ほか (tmpfs) は
+    // SEEK_SET と SEEK_CUR だけ (dcache_dir_lseek)
+    if let Kind::Inode(ino, _) = kind
+        && ino.meta().is_dir()
+    {
+        const EXT4_SUPER_MAGIC: u64 = 0xef53;
+        // ディスクを待って眠るもの (NTFS、FAT、FUSE) は ext4 ではないので、聞かない (NTFS は空きの表をぜんぶ読む)
+        let st = if ino.sleeps() { [0; 120] } else { ino.statfs() };
+        let ext4 = u64::from_le_bytes(st[0..8].try_into().unwrap()) == EXT4_SUPER_MAGIC;
+        // 消した (rmdir) ext4 のディレクトリは大きさ 0 のふつうのもの (ext4_rmdir が i_size を 0 にし、索引の
+        // ないディレクトリとして ext4_llseek): 終わりは 0、位置は s_maxbytes まで。nullfs は . と .. の 2 つで、終わりも
+        // 位置の終わりも 2 (nullfs_dir_llseek)
+        let flat = if crate::nullfs::is(ino) {
+            Some((2, 2))
+        } else if ext4 && ino.meta().nlink == 0 {
+            Some((u32::MAX as i64 * i64::from_le_bytes(st[8..16].try_into().unwrap()).max(1024), 0))
+        } else {
+            None
         };
-        // Linux の filldir64 と同じく、項目の d_off は次の項目の位置 (入れるときに前のものを書きかえる)、最後の
-        // ものは読み終えたときの位置
-        let mut prev: Option<usize> = None;
-        let mut put = |out: &mut Vec<u8>, ino: u64, name: &str, mode: u32, pos: u64| -> bool {
-            let start = out.len();
-            if !put_dirent(out, max, ino, name, mode, 0) {
-                return false;
-            }
-            if let Some(p) = prev.replace(start) {
-                out[p + 8..p + 16].copy_from_slice(&(pos as i64).to_le_bytes());
-            }
-            true
-        };
-        // . が位置 0、.. が 1 (dir_emit_dots)。名前はそれぞれの offset、読み終えたら end
-        let mut pos = self.offset as u64;
-        let mut full = false;
-        if pos == 0 && !hashed {
-            full = !put(out, dir.meta().ino, ".", vfs::S_IFDIR, 0);
-            if !full {
-                pos = 1;
-            }
-        }
-        if pos == 1 && !full && !hashed {
-            let parent = vfs::dotdot(&path, &dir);
-            full = !put(out, parent.meta().ino, "..", vfs::S_IFDIR, 1);
-            if !full {
-                pos = 2;
-            }
-        }
-        // 終わりの位置かその先 (lseek で) は読まない (Linux の offset_readdir: ctx->pos < DIR_OFFSET_EOD のときだけ)
-        if !full && pos < end {
-            let (start, before) = (pos, out.len());
-            let mut give = |off: u64, name: &str, ino: u64, mode: u32| {
-                pos = off;
-                full = !put(out, ino, name, mode, off);
-                !full
+        // Linux の generic_file_llseek_size
+        if let Some((maxbytes, eof)) = flat {
+            let new = match whence {
+                0 => Some(off),
+                1 if off == 0 => return Ok(*at),
+                1 => (*at as i64).checked_add(off),
+                2 => off.checked_add(eof),
+                3 | 4 if off < 0 || off >= eof => return Err(-6),
+                3 => Some(off),
+                4 => Some(eof),
+                _ => None,
             };
-            let r = if hashed { dir.readdir_hashed(start, &mut give) } else { dir.readdir_offsets(start, &mut give) };
-            match r? {
-                Ok(()) if !full => pos = end,
-                Ok(()) => {}
-                // 読めたところまでは渡す (Linux の getdents64)。しくじりは、つぎの呼び出しで
-                Err(_) if out.len() != before => pos += 1,
-                Err(e) => return Some(Err(e)),
-            }
+            let new = new.filter(|&n| n >= 0 && n <= maxbytes).ok_or_else(|| crate::why::inval())?;
+            *at = new as usize;
+            return Ok(*at);
         }
-        if let Some(p) = prev {
+        let new = match whence {
+            0 => Some(off),
+            1 => (*at as i64).checked_add(off),
+            2 if ext4 => i64::MAX.checked_add(off),
+            // 終わり (i64::MAX) から先と負は ENXIO (generic_file_llseek_size は u64 にしてくらべる)
+            3 if ext4 => return if off < 0 || off == i64::MAX { Err(-6) } else { *at = off as usize; Ok(*at) },
+            4 if ext4 => return if off < 0 || off == i64::MAX { Err(-6) } else { *at = i64::MAX as usize; Ok(*at) },
+            _ => None,
+        };
+        let new = new.filter(|&n| n >= 0).ok_or_else(|| crate::why::inval())?;
+        *at = new as usize;
+        return Ok(*at);
+    }
+    // /dev/null、zero、urandom、full は、いつも 0 (Linux の null_lseek と、位置の進まない noop_llseek)
+    if matches!(kind, Kind::Null | Kind::Zero | Kind::Random) || matches!(kind, Kind::Ops(o) if o.noop_seek() && o.seekable()) {
+        *at = 0;
+        return Ok(0);
+    }
+    if let Kind::Ops(o) = kind
+        && let Some(r) = o.llseek(off, whence)
+    {
+        return r;
+    }
+    if let Kind::Ops(o) = kind
+        && o.noop_seek()
+    {
+        return Ok(*at);
+    }
+    let size = match kind {
+        Kind::Inode(ino, _) => ino.meta().size as i64,
+        Kind::Ops(o) => match o.size() {
+            Some(s) => s,
+            // 大きさのない位置のあるもの (usbfs) は SEEK_SET と SEEK_CUR だけ (Linux の usbdev_lseek)
+            None if o.seekable() && whence <= 1 => 0,
+            None if o.seekable() => return Err(crate::why::inval()),
+            None => return Err(-ESPIPE),
+        },
+        _ => return Err(-ESPIPE),
+    };
+    const SEEK_DATA: u32 = 3;
+    const SEEK_HOLE: u32 = 4;
+    const ENXIO: i64 = 6;
+    // 穴を知っているもの (ext4 の extent)
+    if (whence == SEEK_DATA || whence == SEEK_HOLE)
+        && off >= 0
+        && off < size
+        && let Kind::Inode(ino, _) = kind
+        && let Some(r) = ino.seek_data(off as u64, whence == SEEK_HOLE)
+    {
+        *at = r? as usize;
+        return Ok(*at);
+    }
+    let base = match whence {
+        0 => 0,
+        1 => *at as i64,
+        2 => size,
+        // 穴はないので、データは末尾まで続き、穴は末尾にだけある
+        SEEK_DATA | SEEK_HOLE if off < 0 || off >= size => return Err(-ENXIO),
+        SEEK_DATA => 0,
+        SEEK_HOLE => return Ok({
+            *at = size as usize;
+            *at
+        }),
+        _ => return Err(crate::why::inval()),
+    };
+    // ファイルの大きさの上限 (s_maxbytes) まで (Linux の vfs_setpos。いまの位置を聞くだけならよい)
+    let max = match kind {
+        Kind::Inode(ino, _) => ino.max_bytes() as i64,
+        _ => i64::MAX,
+    };
+    let new = base.checked_add(off).filter(|&n| n >= 0 && (n <= max || n == *at as i64)).ok_or_else(|| crate::why::inval())?;
+    *at = new as usize;
+    Ok(*at)
+}
+
+/// ディレクトリ f のつぎの項目を、linux_dirent64 で out に max バイトまで。offset は次に読む位置 (名前のハッシュか、並びの番号)。
+/// 開いたファイルは借りずに: 一覧も .. も、ディスクを待って眠ることがある (NTFS、FAT、FUSE)。前は借りたまま眠ったので、そのあいだに
+/// 同じ口を持つほかの人 (fork した子) が閉じるだけで、機械ごと panic した (test/badntfs.c の shared)。位置はひとりずつ使う
+/// (Linux の fdget_pos)
+pub fn getdents(f: &FileRef, out: &mut Vec<u8>, max: usize) -> Result<(), i64> {
+    let _pos = pos_hold(f)?;
+    let (dir, path, mut offset, old) = match &*f.borrow() {
+        b => match &b.kind {
+            Kind::Inode(dir, path) if dir.meta().is_dir() => (dir.clone(), path.here().into_owned(), b.offset, b.dirents.clone()),
+            _ => return Err(-ENOTDIR),
+        },
+    };
+    // 自分で答えるもの (FUSE の READDIR)
+    if let Some(r) = dir.getdents(offset as u64, max, out) {
+        f.borrow_mut().offset = r? as usize;
+        return Ok(());
+    }
+    // 開いたまま消された (rmdir) ディレクトリは ENOENT (Linux の iterate_dir の IS_DEADDIR)
+    if dir.meta().nlink == 0 {
+        return Err(-vfs::ENOENT);
+    }
+    // 位置から読めるものは、全部をコピーせずに
+    if let Some(r) = getdents_stream(&dir, &path, &mut offset, out, max) {
+        f.borrow_mut().offset = offset;
+        return r;
+    }
+    let list = match old {
+        Some(l) if offset != 0 => l,
+        _ => {
+            let up = vfs::dotdot(&path, &dir);
+            let dot = |name: &str, i: &InodeRef| vfs::DirEntry { name: String::from(name), ino: i.meta().ino, mode: vfs::S_IFDIR };
+            let mut list = dir.readdir()?;
+            list.splice(0..0, [dot(".", &dir), dot("..", &up)]);
+            let list = Rc::new(list);
+            f.borrow_mut().dirents = Some(list.clone());
+            list
+        }
+    };
+    let mut full = false;
+    while let Some(e) = list.get(offset) {
+        full = !put_dirent(out, max, e.ino, &e.name, e.mode, offset as u64 + 1);
+        if full {
+            break;
+        }
+        offset += 1;
+    }
+    f.borrow_mut().offset = offset;
+    if full && out.is_empty() { Err(crate::why::inval()) } else { Ok(()) }
+}
+
+/// getdents の、位置から読めるもの (tmpfs、proc、ext4)。ほかは None。offset は進める
+fn getdents_stream(dir: &InodeRef, path: &str, offset: &mut usize, out: &mut Vec<u8>, max: usize) -> Option<Result<(), i64>> {
+    // 使えるか (終わりの位置で読んでみる)。hashed は . と .. もふくむ
+    let (hashed, end) = match dir.readdir_offsets(crate::tmpfs::DIR_OFFSET_EOD, &mut |_, _, _, _| false) {
+        Some(_) => (false, crate::tmpfs::DIR_OFFSET_EOD),
+        None => {
+            let _ = dir.readdir_hashed(i64::MAX as u64, &mut |_, _, _, _| false)?;
+            (true, i64::MAX as u64)
+        }
+    };
+    // Linux の filldir64 と同じく、項目の d_off は次の項目の位置 (入れるときに前のものを書きかえる)、最後の
+    // ものは読み終えたときの位置
+    let mut prev: Option<usize> = None;
+    let mut put = |out: &mut Vec<u8>, ino: u64, name: &str, mode: u32, pos: u64| -> bool {
+        let start = out.len();
+        if !put_dirent(out, max, ino, name, mode, 0) {
+            return false;
+        }
+        if let Some(p) = prev.replace(start) {
             out[p + 8..p + 16].copy_from_slice(&(pos as i64).to_le_bytes());
         }
-        self.offset = pos as usize;
-        // 1 つも入らなかった: 次の項目がバッファより大きい
-        if out.is_empty() && full {
-            return Some(Err(crate::why::inval()));
+        true
+    };
+    // . が位置 0、.. が 1 (dir_emit_dots)。名前はそれぞれの offset、読み終えたら end
+    let mut pos = *offset as u64;
+    let mut full = false;
+    if pos == 0 && !hashed {
+        full = !put(out, dir.meta().ino, ".", vfs::S_IFDIR, 0);
+        if !full {
+            pos = 1;
         }
-        Some(Ok(()))
     }
+    if pos == 1 && !full && !hashed {
+        let parent = vfs::dotdot(path, dir);
+        full = !put(out, parent.meta().ino, "..", vfs::S_IFDIR, 1);
+        if !full {
+            pos = 2;
+        }
+    }
+    // 終わりの位置かその先 (lseek で) は読まない (Linux の offset_readdir: ctx->pos < DIR_OFFSET_EOD のときだけ)
+    if !full && pos < end {
+        let (start, before) = (pos, out.len());
+        let mut give = |off: u64, name: &str, ino: u64, mode: u32| {
+            pos = off;
+            full = !put(out, ino, name, mode, off);
+            !full
+        };
+        let r = if hashed { dir.readdir_hashed(start, &mut give) } else { dir.readdir_offsets(start, &mut give) };
+        match r? {
+            Ok(()) if !full => pos = end,
+            Ok(()) => {}
+            // 読めたところまでは渡す (Linux の getdents64)。しくじりは、つぎの呼び出しで
+            Err(_) if out.len() != before => pos += 1,
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    if let Some(p) = prev {
+        out[p + 8..p + 16].copy_from_slice(&(pos as i64).to_le_bytes());
+    }
+    *offset = pos as usize;
+    // 1 つも入らなかった: 次の項目がバッファより大きい
+    if out.is_empty() && full {
+        return Some(Err(crate::why::inval()));
+    }
+    Some(Ok(()))
 }
 
 /// linux_dirent64 を 1 つ、out の終わりに (next は次の項目の位置)。max バイトに入らなければ false
