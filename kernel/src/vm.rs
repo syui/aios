@@ -684,7 +684,6 @@ impl PageCache {
     }
 
     /// keys の範囲のページを、n 枚まで外す (木からまとめて抜く: 1 つずつ外すと、大きなファイルで木を何万回もたどる)
-    // [lockless]
     fn take_range(&mut self, keys: core::ops::RangeInclusive<FileKey>, n: usize) -> Vec<*mut u8> {
         let PageCache { pages, rows, .. } = self;
         pages
@@ -714,10 +713,14 @@ impl PageCache {
         }
     }
 
-    /// ファイル id のページをみな外す (参照は呼んだほうが返す)
+    /// ファイル id のページをみな外して、参照を返す (大きなファイルのこともあるので、一覧にはしない)
     // [lockless]
-    fn remove_file(&mut self, id: (usize, u64), freed: &mut Vec<*mut u8>) {
-        freed.extend(self.take_range((id.0, id.1, 0)..=(id.0, id.1, usize::MAX), usize::MAX));
+    fn remove_file(&mut self, id: (usize, u64)) {
+        let PageCache { pages, rows, .. } = self;
+        for (_, p) in pages.extract_if((id.0, id.1, 0)..=(id.0, id.1, usize::MAX), |_, _| true) {
+            rows.remove(&p.row);
+            kalloc::put(p.page);
+        }
         self.drop_holes(id, 0, usize::MAX);
         self.vers.remove(&id);
         self.permits.remove(&id);
@@ -734,10 +737,7 @@ impl PageCache {
         if self.holes.is_empty() || first > last {
             return;
         }
-        let ks: Vec<FileKey> = self.holes.range((id.0, id.1, first)..=(id.0, id.1, last)).copied().collect();
-        for k in ks {
-            self.holes.remove(&k);
-        }
+        self.holes.extract_if((id.0, id.1, first)..=(id.0, id.1, last), |_| true).for_each(drop);
     }
 }
 
@@ -931,45 +931,59 @@ pub fn shrink_cache(n: usize) -> usize {
 
 /// shrink_cache の、針のところから look 枚まで見るものと、だれかが写しているファイルシステムのページのおよその数 (見たところの
 /// 割合から)。前は毎回はじめから見たので、大きなモデルを写したままメモリが足りなくなると、回収のたびに何十万枚もめぐった
+///
+/// 捨てるものの一覧は、決まった大きさ (LOT) に分けて: メモリを空ける道なので、ここで大きなものを取ってはいけない。前は n 枚の一覧を
+/// 1 本の Vec にならべたので、RAM の多いマシン (表に 100 万枚) では 1 度に 3 MB の続いた場所がいり、空きがたくさんあっても
+/// 割れていれば panic した。表のロックも、そのあいだ持ったままだった
 // [lockless]
 fn shrink_cache_look(n: usize, look: usize) -> (usize, usize) {
-    let mut freed = Vec::new();
-    let (mut mapped, mut seen) = (0, 0);
-    {
-        let mut c = PRIV.lock();
-        let hand = c.hand;
-        let (mut victims, mut next) = (Vec::new(), (0, 0, 0));
-        for (k, p) in c.pages.range(hand..).chain(c.pages.range(..hand)) {
-            if victims.len() >= n || seen >= look {
-                next = *k;
-                break;
+    const LOT: usize = 64;
+    let (mut freed, mut mapped, mut seen, mut len) = (0, 0, 0, None);
+    loop {
+        let mut keys: [FileKey; LOT] = [(0, 0, 0); LOT];
+        let mut pages = [core::ptr::null_mut(); LOT];
+        let (mut m, mut at) = (0, 0);
+        let end;
+        {
+            let mut c = PRIV.lock();
+            // 見るのは、はじめにあった数だけ (ひとまわり) まで
+            let look = look.min(*len.get_or_insert(c.pages.len()));
+            let (hand, mut next) = (c.hand, None);
+            for (k, p) in c.pages.range(hand..) {
+                if m == LOT || at == 16 * LOT || freed + m >= n || seen >= look {
+                    next = Some(*k);
+                    break;
+                }
+                (at, seen) = (at + 1, seen + 1);
+                if p.idle() {
+                    keys[m] = *k;
+                    m += 1;
+                } else {
+                    mapped += p.owned as usize;
+                }
             }
-            seen += 1;
-            if p.idle() {
-                victims.push(*k);
-            } else {
-                mapped += p.owned as usize;
+            // おわりまで来たら、はじめへ
+            c.hand = next.unwrap_or((0, 0, 0));
+            // 鍵の順なので、同じファイルは並ぶ
+            for i in 0..m {
+                let k = keys[i];
+                pages[i] = c.take(&k).map_or(core::ptr::null_mut(), |p| p.page);
+                if i + 1 == m || (keys[i + 1].0, keys[i + 1].1) != (k.0, k.1) {
+                    c.forget_if_empty((k.0, k.1));
+                }
             }
+            end = freed + m >= n || seen >= look || at == 0 && hand == (0, 0, 0);
         }
-        c.hand = next;
-        mapped = (mapped as u64 * c.pages.len() as u64 / seen.max(1) as u64) as usize;
-        for k in &victims {
-            if let Some(p) = c.take(k) {
-                freed.push(p.page);
-            }
+        for &p in pages[..m].iter().filter(|p| !p.is_null()) {
+            kalloc::put(p);
         }
-        // 鍵の順なので、同じファイルは並ぶ
-        for (i, k) in victims.iter().enumerate() {
-            if victims.get(i + 1).is_none_or(|n| (n.0, n.1) != (k.0, k.1)) {
-                c.forget_if_empty((k.0, k.1));
-            }
+        freed += m;
+        if end {
+            break;
         }
     }
-    for &p in &freed {
-        kalloc::put(p);
-    }
-    SHRUNK.fetch_add(freed.len(), Ordering::Relaxed);
-    (freed.len(), mapped)
+    SHRUNK.fetch_add(freed, Ordering::Relaxed);
+    (freed, (mapped as u64 * len.unwrap_or(0) as u64 / seen.max(1) as u64) as usize)
 }
 
 /// 入れもの s (memcg.rs の番号) と子孫が charge したページを、だれも写していなければ表から n 枚まで外す (入れものの中の
@@ -987,23 +1001,28 @@ fn shrink_cache_memcg(s: u16, n: usize, look: usize) -> usize {
             if !crate::memcg::descends(g, s) {
                 continue;
             }
-            // 後ろへ回すと番号が変わる (turn): いまあるものだけを、1 度ずつ
-            let row: Vec<((u16, u64), FileKey)> = c.rows.range((g, 0)..=(g, c.turn)).take(look).map(|(r, k)| (*r, *k)).collect();
-            for (r, k) in row {
-                if gone.len() >= n {
-                    break;
-                }
-                let Some(p) = c.pages.get(&k) else { continue };
-                if p.idle() && !p.written && crate::memcg::owner(p.page) == g {
-                    gone.push((p.page, p.owned));
-                    c.take(&k);
-                    files.insert((k.0, k.1));
-                } else {
-                    let page = p.page;
-                    c.rows.remove(&r);
-                    let row = c.join(k, page);
-                    if let Some(p) = c.pages.get_mut(&k) {
-                        p.row = row;
+            // 後ろへ回すと番号が変わる (turn): いまあるものだけを、1 度ずつ。列は長いことがあるので、すこしずつ写して
+            let (end, mut after, mut left) = (c.turn, 0, look);
+            while gone.len() < n && left > 0 && after <= end {
+                let row: Vec<((u16, u64), FileKey)> = c.rows.range((g, after)..=(g, end)).take(left.min(256)).map(|(r, k)| (*r, *k)).collect();
+                let Some(last) = row.last() else { break };
+                (after, left) = (last.0.1 + 1, left - row.len());
+                for (r, k) in row {
+                    if gone.len() >= n {
+                        break;
+                    }
+                    let Some(p) = c.pages.get(&k) else { continue };
+                    if p.idle() && !p.written && crate::memcg::owner(p.page) == g {
+                        gone.push((p.page, p.owned));
+                        c.take(&k);
+                        files.insert((k.0, k.1));
+                    } else {
+                        let page = p.page;
+                        c.rows.remove(&r);
+                        let row = c.join(k, page);
+                        if let Some(p) = c.pages.get_mut(&k) {
+                            p.row = row;
+                        }
                     }
                 }
             }
@@ -1125,13 +1144,9 @@ pub fn forget_fs(fs: usize) {
 // [lockless]
 pub fn file_changed(id: (usize, u64)) {
     CHANGES.fetch_add(1, Ordering::SeqCst);
-    let mut freed = Vec::new();
     // 大きなロックなしの pwrite がいま写しているものは、終わるのを待つ (写しているページは参照を持っている)
     let _w = write_lock(id);
-    PRIV.lock().remove_file(id, &mut freed);
-    for p in freed {
-        kalloc::put(p);
-    }
+    PRIV.lock().remove_file(id);
 }
 
 /// ファイルシステムが id に書く前に (file_written とくみで。表にあるそのファイルのページが、みなファイルシステムの
@@ -1449,22 +1464,16 @@ fn note_hole(ino: &InodeRef, foff: usize, ver: (u64, u64), changes: usize) {
     }
     let key = file_key(ino, foff);
     let id = (key.0, key.1);
-    let mut freed = Vec::new();
-    {
-        let mut c = PRIV.lock();
-        if c.holes.len() >= HOLES_MAX || c.holes.contains(&key) && c.vers.get(&id) == Some(&ver) {
-            return;
-        }
-        if c.vers.get(&id).is_some_and(|v| *v != ver) {
-            c.remove_file(id, &mut freed);
-        }
-        c.vers.insert(id, ver);
-        if !c.pages.contains_key(&key) {
-            c.holes.insert(key);
-        }
+    let mut c = PRIV.lock();
+    if c.holes.len() >= HOLES_MAX || c.holes.contains(&key) && c.vers.get(&id) == Some(&ver) {
+        return;
     }
-    for p in freed {
-        kalloc::put(p);
+    if c.vers.get(&id).is_some_and(|v| *v != ver) {
+        c.remove_file(id);
+    }
+    c.vers.insert(id, ver);
+    if !c.pages.contains_key(&key) {
+        c.holes.insert(key);
     }
 }
 
@@ -1768,24 +1777,21 @@ fn keep_page(key: FileKey, ver: (u64, u64), page: *mut u8, owned: bool, exec: bo
         return page;
     }
     kalloc::get(page);
-    let mut freed = Vec::new();
-    {
+    let old = {
         let mut c = PRIV.lock();
         // ファイルの版がちがう (file_changed なしで更新時刻か大きさが変わった: utimensat など): そのファイルのページは
         // みな外して、この版で
         let id = (key.0, key.1);
         if c.vers.get(&id).is_some_and(|v| *v != ver) {
-            c.remove_file(id, &mut freed);
+            c.remove_file(id);
         }
         c.vers.insert(id, ver);
         c.holes.remove(&key);
         // ほかが先に入れたものは外す。写しているところは自分の参照を持っている
-        if let Some(o) = c.put(key, PrivPage { page, owned, synced: exec, written: false, row: (0, 0) }) {
-            freed.push(o.page);
-        }
-    }
-    for p in freed {
-        kalloc::put(p);
+        c.put(key, PrivPage { page, owned, synced: exec, written: false, row: (0, 0) })
+    };
+    if let Some(o) = old {
+        kalloc::put(o.page);
     }
     page
 }

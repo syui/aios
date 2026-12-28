@@ -221,7 +221,7 @@ fn site_sub(id: usize, bytes: usize) {
 /// heap check: 空きの管理の決まり (つながり、印、リスト、ビット) を確かめて kmsg に。ブロックをみなたどるので、
 /// ロックを持ったままになる (数万のブロックで数 ms)
 pub fn check() {
-    let r = unsafe { HEAP.lock().check() };
+    let r = unsafe { HEAP.lock().check().and_then(|_| RESERVE.lock().check()).and_then(|_| ASIDE.lock().check()) };
     match r {
         Ok(()) => crate::println!("heap: check ok"),
         Err(e) => crate::println!("heap: check FAILED: {}", e),
@@ -300,8 +300,9 @@ static HEAP: SpinLock<Tlsf> = SpinLock::new(Tlsf::new());
 //      そこでまとまって続いた空きができるかもしれないので、もう一度足しにいく)
 //   3. それでもなければ、耐えるところ (heap::fallible の区間の中: read/write の入れ物など、取れなければ ENOMEM を
 //      返せるところ) には null (Vec::try_reserve が Err になる)
-//   4. 耐えないところ (Vec::push など。Rust の既定は null で panic) には予備 (RESERVE) から (128 KiB より大きければ、先に、上限を
-//      少しこえて足した区画から: grow_over) 渡して EMERGENCY を立てる。
+//   4. 耐えないところ (Vec::push など。Rust の既定は null で panic) には、128 KiB より大きければ、まず大きなもののための取りおき
+//      (ASIDE) から: RAM が空いていても、長く動かして割れると、続いた場所だけがない。だれのせいでもないので、だれも終わらせない
+//   5. それもなければ、予備 (RESERVE) から (大きなものは、先に、上限を少しこえて足した区画から: grow_over) 渡して EMERGENCY を立てる。
 //      次のシステムコールの入り口で oom.rs が、いちばん多く持っているプロセスを終わらせて空ける (alloc の中では
 //      殺せない: カーネルの表を変えている途中かもしれない)。予備もなければ null で、そこで panic する
 // 遅い道の中で取ろうとしたもの (捨てるときなど) は CPU ごとの RECLAIMING で見分けて、遅い道をくりかえさない。
@@ -317,6 +318,24 @@ struct ReserveArea([u8; RESERVE_SIZE]);
 
 static RESERVE_AREA: Raw<ReserveArea> = Raw::new(ReserveArea([0; RESERVE_SIZE]));
 static RESERVE: SpinLock<Tlsf> = SpinLock::new(Tlsf::new());
+
+/// 大きなもの (BIG より) のための取りおき: 起動のときに、続いたまま (aside_size)。(はじめの番地, 使っているバイト, 渡した回数)
+static ASIDE: SpinLock<Tlsf> = SpinLock::new(Tlsf::new());
+static ASIDE_START: AtomicUsize = AtomicUsize::new(0);
+static ASIDE_USED: AtomicUsize = AtomicUsize::new(0);
+static ASIDE_TAKEN: AtomicUsize = AtomicUsize::new(0);
+const BIG: usize = RESERVE_SIZE / 16;
+
+/// 取りおきの大きさ: RAM の 1/512 (64 MiB まで。1 MiB より小さくなるなら、なし)
+fn aside_size() -> usize {
+    let n = (crate::memlayout::ram_size() / 512).min(64 << 20) & !(crate::memlayout::PGSIZE - 1);
+    if n < 1 << 20 { 0 } else { n }
+}
+
+/// 取りおきの (大きさ, 使っているバイト, 渡した回数)。/proc/ai/heap
+pub fn aside() -> (usize, usize, usize) {
+    (if ASIDE_START.load(Relaxed) == 0 { 0 } else { aside_size() }, ASIDE_USED.load(Relaxed), ASIDE_TAKEN.load(Relaxed))
+}
 
 /// 動かしたまま足したバイト、遅い道に来た回数、予備のいま使っているバイト、予備に手をつけた回数
 static GROWN: AtomicUsize = AtomicUsize::new(0);
@@ -344,15 +363,28 @@ pub fn init(p: Option<*mut u8>) {
         HEAP.lock().add_region(AREA.ptr() as *mut u8, HEAP_SIZE);
         RESERVE.lock().add_region(RESERVE_AREA.ptr() as *mut u8, RESERVE_SIZE);
     }
-    let extra = boot_extra();
-    let Some(p) = p.filter(|_| extra > 0) else { return };
-    unsafe { HEAP.lock().add_region(p, extra) };
+    let (extra, aside) = (more_size(), aside_size());
+    let Some(p) = p.filter(|_| extra + aside > 0) else { return };
+    unsafe {
+        if aside > 0 {
+            ASIDE.lock().add_region(p.add(extra), aside);
+            ASIDE_START.store(p as usize + extra, Relaxed);
+        }
+        if extra > 0 {
+            HEAP.lock().add_region(p, extra);
+        }
+    }
     TOTAL.store(HEAP_SIZE + extra, Relaxed);
 }
 
 /// 起動のときに bss の分に足すバイト (RAM の 1/32 が 32 MiB をこえる分。512 MiB まで)
+fn more_size() -> usize {
+    ((crate::memlayout::ram_size() / 32).clamp(HEAP_SIZE, 512 * 1024 * 1024) - HEAP_SIZE) & !(crate::memlayout::PGSIZE - 1)
+}
+
+/// 起動のときに切り出してもらう、続いたところ (足す分と、取りおき)
 pub fn boot_extra() -> usize {
-    (crate::memlayout::ram_size() / 32).clamp(HEAP_SIZE, 512 * 1024 * 1024) - HEAP_SIZE
+    more_size() + aside_size()
 }
 
 fn round(n: usize) -> usize {
@@ -426,7 +458,7 @@ pub unsafe fn hand(p: *mut u8, used: bool) {
 
 /// 箱の番号 s の札のブロックをみな、to[s] のものに (memcg.rs の reparent)。ブロックの数だけかかる
 pub fn adopt(to: &[u16]) {
-    let (heap, spare) = (HEAP.lock(), RESERVE.lock());
+    let (heap, spare, aside) = (HEAP.lock(), RESERVE.lock(), ASIDE.lock());
     let mut f = |size: usize, at: &AtomicUsize| {
         let word = at.load(Relaxed);
         let (s, p) = (slot(word), to[slot(word) as usize]);
@@ -438,6 +470,7 @@ pub fn adopt(to: &[u16]) {
     unsafe {
         heap.each_used(&mut f);
         spare.each_used(&mut f);
+        aside.each_used(&mut f);
     }
 }
 
@@ -735,10 +768,30 @@ unsafe fn take(need: usize) -> *mut u8 {
     }
 }
 
-/// 予備から (HEAP のロックも持つ: USED はその中でだけ変える)
+/// 予備から
 unsafe fn take_reserve(need: usize) -> *mut u8 {
+    unsafe { take_from(&RESERVE, &RESERVE_USED, need) }
+}
+
+/// 大きなもののための取りおきから
+fn take_aside(need: usize) -> *mut u8 {
+    let p = unsafe { take_from(&ASIDE, &ASIDE_USED, need) };
+    if !p.is_null() && (ASIDE_TAKEN.fetch_add(1, Relaxed) + 1).is_power_of_two() {
+        crate::println!(
+            "heap: no run of pages for {} bytes ({} MiB free): from the memory set aside for big ones ({} of {} KiB in use)",
+            need,
+            crate::kalloc::nfree() * crate::memlayout::PGSIZE >> 20,
+            ASIDE_USED.load(Relaxed) / 1024,
+            aside_size() / 1024
+        );
+    }
+    p
+}
+
+/// 予備か取りおきから (HEAP のロックも持つ: USED はその中でだけ変える)
+unsafe fn take_from(from: &SpinLock<Tlsf>, held: &AtomicUsize, need: usize) -> *mut u8 {
     let _h = HEAP.lock();
-    let mut r = RESERVE.lock();
+    let mut r = from.lock();
     unsafe {
         let b = r.alloc(need);
         if b.is_null() {
@@ -750,7 +803,7 @@ unsafe fn take_reserve(need: usize) -> *mut u8 {
         if used > PEAK.load(Relaxed) {
             PEAK.store(used, Relaxed);
         }
-        RESERVE_USED.store(RESERVE_USED.load(Relaxed) + size, Relaxed);
+        held.store(held.load(Relaxed) + size, Relaxed);
         let word = tag();
         word_of(b).store(word, Relaxed);
         count(b, word);
@@ -761,6 +814,11 @@ unsafe fn take_reserve(need: usize) -> *mut u8 {
 fn in_reserve(b: *mut u8) -> bool {
     let start = RESERVE_AREA.ptr() as usize;
     (start..start + RESERVE_SIZE).contains(&(b as usize))
+}
+
+fn in_aside(b: *mut u8) -> bool {
+    let start = ASIDE_START.load(Relaxed);
+    start != 0 && (start..start + aside_size()).contains(&(b as usize))
 }
 
 /// 遅い道: 足すか捨てるかできたら true (そのあと take をやりなおす)
@@ -1079,12 +1137,18 @@ unsafe impl GlobalAlloc for Kernel {
                 }
             }
         }
+        if !struck && !fallible && need > BIG {
+            let p = take_aside(need);
+            if !p.is_null() {
+                return p;
+            }
+        }
         FAILS.fetch_add(1, Relaxed);
         if fallible {
             return ptr::null_mut();
         }
         let mut p = ptr::null_mut();
-        if !struck && need > RESERVE_SIZE / 16 && grow_over(need) {
+        if !struck && need > BIG && grow_over(need) {
             p = unsafe { take(need) };
         }
         if p.is_null() {
@@ -1153,6 +1217,9 @@ unsafe impl GlobalAlloc for Kernel {
             if in_reserve(b) {
                 RESERVE_USED.store(RESERVE_USED.load(Relaxed) - size, Relaxed);
                 RESERVE.lock().free(b);
+            } else if in_aside(b) {
+                ASIDE_USED.store(ASIDE_USED.load(Relaxed) - size, Relaxed);
+                ASIDE.lock().free(b);
             } else {
                 h.free(b);
             }

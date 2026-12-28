@@ -558,8 +558,9 @@ pub fn raw_dump(tid: u32) {
 pub fn heap_json() -> alloc::string::String {
     let (size, used, peak, n, big, _, fails) = heap::stats();
     let (grown, reclaims, reserve_used, emergencies) = heap::stats_more();
+    let aside = heap::aside();
     let mut s = alloc::format!(
-        "{{\"size\":{},\"used\":{},\"peak\":{},\"free_blocks\":{},\"largest_free\":{},\"fails\":{},\"grown\":{},\"reclaims\":{},\"reserve_used\":{},\"emergencies\":{},\"oom_kills\":{},\"memcg_oom_kills\":{},\"cached\":{}}}\n",
+        "{{\"size\":{},\"used\":{},\"peak\":{},\"free_blocks\":{},\"largest_free\":{},\"fails\":{},\"grown\":{},\"reclaims\":{},\"reserve_used\":{},\"emergencies\":{},\"oom_kills\":{},\"memcg_oom_kills\":{},\"cached\":{},\"aside\":{{\"size\":{},\"used\":{},\"taken\":{}}}}}\n",
         size,
         used,
         peak,
@@ -572,7 +573,10 @@ pub fn heap_json() -> alloc::string::String {
         emergencies,
         crate::oom::kills()[0],
         crate::oom::kills()[1],
-        heap::cached()
+        heap::cached(),
+        aside.0,
+        aside.1,
+        aside.2
     );
     heap::sites_json(&mut s);
     s

@@ -298,6 +298,10 @@ OOM で殺したものがページを返しおわるまで (vm::RELEASING が 0 
 MMF_OOM_SKIP と同じ。test/oomfault は Linux と同じ ok)。
 
 - 様子: `/proc/ai/mem` の `heap` (`grown`、`reclaims`、`reserve_used`、`emergencies`、`oom_kills`、箱が自分の上限をこえた `memcg_oom_kills`) と `tmpfs` の `inodes`。いちばん多く持っているプロセスは、`ctl` に `heap most` (答えは kmsg。ヒープをみな歩くので、大きなプログラムがいると 100 ms ほど、だれもヒープから取れない。だから `/proc/ai/heap` を読んだだけではしない)
+- 続いた空きがないとき: RAM が空いていても、長く動かすとこま切れになり、数 MB の並びが取れない。128 KiB より大きなもののために、起動のときに
+  RAM の 1/512 (64 MiB まで) を取りおき (`ASIDE`)、ふつうの道でも遅い道でも取れなければ、そこから渡す (だれも終わらせない。kmsg に
+  `heap: no run of pages for N bytes`、`/proc/ai/heap` の `aside`)。ページキャッシュを捨てる道は、捨てるものの一覧を大きくしない
+  (`shrink_cache_look` は 64 枚ずつ): 前は 1 度に数 MB の一覧を作り、メモリを空けるところで panic した。test/crumbs.c
 - わざと起こす: `fail ... heap` と `fail ... oom` (vm-check の ai-heap-enomem と ai-oom)、`ctl` の `heap hog N` (N MiB を
   取って持つ。`heap hog 0` で返す: ai-heap-grow)
 
