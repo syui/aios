@@ -600,6 +600,8 @@ struct PrivPage {
     page: *mut u8,
     /// ファイルシステムのページそのもの (ファイルシステムも 1 つ参照を持つ)。でなければ読んだ写し
     owned: bool,
+    /// owned のうち、ブロックのキャッシュ (FS_PAGES) に数えてあるもの (ext4)。tmpfs のページは owned でも、これではない
+    block: bool,
     /// 命令キャッシュをあわせた (sync_icache)。実行できるように写すときに一度 (Linux の PG_dcache_clean)。
     /// 読むだけのページ (read のページキャッシュ) はしない
     synced: bool,
@@ -623,6 +625,8 @@ struct WritePermit {
 
 struct PageCache {
     pages: BTreeMap<FileKey, PrivPage>,
+    /// pages のうち block のものの数 (cached_pages が 2 度数えないように)
+    blocks: usize,
     /// ファイルごとの版 (更新時刻と大きさ)。表にあるそのファイルのページは、みなこの版のいまの中身
     vers: BTreeMap<(usize, u64), (u64, u64)>,
     permits: BTreeMap<(usize, u64), WritePermit>,
@@ -656,9 +660,11 @@ impl PageCache {
     // [lockless]
     fn put(&mut self, key: FileKey, mut p: PrivPage) -> Option<PrivPage> {
         p.row = self.join(key, p.page);
+        self.blocks += p.block as usize;
         let old = self.pages.insert(key, p);
         if let Some(o) = &old {
             self.rows.remove(&o.row);
+            self.blocks -= o.block as usize;
         }
         old
     }
@@ -680,17 +686,19 @@ impl PageCache {
     fn take(&mut self, key: &FileKey) -> Option<PrivPage> {
         let p = self.pages.remove(key)?;
         self.rows.remove(&p.row);
+        self.blocks -= p.block as usize;
         Some(p)
     }
 
     /// keys の範囲のページを、n 枚まで外す (木からまとめて抜く: 1 つずつ外すと、大きなファイルで木を何万回もたどる)
     fn take_range(&mut self, keys: core::ops::RangeInclusive<FileKey>, n: usize) -> Vec<*mut u8> {
-        let PageCache { pages, rows, .. } = self;
+        let PageCache { pages, rows, blocks, .. } = self;
         pages
             .extract_if(keys, |_, _| true)
             .take(n)
             .map(|(_, p)| {
                 rows.remove(&p.row);
+                *blocks -= p.block as usize;
                 p.page
             })
             .collect()
@@ -716,9 +724,10 @@ impl PageCache {
     /// ファイル id のページをみな外して、参照を返す (大きなファイルのこともあるので、一覧にはしない)
     // [lockless]
     fn remove_file(&mut self, id: (usize, u64)) {
-        let PageCache { pages, rows, .. } = self;
+        let PageCache { pages, rows, blocks, .. } = self;
         for (_, p) in pages.extract_if((id.0, id.1, 0)..=(id.0, id.1, usize::MAX), |_, _| true) {
             rows.remove(&p.row);
+            *blocks -= p.block as usize;
             kalloc::put(p.page);
         }
         self.drop_holes(id, 0, usize::MAX);
@@ -771,6 +780,7 @@ static NEXT_SHRINK: AtomicUsize = AtomicUsize::new(0);
 
 static PRIV: SpinLock<PageCache> = SpinLock::new(PageCache {
     pages: BTreeMap::new(),
+    blocks: 0,
     vers: BTreeMap::new(),
     permits: BTreeMap::new(),
     written: Vec::new(),
@@ -828,25 +838,52 @@ pub fn cache_step(ino: &InodeRef, first: u64, last: u64, at: u64, sum: &mut [u64
     (next <= last && next != u64::MAX).then_some(next)
 }
 
-/// ページキャッシュのページの数 (/proc/meminfo の Cached)
+/// ファイルシステムがブロックのキャッシュ (extfs.rs の Blocks) に持つページの数。表にもあるもの (block) も入れて
+static FS_PAGES: AtomicUsize = AtomicUsize::new(0);
+
+/// ブロックのキャッシュに n 枚入れた
+// [lockless]
+pub fn fs_pages_add(n: usize) {
+    FS_PAGES.fetch_add(n, Ordering::Relaxed);
+}
+
+/// ブロックのキャッシュから n 枚外した
+// [lockless]
+pub fn fs_pages_sub(n: usize) {
+    FS_PAGES.fetch_sub(n, Ordering::Relaxed);
+}
+
+/// ファイルのキャッシュのページの数 (/proc/meminfo の Cached と MemAvailable)。表のものと、表にはなくてファイルシステムだけが
+/// 持つもの (表の上限をこえたぶん、表からだけ外したぶん、メタデータ)。前は表のものだけで、RAM の 1/4 をこえて読むと、のこりが
+/// だれのものでもない RAM に見えた。どちらも、足りなくなれば捨てる (reclaim: 表から、つぎに shrinker)
 pub fn cached_pages() -> usize {
-    PRIV.lock().pages.len()
+    all_cached(&PRIV.lock())
 }
 
 /// 落ちたときに: ロックを待たない (lastwords.rs)
 pub fn cached_pages_try() -> Option<usize> {
-    Some(PRIV.try_lock()?.pages.len())
+    Some(all_cached(&*PRIV.try_lock()?))
+}
+
+/// (ファイルシステムが先に入れて、あとに外すので、FS_PAGES のほうが少ないのは、ちょうど動かしているあいだだけ)
+fn all_cached(c: &PageCache) -> usize {
+    c.pages.len() + FS_PAGES.load(Ordering::Relaxed).saturating_sub(c.blocks)
+}
+
+/// 表のページの数だけ。ヒープの遅い道 (shrink_cache_try) が捨てられるのは、これだけ
+pub fn table_cached() -> usize {
+    PRIV.lock().pages.len()
 }
 
 /// shrink_cache で捨てたページの数
 static SHRUNK: AtomicUsize = AtomicUsize::new(0);
 
-/// /proc/ai/mem の page_cache: ページの数と上限、変わった数、読みそこね (ページキャッシュになかった) の数と時間、
+/// /proc/ai/mem の page_cache: 表のページの数と上限、ファイルシステムが持つページの数 (fs_pages) と、そのうち表にないもの (fs_only)、変わった数、読みそこね (ページキャッシュになかった) の数と時間、
 /// 捨てた数、ファイルごとのページの数 (多い順に 20 まで。大きさと、名前はパスの覚えにあれば)
 pub fn page_cache_json() -> alloc::string::String {
     use alloc::format;
     let mut files: Vec<((usize, u64), usize)> = Vec::new();
-    let total = {
+    let (total, fs, only) = {
         let c = PRIV.lock();
         // 鍵は (fs, ino, ページ) の順なので、同じファイルは並ぶ
         for (k, _) in c.pages.iter() {
@@ -855,7 +892,7 @@ pub fn page_cache_json() -> alloc::string::String {
                 _ => files.push(((k.0, k.1), 1)),
             }
         }
-        c.pages.len()
+        (c.pages.len(), FS_PAGES.load(Ordering::Relaxed), all_cached(&c) - c.pages.len())
     };
     files.sort_by_key(|(_, n)| core::cmp::Reverse(*n));
     files.truncate(20);
@@ -867,9 +904,11 @@ pub fn page_cache_json() -> alloc::string::String {
     }
     let (miss, ns) = (FAULT_KIND[9].0.load(Ordering::Relaxed), FAULT_KIND[9].1.load(Ordering::Relaxed));
     format!(
-        "{{\"pages\":{},\"max\":{},\"changes\":{},\"misses\":{},\"miss_ns\":{},\"shrunk\":{},\"files\":[{}]}}",
+        "{{\"pages\":{},\"max\":{},\"fs_pages\":{},\"fs_only\":{},\"changes\":{},\"misses\":{},\"miss_ns\":{},\"shrunk\":{},\"files\":[{}]}}",
         total,
         priv_max(),
+        fs,
+        only,
         CHANGES.load(Ordering::Relaxed),
         miss,
         ns,
@@ -1411,7 +1450,7 @@ pub fn file_written(id: (usize, u64), ver: (u64, u64), first: usize, last: usize
                 continue;
             }
             c.holes.remove(&key);
-            if let Some(o) = c.put(key, PrivPage { page, owned: true, synced: false, written: false, row: (0, 0) }) {
+            if let Some(o) = c.put(key, PrivPage { page, owned: true, block: true, synced: false, written: false, row: (0, 0) }) {
                 freed.push(o.page);
             }
         }
@@ -1746,7 +1785,7 @@ fn file_page_or_hole(ino: &InodeRef, foff: usize, ra: &FaultRa) -> Option<Option
         }
         Err(_) => return None,
     };
-    Some(Some(keep_page(key, ver, page, owned, exec, changes)))
+    Some(Some(keep_page(key, ver, page, (owned, owned && ino.page_cacheable()), exec, changes)))
 }
 
 /// fault-around のまわりのページ: ページキャッシュか、ファイルシステムのキャッシュにあるものだけ (ディスクは読まない。
@@ -1761,11 +1800,11 @@ fn file_page_cached(ino: &InodeRef, foff: usize, ver: (u64, u64), exec: bool) ->
         Ok(Some(p)) => p,
         _ => return None,
     };
-    Some(keep_page(key, ver, page, true, exec, changes))
+    Some(keep_page(key, ver, page, (true, ino.page_cacheable()), exec, changes))
 }
 
-/// ファイルシステムからもらったページ (参照をひとつ持って) を、ページキャッシュの表にも入れて返す
-fn keep_page(key: FileKey, ver: (u64, u64), page: *mut u8, owned: bool, exec: bool, changes: usize) -> *mut u8 {
+/// ファイルシステムからもらったページ (参照をひとつ持って) を、ページキャッシュの表にも入れて返す。(owned, block) は PrivPage の
+fn keep_page(key: FileKey, ver: (u64, u64), page: *mut u8, (owned, block): (bool, bool), exec: bool, changes: usize) -> *mut u8 {
     // 実行するなら命令キャッシュも (表に入れるものは、その印をつけて一度だけ)
     if exec {
         sync_icache(page as usize, PGSIZE);
@@ -1788,7 +1827,7 @@ fn keep_page(key: FileKey, ver: (u64, u64), page: *mut u8, owned: bool, exec: bo
         c.vers.insert(id, ver);
         c.holes.remove(&key);
         // ほかが先に入れたものは外す。写しているところは自分の参照を持っている
-        c.put(key, PrivPage { page, owned, synced: exec, written: false, row: (0, 0) })
+        c.put(key, PrivPage { page, owned, block, synced: exec, written: false, row: (0, 0) })
     };
     if let Some(o) = old {
         kalloc::put(o.page);
@@ -5758,7 +5797,7 @@ impl PageTable {
                 None => {
                     let got = sleepy.take(ino, foff, &fault_ra, false)?;
                     kalloc::get(got.page);
-                    Held(if whole { keep_page(key, ver, got.page, false, fault_ra.exec, got.changes) } else { got.page })
+                    Held(if whole { keep_page(key, ver, got.page, (false, false), fault_ra.exec, got.changes) } else { got.page })
                 }
             });
         }

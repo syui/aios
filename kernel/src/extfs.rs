@@ -1128,7 +1128,7 @@ impl Cache {
     }
 }
 
-/// キャッシュの表: ブロック → ページと、捨てる順の列 (pagelist.rs)。足すのと外すのはここだけ (列がずれないように)。引くのは表を
+/// キャッシュの表: ブロック → ページと、捨てる順の列 (pagelist.rs)。足すのと外すのはここだけ (列と vm::FS_PAGES がずれないように)。引くのは表を
 /// そのまま (Deref)
 struct Blocks {
     map: BTreeMap<u64, *mut u8>,
@@ -1152,8 +1152,9 @@ impl Blocks {
     // [lockless]
     fn insert(&mut self, b: u64, p: *mut u8, mark: u64) -> Option<*mut u8> {
         let old = self.map.insert(b, p);
-        if let Some(o) = old {
-            self.rows.remove(o);
+        match old {
+            Some(o) => self.rows.remove(o),
+            None => crate::vm::fs_pages_add(1),
         }
         kalloc::set_tag(p, b | mark);
         self.rows.add(p);
@@ -1164,6 +1165,7 @@ impl Blocks {
     fn remove(&mut self, b: u64) -> Option<*mut u8> {
         let p = self.map.remove(&b)?;
         self.rows.remove(p);
+        crate::vm::fs_pages_sub(1);
         Some(p)
     }
 
@@ -1172,6 +1174,7 @@ impl Blocks {
     fn take(&mut self, start: u64, end: u64) -> Vec<(u64, *mut u8)> {
         let gone: Vec<(u64, *mut u8)> = self.map.extract_if(start..end, |_, _| true).collect();
         gone.iter().for_each(|&(_, p)| self.rows.remove(p));
+        crate::vm::fs_pages_sub(gone.len());
         gone
     }
 
