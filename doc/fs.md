@@ -335,7 +335,7 @@ ntfs3 と同じ。書くときの印 (discard、prealloc など) は、受ける
   あいだで分けあわない
 
 ディスクの中身は信じない (長さ、番号、場所、輪)。test/badntfs.py は、Windows が作った像 (test/ntfs.img.xz。作りかたは
-test/mkntfs.ps1) を、Windows から見た大きさ、sha256、日時の表 (test/ntfs.tsv) とくらべ、そのあと像をこわしながらためす。
+test/mkntfs.ps1) を、Windows から見た大きさ、sha256、日時の表 (test/ntfs.tsv) とくらべ、並べているディレクトリをほかの人が閉じるのもためし、そのあと像をこわしながらためす。
 
 ### ルートのほかの ext4
 
@@ -616,7 +616,7 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   setxattr_flags に ACL_KILL_SGID (setgid を落とすのはサーバー: Linux の fuse_set_acl の in_group_or_capable)
 - umount でどの名前空間からもなくなったら (Inode::unmounted)、/dev/fuse の口がみな閉じたら切る (待っている要求は ECONNABORTED、
   これからは ENOTCONN)。umount -f (MNT_FORCE) は外せるかを見る前に切る (Linux の fuse_umount_begin: 答えないサーバーを待って
-  いる人が ECONNABORTED で出られる)。読み書きと getdents は開いたファイルを借りたまま眠らない (Inode::sleeps)
+  いる人が ECONNABORTED で出られる)。読み書き、getdents、lseek は開いたファイルを借りたまま眠らない (Inode::sleeps)
 - READDIRPLUS (サーバーが DO_READDIRPLUS と答えたら READDIR のかわりに。Linux の fuse_readdir_uncached): 1 つずつの entry_out で
   名前と属性を覚える (知らせた数を足す。LOOKUP なしで stat できる)。読む人の入れ物に入らなかったものも覚え、. と .. と nodeid 0
   は覚えない。根の nodeid、おかしな属性、名前の中の NUL は覚えず、その nodeid をすぐ FORGET 1 で返す (答えのない force の要求

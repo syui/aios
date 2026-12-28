@@ -310,6 +310,43 @@ static off_t attr(int r, unsigned ty, u8 *b) {
     return 0;
 }
 
+// 並べているディレクトリを、ほかの人が閉じる (fork した子の fd も、同じ開いたファイル)、同時に並べる、位置をたずねる。前は、一覧を
+// ディスクから読んで眠るあいだ、開いたファイルを借りたままで、機械ごと panic した
+static void shared(void) {
+    int b0 = bad, whole = 0, n;
+    char p[300];
+    static char d[1 << 16];
+    struct stat a;
+    CHECK(!stat(P("many"), &a), "many: %s", strerror(errno));
+    for (int r = 0; r < 60; r++) {
+        // 覚えているものを捨てて、読むたびにディスクを待つように
+        CHECK(!umount(at) && !mount(disk, at, "ntfs3", MS_RDONLY, 0), "mount again: %s", strerror(errno));
+        int fd = open(P("many"), O_RDONLY | O_DIRECTORY), go[2];
+        if (fd < 0 || pipe(go)) { CHECK(0, "open: %s", strerror(errno)); break; }
+        for (int i = 0; i < 4; i++)
+            if (!fork()) {
+                char c;
+                close(go[1]), (void)!read(go[0], &c, 1);
+                for (volatile int w = 0; w < r * 2000 * (i + 1); w++);
+                if (i == 1) lseek(fd, 0, SEEK_CUR);
+                if (i == 2) syscall(SYS_getdents64, fd, d, sizeof d);
+                close(fd);
+                _exit(0);
+            }
+        close(go[0]), close(go[1]);
+        while ((n = syscall(SYS_getdents64, fd, d, sizeof d)) > 0);
+        CHECK(n == 0, "getdents64: %s", strerror(errno));
+        for (int st; wait(&st) > 0;) CHECK(!st, "a child: status %x", st);
+        // はじめから、ひとりで: みなある
+        lseek(fd, 0, SEEK_SET);
+        for (n = 0; (whole = syscall(SYS_getdents64, fd, d, sizeof d)) > 0;)
+            for (int o = 0; o < whole; o += *(unsigned short *)(d + o + 16)) n++;
+        CHECK(n == 262, "%d names, not 262", n);
+        close(fd);
+    }
+    printf("%s a directory is closed while it is listed\n", bad > b0 ? "FAIL" : "ok  ");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     if (geteuid()) { printf("ok   needs root\n"); return 0; }
@@ -344,6 +381,7 @@ int main(int argc, char **argv) {
         e = mount(disk, at, "ntfs3", 0, 0) ? errno : 0;
         CHECK(!e, "mount again: %s", strerror(e));
         good(argv[2]);
+        shared();
         CHECK(!umount(at), "umount: %s", strerror(errno));
     }
     if (strstr(disk, "nvme")) {

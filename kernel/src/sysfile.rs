@@ -2384,13 +2384,12 @@ pub fn lseek(fd: u64, off: i64, whence: u64) -> R {
     if whence > 4 {
         return Err(crate::why::inval());
     }
-    file::pos_wait(&f)?;
     // SEEK_DATA と SEEK_HOLE は extent の木を読む: 借りる前に、眠って読んでおく
     if whence >= 3 {
         let ino = f.borrow().node().map(|(i, _)| i.clone());
         proc::io_restart(|| ino.as_ref().and_then(|i| i.seek_data(off.max(0) as u64, whence == 4)));
     }
-    let n = f.borrow_mut().lseek(off, whence as u32)?;
+    let n = file::lseek(&f, off, whence as u32)?;
     Ok(n as i64)
 }
 
@@ -2716,21 +2715,7 @@ pub fn dents(fd: u64, len: usize) -> Result<Vec<u8>, i64> {
     if let Some(i) = first {
         i.ready(vfs::Soon::List);
     }
-    // 答えを待って眠るもの (FUSE の READDIR): 開いたファイルを借りずに
-    let own = match &f.borrow().kind {
-        Kind::Inode(i, _) if i.sleeps() && i.meta().is_dir() => Some(i.clone()),
-        _ => None,
-    };
-    let r = match own {
-        Some(i) => {
-            let pos = f.borrow().offset as u64;
-            match i.getdents(pos, len, &mut v) {
-                Some(r) => r.map(|next| f.borrow_mut().offset = next as usize),
-                None => f.borrow_mut().getdents(&mut v, len),
-            }
-        }
-        None => f.borrow_mut().getdents(&mut v, len),
-    };
+    let r = file::getdents(&f, &mut v, len);
     // 読んだディレクトリの atime (Linux の iterate_dir: 消されたもの (ENOENT) とディレクトリでないもののほか、
     // 入れ物が小さい (EINVAL) ときも)
     // (開いたファイルを借りたまま書かない: ext4 は書き出しで眠ることがある)
