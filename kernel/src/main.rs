@@ -33,6 +33,7 @@ mod landlock;
 mod lastwords;
 mod timerfd;
 mod signalfd;
+mod sort;
 mod shm;
 mod msg;
 mod newmount;
@@ -464,6 +465,7 @@ fn panic(info: &PanicInfo) -> ! {
     lastwords::run(|| {
         println!("panic: {}", info);
         backtrace(arch::frame_pointer());
+        lastwords::scene();
     })
 }
 

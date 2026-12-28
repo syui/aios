@@ -494,7 +494,7 @@ fn pids_text(id: u64, procs: bool) -> String {
         .map(|p| crate::ns::local_or_0(if procs { p.tgid } else { p.pid }))
         .filter(|&n| n > 0)
         .collect();
-    v.sort_unstable();
+    crate::sort::heap(&mut v);
     v.dedup();
     v.iter().map(|p| format!("{}\n", p)).collect()
 }

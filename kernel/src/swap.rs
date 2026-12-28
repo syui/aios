@@ -265,7 +265,7 @@ fn unuse(i: usize) -> Result<(), i64> {
                 if !room() {
                     return Err(-ENOMEM);
                 }
-                slots.sort_unstable();
+                crate::sort::heap(&mut slots);
                 while let Some(&lo) = slots.first() {
                     let n = (1..slots.len().min(RUN / 4)).find(|&k| slots[k] != lo + k as u64 || !follows(slots[k])).unwrap_or(slots.len().min(RUN / 4));
                     if slots[..n].iter().all(|&s| on_disk(s)) {

@@ -3866,7 +3866,7 @@ fn procs_write(dst: u64, text: &str, threadgroup: bool) -> Result<(), i64> {
     // subtree の中で、ちがう cgroup にいることがある。もう行き先にいるものは移らない
     // Linux はリーダーからスレッドの順にたどり、もとの cgroup (css_set) が出てきた順のまとまりごとに数える
     let mut ts: Vec<(bool, u32, u64)> = proc::group(tgid).filter(|p| pick(p) && p.cgroup != dst).map(|p| (!p.is_leader(), p.pid, p.cgroup)).collect();
-    ts.sort_unstable();
+    crate::sort::heap(&mut ts);
     let mut from: Vec<u64> = Vec::new();
     for &(_, _, c) in &ts {
         if !from.contains(&c) {
@@ -4048,7 +4048,7 @@ fn content(id: u64, f: u8) -> Result<String, i64> {
                 .filter(|p| if f == F_PROCS { p.is_leader() && (p.state != State::Zombie || proc::threads_of(p.tgid).iter().any(|t| t.state != State::Zombie)) } else { p.state != State::Zombie })
                 .map(|p| crate::ns::local_or_0(p.pid))
                 .collect();
-            v.sort_unstable();
+            crate::sort::heap(&mut v);
             v.iter().map(|p| format!("{}\n", p)).collect()
         }
         // 自分の cpu の入れものがあれば (根も: Linux の cpu_local_stat_show)

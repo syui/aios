@@ -666,7 +666,7 @@ impl Geo {
 
 /// (はじめ, 終わりの次) を並べて、となりをつなぐ。重なっていれば None
 fn join_runs(mut v: Vec<(u64, u64)>) -> Option<Vec<(u64, u64)>> {
-    v.sort_unstable();
+    crate::sort::heap(&mut v);
     let mut out: Vec<(u64, u64)> = Vec::new();
     for (s, e) in v {
         match out.last_mut() {
@@ -1885,7 +1885,7 @@ fn free_run(d: &[u8], start: u32, n: u32, want: u32, held: &[(u32, u32)], align:
 /// はじめの順に並べて、重なるものと、すぐつづくものを 1 つに (free_run の held の形)
 // [lockless]
 fn merge_bits(v: &mut Vec<(u32, u32)>) {
-    v.sort_unstable();
+    crate::sort::heap(v);
     v.dedup_by(|x, last| {
         let joins = x.0 <= last.1;
         if joins {
@@ -3324,23 +3324,26 @@ impl ExtFs {
     fn uninit_bitmap(&self, g: u32) -> Vec<u8> {
         let start = self.group_start(g);
         let n = self.blocks_in_group(g);
-        let mut used: Vec<u64> = vec![];
+        let mut d = vec![0u8; self.bsize];
+        // from から many ブロックのうち、このグループにある分を使用中に。(番号をみな集めてから選ぶと、1 TB のディスクで 32 MB の
+        // つづいた場所が要り、ヒープが細切れだと取れずに panic した)
+        let mut mark = |from: u64, many: u64| {
+            for b in from.max(start)..from.saturating_add(many).min(start + n as u64) {
+                let bit = (b - start) as usize;
+                d[bit / 8] |= 1 << (bit % 8);
+            }
+        };
         if self.has_super(g) {
             let gdt_blocks = (self.groups as usize * self.desc_size).div_ceil(self.bsize) as u64;
             let reserved = u16_at(&self.sb.borrow(), 0xce) as u64;
-            used.extend(start..start + 1 + gdt_blocks + reserved);
+            mark(start, 1 + gdt_blocks + reserved);
         }
+        // flex_bg なら、ほかのグループのものもここにある
         let itb = (self.ipg as usize * self.inode_size).div_ceil(self.bsize) as u64;
         for h in 0..self.groups {
-            used.push(self.block_bitmap(h));
-            used.push(self.inode_bitmap(h));
-            let t = self.inode_table(h);
-            used.extend(t..t + itb);
-        }
-        let mut d = vec![0u8; self.bsize];
-        for b in used.into_iter().filter(|&b| b >= start && b < start + n as u64) {
-            let bit = (b - start) as usize;
-            d[bit / 8] |= 1 << (bit % 8);
+            mark(self.block_bitmap(h), 1);
+            mark(self.inode_bitmap(h), 1);
+            mark(self.inode_table(h), itb);
         }
         // グループに無いブロックの分は使用中にしておく
         for bit in n as usize..self.bsize * 8 {
@@ -3446,7 +3449,7 @@ impl ExtFs {
                 }
             }
         });
-        v.sort_unstable();
+        crate::sort::heap(&mut v);
         (v, upto)
     }
 
@@ -5026,7 +5029,7 @@ impl ExtFs {
     /// (前はページごとに inode を読んで extent の木をたどり、列がいっぱい (4096) になったときの書き出しが 12 ms かかった)
     fn take_fast_writes(&self) {
         let mut written = crate::vm::take_written(self.fs);
-        written.sort_unstable_by_key(|&(ino, index, ..)| (ino, index));
+        crate::sort::heap_by_key(&mut written, |&(ino, index, ..)| (ino, index));
         // いまの inode と、いまの extent の (はじめの論理ブロック, 物理ブロック, 長さ)
         let mut cur: Option<(u64, Option<Raw>)> = None;
         let mut run = (0u64, 0u64, 0u64);
@@ -5450,7 +5453,7 @@ impl ExtFs {
                     data.extend(c.data.extract_if(s..e, |_| true));
                     gone.insert_range(s, e);
                 }
-                data.sort_unstable();
+                crate::sort::heap(&mut data);
             }
             for b in meta {
                 // 直したものは、次のコミットでもまた書く

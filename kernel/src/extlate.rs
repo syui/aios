@@ -508,7 +508,7 @@ impl ExtFs {
         let mut t = self.late.itables.borrow_mut();
         if t.is_empty() {
             *t = (0..self.groups).map(|g| (self.inode_table(g), g)).collect();
-            t.sort_unstable();
+            crate::sort::heap(&mut t);
         }
         let &(s, g) = t.get(t.partition_point(|x| x.0 <= b).checked_sub(1)?)?;
         let n = (self.ipg as u64 * self.inode_size as u64).div_ceil(self.bsize as u64);

@@ -147,7 +147,7 @@ pub fn flush(each: impl FnOnce(fn())) {
     let mut w = WIN.lock();
     old.append(&mut w.free);
     // となりどうしはつなぐ
-    old.sort_unstable();
+    crate::sort::heap(&mut old);
     for (at, n) in old {
         match w.free.last_mut() {
             Some(l) if l.0 + l.1 == at => l.1 += n,

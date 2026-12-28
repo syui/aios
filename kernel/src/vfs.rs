@@ -6244,7 +6244,7 @@ pub mod notify {
                 seen.push(of);
             }
         });
-        seen.sort_unstable();
+        crate::sort::heap(&mut seen);
         seen.dedup();
         if seen.is_empty() {
             return false;

@@ -2763,7 +2763,7 @@ pub fn hook(h: u32, p: &mut Pkt) -> Verdict {
             }
         }
     }
-    list.sort_unstable_by_key(|x| (x.0, x.1));
+    crate::sort::heap_by_key(&mut list, |x| (x.0, x.1));
     for (_, _, ti, ci) in list {
         if ti == usize::MAX {
             if crate::conntrack::conntrack_in(p.ip, h, &mut p.ct) == NF_DROP {

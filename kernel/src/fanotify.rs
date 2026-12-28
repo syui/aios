@@ -1667,7 +1667,7 @@ pub fn fdinfo(g: &GroupRef) -> String {
     let b = g.borrow();
     let mut s = alloc::format!("fanotify flags:{:x} event-flags:{:x}\n", b.flags & INIT_FLAGS, b.f_flags);
     let mut marks: Vec<(&Obj, &Mark)> = b.marks.iter().collect();
-    marks.sort_unstable_by_key(|(_, m)| core::cmp::Reverse(m.seq));
+    crate::sort::heap_by_key(&mut marks, |(_, m)| core::cmp::Reverse(m.seq));
     for (obj, m) in marks {
         let mf = user_flags(m);
         match *obj {

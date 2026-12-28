@@ -93,7 +93,10 @@ aish-sys の `stack` の `file` でたどれる)。Claude は aish-sys の `watc
 
 ## カーネルが落ちたとき・止まったとき (lastwords)
 
-落ちる (panic) と、ほかの CPU を止めて、わけと、すべての CPU がいたところを出す (kernel/src/lastwords.rs)。画面を GPU の
+落ちる (panic) と、ほかの CPU を止めて、わけと、すべての CPU がいたところを出す (kernel/src/lastwords.rs)。わけの下の行は、落ちた CPU の
+スレッドの番号と名前と、入っていたシステムコール (`CPU: 1 PID: 13 Comm: sh Syscall: WRITE`)、その下はメモリの残り: 空き、ページキャッシュ、
+つづいて空いているいちばん長いところ、カーネルのヒープ (止めた CPU がロックを持っていて読めないものは出さない)。ほかの CPU の行にも番号と
+名前とシステムコールがつく。画面を GPU の
 ドライバが持っていてシリアルの口もない PC では、それがどこにも見えないので、Linux と同じ名前でコマンドラインに書く
 (x86_64 は ESP の `loader/entries/aios.conf` の options):
 

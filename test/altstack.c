@@ -67,7 +67,8 @@ static void deep(int sig) {
   static int again;
   if (again++) _exit(3);
   char here;
-  char *a = alloca(&here - low - 512);
+  // (volatile: 使わないものとして消されないように。clang)
+  volatile char *a = alloca(&here - low - 512);
   a[0] = 1;
   long r, sp;
   __asm__ volatile("mov %%rsp, %0" : "=r"(sp));

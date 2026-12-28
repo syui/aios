@@ -98,7 +98,39 @@ fn stop_if_dying() {
     }
 }
 
-/// 止められた CPU がいたところ: プロセスの番号、命令の番地と、呼んだところの番地 (0 でおわる)
+/// その CPU のいまのスレッドを 1 行の中に: 番号と名前と、入っているシステムコール (Linux の dump_stack_print_info の CPU、PID、Comm に、
+/// システムコールを足したもの)。ロックもヒープも使わない
+fn who(p: Option<&crate::proc::Proc>) {
+    let Some(p) = p else {
+        print!("PID: 0 Comm: idle");
+        return;
+    };
+    print!("PID: {} Comm: {}", p.pid, p.comm());
+    if let Ok(n) = u64::try_from(p.sysno) {
+        match crate::syscall::name(n) {
+            Some(s) => print!(" Syscall: {}", s),
+            None => print!(" Syscall: {}", n),
+        }
+    }
+}
+
+/// 落ちた CPU のスレッドと、メモリの残り (多くの落ちかたは、メモリが足りなくなったあとに来る)。止めた CPU が持っているロックを待たない
+pub fn scene() {
+    print!("CPU: {} ", crate::smp::id());
+    who(crate::proc::try_current().map(|p| &*p));
+    println!();
+    let mb = |pages: usize| pages >> (20 - crate::memlayout::PGSIZE.trailing_zeros());
+    print!("Mem: {} MiB free of {}", mb(crate::kalloc::nfree()), crate::memlayout::ram_size() >> 20);
+    if let Some(n) = crate::vm::cached_pages_try() {
+        print!(", {} MiB of page cache", mb(n));
+    }
+    if let Some(n) = crate::kalloc::longest_try() {
+        print!(", the longest free run {} KiB", n * crate::memlayout::PGSIZE / 1024);
+    }
+    println!("; heap: {} of {} MiB in use", crate::heap::used() >> 20, crate::heap::size() >> 20);
+}
+
+/// 止められた CPU がいたところ: プロセスの表の番号 + 1 (0 ならアイドル)、命令の番地と、呼んだところの番地 (0 でおわる)
 const DEPTH: usize = 14;
 static WHERE: [[AtomicUsize; DEPTH]; crate::smp::MAXCPU] = [const { [const { AtomicUsize::new(0) }; DEPTH] }; crate::smp::MAXCPU];
 
@@ -110,7 +142,7 @@ pub fn nmi(pc: usize, fp: usize) {
         return;
     }
     let w = &WHERE[crate::smp::id()];
-    w[0].store(crate::proc::try_current().map_or(0, |p| p.pid as usize), Ordering::Relaxed);
+    w[0].store(crate::proc::cur_index().map_or(0, |i| i + 1), Ordering::Relaxed);
     let mut n = 2;
     crate::frames(fp, |lr| {
         if n < DEPTH {
@@ -129,7 +161,9 @@ fn others() {
         if pc == 0 {
             continue;
         }
-        print!("NMI backtrace for cpu {} PID: {}: {:#x}", cpu, w[0].load(Ordering::Relaxed), pc);
+        print!("NMI backtrace for cpu {} ", cpu);
+        who(w[0].load(Ordering::Relaxed).checked_sub(1).map(|i| &crate::proc::procs()[i]));
+        print!(": {:#x}", pc);
         for lr in w[2..].iter().map(|a| a.load(Ordering::Relaxed)).take_while(|&a| a != 0) {
             print!(" {:#x}", lr);
         }
