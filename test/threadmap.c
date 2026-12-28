@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #define PG 4096
@@ -143,6 +144,12 @@ static void *kreader(void *a) {
   return NULL;
 }
 
+static double now(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec + t.tv_nsec / 1e9;
+}
+
 static void run_kernel(void) {
   bad = 0;
   stop = 0;
@@ -154,7 +161,9 @@ static void run_kernel(void) {
   pthread_create(&w, NULL, kwriter, NULL);
   pthread_create(&r, NULL, kreader, NULL);
   int corrupt = 0;
-  for (int i = 0; i < 1500; i++) {
+  // CPU が 2 つなら、ゆずるたびに、回っている相手の持ち時間 (3 ms) を待つことがあり、1500 回で 5 分をこえる: 時間でも切る
+  double end = now() + 20;
+  for (int i = 0; i < 1500 && now() < end; i++) {
     char *p = map(KLEN);
     if (!p) {
       note("kernel: mmap errno %ld", errno, 0);
