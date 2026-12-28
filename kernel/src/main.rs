@@ -465,6 +465,7 @@ fn panic(info: &PanicInfo) -> ! {
     lastwords::run(|| {
         println!("panic: {}", info);
         backtrace(arch::frame_pointer());
+        lastwords::scene();
     })
 }
 

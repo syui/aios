@@ -120,6 +120,7 @@ def main():
     m = re.search(WROTE, a)
     check("the first boot finds nothing", "boot 1: vars 0, \n" in a)
     check("a panic writes the log to the firmware (%s)" % (m[0][12:] if m else "no"), m and m[2] == "16" and int(m[1]) > 16000)
+    check("it says who was running, in what, and how much memory was left", re.search(r"\nCPU: \d+ PID: [1-9]\d* Comm: \S.* Syscall: [A-Z]\w+\nMem: \d+ MiB free of \d+.*; heap: \d+ of \d+ MiB in use\n", a))
     a = boot("Rebooting in")
     check("after the power was cut, the log is there", re.search(r"boot 2: vars [1-9]\d*, time \d+\n", a) and re.search("boot 2: marks .*mark 1 , why [1-9]", a))
     f = re.search(r"boot 2: fillers (\d+) (\d+) (\d+)", a)

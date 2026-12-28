@@ -833,6 +833,11 @@ pub fn cached_pages() -> usize {
     PRIV.lock().pages.len()
 }
 
+/// 落ちたときに: ロックを待たない (lastwords.rs)
+pub fn cached_pages_try() -> Option<usize> {
+    Some(PRIV.try_lock()?.pages.len())
+}
+
 /// shrink_cache で捨てたページの数
 static SHRUNK: AtomicUsize = AtomicUsize::new(0);
 

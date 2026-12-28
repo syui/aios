@@ -933,6 +933,22 @@ pub fn orders() -> ([usize; MAX_ORDER + 1], usize) {
     (k.counts, k.nhot)
 }
 
+/// つづいて空いているページの、いちばん長い数 (take_run が取れる大きさ)。ロックを待たない: 落ちたときに (lastwords.rs)
+pub fn longest_try() -> Option<usize> {
+    let k = KMEM.try_lock()?;
+    let big = 1 << MAX_ORDER;
+    let (mut best, mut f) = (0, k.lists[MAX_ORDER]);
+    while f != NONE {
+        let i = f as usize;
+        f = k.next_of(i);
+        if i >= big && k.free_block(i - big, MAX_ORDER) {
+            continue;
+        }
+        best = best.max((1..).find(|&m| !k.free_block(i + m * big, MAX_ORDER))?);
+    }
+    Some(if best > 0 { best << MAX_ORDER } else { k.counts.iter().rposition(|&n| n > 0).map_or(0, |o| 1 << o) })
+}
+
 /// page check (/proc/ai/ctl): 空きの決まりを確かめて kmsg に (page: check ok / FAILED)。リストのかたまりが境目に
 /// そろい、範囲の中で、重ならず、まとめ残しがなく (buddy が同じ大きさで空いていない)、数があい、中のページの参照の
 /// 数が 0。HOT のページも。ロックを持ったまま、空きのページをみな見る
