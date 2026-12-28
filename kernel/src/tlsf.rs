@@ -37,6 +37,9 @@ pub struct Tlsf {
     /// 区画 (check が見る)。起動のときの 2 つと、足りなくなって足したもの (heap.rs の grow)
     regions: [(usize, usize); 64],
     nregions: usize,
+    /// リストにある空きの数と、そのバイト (stats)
+    nfree: usize,
+    free_bytes: usize,
 }
 
 unsafe impl Send for Tlsf {}
@@ -85,7 +88,7 @@ pub unsafe fn block_size(b: *mut u8) -> usize {
 
 impl Tlsf {
     pub const fn new() -> Self {
-        Tlsf { bits: [0; WORDS], heads: [ptr::null_mut(); CLASSES], regions: [(0, 0); 64], nregions: 0 }
+        Tlsf { bits: [0; WORDS], heads: [ptr::null_mut(); CLASSES], regions: [(0, 0); 64], nregions: 0, nfree: 0, free_bytes: 0 }
     }
 
     /// c から上で、空きのあるいちばん小さいクラス
@@ -119,6 +122,8 @@ impl Tlsf {
         }
         self.heads[c] = b;
         self.bits[c / 64] |= 1 << (c % 64);
+        self.nfree += 1;
+        self.free_bytes += size;
     }
 
     unsafe fn unlink(&mut self, b: *mut u8, size: usize) {
@@ -137,6 +142,8 @@ impl Tlsf {
                 set_prev(n, p);
             }
         }
+        self.nfree -= 1;
+        self.free_bytes -= size;
     }
 
     /// b から size バイトを空きにして、リストに入れる (前のブロックは使っているもの)
@@ -228,20 +235,18 @@ impl Tlsf {
         }
     }
 
-    /// (空きのブロックの数, いちばん大きな空き, 空きのバイト)。リストをみななめる (/proc/ai/heap のときだけ)
+    /// (空きのブロックの数, いちばん大きな空き, 空きのバイト)。見るのは、空きのあるいちばん上のクラスのリストだけ (みな見ていたころは、
+    /// ロックを持ったまま何万個もたどった)
     pub fn stats(&self) -> (usize, usize, usize) {
-        let (mut n, mut big, mut bytes) = (0, 0, 0);
-        for &h in self.heads.iter() {
-            let mut b = h;
+        let mut big = 0;
+        if let Some(w) = self.bits.iter().rposition(|&w| w != 0) {
+            let mut b = self.heads[w * 64 + 63 - self.bits[w].leading_zeros() as usize];
             while !b.is_null() {
-                let s = unsafe { block_size(b) };
-                n += 1;
-                big = big.max(s);
-                bytes += s;
+                big = big.max(unsafe { block_size(b) });
                 b = unsafe { next(b) };
             }
         }
-        (n, big, bytes)
+        (self.nfree, big, self.free_bytes)
     }
 
     /// 使っているブロックをみな (アドレスの順に、区画ごとに): (大きさ, 2 語目。ほかの CPU が、いま書きかえるかもしれない)
@@ -264,7 +269,7 @@ impl Tlsf {
     /// 決まりが守られているか (test/heap.py)。区画を頭からたどって: 大きさ、PREV_FREE、となりあう空きがない、
     /// 空きの終わりの大きさ、番兵。リストとビット: 空きだけが正しいクラスに 1 度ずつ、前へのつながり
     pub unsafe fn check(&self) -> Result<(), &'static str> {
-        let mut free_blocks = 0;
+        let (mut free_blocks, mut free_bytes, mut biggest) = (0, 0, 0);
         for &(start, len) in &self.regions[..self.nregions] {
             let end = start + len - ALIGN;
             let mut b = start as *mut u8;
@@ -294,6 +299,8 @@ impl Tlsf {
                         return Err("bad footer");
                     }
                     free_blocks += 1;
+                    free_bytes += s;
+                    biggest = biggest.max(s);
                 }
                 prev_free = free;
                 b = unsafe { b.add(s) };
@@ -327,6 +334,9 @@ impl Tlsf {
         }
         if listed != free_blocks {
             return Err("free blocks missing from the lists");
+        }
+        if self.stats() != (free_blocks, biggest, free_bytes) {
+            return Err("stats does not match the free blocks");
         }
         Ok(())
     }

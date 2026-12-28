@@ -297,7 +297,7 @@ ENOSPC、SysV は ENOMEM)。のこりの 1/4 は、持ち主を終わらせれ�
 OOM で殺したものがページを返しおわるまで (vm::RELEASING が 0 でないあいだ) は、次を選ばない (Linux の oom_evaluate_task の
 MMF_OOM_SKIP と同じ。test/oomfault は Linux と同じ ok)。
 
-- 様子: `/proc/ai/mem` の `heap` (`grown`、`reclaims`、`reserve_used`、`emergencies`、`oom_kills`、箱が自分の上限をこえた `memcg_oom_kills`) と `tmpfs` の `inodes`。いちばん多く持っているプロセスは `/proc/ai/heap` の `most`
+- 様子: `/proc/ai/mem` の `heap` (`grown`、`reclaims`、`reserve_used`、`emergencies`、`oom_kills`、箱が自分の上限をこえた `memcg_oom_kills`) と `tmpfs` の `inodes`。いちばん多く持っているプロセスは、`ctl` に `heap most` (答えは kmsg。ヒープをみな歩くので、大きなプログラムがいると 100 ms ほど、だれもヒープから取れない。だから `/proc/ai/heap` を読んだだけではしない)
 - わざと起こす: `fail ... heap` と `fail ... oom` (vm-check の ai-heap-enomem と ai-oom)、`ctl` の `heap hog N` (N MiB を
   取って持つ。`heap hog 0` で返す: ai-heap-grow)
 

@@ -33,6 +33,7 @@
 //               bkl selftest  BKL が守るもの (cell::Bkl) の見はりが効いているか (BKL を放して触る。kmsg に bkl: selftest ok)
 //               heap trace on|off  /proc/ai/heap に、ヒープをいま多く持っている場所 (呼び出しの番地) も出す
 //               heap check    ヒープの空きの管理 (tlsf) の決まりを確かめて kmsg に (heap: check ok / FAILED)
+//               heap most     ヒープをいちばん多く持っているプロセスを kmsg に (数えるあいだ、だれもヒープから取れない)
 //               heap poison on|off  返したブロックを 0x6b で埋め、置き場から出すときに変わっていれば知らせる
 //               heap quarantine SIZE  poison のあいだ、SIZE バイトのブロックをとりおき、大きなロックの出入りで見る (0 で切る)
 //               page poison on|off  返したページを 0xa5 で埋め、出すときと、数が 0 のページの put を知らせる
@@ -239,7 +240,7 @@ pub fn fs_json() -> String {
     )
 }
 
-pub const CTL_HELP: &str = "kick PID\nraw TID\npcmiss on|off\nstrace NAME\nbkl reset\nbkl selftest\nheap trace on|off\nheap check\nheap poison on|off\nheap quarantine SIZE\nheap hog N\npage cycle\npage check\npage poison on|off\nprof on|off\nlockbench\ntrace on [NAME]|off|clear\npart NAME off|on\nfw trace in|out eth0|lo tcp|udp|icmp SRC[:PORT] DST[:PORT] [syn|ack|synack|fin|rst]\nfail pid N|name NAME sys NR|all ERRNO [TIMES] | heap [TIMES] | oom [TIMES] | page [TIMES]\nfail off\npanic [TEXT]\n";
+pub const CTL_HELP: &str = "kick PID\nraw TID\npcmiss on|off\nstrace NAME\nbkl reset\nbkl selftest\nheap trace on|off\nheap check\nheap most\nheap poison on|off\nheap quarantine SIZE\nheap hog N\npage cycle\npage check\npage poison on|off\nprof on|off\nlockbench\ntrace on [NAME]|off|clear\npart NAME off|on\nfw trace in|out eth0|lo tcp|udp|icmp SRC[:PORT] DST[:PORT] [syn|ack|synack|fin|rst]\nfail pid N|name NAME sys NR|all ERRNO [TIMES] | heap [TIMES] | oom [TIMES] | page [TIMES]\nfail off\npanic [TEXT]\n";
 
 /// /proc/ai/ctl に書いたもの (root と wheel だけ。呼ぶ側で allowed を確かめる)
 pub fn ctl(b: &[u8]) -> Result<(), i64> {
@@ -261,6 +262,10 @@ pub fn ctl(b: &[u8]) -> Result<(), i64> {
             heap_hog(arg[4..].trim().parse::<usize>().map_err(|_| crate::why::inval())?);
         }
         "heap" if arg == "check" => crate::heap::check(),
+        "heap" if arg == "most" => {
+            let h = crate::heap::hoard(|_| true);
+            crate::println!("heap: pid {} holds the most, about {} KiB", h.tgid, h.bytes / 1024);
+        }
         "heap" if arg == "poison on" || arg == "poison off" => crate::heap::POISON.store(arg == "poison on", core::sync::atomic::Ordering::Relaxed),
         "heap" if arg.starts_with("quarantine ") => {
             crate::heap::quarantine(arg[11..].trim().parse::<usize>().map_err(|_| crate::why::inval())?);
@@ -553,9 +558,8 @@ pub fn raw_dump(tid: u32) {
 pub fn heap_json() -> alloc::string::String {
     let (size, used, peak, n, big, _, fails) = heap::stats();
     let (grown, reclaims, reserve_used, emergencies) = heap::stats_more();
-    let top = heap::hoard(|_| true);
     let mut s = alloc::format!(
-        "{{\"size\":{},\"used\":{},\"peak\":{},\"free_blocks\":{},\"largest_free\":{},\"fails\":{},\"grown\":{},\"reclaims\":{},\"reserve_used\":{},\"emergencies\":{},\"oom_kills\":{},\"memcg_oom_kills\":{},\"cached\":{},\"most\":{{\"pid\":{},\"bytes\":{}}}}}\n",
+        "{{\"size\":{},\"used\":{},\"peak\":{},\"free_blocks\":{},\"largest_free\":{},\"fails\":{},\"grown\":{},\"reclaims\":{},\"reserve_used\":{},\"emergencies\":{},\"oom_kills\":{},\"memcg_oom_kills\":{},\"cached\":{}}}\n",
         size,
         used,
         peak,
@@ -568,9 +572,7 @@ pub fn heap_json() -> alloc::string::String {
         emergencies,
         crate::oom::kills()[0],
         crate::oom::kills()[1],
-        heap::cached(),
-        top.tgid,
-        top.bytes
+        heap::cached()
     );
     heap::sites_json(&mut s);
     s
