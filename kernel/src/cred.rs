@@ -753,7 +753,7 @@ pub fn setgroups(size: usize, list: usize) -> Res {
         }
         g.push(crate::ns::take_gid(v)?);
     }
-    g.sort_unstable();
+    crate::sort::heap(&mut g);
     proc::current().cred.groups = g;
     Ok(0)
 }

@@ -59,6 +59,7 @@
   {"name": "sched", "type": "core", "src": "src/sched.rs", "what": "つぎにどのスレッドを走らせるか (Linux の fair.c と autogroup.c): 使った時間 ÷ 重みの順。組 (cgroup の cpu の入れもの、人、その中のセッション) ごとに分けてから、その中で"},
   {"name": "rt", "type": "core", "src": "src/rt.rs", "what": "SCHED_FIFO と SCHED_RR (Linux の rt.c): いつもふつうのものより先に、優先度の高い順。割りこむ CPU の決め方、PI で上げた優先度、ふつうのものに 1 秒のうち 50 ms は渡す"},
   {"name": "psi", "type": "core", "src": "src/psi.rs", "what": "待ちの目もり (Linux の psi.c): CPU の空き、ディスク、メモリの回収を待たされた時間の割合。/proc/pressure と cgroup の *.pressure、しらせ (poll)"},
+  {"name": "sort", "type": "core", "src": "src/sort.rs", "what": "数の多くなる列の並べかえ (Linux の lib/sort.c のヒープソート): core の sort_unstable は再帰で、16 KiB のスタックがあふれる"},
   {"name": "pagelist", "type": "core", "src": "src/pagelist.rs", "what": "キャッシュのページの列 (Linux の struct page の lru と lruvec): ページどうしが前と次の番号を持つ。古い順と、memory の入れものごと"},
   {"name": "workingset", "type": "core", "src": "src/workingset.rs", "what": "捨てたファイルのページの影 (Linux の workingset.c): 捨ててすぐ読みなおしたか。くり返していれば、その待ちはメモリの待ち (psi)。cachestat の nr_evicted、vmstat と memory.stat の workingset_*"},
   {"name": "proc", "type": "core", "src": "src/proc.rs", "what": "プロセス・スレッドと、CPU の切りかえ。wait (古い子から、ゾンビは WEXITED のときだけ待つ相手)、孤児のプロセスグループ、ゾンビは回収されるまでいる (kill は 0、/proc/PID は Z)"},

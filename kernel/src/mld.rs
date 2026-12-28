@@ -538,7 +538,7 @@ fn add_grec(out: &mut Vec<Rec>, m: &mut Mc, typ: u8, gdel: bool, sdel: bool) {
 fn send_cr(ifindex: i32, f: &mut Ifc) -> Vec<Rec> {
     let mut out = Vec::new();
     let mut gone: Vec<(core::cmp::Reverse<u64>, u128)> = f.tomb.iter().map(|(&g, m)| (core::cmp::Reverse(m.seq), g)).collect();
-    gone.sort_unstable();
+    crate::sort::heap(&mut gone);
     for (_, g) in gone {
         let Some(m) = f.tomb.get_mut(&g) else { continue };
         if m.sfmode == INCLUDE {

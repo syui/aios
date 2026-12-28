@@ -33,6 +33,7 @@ mod landlock;
 mod lastwords;
 mod timerfd;
 mod signalfd;
+mod sort;
 mod shm;
 mod msg;
 mod newmount;

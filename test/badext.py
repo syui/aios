@@ -371,6 +371,9 @@ def machine(kernel, disk, log, limit, stop=b"\0", more="", root="/dev/vda1"):
           "-drive", "file=%s,if=none,format=raw,cache=unsafe,id=r" % (second_root(kernel) + ",snapshot=on" if second else disk), "-device", "virtio-blk-%s,drive=r" % ("device" if arm else "pci")]
     if second:
         q += ["-drive", "file=%s,if=none,format=raw,cache=unsafe,id=s" % disk, "-device", "ide-hd,drive=s,bus=ide.0"]
+    if os.environ.get("AIOS_MORE"):
+        # もう 1 台 (/dev/vdb。test/hugeext.py)
+        q += ["-drive", "file=%s,if=none,format=raw,cache=unsafe,id=m" % os.environ["AIOS_MORE"], "-device", "virtio-blk-%s,drive=m" % ("device" if arm else "pci")]
     open(log, "w").close()
     p = subprocess.Popen(q, stdin=subprocess.DEVNULL)
     end, text, late = time.time() + limit, b"", True
