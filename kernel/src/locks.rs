@@ -661,8 +661,9 @@ fn setlease(fd: i32, f: &FileRef, arg: i64, deleg: bool) -> Result<i64, i64> {
             }
             _ => (false, None, false),
         };
-        (key(&b), ptr_of(&b), dir, uid.or_else(|| Some(b.stat().uid)), inode, b.writable())
+        (key(&b), ptr_of(&b), dir, uid, inode, b.writable())
     };
+    let uid = uid.or_else(|| Some(crate::file::stat(f).uid));
     // リースはディレクトリには置けない (fcntl_setlease)。delegation は置ける (generic_setlease: 読むものだけ)
     if is_dir && !deleg {
         return Err(-EINVAL);

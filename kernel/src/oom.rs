@@ -122,6 +122,7 @@ pub fn wait_writeback() -> bool {
 /// 空きが min を割っていて、回収しても空かなかった (何も借りていないところから。眠る): 書き出しを待つ。それでも空かなければ、
 /// いちばん大きいものを殺して、少し待つ。true なら、呼ぶ人はやりなおす。false なら、もう取れない (殺されたのは自分)
 pub fn relieve() -> bool {
+    crate::cell::may_sleep("may wait for memory");
     let me = crate::proc::current().tgid;
     if crate::kalloc::nfree() >= crate::kalloc::wmark_min() {
         DRY.store(0, Relaxed);

@@ -897,13 +897,11 @@ pub fn eventfd_fdinfo(e: &EventFdRef) -> alloc::string::String {
 /// いつも)、data、相手の位置と inode と dev (カーネルの形の major << 20 | minor)
 pub fn fdinfo(ep: &EpollRef) -> Result<alloc::string::String, i64> {
     let mut s = alloc::string::String::new();
-    for (fd, e) in ep.borrow().entries.iter() {
-        let Some(f) = e.file.upgrade() else { continue };
-        let (pos, st) = {
-            let f = f.borrow();
-            (f.offset, f.stat())
-        };
-        crate::heap::line(&mut s, format_args!("tfd: {:8} events: {:8x} data: {:16x}  pos:{} ino:{:x} sdev:{:x}\n", fd, e.events, e.data, pos, st.ino, st.kdev()))?;
+    // (stat は眠ることがあるので、写してから)
+    let all: Vec<_> = ep.borrow().entries.iter().filter_map(|(fd, e)| Some((*fd, e.file.upgrade()?, e.events, e.data))).collect();
+    for (fd, f, events, data) in all {
+        let (pos, st) = (f.borrow().offset, crate::file::stat(&f));
+        crate::heap::line(&mut s, format_args!("tfd: {:8} events: {:8x} data: {:16x}  pos:{} ino:{:x} sdev:{:x}\n", fd, events, data, pos, st.ino, st.kdev()))?;
     }
     Ok(s)
 }
@@ -1096,9 +1094,6 @@ impl file::FileOps for EventFdFile {
     }
     fn class(&self) -> usize {
         5
-    }
-    fn stream(&self) -> bool {
-        true
     }
     fn read(&self, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
         read(&self.0, dst, nonblock)

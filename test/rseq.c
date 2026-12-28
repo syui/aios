@@ -1,5 +1,5 @@
 // rseq(2) (restartable sequences): 頼みかたとまちがい、番号 (cpu_id、mm_cid)、ひと続きの命令のやりなおし (切りかえ、シグナル、
-// membarrier)、fork と clone と exec、おかしな rseq_cs。Linux 7.4 と同じ答え
+// membarrier)、fork と clone と exec、CPU を移りながらの fork、おかしな rseq_cs。Linux 7.4 と同じ答え
 // gcc -O2 -static -pthread -o rseq test/rseq.c
 //   ふつうの libc は自分で rseq を頼むので、GLIBC_TUNABLES=glibc.pthread.rseq=0 で自分をもう一度起こしてから
 #define _GNU_SOURCE
@@ -374,6 +374,40 @@ static void barriers(char *self) {
   pin(-1);
 }
 
+// ---- CPU を移りつづけるスレッドと、ほかのスレッドの fork ----
+// 番号を書いているとちゅうで、fork がそのページを写しにしても、落とされない (カーネルが、自分の書いた番号を、書きかえられたと見ない)
+static void *mover(void *a) {
+  struct R r __attribute__((aligned(64)));
+  memset(&r, 0, sizeof r);
+  if (rq(&r, len_, 0, SIG)) return (void *)1;
+  long wrong = 0;
+  for (int i = (long)a; !quit; i++) {
+    pin(i % ncpu);
+    wrong += r.cpu != (uint32_t)(i % ncpu) || r.cpu_start != r.cpu;
+  }
+  return (void *)(wrong + rq(&r, len_, UNREG, SIG));
+}
+static int forks(long a) {
+  (void)a;
+  pthread_t t[4];
+  long bad = 0;
+  quit = 0;
+  for (long i = 0; i < 4; i++) pthread_create(&t[i], NULL, mover, (void *)i);
+  for (long s = ms(); ms() - s < 2000;) {
+    pid_t p = fork();
+    if (!p) _exit(0);
+    int st;
+    bad += p < 0 || waitpid(p, &st, 0) != p || st;
+  }
+  quit = 1;
+  for (int i = 0; i < 4; i++) {
+    void *r;
+    pthread_join(t[i], &r);
+    bad += (long)r;
+  }
+  return bad != 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   if (argc > 1 && !strcmp(argv[1], "probe")) return rq(area, 32, 0, SIG) || rq(area, 32, UNREG, SIG);
@@ -397,6 +431,7 @@ int main(int argc, char **argv) {
     restarts();
     counts();
     barriers(argv[0]);
+    check("threads that change CPUs while another forks", in_child(forks, 0), 0);
     check("unregister", rq(area, len_, UNREG, SIG), 0);
   }
   printf("rseq: %d failed\n", fails);

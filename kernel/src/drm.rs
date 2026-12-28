@@ -712,9 +712,6 @@ impl FileOps for DrmFile {
     fn mount(&self) -> (u64, bool) {
         file::dev_mount(&self.describe())
     }
-    fn stream(&self) -> bool {
-        true
-    }
     /// KMS のできごと (drm_read)
     fn read(&self, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
         self.events.read(dst, nonblock)

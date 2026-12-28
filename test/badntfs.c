@@ -347,6 +347,34 @@ static void shared(void) {
     printf("%s a directory is closed while it is listed\n", bad > b0 ? "FAIL" : "ok  ");
 }
 
+// 開いた口に statx するあいだに、同じ口をほかの人が読む、閉じる。前は、口を借りたまま statfs を聞き、NTFS は空きの表をぜんぶ読んで
+// 眠るので、機械ごと panic した
+static void asked(void) {
+    int b0 = bad;
+    char p[300];
+    struct stat a;
+    for (int r = 0; r < 60; r++) {
+        CHECK(!umount(at) && !mount(disk, at, "ntfs3", MS_RDONLY, 0), "mount again: %s", strerror(errno));
+        int fd = open(P("many"), O_RDONLY | O_DIRECTORY), go[2];
+        if (fd < 0 || pipe(go)) { CHECK(0, "open: %s", strerror(errno)); break; }
+        for (int i = 0; i < 4; i++)
+            if (!fork()) {
+                char c;
+                close(go[1]), (void)!read(go[0], &c, 1);
+                for (volatile int w = 0; w < r * 1000 * (i + 1); w++);
+                if (i & 1) lseek(fd, i, SEEK_SET);
+                (void)!read(fd, &c, 1), close(fd);
+                _exit(0);
+            }
+        close(go[0]), close(go[1]);
+        struct statx x;
+        CHECK(!statx(fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &x) && !fstat(fd, &a) && x.stx_ino == a.st_ino && S_ISDIR(x.stx_mode), "statx: %s", strerror(errno));
+        for (int st; wait(&st) > 0;) CHECK(!st, "a child: status %x", st);
+        close(fd);
+    }
+    printf("%s a file is read and closed while it is asked about\n", bad > b0 ? "FAIL" : "ok  ");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     if (geteuid()) { printf("ok   needs root\n"); return 0; }
@@ -381,7 +409,7 @@ int main(int argc, char **argv) {
         e = mount(disk, at, "ntfs3", 0, 0) ? errno : 0;
         CHECK(!e, "mount again: %s", strerror(e));
         good(argv[2]);
-        shared();
+        shared(), asked();
         CHECK(!umount(at), "umount: %s", strerror(errno));
     }
     if (strstr(disk, "nvme")) {

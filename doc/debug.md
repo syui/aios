@@ -168,7 +168,12 @@ test/fuzz.py は、でたらめなシステムコールを VM の中で走らせ
 同じ順)。`AIOS_YIELD=1` でビルドしたカーネルは、ユーザーのメモリを写す前に、2 回に 1 度ゆずり、ときどき 1 ms 眠る。
 RefCell を借りたまま写したり眠ったりしていれば (そのあいだに来たほかの人の borrow_mut で機械ごと止まる)、
 `borrowed: copied user memory while … is held: [借りた人の番地]` と言う (kernel/src/borrows.rs)。test/fuzz.py と test/x86-vm.py は、
-この行があればしくじったことにする。C のテストもこのカーネルで通す:
+この行があればしくじったことにする。眠ったときだけ見ても、中身を覚えているときや、ほかに待つ人がいないときは眠らないので、たまにしか
+見つからない。だから、眠るかもしれないところ (ディスクを読む前、`proc::give_way`、FUSE に聞く前など) に
+`cell::may_sleep("may …")` を置いてある (Linux の might_sleep)。何か借りていれば、こんどは眠らなくても
+`borrowed: may … while … is held` と言う。眠る道を足したら、そこにも置く。ふつうのカーネルでは何もしない。
+開いたファイル (FileRef) を使う共通のところでは、inode の中身を読み書きする、名前をたどる (知らせの親、装置の stat) のは、口を借りずに
+(file.rs の `read_node`、`write_node`、`stat`、`tell`)。答えの遅いファイルシステムで確かめるのは test/fuseheld.c。C のテストもこのカーネルで通す:
 
     AIOS_YIELD=1 AIOS_INITRD=none sh bin/kernel-x86.sh
     AIOS_KERNEL=…/release/aios python3 test/x86-vm.py run ctests

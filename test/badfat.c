@@ -18,6 +18,7 @@
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -154,6 +155,54 @@ static const struct { const char *what; int f32, at, size; uint32_t v; } BPB[] =
     {"FAT16: 0xffff sectors per FAT", 0, 22, 2, 0xffff}, {"FAT16: 1 sector per FAT", 0, 22, 2, 1}, {"FAT16: 0xffff root entries", 0, 17, 2, 0xffff}, {"FAT16: 1 root entry", 0, 17, 2, 1}, {"FAT16: 0 root entries", 0, 17, 2, 0}, {"FAT16: total sectors 2", 0, 19, 2, 2},
 };
 
+// 開いたファイルの種類や大きさ (meta) を聞くのは、口を借りたままのところがたくさんある。前の FAT は、覚えていないディレクトリのセクタを
+// そこで読んで眠ったので、そのあいだに同じ口を読む、閉じる人がいると、機械ごと panic した。覚え (512 セクタ) は、大きなディレクトリを
+// 並べつづけて、いつも追いだす
+#define MANY 640
+static void shared(void) {
+    int st, b0 = bad;
+    build(1);
+    // /BIG: クラスタ 1000 から MANY 個の、エントリでいっぱいのディレクトリ
+    entry(root_ + 128, "BIG        ", 0x10, 1000, 0);
+    for (int c = 0; c < MANY; c++) {
+        link_(1000 + c, c < MANY - 1 ? 1001 + c : END);
+        for (int i = 0; i < 16; i++) {
+            char n[12];
+            snprintf(n, sizeof n, "F%07d   ", c * 16 + i);
+            entry(cluster(1000 + c) + i * 32, n, 0x20, 0, c);
+        }
+    }
+    long used = (S.data + 1000 + MANY) * SEC;
+    if (pwrite(back, img, used, 0) != used || fsync(back)) { perror("write the image"); exit(2); }
+    char a[80], d[80], big[80];
+    snprintf(a, sizeof a, "%s/DIR/longname.txt", at), snprintf(d, sizeof d, "%s/DIR", at), snprintf(big, sizeof big, "%s/BIG", at);
+    if (mount(disk, at, "vfat", 0, 0)) { printf("FAIL shared: mount: %s\n", strerror(errno)); bad++; return; }
+    int fd = open(a, O_RDWR), dfd = open(d, O_RDONLY | O_DIRECTORY), kids = 0;
+    time_t end = time(0) + 8;
+    for (int k = 0; k < 7; k++, kids++)
+        if (!fork()) {
+            static char buf[1 << 16];
+            struct flock l = {.l_type = F_WRLCK, .l_whence = SEEK_END, .l_len = 1};
+            struct stat s;
+            int no = 0;
+            for (long n = 0; time(0) < end; n++)
+                switch (k) {
+                case 0: { int f = open(big, O_RDONLY | O_DIRECTORY), g, t = 0; while ((g = syscall(SYS_getdents64, f, buf, sizeof buf)) > 0) t += g; close(f); no |= !t; break; }
+                case 1: { void *m = mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd, 0); no |= m == MAP_FAILED; munmap(m, 4096); break; }
+                case 2: fcntl(fd, F_SETLK, &l), l.l_type = l.l_type == F_WRLCK ? F_UNLCK : F_WRLCK; break;
+                case 3: no |= fstatat(dfd, "B.TXT", &s, 0) || s.st_size != 100; break;
+                case 4: lseek(dfd, 0, SEEK_SET), (void)!syscall(SYS_getdents64, dfd, buf, sizeof buf); break;
+                case 5: lseek(fd, n % 100, SEEK_SET), (void)!read(fd, buf, 10); break;
+                case 6: { int f = dup(fd), g = dup(dfd); lseek(g, 0, SEEK_SET), (void)!read(f, buf, 1), close(f), close(g); no |= fstat(fd, &s) || s.st_size != 200; break; }
+                }
+            _exit(no);
+        }
+    while (kids--) if (wait(&st) < 0 || st) bad++, printf("FAIL shared: a child: status %x\n", st);
+    close(fd), close(dfd);
+    if (umount(at)) printf("FAIL shared: umount: %s\n", strerror(errno)), bad++, umount2(at, MNT_DETACH);
+    printf("%s files are asked about while the directories are read again\n", bad > b0 ? "FAIL" : "ok  ");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     if (geteuid()) { printf("ok   needs root\n"); return 0; }
@@ -161,6 +210,12 @@ int main(int argc, char **argv) {
     else if (argc < 2) { printf("usage: badfat DEV [SECS [SEED]]\n"); return 2; }
     int secs = argc > 2 ? atoi(argv[2]) : 15;
     if (argc > 1) disk = argv[1];
+    // --usb: 少しあとに見つかる (ふつうは init がドライバを読みこむもの)
+    else if (access(disk, F_OK)) {
+        disk = "/dev/sda1";
+        syscall(SYS_init_module, "aios-module usb_storage", 23, "");
+        for (int i = 0; i < 100 && access(disk, F_OK); i++) usleep(100000);
+    }
     if (argc > 3) seed = strtoull(argv[3], 0, 0);
     if (getpid() == 1 && !access("/fatfull", X_OK)) {
         int st = -1;
@@ -178,6 +233,7 @@ int main(int argc, char **argv) {
         printf("%s a good FAT%d: %s, %d entries\n", !e && seen == 5 ? "ok  " : "FAIL", f ? 32 : 16, e ? strerror(e) : "mounted", seen);
         bad += e || seen != 5;
     }
+    shared();
     for (unsigned i = 0; i < sizeof BPB / sizeof *BPB; i++) {
         printf("at   %s", BPB[i].what);
         build(BPB[i].f32), memcpy(img + BPB[i].at, &BPB[i].v, BPB[i].size), e = try_(0);

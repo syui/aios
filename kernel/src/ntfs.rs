@@ -238,6 +238,7 @@ impl Disk {
 
     /// かたまり c。覚えていなければ読む: 続きも want こまで (覚えているか、だれかが読んでいるものの前まで)
     fn chunk(&self, c: u64, want: u64) -> Result<Rc<Vec<u8>>, i64> {
+        crate::cell::may_sleep("may read an NTFS disk");
         let n = loop {
             {
                 let mut k = self.cache.borrow_mut();
@@ -1022,6 +1023,7 @@ impl NtfsFs {
 
     /// 空いているクラスタの数 ($Bitmap の 0 の数。大きいディスクは時間がかかるので、1 度だけ)
     fn free(&self) -> Result<u64, i64> {
+        crate::cell::may_sleep("may read the NTFS bitmap");
         if let Some(n) = self.free.get() {
             return Ok(n);
         }

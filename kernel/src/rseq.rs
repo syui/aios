@@ -212,10 +212,17 @@ fn update(p: &mut Proc, tf: &mut TrapFrame, a: &mut impl Access) -> Result<(), B
         ids[4..].copy_from_slice(&cpu);
         let mut rest = [0u8; 8];
         rest[4..].copy_from_slice(&cid);
-        if !a.write(at, &ids) || !a.write(at + NODE, &rest) {
+        // 書けたものから覚える: 2 つめが書けない (あいだに、ほかのスレッドの fork がページを写しにした) と、大きなロックを取ってやりなおす。
+        // 覚えていないと、自分の書いた 1 つめを「書きかえられた」と見て、何もしていないプログラムを落とす。どちらも 1 ページの中なので、
+        // 書けなかったのなら何も書いていない
+        if !a.write(at, &ids) {
             return Err(Bad::Fault);
         }
-        p.rseq.ids = new;
+        p.rseq.ids.cpu = new.cpu;
+        if !a.write(at + NODE, &rest) {
+            return Err(Bad::Fault);
+        }
+        p.rseq.ids.cid = new.cid;
     }
     let cs = u64::from_le_bytes([head[CS], head[CS + 1], head[CS + 2], head[CS + 3], head[CS + 4], head[CS + 5], head[CS + 6], head[CS + 7]]);
     if cs == 0 || (v2 && !by_irq(p)) {

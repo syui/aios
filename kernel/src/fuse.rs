@@ -1375,9 +1375,6 @@ impl FileOps for FuseDev {
     fn class(&self) -> usize {
         7
     }
-    fn stream(&self) -> bool {
-        true
-    }
     fn opened(&self) -> bool {
         true
     }
@@ -3328,15 +3325,18 @@ impl Inode for Node {
         self
     }
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
+        crate::cell::may_sleep("may ask a FUSE server");
         self.with_handle(0, |h| h.read_at(off, buf))
     }
     fn write_at(&self, off: usize, buf: &[u8]) -> Result<usize, i64> {
+        crate::cell::may_sleep("may ask a FUSE server");
         self.with_handle(1, |h| h.write_at(off, buf))
     }
     fn sleeps(&self) -> bool {
         true
     }
     fn getattr(&self) -> Result<(), i64> {
+        crate::cell::may_sleep("may ask a FUSE server");
         self.refresh(None)
     }
     /// FUSE は S_NOSEC を使わない (Linux の fuse_fill_super_common が SB_NOSEC を外す): 書く、切りつめる、chown の
@@ -3378,12 +3378,14 @@ impl Inode for Node {
         }))
     }
     fn open_file(&self, flags: u32) -> Option<Result<InodeRef, i64>> {
+        crate::cell::may_sleep("may ask a FUSE server");
         Some(Handle::open(self.rc(), flags).map(|h| h as InodeRef))
     }
     fn no_atomic_mkdir(&self) -> bool {
         true
     }
     fn create_open(&self, name: &str, mode: u32, flags: u32) -> Option<Result<(InodeRef, InodeRef), i64>> {
+        crate::cell::may_sleep("may ask a FUSE server");
         if !self.conn.has(NO_CREATE) {
             return None;
         }
@@ -3465,6 +3467,7 @@ impl Inode for Node {
         Some(Ok(()))
     }
     fn access(&self, mask: u32) -> Option<Result<(), i64>> {
+        crate::cell::may_sleep("may ask a FUSE server");
         if !self.conn.allowed() {
             return Some(Err(-EACCES));
         }
@@ -3486,11 +3489,13 @@ impl Inode for Node {
         })
     }
     fn getxattr(&self, name: &str) -> Result<Vec<u8>, i64> {
+        crate::cell::may_sleep("may ask a FUSE server");
         let (n, _) = self.getxattr_sized(name, 0).unwrap()?;
         let (_, v) = self.getxattr_sized(name, n.max(1)).unwrap()?;
         Ok(v)
     }
     fn getxattr_sized(&self, name: &str, size: usize) -> Option<Result<(usize, Vec<u8>), i64>> {
+        crate::cell::may_sleep("may ask a FUSE server");
         Some((|| {
             if !self.conn.has(NO_GETXATTR) {
                 return Err(-EOPNOTSUPP);
@@ -3511,6 +3516,7 @@ impl Inode for Node {
         })())
     }
     fn listxattr(&self) -> Result<Vec<String>, i64> {
+        crate::cell::may_sleep("may ask a FUSE server");
         let (n, _) = self.listxattr_sized(0).unwrap()?;
         if n == 0 {
             return Ok(Vec::new());
@@ -3519,6 +3525,7 @@ impl Inode for Node {
         Ok(v.split(|&b| b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect())
     }
     fn listxattr_sized(&self, size: usize) -> Option<Result<(usize, Vec<u8>), i64>> {
+        crate::cell::may_sleep("may ask a FUSE server");
         Some((|| {
             if !self.conn.allowed() {
                 return Err(-EACCES);
@@ -3598,13 +3605,16 @@ impl Inode for Node {
     }
     /// 覚えている名前 (期限のあいだ) か LOOKUP (Linux の fuse_lookup と fuse_dentry_revalidate)
     fn lookup(&self, name: &str) -> Result<InodeRef, i64> {
+        crate::cell::may_sleep("may ask a FUSE server");
         self.lookup_in(name, false)
     }
     /// 覚えていても LOOKUP で見なおす (Linux の fuse_dentry_revalidate の LOOKUP_EXCL と LOOKUP_RENAME_TARGET)
     fn lookup_fresh(&self, name: &str) -> Result<InodeRef, i64> {
+        crate::cell::may_sleep("may ask a FUSE server");
         self.lookup_in(name, true)
     }
     fn readdir(&self) -> Result<Vec<DirEntry>, i64> {
+        crate::cell::may_sleep("may ask a FUSE server");
         let h = Handle::open(self.rc(), crate::arch::abi::O_DIRECTORY)?;
         let mut list = Vec::new();
         let mut pos = 0;
@@ -3906,6 +3916,7 @@ impl Inode for Handle {
         self
     }
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
+        crate::cell::may_sleep("may ask a FUSE server");
         if self.dir {
             return Err(-vfs::EISDIR);
         }
@@ -3919,6 +3930,7 @@ impl Inode for Handle {
         self.node.cached_read(self.fh, self.flags, &self.ra, off, buf)
     }
     fn write_at(&self, off: usize, buf: &[u8]) -> Result<usize, i64> {
+        crate::cell::may_sleep("may ask a FUSE server");
         let _w = self.node.write_lock()?;
         self.write_locked(off, buf)
     }
@@ -3987,6 +3999,7 @@ impl Inode for Handle {
     }
     /// fstat も GETATTR_FH なし (Linux の fuse_getattr は file をわたさない。読むときの大きさの聞きなおしは FH つき)
     fn getattr(&self) -> Result<(), i64> {
+        crate::cell::may_sleep("may ask a FUSE server");
         self.node.refresh(None)
     }
     /// direct_io の口の書きこみは security.capability を聞かない (Linux の fuse_direct_write_iter は file_remove_privs
@@ -4004,6 +4017,7 @@ impl Inode for Handle {
         self.node.bmap(block)
     }
     fn flush(&self) -> Result<(), i64> {
+        crate::cell::may_sleep("may ask a FUSE server");
         if self.dir {
             return Ok(());
         }
@@ -4107,6 +4121,7 @@ impl Inode for Handle {
         max_pages.min(max_write / PAGE).max(1)
     }
     fn getdents(&self, pos: u64, max: usize, out: &mut Vec<u8>) -> Option<Result<u64, i64>> {
+        crate::cell::may_sleep("may ask a FUSE server");
         Some(self.node.readdir_fh(self.fh, self.flags, pos, max, out))
     }
     fn ioctl(&self, cmd: u64, arg: usize) -> Option<Result<i64, i64>> {
@@ -4119,9 +4134,11 @@ impl Inode for Handle {
         self.node.permission(m, cred, want)
     }
     fn access(&self, mask: u32) -> Option<Result<(), i64>> {
+        crate::cell::may_sleep("may ask a FUSE server");
         self.node.access(mask)
     }
     fn getxattr(&self, name: &str) -> Result<Vec<u8>, i64> {
+        crate::cell::may_sleep("may ask a FUSE server");
         self.node.getxattr(name)
     }
     fn posix_acl(&self) -> bool {
@@ -4134,12 +4151,15 @@ impl Inode for Handle {
         self.node.set_acl(kind, acl)
     }
     fn getxattr_sized(&self, name: &str, size: usize) -> Option<Result<(usize, Vec<u8>), i64>> {
+        crate::cell::may_sleep("may ask a FUSE server");
         self.node.getxattr_sized(name, size)
     }
     fn listxattr(&self) -> Result<Vec<String>, i64> {
+        crate::cell::may_sleep("may ask a FUSE server");
         self.node.listxattr()
     }
     fn listxattr_sized(&self, size: usize) -> Option<Result<(usize, Vec<u8>), i64>> {
+        crate::cell::may_sleep("may ask a FUSE server");
         self.node.listxattr_sized(size)
     }
     fn setxattr(&self, name: &str, value: Option<&[u8]>, flags: u32) -> Result<(), i64> {
@@ -4149,12 +4169,15 @@ impl Inode for Handle {
         self.node.readlink()
     }
     fn lookup(&self, name: &str) -> Result<InodeRef, i64> {
+        crate::cell::may_sleep("may ask a FUSE server");
         self.node.lookup(name)
     }
     fn lookup_fresh(&self, name: &str) -> Result<InodeRef, i64> {
+        crate::cell::may_sleep("may ask a FUSE server");
         self.node.lookup_fresh(name)
     }
     fn readdir(&self) -> Result<Vec<DirEntry>, i64> {
+        crate::cell::may_sleep("may ask a FUSE server");
         self.node.readdir()
     }
     fn create(&self, name: &str, mode: u32, node: NewNode) -> Result<InodeRef, i64> {
@@ -4164,6 +4187,7 @@ impl Inode for Handle {
         true
     }
     fn create_open(&self, name: &str, mode: u32, flags: u32) -> Option<Result<(InodeRef, InodeRef), i64>> {
+        crate::cell::may_sleep("may ask a FUSE server");
         self.node.create_open(name, mode, flags)
     }
     fn owns_new(&self) -> bool {

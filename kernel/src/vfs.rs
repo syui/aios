@@ -3290,6 +3290,7 @@ fn names_chan() -> usize {
 
 /// 名前を変える前に (まだ何も引いていないところで): 控えがたまりすぎていれば、先に片づける。だれかが片づけていれば、待つ
 pub fn renames_ready() -> Result<(), i64> {
+    crate::cell::may_sleep("may wait for names");
     while RENAMES.get().bytes > Renames::MOST {
         if NAMES_BUSY.load(core::sync::atomic::Ordering::Relaxed) {
             crate::proc::sleep_killable_until(names_chan(), crate::timer::ticks() + crate::timer::HZ / 10 + 1)?;

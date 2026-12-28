@@ -53,9 +53,6 @@ impl file::FileOps for SignalFile {
     fn class(&self) -> usize {
         9
     }
-    fn stream(&self) -> bool {
-        true
-    }
     fn read(&self, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
         read(self, dst, nonblock)
     }

@@ -62,6 +62,13 @@ pub fn check(what: &str) -> bool {
     any
 }
 
+/// 眠るかもしれないところ (cell::may_sleep)。眠れないとき (noio、awake、起動のとちゅう) は、眠らない道を通るので見ない
+pub fn may_sleep(what: &str) {
+    if crate::smp::holding() && crate::proc::try_current().is_some() && !crate::proc::noio_on() && !crate::proc::awake_on() {
+        check(what);
+    }
+}
+
 pub struct RefCell<T: ?Sized>(core::cell::RefCell<T>);
 
 pub struct Ref<'b, T: ?Sized>(core::cell::Ref<'b, T>, Mark);

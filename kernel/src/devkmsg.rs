@@ -124,9 +124,6 @@ impl FileOps for Dev {
     fn opened(&self) -> bool {
         true
     }
-    fn stream(&self) -> bool {
-        true
-    }
     fn stat(&self) -> file::Stat {
         file::Stat::dev(crate::vfs::S_IFCHR | 0o644, (MAJOR as u64) << 8 | MINOR as u64)
     }

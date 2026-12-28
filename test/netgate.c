@@ -183,6 +183,9 @@ static int bound_udp(unsigned ip, int *port) {
 static void echoer(int s) {
     if (fork()) return;
     prctl(PR_SET_PDEATHSIG, SIGKILL);
+    // 受けついだ listen の口は閉じる: 終わるのは親よりすこしあとなので、持ったままだと、そのあいだ、止めたサービスにつながる
+    for (int f = 3; f < 64; f++)
+        if (f != s) close(f);
     echo(s);
 }
 
