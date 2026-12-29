@@ -1,0 +1,77 @@
+--- a/storage/BaseVFS.cpp
++++ b/storage/BaseVFS.cpp
+@@ -8,6 +8,9 @@
+ #include "sqlite3.h"
+ 
+ #include "mozilla/Assertions.h"
++#include "mozilla/Atomics.h"
++#include "mozilla/Preferences.h"
++#include "nsThreadUtils.h"
+ 
+ namespace {
+ 
+@@ -19,6 +22,19 @@
+ 
+ using namespace mozilla;
+ 
++// When false, xSync returns at once and the kernel writes the pages back in its
++// own time, as PRAGMA synchronous = OFF does (the default on Android). Pages
++// wait for localStorage and IndexedDB, and those wait for xSync: on storage
++// that takes seconds to sync, a page stays blank for a minute.
++// NSS (key4.db, cert9.db) and the Rust components (logins.db) open their
++// databases with the default VFS, not this one: they always sync.
++constexpr char kSyncPref[] = "storage.sqlite.sync.enabled";
++Atomic<bool, Relaxed> sSync(true);
++
++void SyncPrefChanged(const char*, void*) {
++  sSync = Preferences::GetBool(kSyncPref, true);
++}
++
+ struct BaseFile {
+   // Base class.  Must be first
+   sqlite3_file base;
+@@ -48,6 +64,9 @@
+ }
+ 
+ int BaseSync(sqlite3_file* pFile, int flags) {
++  if (!sSync) {
++    return SQLITE_OK;
++  }
+   BaseFile* p = (BaseFile*)pFile;
+   return p->pReal->pMethods->xSync(p->pReal, flags);
+ }
+@@ -132,6 +151,12 @@
+   return p->pReal->pMethods->xUnfetch(p->pReal, iOfst, pPage);
+ }
+ 
++// syncDir asks to sync the directory after the delete.
++int BaseDelete(sqlite3_vfs* vfs, const char* zName, int syncDir) {
++  sqlite3_vfs* origVfs = (sqlite3_vfs*)(vfs->pAppData);
++  return origVfs->xDelete(origVfs, zName, sSync ? syncDir : 0);
++}
++
+ int BaseOpen(sqlite3_vfs* vfs, const char* zName, sqlite3_file* pFile,
+              int flags, int* pOutFlags) {
+   BaseFile* p = (BaseFile*)pFile;
+@@ -193,6 +218,12 @@
+     return nullptr;
+   }
+ 
++  if (!exclusive) {
++    MOZ_ASSERT(NS_IsMainThread());
++    Preferences::RegisterCallbackAndCall(SyncPrefChanged,
++                                         nsLiteralCString(kSyncPref));
++  }
++
+   bool found;
+   sqlite3_vfs* origVfs;
+   if (!exclusive) {
+@@ -220,7 +251,7 @@
+       GetVFSName(exclusive),                                  /* zName */
+       origVfs,                                                /* pAppData */
+       BaseOpen,                                               /* xOpen */
+-      origVfs->xDelete,                                       /* xDelete */
++      BaseDelete,                                             /* xDelete */
+       origVfs->xAccess,                                       /* xAccess */
+       origVfs->xFullPathname,     /* xFullPathname */
+       origVfs->xDlOpen,           /* xDlOpen */

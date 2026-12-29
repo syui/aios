@@ -1,6 +1,7 @@
 // seccomp のテスト (カーネル): aios の中で動かす。作りかた (zig は bin/mkpkg.sh が build/zig に取ってくるもの):
 //   zig cc -target aarch64-linux-musl -O2 -static -o seccomp-test test/seccomp.c
-// フィルタをかけるのに no_new_privs が要ること、ERRNO と子への引き継ぎ、TRAP の SIGSYS と siginfo、KILL、
+// フィルタをかけるのに no_new_privs が要ること、ERRNO と子への引き継ぎ、TRAP の SIGSYS と siginfo とレジスタ (Chromium と
+// Firefox の砂場と同じく、ハンドラが番号と引数を読んで、かわりの答えを書く)、KILL、
 // 重ねたときにいちばんきびしいものが勝つこと、strict、へんなプログラムを断ること、引数を見るフィルタ
 #define _GNU_SOURCE
 #include <errno.h>
@@ -11,6 +12,7 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -28,8 +30,28 @@ static int install(struct sock_filter *f, int n, int flags) {
 /* nr が N なら RET を、ほかは許す */
 #define ONE(N, RET) struct sock_filter f[] = { BPF_STMT(BPF_LD|BPF_W|BPF_ABS, NR), BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, N, 0, 1), BPF_STMT(BPF_RET|BPF_K, RET), BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ALLOW) }
 
-static volatile int got_sys, got_nr, got_errno; static volatile unsigned got_arch;
-static void on_sys(int s, siginfo_t *i, void *u) { got_sys = s; got_nr = i->si_syscall; got_arch = i->si_arch; got_errno = i->si_errno; }
+/* ハンドラに見えるレジスタ: 番号、1 つめの引数、答え (入ったときは、x86_64 では番号、aarch64 では 1 つめの引数)、次の命令 */
+#ifdef __x86_64__
+#define ARCH AUDIT_ARCH_X86_64
+#define R_NR(u) (u)->uc_mcontext.gregs[REG_RAX]
+#define R_A0(u) (u)->uc_mcontext.gregs[REG_RDI]
+#define R_RET(u) (u)->uc_mcontext.gregs[REG_RAX]
+#define R_PC(u) (u)->uc_mcontext.gregs[REG_RIP]
+#else
+#define ARCH AUDIT_ARCH_AARCH64
+#define R_NR(u) (u)->uc_mcontext.regs[8]
+#define R_A0(u) (u)->uc_mcontext.regs[0]
+#define R_RET(u) (u)->uc_mcontext.regs[0]
+#define R_PC(u) (u)->uc_mcontext.pc
+#endif
+static volatile int got_sys, got_nr, got_errno, emulate; static volatile unsigned got_arch;
+static volatile long reg_nr, reg_a0; static volatile unsigned long reg_pc, got_pc;
+static void on_sys(int s, siginfo_t *i, void *c) {
+  ucontext_t *u = c;
+  got_sys = s; got_nr = i->si_syscall; got_arch = i->si_arch; got_errno = i->si_errno; got_pc = (unsigned long)i->si_call_addr;
+  reg_nr = R_NR(u); reg_a0 = R_A0(u); reg_pc = R_PC(u);
+  if (emulate) R_RET(u) = 4321;
+}
 
 /* 子で fn を動かし、終わりかたを返す */
 static int child(void (*fn)(void)) { pid_t p = fork(); if (p == 0) { fn(); _exit(0); } int st; waitpid(p, &st, 0); return st; }
@@ -51,8 +73,17 @@ static void t_trap(void) {
   struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = on_sys; sa.sa_flags = SA_SIGINFO; sigaction(SIGSYS, &sa, 0);
   ONE(SYS_getppid, SECCOMP_RET_TRAP | 42);
   if (install(f, 4, 0)) _exit(2);
-  long r = syscall(SYS_getppid);
-  _exit(got_sys == SIGSYS && got_nr == SYS_getppid && got_arch == AUDIT_ARCH_AARCH64 && got_errno == 42 && r == -1 ? 0 : 3);
+  long r = syscall(SYS_getppid, 0x1234);
+  if (!(got_sys == SIGSYS && got_nr == SYS_getppid && got_arch == ARCH && got_errno == 42)) _exit(3);
+  /* レジスタは呼んだときのまま。何も書かなければ、それがそのまま答えになる */
+  if (!(reg_nr == SYS_getppid && reg_a0 == 0x1234 && reg_pc == got_pc)) _exit(4);
+#ifdef __x86_64__
+  if (r != SYS_getppid) _exit(5);
+#else
+  if (r != 0x1234) _exit(5);
+#endif
+  emulate = 1;
+  _exit(syscall(SYS_getppid, 0x1234) == 4321 ? 0 : 6);
 }
 static void t_kill(void) { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); ONE(SYS_getppid, SECCOMP_RET_KILL_PROCESS); install(f, 4, 0); syscall(SYS_getppid); _exit(9); }
 static void t_stack(void) {

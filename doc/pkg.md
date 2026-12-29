@@ -180,6 +180,10 @@ user/src/bin/aipkg.rs。形は pacman と同じ (`ap --help`)。版のくらべ�
 - 上げるときは、新しい版の印 (`/var/lib/aipkg/local/NAME-VER/desc`) を書いてから、古い版だけのファイルと印を消す。途中で電源が
   切れても、入っていないことにはならない
 - パッケージのファイルは root のものになる。setuid と setgid のものだけは、パッケージの言う持ち主に (setgid tty の `write` など)
+- パッケージの hook (pacman の `/usr/share/libalpm/hooks/*.hook` と `/etc/pacman.d/hooks/`) を、1 回の変化の終わりに 1 度だけ動かす
+  (user/src/lib/hooks.rs。外すときの PreTransaction は、hook ごと消える前に)。Arch の GTK の設定、画像の種類、アイコンの一覧は
+  これで作られる。ないと、GTK のプログラムはファイルを選ぶ窓を出したところで落ちる。Exec のプログラムがなければ、とばす。しくじっても、
+  入れたものはそのまま。同じ名前を `/etc/pacman.d/hooks/` で `/dev/null` へのリンクにすると止まる。確かめかた: `test/apundo.py`
 - `-Sy` や `-Syu` で取ってこられないデータベースがあれば、ほかのことはして、終わりの番号を 1 にする
 
 ## aios.db の署名
@@ -246,7 +250,17 @@ aarch64 とちがうところ:
   openssl、libevent、fuse3 は x86_64 では `NAME-static` という名前にして、両方入れられるようにしてある (PKGBUILD の 1 行。c_deps と
   mkrootfs.sh と fetchpkg.sh は元の名前でも探す)。依存に書くときは `NAME-static` (Arch の共有ライブラリのほうが来ないように)
 - x86_64 には musl のパッケージがない (共有ライブラリのものは glibc)。なので作るのは静的なものだけ: meson_cross と cmake_cross も
-  musl を広げない (fuse3 は静的な libfuse3.a と fusermount3)。mesa、gtk3、firefox、blender のような共有ライブラリのものは作らない
+  musl を広げない (fuse3 は静的な libfuse3.a と fusermount3)。mesa、gtk3、vlc、postgresql のような共有ライブラリのものは作らず、
+  Arch のものを使う。Arch の `ffmpeg` は zeromq の先で util-linux と shadow を連れてきて、base とぶつかるので、それを使うものだけは、
+  glibc で作る (Arch の gcc や clang を入れた部屋で `CARCH=x86_64 bin/mkpkg.sh pkg/c/NAME`):
+- **ffmpeg-libs** (x86_64 だけ): libav* の共有ライブラリ。so の名前と版は Arch の ffmpeg と同じで、かわりになる (provides)
+- **firefox**: Arch の gtk3 と alsa-lib だけを使う。
+  Arch の clang、rust、gtk3 を入れた部屋で `CARCH=x86_64 FIREFOX_JOBS=N bin/mkpkg.sh pkg/c/firefox` (10 個で 42 分)。
+  H.264 と AAC は `ap -S ffmpeg-libs` で (VP9、AV1、Opus、MP3 は、なくても)
+- **blender**: Wayland だけ。絵は Vulkan と OpenGL、Cycles は CPU (Embree)。Arch のものは 245 個 (4.6 GB) を連れてくるので、USD、
+  OSL、Intel と AMD の計算のライブラリは使わない (入れるものと入れないものは PKGBUILD の頭に)。作る部屋は `aibox new --uname linux NAME` で、
+  `/etc/aipkg.conf` の NoExtract から usr/include と usr/lib の行を外し (外さないと、ヘッダーも libgcc.a もない)、PKGBUILD の depends と
+  makedepends、`acl` を入れ、Arch の libarchive から `usr/lib/libarchive.so*` だけを広げる (Arch の cmake が使う。aios の libarchive は静的)
 - **Rust** (`ap -S cargo base-devel`): aarch64 と同じ公式の musl のもの (rustc cargo rustfmt clippy、カーネルと UEFI の rust-std、
   rust-src) を /opt/rust に入れ、/usr/bin にリンクする。動かすのは Arch の `musl` のローダーと、`libunwind-musl` (zig で作った
   musl 用の libgcc_s.so.1。Arch の `libunwind` は、gstreamer などが使う別のもの)。/usr/lib の libgcc_s.so.1 は glibc のものなので、`/etc/ld-musl-x86_64.path` で、musl のローダーは /opt/c/lib だけを

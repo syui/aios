@@ -49,13 +49,42 @@ struct Queue {
     /// さいごに送った / 受けたプロセス (本当の番号)
     lspid: u32,
     lrpid: u32,
-    /// 受けるのを待つ人と、送るのを待つ人 (来た順)
-    takers: Line<usize, Taker>,
+    /// 受けるのを待つ人 (ほしい型ごとに、来た順) と、送るのを待つ人 (来た順)
+    takers: BTreeMap<Want, Line<usize, Taker>>,
     givers: Line<usize, Giver>,
 }
 
+/// 受けるものの選びかた (Linux の convert_mode と testmsg): 型 0 は何でも、負はその絶対値までの型、正はその型
+/// (MSG_EXCEPT ならその型でないもの)。待つ人の表の鍵なので、合う人を、みなを見ずに引ける
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Want {
+    Any,
+    Exact(i64),
+    UpTo(u64),
+    Except(i64),
+}
+
+impl Want {
+    fn new(mtype: i64, flags: u64) -> Self {
+        match mtype {
+            0 => Want::Any,
+            t if t < 0 => Want::UpTo(t.unsigned_abs()),
+            t if flags & MSG_EXCEPT != 0 => Want::Except(t),
+            t => Want::Exact(t),
+        }
+    }
+
+    fn fits(self, mtype: i64) -> bool {
+        match self {
+            Want::Any => true,
+            Want::Exact(t) => mtype == t,
+            Want::UpTo(t) => mtype as u64 <= t,
+            Want::Except(t) => mtype != t,
+        }
+    }
+}
+
 struct Taker {
-    mtype: i64,
     flags: u64,
     /// 受けられる大きさ
     size: usize,
@@ -87,11 +116,30 @@ impl Queue {
         size + self.cbytes <= self.qbytes && self.msgs.len() < self.qbytes
     }
 
+    /// 型 mtype のものを待っている人のうち、はじめに来た人を、列から外して
+    fn taker(&mut self, mtype: i64) -> Option<Rc<Taker>> {
+        let one = |w: Want| self.takers.get_key_value(&w);
+        let upto = self.takers.range(Want::UpTo(mtype as u64)..=Want::UpTo(u64::MAX));
+        let except = self.takers.range(Want::Except(i64::MIN)..).filter(|(w, _)| w.fits(mtype));
+        let (&w, _) = one(Want::Any).into_iter().chain(one(Want::Exact(mtype))).chain(upto).chain(except).min_by_key(|(_, l)| l.0[0].0)?;
+        let no = self.takers[&w].0[0].0;
+        self.leave(w, no)
+    }
+
+    /// 受けるのを待つ人を外す (だれもいなくなった型は、表にのこさない)
+    fn leave(&mut self, w: Want, no: usize) -> Option<Rc<Taker>> {
+        let l = self.takers.get_mut(&w)?;
+        let t = l.leave(no);
+        if l.0.is_empty() {
+            self.takers.remove(&w);
+        }
+        t
+    }
+
     /// who の送る m を、待っている人のうち、はじめの合うものへ。いなければ列へ
     fn send(&mut self, m: Msg, who: u32) {
         (self.stime, self.lspid) = (now(), who);
-        while let Some(i) = self.takers.0.iter().position(|(_, t)| wants(t.mtype, t.flags, &m)) {
-            let t = self.takers.0.remove(i).1;
+        while let Some(t) = self.taker(m.mtype) {
             if m.data.len() <= t.size || t.flags & MSG_NOERROR != 0 {
                 (self.rtime, self.lrpid) = (self.stime, t.who);
                 return t.seat.answer(Ok(m));
@@ -134,7 +182,7 @@ fn msgget(key: i32, flags: u64) -> Result<i64, i64> {
     }
     t.put(key, flags, MSGMNI, |perm| {
         crate::heap::keep(core::mem::size_of::<Queue>())?;
-        Ok(Queue { perm, msgs: VecDeque::new(), cbytes: 0, qbytes: MSGMNB, stime: 0, rtime: 0, ctime: now(), lspid: 0, lrpid: 0, takers: Line::new(), givers: Line::new() })
+        Ok(Queue { perm, msgs: VecDeque::new(), cbytes: 0, qbytes: MSGMNB, stime: 0, rtime: 0, ctime: now(), lspid: 0, lrpid: 0, takers: BTreeMap::new(), givers: Line::new() })
     })
 }
 
@@ -173,20 +221,11 @@ fn msgsnd(id: i64, msgp: usize, size: i64, flags: u64) -> Result<i64, i64> {
     Ok(0)
 }
 
-/// 型 mtype と flags で受ける人に、m が合うか (Linux の testmsg)
-fn wants(mtype: i64, flags: u64, m: &Msg) -> bool {
-    match mtype {
-        0 => true,
-        t if t < 0 => m.mtype as u64 <= t.unsigned_abs(),
-        t => (m.mtype == t) != (flags & MSG_EXCEPT != 0),
-    }
-}
-
-/// 受けるものを選ぶ (Linux の find_msg): 0 ははじめのもの、正はその型 (MSG_EXCEPT ならその型でないもの)、負はその絶対値
-/// 以下でいちばん小さい型のもの (同じ型ならはじめのもの)
-fn pick(q: &Queue, mtype: i64, flags: u64) -> Option<usize> {
-    let mut fit = q.msgs.iter().enumerate().filter(|(_, m)| wants(mtype, flags, m));
-    if mtype < 0 { fit.min_by_key(|(_, m)| m.mtype) } else { fit.next() }.map(|(i, _)| i)
+/// 受けるものを選ぶ (Linux の find_msg): 合うもののはじめのもの。その絶対値まで (負の型) なら、いちばん小さい型のもの (同じ型なら
+/// はじめのもの)
+fn pick(q: &Queue, w: Want) -> Option<usize> {
+    let mut fit = q.msgs.iter().enumerate().filter(|(_, m)| w.fits(m.mtype));
+    if let Want::UpTo(_) = w { fit.min_by_key(|(_, m)| m.mtype) } else { fit.next() }.map(|(i, _)| i)
 }
 
 /// msgrcv(id, msgp, size, mtype, flags) (Linux の do_msgrcv: id が負か大きさが負なら EINVAL、MSG_COPY はない (手本の
@@ -206,8 +245,8 @@ fn msgrcv(id: i64, msgp: usize, size: i64, mtype: i64, flags: u64) -> Result<i64
     let idx = t.find(id)?;
     let q = t.items.get_mut(&idx).unwrap();
     q.perm.check(0o444)?;
-    let (size, who) = (size as usize, proc::current().tgid);
-    let m = if let Some(i) = pick(q, mtype, flags) {
+    let (size, who, w) = (size as usize, proc::current().tgid, Want::new(mtype, flags));
+    let m = if let Some(i) = pick(q, w) {
         if q.msgs[i].data.len() > size && flags & MSG_NOERROR == 0 {
             return Err(-E2BIG);
         }
@@ -219,9 +258,9 @@ fn msgrcv(id: i64, msgp: usize, size: i64, mtype: i64, flags: u64) -> Result<i64
     } else if flags & IPC_NOWAIT != 0 {
         return Err(-ENOMSG);
     } else {
-        let (no, me) = (crate::ipc::turn(), Rc::new(Taker { mtype, flags, size, who, seat: Seat::new() }));
-        q.takers.join(no, me.clone());
-        me.seat.wait(None, || _ = table().items.get_mut(&idx).and_then(|q| q.takers.leave(no)))?
+        let (no, me) = (crate::ipc::turn(), Rc::new(Taker { flags, size, who, seat: Seat::new() }));
+        q.takers.entry(w).or_insert_with(Line::new).join(no, me.clone());
+        me.seat.wait(None, || _ = table().items.get_mut(&idx).and_then(|q| q.leave(w, no)))?
     };
     let n = m.data.len().min(size);
     let pt = proc::current().pt();
@@ -308,7 +347,7 @@ fn msgctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
             let idx = t.find(id)?;
             t.items[&idx].perm.control()?;
             if let Some(q) = t.take(idx) {
-                crate::ipc::dismiss(q.takers.0.iter().map(|t| &t.1.seat));
+                crate::ipc::dismiss(q.takers.values().flat_map(|l| &l.0).map(|t| &t.1.seat));
                 crate::ipc::dismiss(q.givers.0.iter().map(|g| &g.1.seat));
             }
             Ok(0)

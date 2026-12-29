@@ -11,13 +11,18 @@
 #   Manifold、Jolt、Draco、KTX、WebP、OpenJPEG、Potrace、libharu、NumPy、XR、GPU の Cycles (CUDA ...)、
 #   モーショントラッキング (libmv: Ceres と Abseil が要る)
 #   ビルドには cmake、ninja、qemu-aarch64、wayland-scanner が要る。4 コアで数時間
+# x86_64 (glibc) は、Arch の gcc とライブラリで、この機械で動くものをじかに作る。Arch の blender は ffmpeg と USD の先で、
+#   base とぶつかるもの (util-linux、systemd) と Qt や Intel の計算のライブラリまで連れてくるので、使うものだけにする
+#   (ffmpeg は ffmpeg-libs)。絵は Vulkan と OpenGL。aarch64 にないもののうち、OpenVDB、Embree、OpenImageDenoise、
+#   path guiding、Alembic、音 (OpenAL)、海と流体、モーショントラッキング、NumPy などが入る。入れないもの: USD / Hydra /
+#   MaterialX、OSL、XR、X11、GPU の Cycles
 pkgname=blender
 pkgver=5.3.1
 pkgrel=3
 _eigen=8a1083e9bf41b91fdea6546681f806154efdc25a
 _sse2neon=227cc413fb2d50b2a10073087be96b59d5364aea
 pkgdesc='Free and open source 3D creation suite (Wayland and OpenGL, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://www.blender.org/'
 license=('GPL-3.0-or-later')
 depends=('musl' 'python' 'zlib' 'zstd' 'libpng' 'libjpeg-turbo' 'libtiff' 'libdeflate' 'freetype2' 'harfbuzz'
@@ -32,11 +37,23 @@ source=("https://download.blender.org/source/blender-$pkgver.tar.xz"
 # blender.org は md5 だけ (blender-5.3.1.tar.xz.md5sum: d67de9750904bc9fec08ab74c4966735)。それと合うことを見た
 sha256sums=('784779a55687f1aeefecf5505c53fb4dc33825835f8423893cca60100b454b4d' 'SKIP' 'SKIP'
             '25dc8be6ed6a95ad4eb323d91eb80d5862b8402f39abf482448f74b19bd2ed8d')
+if [ "$CARCH" = x86_64 ]; then
+  pkgdesc='Free and open source 3D creation suite (Wayland, Vulkan and OpenGL, for aios)'
+  depends=('glibc' 'alembic' 'ceres-solver' 'draco' 'embree' 'expat' 'ffmpeg-libs' 'fftw' 'fmt' 'freetype2' 'fribidi'
+           'gflags' 'gmp' 'google-glog' 'harfbuzz' 'imath' 'libepoxy' 'libharu' 'libjpeg-turbo' 'libpng' 'libsndfile'
+           'libtiff' 'libwebp' 'libxkbcommon' 'manifold' 'onetbb' 'openal' 'opencolorio' 'openexr' 'openimagedenoise'
+           'openimageio' 'openjpeg2' 'openpgl' 'opensubdiv' 'openvdb' 'potrace' 'pugixml' 'pystring' 'python'
+           'python-numpy' 'shaderc' 'vulkan-icd-loader' 'wayland' 'yaml-cpp' 'zlib' 'zstd')
+  source=("${source[0]}")
+  sha256sums=("${sha256sums[0]}")
+  makedepends=('gcc' 'cmake' 'ninja' 'eigen' 'spirv-headers' 'vulkan-headers' 'wayland-protocols')
+fi
 
 
 prepare() {
   rm -rf "blender-$pkgver"
   tar -xf "blender-$pkgver.tar.xz"
+  [ "$CARCH" = x86_64 ] && return
   # no-vulkan-default.patch: Vulkan なしで作ったので、Linux の既定の設定 (Vulkan) で GPU を選ばない (選ぶと
   # かならず OpenGL にもどり、起動のたびに "Failed to load using Vulkan" と出る)。a/ b/ の形なので版によらない
   patch -d "blender-$pkgver" -p1 < no-vulkan-default.patch
@@ -67,7 +84,36 @@ prepare() {
     build_files/cmake/platform/dependency_targets.cmake
 }
 
+# x86_64 (glibc): この機械の gcc と、Arch のライブラリで
+_build_x86_64() {
+  unset CPPFLAGS LDFLAGS CFLAGS CXXFLAGS CC CXX AR RANLIB
+  # aios の pkg-config は /opt/c だけを見る
+  export PKG_CONFIG_PATH=/usr/lib/pkgconfig:/usr/share/pkgconfig
+  # glog と gflags は Arch のもの: Arch の ceres が使うので、Blender の中のものと二重になると起動しない
+  local py
+  py=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+  rm -rf build
+  cmake -S "blender-$pkgver" -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/c \
+    -DCMAKE_C_COMPILER=/usr/bin/gcc -DCMAKE_CXX_COMPILER=/usr/bin/g++ -DCMAKE_PREFIX_PATH=/usr \
+    -DWITH_LIBS_PRECOMPILED=OFF -DWITH_INSTALL_PORTABLE=OFF -DWITH_STRICT_BUILD_OPTIONS=OFF -DWITH_BUILDINFO=OFF \
+    -DWITH_LINKER_LLD=OFF -DWITH_LINKER_MOLD=OFF -DWITH_GTESTS=OFF \
+    -DPYTHON_VERSION="$py" -DWITH_PYTHON_INSTALL=OFF -DWITH_PYTHON_INSTALL_NUMPY=OFF -DWITH_PYTHON_INSTALL_ZSTANDARD=OFF \
+    -DWITH_GHOST_X11=OFF -DWITH_GHOST_XDND=OFF -DWITH_X11_XINPUT=OFF -DWITH_X11_XFIXES=OFF \
+    -DWITH_GHOST_WAYLAND=ON -DWITH_GHOST_WAYLAND_DYNLOAD=OFF -DWITH_GHOST_DBUS=OFF \
+    -DWITH_OPENGL_BACKEND=ON -DWITH_VULKAN_BACKEND=ON -DWITH_SYSTEM_FREETYPE=ON -DWITH_FRIBIDI=ON -DWITH_HARFBUZZ=ON \
+    -DWITH_CODEC_FFMPEG=ON -DWITH_CODEC_SNDFILE=ON -DWITH_OPENAL=ON -DWITH_PULSEAUDIO=OFF -DWITH_PIPEWIRE=OFF -DWITH_JACK=OFF \
+    -DWITH_RUBBERBAND=OFF -DWITH_CYCLES_OSL=OFF -DWITH_CYCLES_DEVICE_CUDA=OFF -DWITH_CYCLES_DEVICE_OPTIX=OFF \
+    -DWITH_CYCLES_DEVICE_HIP=OFF -DWITH_CYCLES_DEVICE_ONEAPI=OFF -DWITH_USD=OFF -DWITH_HYDRA=OFF -DWITH_MATERIALX=OFF \
+    -DWITH_XR_OPENXR=OFF -DWITH_NANOVDB=OFF -DWITH_JOLT=OFF -DWITH_MESHOPTIMIZER=OFF -DWITH_KTX=OFF -DWITH_OPENTIMELINEIO=OFF \
+    -DWITH_INPUT_NDOF=OFF -DWITH_TBB_MALLOC_PROXY=OFF -DWITH_SYSTEM_GLOG=ON -DWITH_SYSTEM_GFLAGS=ON
+  ninja -C build ${BLENDER_JOBS:+-j$BLENDER_JOBS}
+}
+
 build() {
+  if [ "$CARCH" = x86_64 ]; then
+    _build_x86_64
+    return
+  fi
   . "$startdir/../zig.sh"
   zig_env
   # 1 行に (CI の pkg.yml はこの行から ai/repo で取ってくるパッケージを読む)
@@ -126,5 +172,6 @@ PC
 
 package() {
   DESTDIR="$pkgdir" cmake --install build
+  [ "$CARCH" != x86_64 ] || strip --strip-unneeded "$pkgdir"/opt/c/bin/*
   install -Dm644 "blender-$pkgver/COPYING" "$pkgdir/usr/share/licenses/$pkgname/COPYING"
 }

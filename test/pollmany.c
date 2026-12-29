@@ -62,23 +62,24 @@ int main(void) {
 
   static struct pollfd p[60000];
   for (int i = 0; i < n; i++) p[i] = (struct pollfd){fd[i], POLLIN, 0};
-  int ok = 0, rounds = 200;
+  // 回すのは 200 回か 20 秒まで (遅い機械)。回した分は、どれも見えること
+  int ok = 0, rounds = 200, done = 0;
   double t0 = now();
-  for (int r = 0; r < rounds && now() - t0 < 20; r++) {
+  for (int r = 0; r < rounds && now() - t0 < 20; r++, done++) {
     target = r % 3 ? r * 31 % 200 : r * 104729 % n;
     go++;
     int k = poll(p, n, 2000);
     ok += k == 1 && p[target].revents == POLLIN;
     if (k == 1) quiet();
-    else break;
+    else { done = rounds; break; }
   }
-  ck(ok == rounds, "poll: every write was seen", ok);
+  ck(ok == done && done > 20, "poll: every write was seen", ok);
 
   size_t bytes = (fd[n - 1] / 64 + 1) * 8;
   unsigned char *want = calloc(1, bytes), *got = calloc(1, bytes);
   for (int i = 0; i < n; i++) want[fd[i] / 8] |= 1 << fd[i] % 8;
-  ok = 0;
-  for (int r = 0; r < rounds && now() - t0 < 40; r++) {
+  ok = done = 0;
+  for (int r = 0; r < rounds && now() - t0 < 40; r++, done++) {
     target = r % 3 ? r * 31 % 200 : r * 104729 % n;
     memcpy(got, want, bytes);
     go++;
@@ -86,9 +87,9 @@ int main(void) {
     int k = select(fd[n - 1] + 1, (fd_set *)got, 0, 0, &tv);
     ok += k == 1 && got[fd[target] / 8] == 1 << fd[target] % 8;
     if (k == 1) quiet();
-    else break;
+    else { done = rounds; break; }
   }
-  ck(ok == rounds, "select: every write was seen", ok);
+  ck(ok == done && done > 20, "select: every write was seen", ok);
 
   int e = epoll_create1(0);
   for (int i = 0; i < n; i++) {

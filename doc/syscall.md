@@ -625,7 +625,7 @@ msg.rs と sem.rs。Linux の ipc/msg.c と ipc/sem.c と同じ順と答え (IPC
 MSG_NOERROR、IPC_RMID は待っているものを EIDRM で起こす。semop はみなできるときだけみなする、GETNCNT と GETZCNT、SEM_UNDO は
 プロセスが終わるとき (proc::register_exit_hook) と、IPC の namespace を移るとき、unshare の CLONE_SYSVSEM で足す。semop で値が変わると、
 変えた人が、そのセマフォで待つ人のうちできるものを来た順に代わりにする。msgsnd は待っている人へじかに渡す: どちらも、あとから来た人に
-横から取られず、1500 人待っていても semop は 0.3 us のまま、msgsnd は待つ人を見るぶん 2 us (test/semcrowd.c、test/ipccrowd.c)。/proc/sysvipc/msg と sem も。MSG_COPY は手本の設定にない (ENOSYS)。
+横から取られず、ほかの値や型を 1500 人が待っていても、semop も msgsnd も同じ速さ (test/semcrowd.c、test/ipccrowd.c)。/proc/sysvipc/msg と sem も。MSG_COPY は手本の設定にない (ENOSYS)。
 test/sysvipc.c は Linux と 21 行同じ。
 
 ### futex2

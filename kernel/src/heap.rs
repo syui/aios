@@ -965,7 +965,7 @@ impl Drop for Fallible {
 /// 取ったあと、ヒープの上限と、空いているか空けられるページのどちらも 1/16 のこらなければ (か、箱の memory.max をこえるなら) ENOMEM
 pub fn may(bytes: usize) -> Result<(), i64> {
     let page = crate::memlayout::PGSIZE;
-    let left = max_total().saturating_sub(used()).min(size() - used() + (crate::kalloc::nfree() + crate::vm::cached_pages()) * page);
+    let left = max_total().saturating_sub(used()).min(size() - used() + (crate::kalloc::nfree() + crate::vm::table_cached()) * page);
     if bytes > 1 << 16 && (bytes + max_total() / 16 > left || crate::memcg::full(slot(tag()), bytes)) {
         return Err(-12);
     }

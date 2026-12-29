@@ -336,6 +336,12 @@ pub fn seccomp_stop(tf: &mut TrapFrame) {
     tf.rax = -38i64 as u64;
 }
 
+/// seccomp の TRAP のハンドラに見せるレジスタを、呼んだときのものに (Linux の syscall_rollback): rax は番号。Chromium と
+/// Firefox の砂場は、これが si_syscall とちがえば、そのプロセスを終わらせる
+pub fn syscall_rollback(tf: &mut TrapFrame, nr: u64, _a0: u64) {
+    tf.rax = nr;
+}
+
 /// 止まりのあと
 pub fn syscall_resume(_tf: &mut TrapFrame, _saved: u64) {}
 

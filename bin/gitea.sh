@@ -254,8 +254,8 @@ case "$1" in
       cmp -s "$tmp/want" "$tmp/have" || { diff "$tmp/want" "$tmp/have" >&2; fail "$at: aios.db and the packages would differ"; }
     done
     size=$(du -sk "$tmp/new" | cut -f1)
-    # Cloudflare は 1 度に 100 MB まで
-    [ "$size" -lt 81920 ] || fail "$((size / 1024)) MB is too much for one push: fewer packages at a time"
+    # Cloudflare は 1 度に 100 MB (97656 KB) まで。firefox は 1 つで 85 MB ある
+    [ "$size" -lt 92160 ] || fail "$((size / 1024)) MB is too much for one push: fewer packages at a time"
     tree=$(g write-tree --missing-ok)
     changes=$(GIT_NO_LAZY_FETCH=1 g diff-tree -r --no-renames --name-status "$base" "$tree" | sed 's/^/  /')
     [ -n "$changes" ] || exit 0

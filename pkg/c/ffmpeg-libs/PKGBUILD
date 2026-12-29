@@ -1,0 +1,44 @@
+# ffmpeg-libs: 動画と音の形を読み書きするライブラリ libav* (x86_64 の glibc)。Firefox は H.264 や AAC をこれで読み (dlopen)、
+#   Blender は動画を読み書きする
+#   Arch の ffmpeg は zeromq の先で util-linux と shadow を連れてきて、base とぶつかる。so の名前と版は Arch のものと同じなので、
+#   かわりになる (provides)。中の形は、よく使うものだけ
+#   プログラムは入れない (ffmpeg と ffprobe は ffmpeg-static)。aarch64 (musl) のものは pkg/c/ffmpeg
+#   Arch の gcc、nasm と、depends のものを入れた部屋で作る
+pkgname=ffmpeg-libs
+pkgver=9.1
+pkgrel=1
+pkgdesc='Libraries to read, write and convert audio and video: libav* (shared, glibc)'
+arch=('x86_64')
+url='https://ffmpeg.org/'
+license=('GPL-2.0-or-later')
+depends=('glibc' 'zlib' 'alsa-lib' 'aom' 'dav1d' 'lame' 'libvorbis' 'libvpx' 'opus' 'x264')
+makedepends=('gcc' 'make' 'nasm' 'pkgconf' 'ffnvcodec-headers')
+provides=("ffmpeg=2:$pkgver")
+conflicts=('ffmpeg')
+source=("https://ffmpeg.org/releases/ffmpeg-$pkgver.tar.xz")
+sha256sums=('1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433')
+
+prepare() {
+  rm -rf "ffmpeg-$pkgver"
+  tar -xf "${source[0]##*/}"
+}
+
+build() {
+  unset CPPFLAGS LDFLAGS CFLAGS CXXFLAGS CC CXX AR RANLIB
+  # aios の pkg-config は /opt/c だけを見る
+  export PKG_CONFIG_PATH=/usr/lib/pkgconfig:/usr/share/pkgconfig
+  cd "ffmpeg-$pkgver"
+  # x264 が GPL なので GPL で。NVENC と NVDEC は、ドライバーがあるときだけ使う (dlopen)
+  ./configure --prefix=/usr --cc=gcc --enable-shared --disable-static --disable-programs --disable-doc --disable-debug \
+    --disable-autodetect --enable-gpl --enable-zlib --enable-alsa --enable-libaom --enable-libdav1d --enable-libmp3lame \
+    --enable-libopus --enable-libvorbis --enable-libvpx --enable-libx264 --enable-ffnvcodec --enable-nvenc --enable-nvdec --enable-cuvid
+  make -j"${FFMPEG_JOBS:-$(nproc)}"
+}
+
+package() {
+  cd "ffmpeg-$pkgver"
+  make DESTDIR="$pkgdir" install
+  rm -rf "$pkgdir/usr/share/ffmpeg"
+  strip --strip-unneeded "$pkgdir"/usr/lib/*.so
+  install -Dm644 COPYING.GPLv2 "$pkgdir/usr/share/licenses/$pkgname/COPYING.GPLv2"
+}
