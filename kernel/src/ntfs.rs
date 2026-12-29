@@ -1,7 +1,11 @@
 // NTFS を読むだけ (mount -t ntfs3。名前、印、見え方は Linux の fs/ntfs3 にそろえる)。Windows のディスクや USB のメモリの中を見る
 //
 // 書く道はどこにもない: 装置は Disk::read だけで、変える操作はみな EROFS。書けるようにとたのまれても、読むだけでマウントする
-// (Linux の squashfs と同じ)。だから中身は変わらず、覚えたものが古くなることもない。
+// (Linux の squashfs と同じ)。だから中身は変わらず、覚えたものが古くなることもない: パスの覚え (vfs.rs) と、大きなロックなしの
+// stat の表 (statc.rs) にも入れる。
+//
+// パスの覚えは、ファイル (NtfsNode) を長く持つ。なので NtfsNode は属性だけで、大きくなるもの (装置のかたまり、レコードと名前の木、
+// 場所の並び、ほどいた中身) は、大きさに上限のある覚え (Recent) に置く。
 //
 // ファイルは MFT (表) の 1 つのレコードで、属性がならぶ: 日時 (STD)、名前 (NAME)、中身 (DATA)、ディレクトリの名前の木
 // (ROOT、ALLOC、BITMAP の $I30)、リンクなど (REPARSE)。レコードに入らないものは、続きのレコードを一覧 (LIST) で指す。
@@ -80,9 +84,11 @@ const CHUNK: usize = 64 * 1024;
 /// 1 度に読むかたまりの数の上限と、続けて読まれているときに先まで読む長さ
 const RUN_MAX: u64 = 8;
 const AHEAD: u64 = (RUN_MAX - 1) * CHUNK as u64;
-/// 覚えるかたまりの数 (Disk::max。RAM の 64 分の 1 まで)
-const KEEP_MIN: usize = 16;
-const KEEP_MAX: usize = 2048;
+/// 覚えの大きさ (バイト: 下と上。あいだは RAM の 64 分の 1): 装置のかたまり、レコードと名前の木、開いたものの場所の並び、ほどいた中身
+const KEEP_CHUNKS: (usize, usize) = (16 * CHUNK, 128 << 20);
+const KEEP_PARTS: (usize, usize) = (1 << 20, 512 << 20);
+const KEEP_OPEN: (usize, usize) = (1 << 20, 64 << 20);
+const KEEP_PLAIN: (usize, usize) = (1 << 20, 8 << 20);
 /// 属性の一覧の大きさの上限 (Windows は 256 KiB まで)
 const LIST_MAX: u64 = 1 << 20;
 /// 1 つのファイルの場所の並びの数の上限
@@ -129,6 +135,71 @@ fn time_ns(t: u64) -> u64 {
     t.saturating_sub(116_444_736_000_000_000).saturating_mul(100)
 }
 
+// ---- 覚え ----
+
+/// 近ごろ使ったもの。大きさの合計が上限をこえたら、使っていないものから捨てる
+struct Recent<K, V> {
+    /// 鍵 → 中身と、その大きさと、使った順の番号
+    all: BTreeMap<K, (V, usize, u64)>,
+    /// 使った順の番号 → 鍵
+    order: BTreeMap<u64, K>,
+    clock: u64,
+    bytes: usize,
+    /// メモリが足りないときと、ふだんの上限
+    min: usize,
+    max: usize,
+}
+
+impl<K: Copy + Ord, V: Clone> Recent<K, V> {
+    fn new((min, max): (usize, usize)) -> Recent<K, V> {
+        let max = (crate::kalloc::managed() * crate::memlayout::PGSIZE / 64).clamp(min, max);
+        Recent { all: BTreeMap::new(), order: BTreeMap::new(), clock: 0, bytes: 0, min, max }
+    }
+
+    /// 覚えていれば、いちばん新しくして渡す
+    fn touch(&mut self, k: &K) -> Option<V> {
+        let (v, _, at) = self.all.get_mut(k)?;
+        self.clock += 1;
+        self.order.remove(at);
+        *at = self.clock;
+        self.order.insert(self.clock, *k);
+        Some(v.clone())
+    }
+
+    /// size は中身の大きさ (いま入れたものは、上限より大きくても残す)
+    fn put(&mut self, k: K, v: V, size: usize) {
+        // 鍵と、2 つの木の分も
+        let size = size + 128;
+        // みなで使う覚えなので、読んだ人のものとは数えない
+        let _c = heap::common();
+        self.clock += 1;
+        if let Some((_, old, at)) = self.all.insert(k, (v, size, self.clock)) {
+            self.order.remove(&at);
+            self.bytes -= old;
+        }
+        self.order.insert(self.clock, k);
+        self.bytes += size;
+        // メモリが足りなければ、入れるたびに 64 分の 1 ずつへらす (1 度にみな捨てると、そのあいだほかの人が待つ)
+        let max = if heap::crowded() { (self.bytes - self.bytes / 64).clamp(self.min, self.max) } else { self.max };
+        while self.bytes > max && self.all.len() > 1 && self.drop_old() {}
+    }
+
+    /// いちばん使っていないものを捨てる。何もなければ false
+    fn drop_old(&mut self) -> bool {
+        let Some((_, k)) = self.order.pop_first() else { return false };
+        self.bytes -= self.all.remove(&k).map_or(0, |(_, size, _)| size);
+        true
+    }
+}
+
+/// みなで使う覚えに入れる写し
+fn copy(b: &[u8]) -> Result<Rc<Vec<u8>>, i64> {
+    let _c = heap::common();
+    let mut v = heap::try_vec(b.len(), false)?;
+    v.copy_from_slice(b);
+    Ok(Rc::new(v))
+}
+
 // ---- 装置 ----
 
 enum Src {
@@ -143,44 +214,10 @@ struct Disk {
     src: Src,
     /// 大きさ (バイト)
     len: u64,
-    /// 覚えるかたまりの数
-    max: usize,
-    cache: RefCell<Cache>,
-}
-
-#[derive(Default)]
-struct Cache {
-    /// かたまりの番号 → 中身と、使った順の番号
-    chunks: BTreeMap<u64, (Rc<Vec<u8>>, u64)>,
-    /// 使った順の番号 → かたまりの番号
-    order: BTreeMap<u64, u64>,
-    clock: u64,
+    /// かたまりの番号 → 中身
+    chunks: RefCell<Recent<u64, Rc<Vec<u8>>>>,
     /// だれかが読んでいるもの
-    busy: BTreeSet<u64>,
-}
-
-impl Cache {
-    /// 覚えていれば、いちばん新しくして渡す
-    fn touch(&mut self, c: u64) -> Option<Rc<Vec<u8>>> {
-        let (v, at) = self.chunks.get_mut(&c)?;
-        self.clock += 1;
-        self.order.remove(at);
-        *at = self.clock;
-        self.order.insert(self.clock, c);
-        Some(v.clone())
-    }
-
-    fn put(&mut self, c: u64, v: Rc<Vec<u8>>, max: usize) {
-        self.clock += 1;
-        if let Some((_, at)) = self.chunks.insert(c, (v, self.clock)) {
-            self.order.remove(&at);
-        }
-        self.order.insert(self.clock, c);
-        while self.chunks.len() > max {
-            let Some((_, c)) = self.order.pop_first() else { break };
-            self.chunks.remove(&c);
-        }
-    }
+    busy: RefCell<BTreeSet<u64>>,
 }
 
 impl Disk {
@@ -189,8 +226,7 @@ impl Disk {
             Src::Part(p, _) => p.len * SECTOR as u64,
             Src::Node(o) => o.size().unwrap_or(0).max(0) as u64 / SECTOR as u64 * SECTOR as u64,
         };
-        let max = (crate::kalloc::managed() / (64 * CHUNK / crate::memlayout::PGSIZE)).clamp(KEEP_MIN, KEEP_MAX);
-        Disk { src, len, max, cache: RefCell::new(Cache::default()) }
+        Disk { src, len, chunks: RefCell::new(Recent::new(KEEP_CHUNKS)), busy: RefCell::new(BTreeSet::new()) }
     }
 
     fn chan(&self) -> usize {
@@ -210,28 +246,23 @@ impl Disk {
     fn fetch(&self, c: u64, n: u64) -> Result<Rc<Vec<u8>>, i64> {
         let pos = c * CHUNK as u64;
         let len = (n * CHUNK as u64).min(self.len - pos) as usize;
-        // みなで使う覚えなので、読んだ人のものとは数えない
-        let room = |len| {
+        let mut b = {
             let _c = heap::common();
-            heap::try_vec(len, false)
+            heap::try_vec(len, false)?
         };
-        let mut b = room(len)?;
         self.raw(pos, &mut b)?;
-        let max = if heap::crowded() { KEEP_MIN } else { self.max };
+        let keep = |c, v: &Rc<Vec<u8>>| self.chunks.borrow_mut().put(c, v.clone(), v.len());
         if n == 1 {
             let _c = heap::common();
             let v = Rc::new(b);
-            self.cache.borrow_mut().put(c, v.clone(), max);
+            keep(c, &v);
             return Ok(v);
         }
         let mut first = None;
         for (i, part) in b.chunks(CHUNK).enumerate() {
-            let mut v = room(part.len())?;
-            v.copy_from_slice(part);
-            let _c = heap::common();
-            let v = Rc::new(v);
-            first.get_or_insert_with(|| v.clone());
-            self.cache.borrow_mut().put(c + i as u64, v, max);
+            let v = copy(part)?;
+            keep(c + i as u64, &v);
+            first.get_or_insert(v);
         }
         first.ok_or(-EIO)
     }
@@ -241,18 +272,18 @@ impl Disk {
         crate::cell::may_sleep("may read an NTFS disk");
         let n = loop {
             {
-                let mut k = self.cache.borrow_mut();
-                if let Some(v) = k.touch(c) {
+                let (mut k, mut busy) = (self.chunks.borrow_mut(), self.busy.borrow_mut());
+                if let Some(v) = k.touch(&c) {
                     return Ok(v);
                 }
-                if !k.busy.contains(&c) {
+                if !busy.contains(&c) {
                     let end = self.len.div_ceil(CHUNK as u64).min(c.saturating_add(want.clamp(1, RUN_MAX)));
                     let mut n = 1;
-                    while c + n < end && !k.chunks.contains_key(&(c + n)) && !k.busy.contains(&(c + n)) {
+                    while c + n < end && !k.all.contains_key(&(c + n)) && !busy.contains(&(c + n)) {
                         n += 1;
                     }
                     let _c = heap::common();
-                    k.busy.extend(c..c + n);
+                    busy.extend(c..c + n);
                     break n;
                 }
             }
@@ -260,7 +291,7 @@ impl Disk {
         };
         // 続きが読めないだけなら、いるところだけ
         let r = self.fetch(c, n).or_else(|e| if n > 1 { self.fetch(c, 1) } else { Err(e) });
-        self.cache.borrow_mut().busy.retain(|b| !(c..c + n).contains(b));
+        self.busy.borrow_mut().retain(|b| !(c..c + n).contains(b));
         crate::proc::wakeup(self.chan());
         r
     }
@@ -305,10 +336,10 @@ fn fixup(b: &mut [u8], magic: &[u8; 4]) -> Result<(), i64> {
     Ok(())
 }
 
-/// MFT のレコード 1 つ
+/// MFT のレコード 1 つ (使っているところまで)
 struct Rec {
     no: u64,
-    b: Vec<u8>,
+    b: Rc<Vec<u8>>,
 }
 
 impl Rec {
@@ -446,15 +477,24 @@ struct Stream {
     /// 圧縮のひとまとまりのクラスタの数 (0 は圧縮でない)
     unit: u64,
     body: Body,
+    /// レコードの番号と属性の種類 (ほどいた中身の覚えの鍵: NtfsFs::plain)
+    of: (u64, u32),
     /// 前に読んだ終わり (続けて読まれているか)
     next: Cell<u64>,
-    /// さいごにほどいたひとまとまり
-    plain: RefCell<Option<(u64, Rc<Vec<u8>>)>>,
 }
 
 impl Stream {
     fn new(size: u64, valid: u64, flags: u16, unit: u64, body: Body) -> Stream {
-        Stream { size, valid, flags, unit, body, next: Cell::new(u64::MAX), plain: RefCell::new(None) }
+        Stream { size, valid, flags, unit, body, of: (0, 0), next: Cell::new(u64::MAX) }
+    }
+
+    /// 覚えるときの大きさ
+    fn cost(&self) -> usize {
+        size_of::<Stream>()
+            + match &self.body {
+                Body::Here(v) => v.capacity(),
+                Body::Runs(r) => r.capacity() * size_of::<Run>(),
+            }
     }
 }
 
@@ -554,6 +594,9 @@ impl<'a> Recs<'a> {
             next = to;
             Ok(())
         })?;
+        if let Some(s) = &mut s {
+            s.of = (self.base.no, ty);
+        }
         Ok(s)
     }
 
@@ -635,12 +678,21 @@ fn unpack(b: &[u8], o: &mut [u8]) -> Result<(), i64> {
 
 /// 名前の木: 根はレコードの中、のこりはかたまり (INDX) の並びと、使っているものの印
 struct Dir {
+    /// ディレクトリのレコードの番号
+    no: u64,
     root: Vec<u8>,
     alloc: Option<Stream>,
     used: Option<Stream>,
     /// かたまりの大きさと、番号の 1 つ分 (バイト)
     block: usize,
     unit: u64,
+}
+
+/// 開いたもの: ファイルの中身を読む口か、ディレクトリの木
+#[derive(Clone)]
+enum Open {
+    File(Rc<Stream>),
+    Dir(Rc<Dir>),
 }
 
 /// 木の 1 つの名前
@@ -756,6 +808,13 @@ pub struct NtfsFs {
     upcase: RefCell<Rc<Vec<u8>>>,
     /// 使っているファイル (レコードの番号から)
     nodes: RefCell<BTreeMap<u64, Weak<NtfsNode>>>,
+    /// 読んでもどした (fixup) レコード (番号, None) と、名前の木のかたまり (ディレクトリの番号, Some(vcn))。装置のかたまりの中に
+    /// ばらばらにあるので、使うところだけ: 大きな木をたどりなおすと、かたまりの覚えには入りきらず、いつも装置から読みなおしていた
+    parts: RefCell<Recent<(u64, Option<u64>), Rc<Vec<u8>>>>,
+    /// 開いたもの (レコードの番号から)
+    open: RefCell<Recent<u64, Open>>,
+    /// ほどいた中身 (レコードの番号と属性の種類、何番めのまとまりか)
+    plain: RefCell<Recent<((u64, u32), u64), Rc<Vec<u8>>>>,
     /// 空いているクラスタの数 (statfs ではじめて数える)
     free: Cell<Option<u64>>,
 }
@@ -845,6 +904,9 @@ impl NtfsFs {
             mft: RefCell::new(Rc::new(Stream::new(rec, rec, 0, 0, Body::Runs(alloc::vec![Run { vcn: 0, lcn: Some(mft), len: rec.div_ceil(csize) }])))),
             upcase: RefCell::new(Rc::new(Vec::new())),
             nodes: RefCell::new(BTreeMap::new()),
+            parts: RefCell::new(Recent::new(KEEP_PARTS)),
+            open: RefCell::new(Recent::new(KEEP_OPEN)),
+            plain: RefCell::new(Recent::new(KEEP_PLAIN)),
             free: Cell::new(None),
         });
         // MFT の場所は、MFT の 0 番に。分かれていれば、はじめの分で続きのレコードを読む
@@ -873,6 +935,9 @@ impl NtfsFs {
 
     /// MFT の no 番のレコード
     fn record(&self, no: u64) -> Result<Rec, i64> {
+        if let Some(b) = self.parts.borrow_mut().touch(&(no, None)) {
+            return Ok(Rec { no, b });
+        }
         let mft = self.mft.borrow().clone();
         let mut b = heap::try_vec(self.rec, true)?;
         let at = no.checked_mul(self.rec as u64).filter(|&a| a < mft.valid).ok_or(-EIO)?;
@@ -880,7 +945,16 @@ impl NtfsFs {
             return Err(-EIO);
         }
         fixup(&mut b, b"FILE")?;
-        Ok(Rec { no, b })
+        // 頭は 48 バイト
+        let used = (u32_at(&b, 24) as usize).clamp(48, b.len());
+        Ok(Rec { no, b: self.part((no, None), &b[..used])? })
+    }
+
+    /// 読んだレコードか木のかたまりを、覚えて渡す
+    fn part(&self, k: (u64, Option<u64>), b: &[u8]) -> Result<Rc<Vec<u8>>, i64> {
+        let v = copy(b)?;
+        self.parts.borrow_mut().put(k, v.clone(), v.len());
+        Ok(v)
     }
 
     /// s の off から読む。答えは読めた数 (終わりまで)
@@ -905,7 +979,7 @@ impl NtfsFs {
                     let o = (pos % unit) as usize;
                     let k = (unit as usize - o).min(buf.len() - at);
                     let v = self.unpacked(s, r, pos / unit)?;
-                    buf[at..at + k].copy_from_slice(&v[o..o + k]);
+                    buf[at..at + k].copy_from_slice(v.get(o..o + k).ok_or(-EIO)?);
                     at += k;
                 }
             }
@@ -933,8 +1007,8 @@ impl NtfsFs {
 
     /// 圧縮した中身の u 番めのまとまりを、ほどいたもの: 場所がみなあればそのまま、なければ 0、途中までなら圧縮
     fn unpacked(&self, s: &Stream, runs: &[Run], u: u64) -> Result<Rc<Vec<u8>>, i64> {
-        if let Some((_, v)) = s.plain.borrow().as_ref().filter(|(n, _)| *n == u) {
-            return Ok(v.clone());
+        if let Some(v) = self.plain.borrow_mut().touch(&(s.of, u)) {
+            return Ok(v);
         }
         let (from, unit) = (u * s.unit, (s.unit * self.csize) as usize);
         // はじめのすきままでの、クラスタの数
@@ -945,7 +1019,10 @@ impl NtfsFs {
             }
             have = (r.vcn + r.len - from).min(s.unit);
         }
-        let mut out = heap::try_vec(unit, true)?;
+        let mut out = {
+            let _c = heap::common();
+            heap::try_vec(unit, true)?
+        };
         let at = from * self.csize;
         if have == s.unit {
             self.read_runs(runs, at, &mut out, 0)?;
@@ -954,8 +1031,9 @@ impl NtfsFs {
             self.read_runs(runs, at, &mut z, 0)?;
             lznt1(&z, &mut out)?;
         }
+        let _c = heap::common();
         let out = Rc::new(out);
-        *s.plain.borrow_mut() = Some((u, out.clone()));
+        self.plain.borrow_mut().put((s.of, u), out.clone(), unit);
         Ok(out)
     }
 
@@ -983,7 +1061,10 @@ impl NtfsFs {
     }
 
     /// 木の vcn 番のかたまり
-    fn index(&self, d: &Dir, vcn: u64) -> Result<Vec<u8>, i64> {
+    fn index(&self, d: &Dir, vcn: u64) -> Result<Rc<Vec<u8>>, i64> {
+        if let Some(b) = self.parts.borrow_mut().touch(&(d.no, Some(vcn))) {
+            return Ok(b);
+        }
         let s = d.alloc.as_ref().ok_or(-EIO)?;
         let at = vcn.checked_mul(d.unit).ok_or(-EIO)?;
         let mut b = heap::try_vec(d.block, true)?;
@@ -994,13 +1075,15 @@ impl NtfsFs {
         if u64_at(&b, 16) != vcn {
             return Err(-EIO);
         }
-        Ok(b)
+        // 名前の終わりまで (はみ出すと言うものは、ぜんぶ: entries が EIO に)
+        let used = (24 + u32_at(&b, 28) as usize).min(b.len());
+        self.part((d.no, Some(vcn)), &b[..used])
     }
 
     /// 木から名前をさがす。答えは、指すレコード
     fn find(&self, d: &Dir, name: &[u16]) -> Result<u64, i64> {
         let up = self.upcase.borrow().clone();
-        let mut b: Option<Vec<u8>> = None;
+        let mut b: Option<Rc<Vec<u8>>> = None;
         for _ in 0..DEPTH_MAX {
             let h = b.as_ref().map_or(d.root.get(16..), |b| b.get(24..)).ok_or(-EIO)?;
             let mut down = None;
@@ -1052,6 +1135,7 @@ impl NtfsFs {
 
 // ---- ファイル ----
 
+/// ファイル 1 つ。パスの覚えが長く持つので、大きなものは持たない (NtfsFs の覚えに)
 pub struct NtfsNode {
     fs: Rc<NtfsFs>,
     meta: Meta,
@@ -1059,8 +1143,6 @@ pub struct NtfsNode {
     parent: u64,
     /// REPARSE の札 (なければ 0)
     tag: u32,
-    data: RefCell<Option<Rc<Stream>>>,
-    dir: RefCell<Option<Rc<Dir>>>,
 }
 
 impl Drop for NtfsNode {
@@ -1133,7 +1215,7 @@ impl NtfsNode {
             atime: time(24),
             btime: Some(time(0)),
         };
-        Ok(NtfsNode { fs: fs.clone(), meta, parent, tag, data: RefCell::new(None), dir: RefCell::new(None) })
+        Ok(NtfsNode { fs: fs.clone(), meta, parent, tag })
     }
 
     fn recs(&self) -> Result<Recs<'_>, i64> {
@@ -1142,16 +1224,19 @@ impl NtfsNode {
 
     /// 中身を読む口 (はじめて読むときに開く)
     fn stream(&self) -> Result<Rc<Stream>, i64> {
-        if let Some(s) = self.data.borrow().as_ref() {
-            return Ok(s.clone());
+        let old = self.fs.open.borrow_mut().touch(&self.meta.ino);
+        if let Some(Open::File(s)) = old {
+            return Ok(s);
         }
         // 中身の属性のないもの ($Secure など) は空
         let s = self.recs()?.stream(DATA, &[])?.unwrap_or_else(|| Stream::new(0, 0, 0, 0, Body::Here(Vec::new())));
         if s.flags & ENCRYPTED != 0 || matches!(self.tag, TAG_WOF | TAG_DEDUP) {
             return Err(-EOPNOTSUPP);
         }
+        let _c = heap::common();
+        let size = s.cost();
         let s = Rc::new(s);
-        *self.data.borrow_mut() = Some(s.clone());
+        self.fs.open.borrow_mut().put(self.meta.ino, Open::File(s.clone()), size);
         Ok(s)
     }
 
@@ -1159,8 +1244,9 @@ impl NtfsNode {
         if !self.meta.is_dir() {
             return Err(-ENOTDIR);
         }
-        if let Some(d) = self.dir.borrow().as_ref() {
-            return Ok(d.clone());
+        let old = self.fs.open.borrow_mut().touch(&self.meta.ino);
+        if let Some(Open::Dir(d)) = old {
+            return Ok(d);
         }
         let mut r = self.recs()?;
         let root = r.value(ROOT, I30)?.ok_or(-EIO)?;
@@ -1170,8 +1256,11 @@ impl NtfsNode {
             return Err(-EIO);
         }
         let unit = if self.fs.csize <= block as u64 { self.fs.csize } else { SECTOR as u64 };
-        let d = Rc::new(Dir { root, alloc: r.stream(ALLOC, I30)?, used: r.stream(BITMAP, I30)?, block, unit });
-        *self.dir.borrow_mut() = Some(d.clone());
+        let d = Dir { no: self.meta.ino, root, alloc: r.stream(ALLOC, I30)?, used: r.stream(BITMAP, I30)?, block, unit };
+        let size = size_of::<Dir>() + d.root.capacity() + d.alloc.iter().chain(&d.used).map(Stream::cost).sum::<usize>();
+        let _c = heap::common();
+        let d = Rc::new(d);
+        self.fs.open.borrow_mut().put(self.meta.ino, Open::Dir(d.clone()), size);
         Ok(d)
     }
 
@@ -1247,6 +1336,31 @@ impl Inode for NtfsNode {
 
     fn always_ro(&self) -> bool {
         true
+    }
+
+    // 名前も属性も変わらない (書く道がない) ので、覚えは、外すまで古くならない
+    fn path_cacheable(&self) -> bool {
+        true
+    }
+
+    // [lockless]
+    fn fast_stat(&self) -> bool {
+        true
+    }
+
+    // [lockless]
+    fn fast_meta(&self) -> Option<Meta> {
+        Some(self.meta)
+    }
+
+    /// パスの覚えが、外した装置をつかんだままにしない。ほかの覚えも、すこしずつ返す (大きな木では何十万こもあって、いちどに返すと、
+    /// そのあいだほかの人が待つ)
+    fn unmounted(&self) {
+        let fs = &self.fs;
+        crate::vfs::forget_fs(fs.id);
+        while (0..256).all(|_| fs.parts.borrow_mut().drop_old()) || (0..32).all(|_| fs.disk.chunks.borrow_mut().drop_old()) {
+            crate::proc::give_way();
+        }
     }
 
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {

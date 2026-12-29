@@ -184,6 +184,7 @@ impl Spot {
     }
 
     /// マウントの番号 (0 は、表にいないもの)
+    // [lockless]
     pub fn mnt(&self) -> u32 {
         self.mnt
     }
