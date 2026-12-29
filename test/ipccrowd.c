@@ -113,6 +113,18 @@ static void queues(void) {
     struct msqid_ds d;
     msgctl(q, IPC_STAT, &d);
     same("nothing is left in the queue", d.msg_qnum, 0), same("the last who took", d.msg_lrpid, c), same("the last who sent", d.msg_lspid, getpid());
+    // 選びかたのちがう人 (その型でないもの、9 までの型、何でも、その型) がいっしょに待つ: 合う人のうち、はじめに来た人へ
+    static const struct { long type, flags, got; } w[4] = {{5, MSG_EXCEPT, 6}, {-9, 0, 5}, {0, 0, 7}, {7, 0, 7}};
+    static const struct { long type, to; } sent[4] = {{5, 1}, {6, 0}, {7, 2}, {7, 3}};
+    pid_t p[4];
+    for (int i = 0; i < 4; i++)
+        p[i] = taker(w[i].type, 100, w[i].flags, w[i].got), asleep(p[i]);
+    for (int i = 0; i < 4; i++) {
+        put(sent[i].type, 10, IPC_NOWAIT), msgctl(q, IPC_STAT, &d);
+        same("to the first who wants it", d.msg_lrpid == p[sent[i].to], 1);
+    }
+    for (int i = 0; i < 4; i++)
+        same("and what it wants", status(p[i]), 0);
     // いっぱいの列: 空いたら入る
     same("one half", put(1, 8192, IPC_NOWAIT), 0), same("the other half", put(2, 8192, IPC_NOWAIT), 0), same("full", put(3, 1, IPC_NOWAIT), EAGAIN);
     if (!(a = fork()))
