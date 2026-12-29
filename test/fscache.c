@@ -35,10 +35,11 @@ int main(int c, char **v) {
   static char mem[1 << 16];
   int g = open("/proc/ai/mem", O_RDONLY), n = g < 0 ? 0 : read(g, mem, sizeof mem - 1);
   char *max = n > 0 ? strstr(mem, "\"max\":") : 0;
-  enum { SLACK = 48 };
   // 上限が分からないと、入りきる大きさで試して、何も確かめずに ok と言ってしまう
   if (!max && !access("/proc/ai", F_OK)) return puts("FAIL root: cannot read /proc/ai/mem (run it as root)\nfscache: 1 failed"), 1;
   long size = c > 2 ? atol(v[2]) : max ? atol(max + 6) / 256 + 160 : 256;
+  // キャッシュの帳面 (1 枚に 200 バイトほど) は、ほんとうに RAM を使うので、大きさに合わせて
+  const long SLACK = 48 + size / 16;
   if (size > 1024 && c < 3) return printf("ok   (skipped: it takes a file of %ld MiB)\nfscache: 0 failed\n", size), 0;
   char path[256], *buf = malloc(MB);
   snprintf(path, sizeof path, "%s/fscache.tmp", c > 1 ? v[1] : ".");
