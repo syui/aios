@@ -1,7 +1,7 @@
 {
   "branch": "main",
   "arch": ["aarch64", "x86_64"],
-  "updated": "2026-12-25",
+  "updated": "2026-12-29",
   "repo": {
     "rust":    { "lang": "Rust",  "prefix": "/usr" },
     "c":       { "lang": "C/C++", "prefix": "/opt/c" },
@@ -137,6 +137,7 @@
         "egl-headers": "0.0.1.20261123",
         "expat": "2.11.0",
         "ffmpeg": "9.1",
+        "ffmpeg-libs": "9.1",
         "file": "5.48",
         "firefox": "162.0.2",
         "firmware-rtl8761bu": "20261124",
@@ -228,14 +229,15 @@
     },
     "only": {
       "aarch64": [
-        "alsa-lib", "alsa-utils", "atk", "blender", "brotli", "cairo", "expat", "fmt", "fontconfig",
-        "freetype2", "fribidi", "gcc-libs", "gdk-pixbuf2", "glib2", "gtk3", "harfbuzz", "imath", "libdeflate",
-        "libdrm", "libepoxy", "libffi", "libjpeg-turbo", "libpng", "libtiff", "llama.cpp", "llvm", "mesa",
-        "minizip-ng", "musl", "nodejs", "onetbb", "opencolorio", "openexr", "openimageio", "openjph", "opensubdiv",
-        "pango", "pcre2", "pixman", "postgresql", "pystring", "python", "vlc", "vulkan-loader", "vulkan-tools",
-        "wayland", "yaml-cpp"
+        "alsa-lib", "alsa-utils", "atk", "blender", "brotli", "cairo", "expat", "fmt", "fontconfig", "freetype2",
+        "fribidi", "gcc-libs", "gdk-pixbuf2", "glib2", "gtk3", "harfbuzz", "imath", "libdeflate", "libdrm",
+        "libepoxy", "libffi", "libjpeg-turbo", "libpng", "libtiff", "llama.cpp", "llvm", "mesa", "minizip-ng", "musl",
+        "nodejs", "onetbb", "opencolorio", "openexr", "openimageio", "openjph", "opensubdiv", "pango", "pcre2",
+        "pixman", "postgresql", "pystring", "python", "vlc", "vulkan-loader", "vulkan-tools", "wayland", "yaml-cpp"
       ],
-      "x86_64": ["aihex", "ailang", "aish-suggest", "aish-video", "aisum", "aivideo", "cef-shim", "nvidia"]
+      "x86_64": [
+        "aihex", "ailang", "aish-suggest", "aish-video", "aisum", "aivideo", "cef-shim", "ffmpeg-libs", "nvidia"
+      ]
     }
   }
 }
