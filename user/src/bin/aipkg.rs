@@ -48,6 +48,8 @@ macro_rules! eprintln {
 
 #[path = "../lib/dbsig.rs"]
 mod dbsig;
+#[path = "../lib/hooks.rs"]
+mod hooks;
 #[path = "../lib/http.rs"]
 mod http;
 #[path = "../lib/meter.rs"]
@@ -945,6 +947,7 @@ fn install(path: &str, explicit: bool, later: &[String], sum: Option<&str>) {
     if files.iter().any(|f| f.contains(".so")) {
         LIBS_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    hooks::note(&name, old.map(|(_, of)| &of[..]), Some(&files));
     undo::record(pkglog::Change { pkg: name.clone(), from: old_ver.clone(), to: Some(ver.clone()), file: kept, reason });
     // 新しい版の aios.conf を置いたあとで (options をそこから写す)
     if trying {
@@ -1175,6 +1178,8 @@ fn remove_with(names: &[String], check_deps: bool) {
         // 消すまえに pre_remove。post_remove は local を消すまえに、とっておいた中身で
         let saved = fs::read_to_string(&script).ok();
         run_script(&script, "pre_remove", &[ver]);
+        hooks::before_remove(name, files, &|p| db.values().any(|(d, _)| satisfies(d, p)));
+        hooks::note(name, Some(files), None);
         if files.iter().any(|f| is_unit(f)) {
             UNITS_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1914,6 +1919,13 @@ fn main() {
 fn finish() {
     reload_units();
     ldconfig();
+    {
+        let _whole = Whole::new();
+        hooks::after(|| {
+            let db = installed();
+            Box::new(move |p| db.values().any(|(d, _)| satisfies(d, p)))
+        });
+    }
     undo::tell();
     tell_trial();
     // 取ってこられなかったデータベースがあれば、ほかのことはしても、終わりの番号で知らせる

@@ -308,6 +308,35 @@ try:
     runs = json.loads(ap("log --json").rsplit("[", 1)[0])[:8]
     check("each its own run", (len({r["run"] for r in runs}), sorted(r["changes"][0]["pkg"] for r in runs)), (8, ["m%d" % i for i in range(8)]))
 
+    # パッケージの hook (user/src/lib/hooks.rs): 1 回に 1 度、終わりに。外すときの PreTransaction は消える前に
+    hook = "[Trigger]\nType = Path\n%sTarget = usr/share/h/*.x\n[Action]\nDescription = %s\nWhen = %sTransaction\nExec = /bin/sh -c '%s'\n%s"
+    ops = lambda *v: "".join("Operation = %s\n" % o for o in v)
+    log = "while read f; do echo %s $f >> /hook.log; done"
+    hk = pkg("hk", "1-1", {
+        "usr/share/libalpm/hooks/10-all.hook": hook % (ops("Install", "Upgrade", "Remove"), "Indexing", "Post", log % "post", "NeedsTargets\n"),
+        "usr/share/libalpm/hooks/20-gone.hook": hook % (ops("Remove"), "Cleaning", "Pre", "echo before /usr/share/h/*.x >> /hook.log", ""),
+        "usr/share/libalpm/hooks/30-missing.hook": "[Trigger]\nType = Path\nOperation = Install\nTarget = *\n[Action]\nWhen = PostTransaction\nExec = /usr/bin/nothing\n",
+        "usr/share/libalpm/hooks/40-off.hook": hook % (ops("Install"), "Off", "Post", "echo off >> /hook.log", ""),
+        "usr/share/libalpm/hooks/50-dep.hook": hook % (ops("Install"), "Dep", "Post", "echo dep >> /hook.log", "Depends = nobody\n"),
+        "usr/share/libalpm/hooks/60-bad.hook": hook % (ops("Upgrade"), "Bad", "Post", "exit 3", ""),
+    })
+    h1, h2, h3 = pkg("h", "1-1", {"usr/share/h/1.x": "1", "usr/share/h/1.y": "1"}), pkg("h", "2-1", {"usr/share/h/1.x": "2", "usr/share/h/2.x": "2"}), pkg("h3", "1-1", {"usr/share/h/3.x": "3"})
+    os.makedirs(R + "/etc/pacman.d/hooks")
+    os.symlink("/dev/null", R + "/etc/pacman.d/hooks/40-off.hook")
+
+    def hooks(line, **env):
+        write("hook.log", "")
+        o = ap(line, **env)
+        return o, read("hook.log").split("\n")[:-1]
+
+    repo(hk, h1, h3)
+    check("hooks: the package's own, in the same run", hooks("-Sy hk h h3"), lambda r: r[0].count(":: Indexing") == 1 and "warning" not in r[0] and r[1] == ["post usr/share/h/1.x", "post usr/share/h/3.x"])
+    repo(hk, h2, h3)
+    check("hooks: an upgrade, and one that fails", hooks("-Syu"), lambda r: r[1] == ["post usr/share/h/1.x", "post usr/share/h/2.x"] and "the hook 60-bad.hook failed" in r[0] and r[0].endswith("[0]"))
+    check("hooks: nothing to do", hooks("-Syu"), lambda r: "Indexing" not in r[0] and r[1] == [])
+    check("hooks: undo", hooks("undo"), lambda r: r[1] == ["post usr/share/h/1.x", "post usr/share/h/2.x"])
+    check("hooks: removing, before and after", hooks("-R h"), lambda r: r[1] == ["before /usr/share/h/1.x /usr/share/h/3.x", "post usr/share/h/1.x"])
+
     # 電源が切れて、終わりの行が書きかけ
     with open(R + "/var/log/aipkg.log", "a") as f:
         f.write('{"t":1,"run":99')

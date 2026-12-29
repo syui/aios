@@ -180,6 +180,10 @@ user/src/bin/aipkg.rs。形は pacman と同じ (`ap --help`)。版のくらべ�
 - 上げるときは、新しい版の印 (`/var/lib/aipkg/local/NAME-VER/desc`) を書いてから、古い版だけのファイルと印を消す。途中で電源が
   切れても、入っていないことにはならない
 - パッケージのファイルは root のものになる。setuid と setgid のものだけは、パッケージの言う持ち主に (setgid tty の `write` など)
+- パッケージの hook (pacman の `/usr/share/libalpm/hooks/*.hook` と `/etc/pacman.d/hooks/`) を、1 回の変化の終わりに 1 度だけ動かす
+  (user/src/lib/hooks.rs。外すときの PreTransaction は、hook ごと消える前に)。Arch の GTK の設定、画像の種類、アイコンの一覧は
+  これで作られる。ないと、GTK のプログラムはファイルを選ぶ窓を出したところで落ちる。Exec のプログラムがなければ、とばす。しくじっても、
+  入れたものはそのまま。同じ名前を `/etc/pacman.d/hooks/` で `/dev/null` へのリンクにすると止まる。確かめかた: `test/apundo.py`
 - `-Sy` や `-Syu` で取ってこられないデータベースがあれば、ほかのことはして、終わりの番号を 1 にする
 
 ## aios.db の署名
