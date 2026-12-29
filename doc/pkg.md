@@ -246,7 +246,10 @@ aarch64 とちがうところ:
   openssl、libevent、fuse3 は x86_64 では `NAME-static` という名前にして、両方入れられるようにしてある (PKGBUILD の 1 行。c_deps と
   mkrootfs.sh と fetchpkg.sh は元の名前でも探す)。依存に書くときは `NAME-static` (Arch の共有ライブラリのほうが来ないように)
 - x86_64 には musl のパッケージがない (共有ライブラリのものは glibc)。なので作るのは静的なものだけ: meson_cross と cmake_cross も
-  musl を広げない (fuse3 は静的な libfuse3.a と fusermount3)。mesa、gtk3、firefox、blender のような共有ライブラリのものは作らない
+  musl を広げない (fuse3 は静的な libfuse3.a と fusermount3)。mesa、gtk3、blender のような共有ライブラリのものは作らない。firefox だけは
+  glibc で作る (Arch のものは ffmpeg から util-linux、shadow まで連れてきて、base とぶつかる。こちらは Arch の gtk3 と alsa-lib だけ)。
+  Arch の clang、rust、gtk3 を入れた部屋で `CARCH=x86_64 FIREFOX_JOBS=N bin/mkpkg.sh pkg/c/firefox` (10 個で 42 分)。
+  H.264 の動画は、ffmpeg がないので見られない (VP9、AV1、Opus、MP3 は見られる)
 - **Rust** (`ap -S cargo base-devel`): aarch64 と同じ公式の musl のもの (rustc cargo rustfmt clippy、カーネルと UEFI の rust-std、
   rust-src) を /opt/rust に入れ、/usr/bin にリンクする。動かすのは Arch の `musl` のローダーと、`libunwind-musl` (zig で作った
   musl 用の libgcc_s.so.1。Arch の `libunwind` は、gstreamer などが使う別のもの)。/usr/lib の libgcc_s.so.1 は glibc のものなので、`/etc/ld-musl-x86_64.path` で、musl のローダーは /opt/c/lib だけを
