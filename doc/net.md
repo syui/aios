@@ -721,7 +721,8 @@ Linux の新しい netns と同じ: 口は lo だけで、はじめは DOWN (`fl
 - AF_UNIX の /proc/net/unix も、その NET のものだけ
 - 変えてよいのは、その NET を作れた人 (ユーザーの namespace の中か no_new_privs: Linux の ns_capable(CAP_NET_ADMIN)) と、
   はじめのユーザーの namespace の CAP_NET_ADMIN (root の unshare -n)。中で
-  変えられるのは lo の UP / DOWN だけ (番地や道を足すのは EOPNOTSUPP: aios の番地と道の表はまだ 1 つ)
+  変えられるのは lo の UP / DOWN と、UP にする前に 127.0.0.1/8 を置くこと (RTM_NEWADDR。bwrap --unshare-net はこの順。
+  `test/lofirst.c`) だけ (ほかの番地や道を足すのは EOPNOTSUPP: aios の番地と道の表はまだ 1 つ)
 - はじめの NET でも: SIOCGIFTXQLEN (lo も eth0 も 1000)、SIOCSIFFLAGS と RTM_NEWLINK (root。いまと同じならよく、DOWN には
   できない: EOPNOTSUPP)、/proc/net/arp (IPv4 の近所)
 - aibox の `--no-net` は lo を UP にしてから CMD を動かす

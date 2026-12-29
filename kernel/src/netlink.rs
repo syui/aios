@@ -832,12 +832,12 @@ fn route_msg(msg: &[u8], typ: u16, dump: bool, nlflags: u16, me: u32, strict: bo
     if kind != 2 && !crate::ns::net_admin() {
         return -EPERM;
     }
-    // 分けた NET の中で変えられるのは lo の UP / DOWN だけ (番地や道は、aios ではまだ NET ごとにない)
-    if kind != 2 && typ != RTM_NEWLINK && crate::ns::net().is_some() {
-        return -EOPNOTSUPP;
-    }
     let seq = u32::from_le_bytes(msg[8..12].try_into().unwrap());
     let family = body[0];
+    // 分けた NET の中で変えられるのは lo だけ: UP / DOWN と、その番地を先に置くこと (ほかの番地や道は、aios ではまだ NET ごとにない)
+    if kind != 2 && typ != RTM_NEWLINK && crate::ns::net().is_some() {
+        return if typ == RTM_NEWADDR && family == AF_INET { new_lo_addr4(body, nlflags) } else { -EOPNOTSUPP };
+    }
     match (typ, dump) {
         (RTM_GETLINK, true) => {
             let mut d = Vec::new();
@@ -2570,6 +2570,27 @@ fn new_addr4(body: &[u8], nlflags: u16, seq: u32, me: u32) -> i64 {
     }
     snapshot();
     0
+}
+
+/// 分けた NET の中の ip addr add 127.0.0.1/8 dev lo: lo を UP にする前に置ける (bwrap --unshare-net はこの順。UP にすれば、なくても
+/// できる)。もうあれば new_addr4 と同じ
+fn new_lo_addr4(body: &[u8], nlflags: u16) -> i64 {
+    let a = match addr4_attrs(body) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let Some(lv) = a.get(&IFA_LOCAL).filter(|_| body[1] <= 32) else { return crate::why::inval() };
+    if i32::from_le_bytes(body[4..8].try_into().unwrap()) != LO_INDEX {
+        return -ENODEV;
+    }
+    let lo = u32::from_be_bytes([127, 0, 0, 1]);
+    if be32(lv) != lo || a.get(&IFA_ADDRESS).is_some_and(|v| be32(v) != lo) || body[1] != 8 || a.contains_key(&IFA_CACHEINFO) {
+        return -EOPNOTSUPP;
+    }
+    if !view_addrs().is_empty() {
+        return if nlflags & NLM_F_EXCL != 0 || nlflags & NLM_F_REPLACE == 0 { -EEXIST } else { 0 };
+    }
+    crate::ns::give_lo().map_or_else(|e| e, |()| 0)
 }
 
 /// ip addr del (inet_rtm_deladdr): 口がなければ ENODEV。口の番地を順に見て、IFA_LOCAL、IFA_LABEL、IFA_ADDRESS (と

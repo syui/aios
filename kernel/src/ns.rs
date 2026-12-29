@@ -100,7 +100,7 @@ pub fn register_net_gone(f: fn(u64)) {
     NET_GONE.set(Some(f));
 }
 
-/// 分けた NET の lo: New ははじめ (DOWN、番地なし)、Up、Down は UP のあと DOWN (127.0.0.1/8 と local の道は残る)
+/// 分けた NET の lo: New ははじめ (DOWN、番地なし)、Up、Down は UP のあと DOWN か、番地だけ先に置いたもの (127.0.0.1/8 と local の道がある)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lo {
     New,
@@ -150,6 +150,15 @@ pub fn set_lo(up: bool) -> Result<(), i64> {
         (false, _) => Lo::Down,
     };
     LO.get().insert(id, next);
+    Ok(())
+}
+
+/// いまのプロセスの分けた NET の lo に、UP にする前に 127.0.0.1/8 を置く (New のときだけ)
+pub fn give_lo() -> Result<(), i64> {
+    let id = net().ok_or(-95)?; // EOPNOTSUPP
+    if lo_state(id) == Lo::New {
+        LO.get().insert(id, Lo::Down);
+    }
     Ok(())
 }
 
