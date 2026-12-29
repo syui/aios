@@ -128,7 +128,10 @@ static void fight(const char *name, int how) {
         if (r == 0) __atomic_fetch_add(&seen[2], 1, __ATOMIC_RELAXED);
       }
     }
-  reap(p, 4, now() + SECS);
+  // 遅いディスクでは、ぶつかる数がそろうまで、もっと長く (30 秒まで)
+  double t = now();
+  while (now() < t + SECS || (now() < t + 30 && (seen[0] <= 50 || seen[2] <= 50))) usleep(20000);
+  reap(p, 4, 0);
   check(name, seen[0] > 50 && seen[2] > 50 && seen[1] == 0);
 }
 

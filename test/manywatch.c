@@ -82,7 +82,16 @@ static void same(int in, int n, double *lease, double *gone) {
 
 int main(int argc, char **argv) {
     struct rlimit r;
-    getrlimit(RLIMIT_NOFILE, &r), r.rlim_cur = r.rlim_max < 70000 ? r.rlim_max : 70000, setrlimit(RLIMIT_NOFILE, &r);
+    // 開ける数は、上限 (RLIMIT_NOFILE) と、1 人が持てる fd の数 (fs.nr_open。aios は 65536) の小さいほうまで
+    unsigned long open_max = 70000;
+    FILE *nr = fopen("/proc/sys/fs/nr_open", "r");
+    if (nr) {
+        unsigned long v;
+        if (fscanf(nr, "%lu", &v) == 1 && v < open_max)
+            open_max = v;
+        fclose(nr);
+    }
+    getrlimit(RLIMIT_NOFILE, &r), r.rlim_cur = r.rlim_max < open_max ? r.rlim_max : open_max, setrlimit(RLIMIT_NOFILE, &r);
     int most = r.rlim_cur < FILES + 100 ? (int)r.rlim_cur - 100 : FILES;
     struct cost few, many;
     signal(SIGIO, SIG_IGN);
