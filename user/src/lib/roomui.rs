@@ -159,6 +159,9 @@ fn run() -> R<()> {
             let (back, fore) = if here { (if *row == Row::Outside { 0xe6eaf4 } else { CYAN }, panel::ON_ACCENT) } else { (0x3a4152, panel::FG) };
             p.image.round(Rect { x: r.x + 8, y: mid - 13, w: 26, h: 26 }, 13, back, 255);
             p.icon(icon, r.x + 21, mid, 15.0, fore);
+            if here {
+                p.name(Rect { x: r.x + 8, y: mid - 13, w: 26, h: 26 }, "in use");
+            }
             let w = if state.is_empty() { 0 } else { p.text.width(state, panel::SMALL) + 10 };
             if matches!(row, Row::Name(_)) {
                 p.image.round(Rect { x: r.x + 40, y: r.y + 5, w: r.w - 48, h: r.h - 10 }, 6, panel::FILL, 255);

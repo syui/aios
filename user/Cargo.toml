@@ -6,8 +6,8 @@ repository = "https://git.syui.ai/ai/os"
 publish = false
 
 [dependencies]
-aikit-date = { git = "https://git.syui.ai/ai/kit", rev = "e21ee3dedff7" }
-aikit-window = { git = "https://git.syui.ai/ai/kit", rev = "e21ee3dedff7", features = ["emoji"] }
+aikit-date = { git = "https://git.syui.ai/ai/kit", rev = "a873c557ec1e" }
+aikit-window = { git = "https://git.syui.ai/ai/kit", rev = "a873c557ec1e", features = ["emoji"] }
 libc = "0.2"
 rustc-demangle = "0.1"
 gimli = { version = "0.34", default-features = false, features = ["read"] }
