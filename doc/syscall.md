@@ -115,7 +115,7 @@ PR_GET_AUXV は exec で積んだ auxv (/proc/self/auxv と同じ)。prctl の�
 - MDWE (Memory-Deny-Write-Execute。systemd の MemoryDenyWriteExecute): つけると、書けて実行もできるメモリを作らせない。mmap と
   shmat は書けて実行もできる写しを、mprotect はそれと、実行できなかったところを実行できるようにするのを断る (EACCES。前の領域までは
   変わる: vm.rs の mdwe_in)。一度つけたら変えられず (EPERM)、fork と exec で受けつぐ (NO_INHERIT なら受けつがない)。書けて実行も
-  できるセグメントのあるプログラムは、exec すると SIGSEGV (Linux の elf_load と同じ)。大きなロックなしの mmap は通らない。test/mdwe.c
+  できるセグメントのあるプログラムは、exec すると SIGSEGV (Linux の elf_load と同じ。無視していても)。大きなロックなしの mmap は通らない。test/mdwe.c
 - SYSCALL_USER_DISPATCH (x86_64 だけ。ほかは Linux と同じく EINVAL): スレッドのシステムコールを動かさずに SIGSYS で返す (sud.rs)。Wine が
   Windows のプログラムのじかのシステムコールに答える口。呼んだ番地が決めた範囲の中か、selector の 1 バイトが 0 なら、ふつうに動かす
   (大きなロックなしの道のまま)。ptrace、seccomp、監査より先で、横取りしたものはどれにも見えない。fork と exec ではずれる。ptrace の
@@ -475,7 +475,8 @@ memfd の封 (tmpfs.rs の add_seals、Linux の mm/memfd.c): 書ける (mprotec
   空いていなければいつもの場所 (syscall.rs の pick_area)。MAP_32BIT (x86_64) は 1 GiB から 2 GiB のあいだの空き
   (vm.rs の low_area。なければ ENOMEM)
 - 決まった場所 (MAP_FIXED、shmat、MREMAP_FIXED: fixed_ok): 番地の終わりをこえれば ENOMEM、そろっていなければ EINVAL、
-  vm.mmap_min_addr より下は CAP_SYS_RAWIO がなければ EPERM (Linux の cap_mmap_addr)
+  vm.mmap_min_addr より下は CAP_SYS_RAWIO がなければ EPERM (Linux の cap_mmap_addr)。ELF のセグメントも同じで (exec.rs の
+  load_elf)、そこに置くプログラムは exec すると SIGSEGV
 - munmap (unmap_range): 番地の終わりをこえる長さは EINVAL
 - mremap (sys_mremap): たしかめる順は Linux 6.18 の do_mremap と同じ。動かすのは vm.rs の move_area: 行き先の表を先に作り、
   もうあるページは PTE ごと移すので写さない (スワップへ出したものも)。ファイルと位置、共有か、mlock はそのまま。

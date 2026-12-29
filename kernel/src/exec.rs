@@ -347,7 +347,10 @@ fn exec_depth(
     let per_clear = ((setuid.is_some() || setgid.is_some()) && !keep) || caps.gained;
     let lay = crate::aslr::layout(crate::proc::try_current().map_or(0, |p| p.exec_personality(per_clear)));
     let mut pt = PageTable::new().ok_or(-ENOMEM)?;
-    let main = load_elf(&mut pt, &file, &ino, size, lay.pie, (&exe, &at), Some(&head[..n]))?;
+    let rawio = c.ns.user.is_none() && caps.eff >> crate::cred::CAP_SYS_RAWIO & 1 != 0;
+    let main = load_elf(&mut pt, &file, &ino, size, lay.pie, (&exe, &at), Some(&head[..n]), rawio)?;
+    // Linux は戻れないところの先で写すので、exec は成功し、新しいプログラムが SIGSEGV で終わる
+    bprm.fatal |= main.low;
     let brk = main.end + lay.brk_gap;
     let mut held = alloc::vec![file];
     // 動的リンク: インタプリタ (ld.so) も読み、そちらから始める
@@ -361,7 +364,8 @@ fn exec_depth(
             let im = iino.meta();
             nondump |= !crate::cred::current().may(&im, crate::cred::R, false);
             let isize = im.size as usize;
-            let i = load_elf(&mut pt, &ifile, &iino, isize, lay.interp, (&ipath, &iat), None)?;
+            let i = load_elf(&mut pt, &ifile, &iino, isize, lay.interp, (&ipath, &iat), None, rawio)?;
+            bprm.fatal |= i.low;
             crate::vfs::file_accessed(&iino, &ipath, 0);
             if i.interp.is_some() {
                 return Err(-ENOEXEC);
@@ -495,11 +499,13 @@ struct Loaded {
     interp: Option<String>,
     /// PT_GNU_PROPERTY の (場所, 大きさ) (read_prop)
     prop: Option<(usize, usize)>,
+    /// 番地 0 の近く (vm.mmap_min_addr より下) に置くセグメントがあったので、写さなかった
+    low: bool,
 }
 
 /// ino の ELF の PT_LOAD を pt に置く。ET_DYN なら base をずらして (いちばん低いところが base に来る)。f は exec_open で
 /// 開いた口 (ヘッダを読むのは kread: Linux の elf_read)。head は exec が読んだ頭 (はじめのプログラム: Linux の bprm->buf。
-/// ELF のヘッダは読みなおさない)。None (インタプリタ) なら読む
+/// ELF のヘッダは読みなおさない)。None (インタプリタ) なら読む。rawio は、新しいプログラムが CAP_SYS_RAWIO を持つか
 #[allow(clippy::too_many_arguments)]
 fn load_elf(
     pt: &mut PageTable,
@@ -509,6 +515,7 @@ fn load_elf(
     base: usize,
     (path, at): (&str, &Rc<Spot>),
     head: Option<&[u8]>,
+    rawio: bool,
 ) -> Result<Loaded, i64> {
     let mut ehdr = [0u8; 64];
     let got = match head {
@@ -552,6 +559,7 @@ fn load_elf(
     let mut dynamic = None;
     let mut loads = Vec::new();
     let mut whole = true;
+    let mut low = false;
     let ver = crate::vm::file_ver(ino);
     for i in 0..phnum {
         let ph = ph(i);
@@ -595,6 +603,11 @@ fn load_elf(
         if (va - start) > off {
             return Err(-ENOEXEC);
         }
+        // mmap と同じく、番地 0 の近くには置かせない (syscall::fixed_ok)
+        if start < crate::vm::MMAP_MIN_ADDR.load(core::sync::atomic::Ordering::Relaxed) && !rawio {
+            low = true;
+            continue;
+        }
         if pt.find(start).is_none() && pt.find(seg_end - 1).is_none() {
             // ふつう: ページはファイルから、触れたときに読む (filesz の先は 0)
             let back = Backing::File { ino: ino.clone(), off: off - (va - start), fend: va + filesz, ver };
@@ -631,5 +644,5 @@ fn load_elf(
     if let (Some(d), None, true, true, ET_DYN) = (dynamic, &interp, head.is_some(), whole, etype) {
         crate::reloc::attach(pt, ino, &loads, d, bias);
     }
-    Ok(Loaded { entry: u64_at(elf, 24) + bias, bias, phdr_va, phentsize, phnum, end, interp, prop })
+    Ok(Loaded { entry: u64_at(elf, 24) + bias, bias, phdr_va, phentsize, phnum, end, interp, prop, low })
 }

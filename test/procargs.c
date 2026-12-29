@@ -1,8 +1,10 @@
 // システムコールの引数の端: munmap の長さ、prctl(PR_SET_NAME) の短い名前、fd がいっぱいのときの CLONE_PIDFD、waitid の
-// 待たない pidfd と si_uid、同じセッションへの SIGCONT、#! の行の形、mmap の場所の頼みと MAP_32BIT と mmap_min_addr、
+// 待たない pidfd と si_uid、同じセッションへの SIGCONT、#! の行の形、mmap の場所の頼みと MAP_32BIT と mmap_min_addr
+// (ELF のセグメントも)、PR_SET_MDWE と書けて実行もできる ELF、
 // MADV_POPULATE_*、そろっていない排他の読み (aarch64)。root で動かすと、uid を変えるものも見る
 // gcc -O2 -static -o procargs test/procargs.c (Linux でも通る)
 #define _GNU_SOURCE
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -277,12 +279,65 @@ static void exclusive(void) {
 }
 #endif
 
+// 番地 va に、読み書き実行のできるセグメントを 1 つ置き、42 で終わるだけの ELF (ET_EXEC) を作って開く
+static int tiny(const char *dir, unsigned long va) {
+#ifdef __aarch64__
+  const uint32_t code[] = {0xd2800540, 0xd2800ba8, 0xd4000001};  // mov x0, #42; mov x8, #93; svc #0
+  const int em = EM_AARCH64;
+#else
+  const uint8_t code[] = {0xbf, 42, 0, 0, 0, 0xb8, 60, 0, 0, 0, 0x0f, 0x05};  // mov $42, %edi; mov $60, %eax; syscall
+  const int em = EM_X86_64;
+#endif
+  struct { Elf64_Ehdr e; Elf64_Phdr p; char code[sizeof code]; } x = {
+    .e = {.e_ident = "\177ELF\2\1\1", .e_type = ET_EXEC, .e_machine = em, .e_version = 1, .e_entry = va + sizeof x.e + sizeof x.p,
+          .e_phoff = sizeof x.e, .e_ehsize = sizeof x.e, .e_phentsize = sizeof x.p, .e_phnum = 1},
+    .p = {.p_type = PT_LOAD, .p_flags = PF_R | PF_W | PF_X, .p_vaddr = va, .p_paddr = va, .p_filesz = sizeof x, .p_memsz = sizeof x, .p_align = 4096}};
+  memcpy(x.code, code, sizeof code);
+  char p[300];
+  snprintf(p, sizeof p, "%s/pa.elf.%d", dir, getpid());
+  int f = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+  if (f < 0 || write(f, &x, sizeof x) != sizeof x) perror(p);
+  close(f);
+  f = open(p, O_RDONLY | O_CLOEXEC);
+  unlink(p);
+  return f;
+}
+// それを、ふつうの人が動かす。終わりかた (シグナルなら 1000 + その番号)
+static int run_tiny(int f, int mdwe) {
+  int st;
+  pid_t k = fork();
+  if (!k) {
+    signal(SIGSEGV, mdwe ? SIG_IGN : SIG_DFL);
+    if (!geteuid() && setresuid(1234, 1234, 1234)) _exit(1);
+    if (mdwe && prctl(65 /* PR_SET_MDWE */, 1, 0, 0, 0)) _exit(2);
+    char *none[] = {"tiny", NULL};
+    syscall(SYS_execveat, f, "", none, none + 1, AT_EMPTY_PATH);
+    _exit(3);
+  }
+  waitpid(k, &st, 0);
+  close(f);
+  return WIFSIGNALED(st) ? 1000 + WTERMSIG(st) : WEXITSTATUS(st);
+}
+static void low_elf(const char *dir) {
+  char t[32] = "";
+  int f = open("/proc/sys/vm/mmap_min_addr", O_RDONLY);
+  if (f >= 0 && read(f, t, 31) > 0) close(f);
+  long min = atol(t);
+  ok("ELF at mmap_min_addr", run_tiny(tiny(dir, min ? min : 4096), 0) == 42);
+  // exec は戻らず、新しいプログラムが SIGSEGV で終わる
+  if (min) ok("ELF at address 0", run_tiny(tiny(dir, 0), 0) == 1000 + SIGSEGV);
+  if (min > 4096) ok("ELF just below mmap_min_addr", run_tiny(tiny(dir, min - 4096), 0) == 1000 + SIGSEGV);
+  // SIGSEGV を無視していても、止められない
+  ok("MDWE: ELF that is writable and executable", run_tiny(tiny(dir, 0x400000), 1) == 1000 + SIGSEGV);
+}
+
 int main(int c, char **v) {
   const char *dir = c > 1 ? v[1] : "/tmp";
   memory(dir);
   name();
   pidfds();
   shebang(dir);
+  low_elf(dir);
 #ifdef __aarch64__
   exclusive();
 #endif

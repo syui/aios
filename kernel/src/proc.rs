@@ -5025,8 +5025,9 @@ fn finish_exec(p: &mut Proc, mut img: Image, comm: &str) {
     if p.cred.euid != old_euid || p.cred.egid != old_egid || p.cred.fsuid != old_fsuid || p.cred.fsgid != old_fsgid {
         p.pdeath_signal = 0;
     }
+    // 無視やブロックを受けついでいても終わる (Linux の bprm_execve の force_fatal_sig)
     if fatal {
-        crate::signal::send_thread(p, crate::signal::SIGSEGV, crate::signal::SigInfo::from(crate::signal::SI_KERNEL));
+        crate::signal::force_exit(crate::signal::SIGSEGV);
     }
     p.pt().activate();
     crate::smp::set_user_pt(p.pt() as *const crate::vm::PageTable as usize);
@@ -5045,7 +5046,7 @@ fn finish_exec(p: &mut Proc, mut img: Image, comm: &str) {
     } else if p.own_files().is_ok() {
         true
     } else {
-        crate::signal::send_thread(p, crate::signal::SIGSEGV, crate::signal::SigInfo::from(crate::signal::SI_KERNEL));
+        crate::signal::force_exit(crate::signal::SIGSEGV);
         false
     };
     // 大きい番号から閉じる (Linux 7.4 の close_cloexec_files。filp_close の f_op->flush: FUSE の FLUSH)
