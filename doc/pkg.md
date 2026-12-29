@@ -257,6 +257,10 @@ aarch64 とちがうところ:
 - **firefox**: Arch の gtk3 と alsa-lib だけを使う。
   Arch の clang、rust、gtk3 を入れた部屋で `CARCH=x86_64 FIREFOX_JOBS=N bin/mkpkg.sh pkg/c/firefox` (10 個で 42 分)。
   H.264 と AAC は `ap -S ffmpeg-libs` で (VP9、AV1、Opus、MP3 は、なくても)
+- **blender**: Wayland だけ。絵は Vulkan と OpenGL、Cycles は CPU (Embree)。Arch のものは 245 個 (4.6 GB) を連れてくるので、USD、
+  OSL、Intel と AMD の計算のライブラリは使わない (入れるものと入れないものは PKGBUILD の頭に)。作る部屋は `aibox new --uname linux NAME` で、
+  `/etc/aipkg.conf` の NoExtract から usr/include と usr/lib の行を外し (外さないと、ヘッダーも libgcc.a もない)、PKGBUILD の depends と
+  makedepends、`acl` を入れ、Arch の libarchive から `usr/lib/libarchive.so*` だけを広げる (Arch の cmake が使う。aios の libarchive は静的)
 - **Rust** (`ap -S cargo base-devel`): aarch64 と同じ公式の musl のもの (rustc cargo rustfmt clippy、カーネルと UEFI の rust-std、
   rust-src) を /opt/rust に入れ、/usr/bin にリンクする。動かすのは Arch の `musl` のローダーと、`libunwind-musl` (zig で作った
   musl 用の libgcc_s.so.1。Arch の `libunwind` は、gstreamer などが使う別のもの)。/usr/lib の libgcc_s.so.1 は glibc のものなので、`/etc/ld-musl-x86_64.path` で、musl のローダーは /opt/c/lib だけを

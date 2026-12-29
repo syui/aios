@@ -229,11 +229,11 @@
     },
     "only": {
       "aarch64": [
-        "alsa-lib", "alsa-utils", "atk", "blender", "brotli", "cairo", "expat", "fmt", "fontconfig", "freetype2",
-        "fribidi", "gcc-libs", "gdk-pixbuf2", "glib2", "gtk3", "harfbuzz", "imath", "libdeflate", "libdrm",
-        "libepoxy", "libffi", "libjpeg-turbo", "libpng", "libtiff", "llama.cpp", "llvm", "mesa", "minizip-ng", "musl",
-        "nodejs", "onetbb", "opencolorio", "openexr", "openimageio", "openjph", "opensubdiv", "pango", "pcre2",
-        "pixman", "postgresql", "pystring", "python", "vlc", "vulkan-loader", "vulkan-tools", "wayland", "yaml-cpp"
+        "alsa-lib", "alsa-utils", "atk", "brotli", "cairo", "expat", "fmt", "fontconfig", "freetype2", "fribidi",
+        "gcc-libs", "gdk-pixbuf2", "glib2", "gtk3", "harfbuzz", "imath", "libdeflate", "libdrm", "libepoxy", "libffi",
+        "libjpeg-turbo", "libpng", "libtiff", "llama.cpp", "llvm", "mesa", "minizip-ng", "musl", "nodejs", "onetbb",
+        "opencolorio", "openexr", "openimageio", "openjph", "opensubdiv", "pango", "pcre2", "pixman", "postgresql",
+        "pystring", "python", "vlc", "vulkan-loader", "vulkan-tools", "wayland", "yaml-cpp"
       ],
       "x86_64": [
         "aihex", "ailang", "aish-suggest", "aish-video", "aisum", "aivideo", "cef-shim", "ffmpeg-libs", "nvidia"
