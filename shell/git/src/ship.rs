@@ -57,7 +57,7 @@ fn under(paths: &[String], file: &str) -> bool {
 }
 
 /// 動いているか。終わって片づけられていないもの (ゾンビ: /proc/PID/stat の状態が Z か X) は終わったとみる
-fn alive(pid: u64) -> bool {
+pub fn alive(pid: u64) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", pid)) else { return false };
     // "PID (名前) 状態 ...": 名前に ) があってもよいように、最後の ) のあと
     let state = stat.rsplit_once(')').and_then(|(_, rest)| rest.trim_start().chars().next());
@@ -65,7 +65,7 @@ fn alive(pid: u64) -> bool {
 }
 
 /// 終わりの数行 (色を消して)
-fn tail(log: &str, n: usize) -> String {
+pub fn tail(log: &str, n: usize) -> String {
     let t = std::fs::read_to_string(log).unwrap_or_default();
     let lines: Vec<&str> = t.lines().filter(|l| !l.trim().is_empty()).collect();
     lines[lines.len().saturating_sub(n)..].iter().map(|l| format!("  {}\n", l.chars().take(200).collect::<String>())).collect()

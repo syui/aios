@@ -4,6 +4,7 @@
 //        ちがうもの、remote のほうが進んでいるものは problems に
 //   ci   push したコミットの GitHub Actions を待つ (1 回に 50 秒まで)。落ちたらどの job のどの step か
 //   ship git のたしかめ → push (とミラー) → publish か CI 待ち (ship.rs)
+//   review 変えたところを、まっさらな目の Claude に見てもらう (review.rs)
 // クラウドの環境の git は Claude の名前と SSH の鍵で署名する設定なので、気づかずに push すると署名しなおして
 // force push することになる (2026-10-30)。push の前にこれで見る
 use aish_plugin::Ty::*;
@@ -11,6 +12,7 @@ use aish_plugin::{Arg, Spec, Tool, Value, arg, error, json, s};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod review;
 mod ship;
 
 const GIT: &[Arg] = &[
@@ -35,6 +37,13 @@ const MAX_MS: u64 = 50_000;
 const POLL: Duration = Duration::from_secs(15);
 
 fn main() {
+    // うしろの仕事 (review が自分をこう起こす)
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [cmd, dir] = &args[..]
+        && cmd == "review"
+    {
+        return review::work(std::path::Path::new(dir));
+    }
     let spec = Spec {
         name: "git",
         hooks: &[],
@@ -58,12 +67,19 @@ fn main() {
                 args: ship::SHIP,
                 ro: false,
             },
+            Tool {
+                name: "review",
+                desc: "変えたところ (既定: commit していない変更。なければ HEAD) を、まっさらな目の Claude に見てもらい、本物のバグだけを番号つきで: 重さ、path:line、どうすると起きるか、何が起きるか、直しかた。見かた (流れ、ロック、害) ごとに claude を 1 つ、いっしょに動かし、もう 1 つが候補をソースで確かめて、まちがいを落とす。リポジトリの決まり (test/review/) も読む。テストで見つけにくい変更 (ロック、メモリ、ファイルシステム、権限) を commit や push する前に。数分と Claude の使用量がかかるので、小さな変更には使わない。1 回に 50 秒まで。まだなら running: true なので、もう一度呼ぶと続き。同じ変更の 2 度目は、とってある答え。ソースは変えない。{done, ok, findings}",
+                args: review::REVIEW,
+                ro: false,
+            },
         ],
     };
     aish_plugin::run(spec, |ev, v| match ev {
         "tool" if s(v, "name") == "git" => state(v),
         "tool" if s(v, "name") == "ci" => ci(v),
         "tool" if s(v, "name") == "ship" => ship::ship(v),
+        "tool" if s(v, "name") == "review" => review::review(v),
         "tool" => error(format!("{}: no such tool", s(v, "name"))),
         _ => json!({}),
     });

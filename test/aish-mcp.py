@@ -115,7 +115,8 @@ t = tool('run', {'cmd': "cd %s; f=$(printf 'n\\351'); echo in > \"$f\"; cat n?; 
 check('a name that is not UTF-8', t.startswith('in\nthere\n'), t)
 # run の中の plugin NAME でツールが増えたら tools/list_changed を知らせる (答えのあとなので、次の答えまでに notes に入る)
 n0 = notes.count('notifications/tools/list_changed')
-tool('run', {'cmd': 'plugin aish-fetch; plugin aish-git'})
+# PATH のはじめに、review のための、にせの claude の置き場 (プラグインの環境は、起こされたときのもの)
+tool('run', {'cmd': 'export PATH=%s/fake:$PATH AISH_REVIEW_GAP_MS=100; plugin aish-fetch; plugin aish-git' % work})
 tool('check', {})
 check('plugin load notifies', notes.count('notifications/tools/list_changed') == n0 + 1, str(notes))
 # fetch: file と file:// の url。JSON の道 (path) と fields (配列の 1 つずつを 1 行に)
@@ -131,6 +132,51 @@ subprocess.run('git init -q --bare r.git && git clone -q r.git w 2>/dev/null && 
                shell=True, cwd=work, check=True)
 t = tool('git', {'dir': work + '/w'})
 check('git state', 'ahead 1' in t and 'not pushed (1)' in t and 'committed by ai <c@x>' in t and '"ok":false' in t, t)
+# review: にせの claude (見る人は 1 つずつ候補を出し、確かめる人は 1 つ目を本物、残りをまちがいに) で、はじめから答えまで。
+# 見せる写しは、変更のあとのソース (新しいファイルも、.git はなし)。リポジトリには何も書かない。同じ変更の 2 度目は、聞かずに同じ答え
+os.makedirs(work + '/fake')
+open(work + '/fake/claude', 'w').write(r'''#!/usr/bin/env python3
+import json, os, sys, time
+a = sys.argv
+sys_md, ask = open(a[a.index('--system-prompt-file') + 1]).read(), sys.stdin.read()
+log = os.path.dirname(os.path.abspath(__file__)) + '/log'
+open(log, 'a').write(json.dumps({'src': sorted(os.listdir('.')), 'b': open('b').read(), 'sys': sys_md, 'ask': ask, 'usd': a[a.index('--max-budget-usd') + 1]}) + '\n')
+f = {'path': 'b', 'line': 1, 'severity': 'Low', 'title': 'T', 'how': 'H', 'what': 'W', 'proof': 'b:1'}
+if '# 候補' in ask:
+    n = ask.count('\n## ')
+    fs = [dict(f, real=i == 0, severity='High', title='J%d' % i, fix='F', why='' if i == 0 else 'guarded') for i in range(n)]
+elif 'BROKEN' in ask:
+    sys.exit('no quota')
+else:
+    time.sleep(1)
+    fs = [f]
+print(json.dumps({'subtype': 'success', 'total_cost_usd': 0.25, 'structured_output': {'findings': fs}}))
+''')
+os.chmod(work + '/fake/claude', 0o755)
+for n, body in {'look/one.md': 'LOOK-ONE', 'look/two.md': 'LOOK-TWO', 'about.md': 'ABOUT', 'judge.md': 'SEVERITY', 'rules/b.md': 'paths: b\nRULE-B', 'rules/z.md': 'paths: z/\nRULE-Z'}.items():
+    os.makedirs(os.path.dirname(work + '/w/test/review/' + n), exist_ok=True)
+    open(work + '/w/test/review/' + n, 'w').write(body + '\n')
+subprocess.run('git add test && git -c user.email=ai@x commit -q -m papers && echo B2 > b && echo new > c', shell=True, cwd=work + '/w', check=True)
+state = lambda: subprocess.run('git status --porcelain -uall; git count-objects -v; sha256sum .git/index', shell=True, cwd=work + '/w', capture_output=True, text=True).stdout
+before = state()
+t = tool('review', {'dir': work + '/w', 'usd': 6, 'wait_ms': 100})
+check('review goes on in the back', '"running":true' in t and 'work uncommitted changes (with new files: c)' in t and 'rules: b' in t, t)
+open(work + '/w/b', 'w').write('B3\n')
+t = tool('review', {'dir': work + '/w'})
+check('review answer', '1 finding(s), 1 dropped as wrong' in t and '1 [High] b:1: J0\n    how: H\n    then: W\n    fix: F\n- dropped b:1: J1 (guarded)' in t and '"ok":false' in t and '$0.75' in t, t)
+seen = [json.loads(l) for l in open(work + '/fake/log')]
+check('review shows the change as it was, and the rules it hits', len(seen) == 3 and all(x['src'] == ['a', 'b', 'c', 'test'] and x['b'] == 'B2\n' and 'RULE-B' in x['sys'] and 'RULE-Z' not in x['sys'] and '+B2' in x['sys'] and x['usd'] == '2.00' for x in seen)
+      and 'SEVERITY' in seen[2]['ask'] and 'ABOUT' not in str(seen), str(seen))
+open(work + '/w/b', 'w').write('B2\n')
+t = tool('review', {'dir': work + '/w', 'usd': 6})
+check('review keeps the answer', 'saved answer' in t and 'J0' in t and len(open(work + '/fake/log').readlines()) == 3, t)
+check('review writes nothing in the repository', state() == before, before + state())
+open(work + '/w/test/review/look/two.md', 'w').write('BROKEN\n')
+t = tool('review', {'dir': work + '/w', 'commit': 'HEAD~1'})
+check('review says what was not reviewed', '! look two: claude gave no JSON: no quota' in t and 'not everything was reviewed' in t and '"ok":false' in t, t)
+t = tool('review', {'dir': work + '/w', 'commit': 'nope'})
+check('review of no commit', 'nope: no such commit' in t, t)
+subprocess.run('git checkout -q . && rm c', shell=True, cwd=work + '/w', check=True)
 # 終わったジョブは、job で見るまで、ほかのツールの答えに 1 度だけ jobs_done で添える
 t = tool('run', {'cmd': 'sleep 0.2; echo zz', 'bg': True})
 job = json.loads(t)['job']
@@ -287,7 +333,7 @@ check('instructions: what is wrong now', '- crit service: sshd failed → aios g
 every = ask(2, 'tools/list', {})['result']['tools']
 # 見るだけのもの (readOnlyHint): 変えるものと、長く待つものにはつかない
 ro = {t['name'] for t in every if t.get('annotations', {}).get('readOnlyHint')}
-check('read-only tools', {'read', 'grep', 'out', 'check', 'where', 'health', 'git'} <= ro and not ro & {'run', 'job', 'edit', 'write', 'undo', 'do', 'wait', 'ci', 'ship', 'vm', 'pkg_push'}, str(sorted(ro)))
+check('read-only tools', {'read', 'grep', 'out', 'check', 'where', 'health', 'git'} <= ro and not ro & {'run', 'job', 'edit', 'write', 'undo', 'do', 'wait', 'ci', 'ship', 'review', 'vm', 'pkg_push'}, str(sorted(ro)))
 TYPES = {'string', 'integer', 'number', 'boolean', 'array', 'object'}
 bad = []
 for t in every:
