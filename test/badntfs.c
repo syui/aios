@@ -375,6 +375,86 @@ static void asked(void) {
     printf("%s a file is read and closed while it is asked about\n", bad > b0 ? "FAIL" : "ok  ");
 }
 
+// /proc/ai/fs の、パスの覚えになくて、たどった数 (aios でなければ -1)
+static long walked(void) {
+    static char b[1 << 16];
+    int fd = open("/proc/ai/fs", O_RDONLY);
+    ssize_t n = fd < 0 ? 0 : read(fd, b, sizeof b - 1);
+    close(fd);
+    b[n < 0 ? 0 : n] = 0;
+    char *p = strstr(b, "\"paths\"");
+    p = p ? strstr(p, "\"misses\":") : 0;
+    return p ? atol(p + 9) : -1;
+}
+
+// 覚えたもの (パス、stat、レコード、ほどいた中身) で速く答えて、古いまま答えない: 付けなおす、上にかぶせる、入れない人、使っているあいだに外す
+static void kept(void) {
+    int b0 = bad, fd, d, st;
+    char p[300];
+    struct stat a, c;
+#define AGAIN(o) CHECK(!umount(at) && !mount(disk, at, "ntfs3", MS_RDONLY, o), "mount again: %s", strerror(errno))
+    long n = 0;
+    for (int i = 0; i < 1010; i++) {
+        if (i == 10) n = walked();
+        CHECK(!lstat(P("hello.txt"), &a) && !stat(P("deep/d1/junction"), &a) && stat(P("no such name"), &a) && errno == ENOENT, "stat: %s", strerror(errno));
+    }
+    CHECK(n < 0 || walked() - n < 300, "3000 stats of 3 names walked %ld times", walked() - n);
+    // 持ち主と許しは、新しい印のもの。入れない人には、root が覚えさせたものも見えない
+    AGAIN("uid=5,gid=6,dmask=077,fmask=0177");
+    for (int i = 0; i < 3; i++) CHECK(!stat(P("hello.txt"), &a) && a.st_uid == 5 && a.st_gid == 6 && (a.st_mode & 07777) == 0600 && stat(P("no such name"), &a) && errno == ENOENT, "mounted with other options: %o %d:%d", a.st_mode, a.st_uid, a.st_gid);
+    for (int who = 5; who < 8; who += 2) {
+        if (!fork()) {
+            if (setgid(who) || setuid(who)) _exit(1);
+            for (int i = 0; i < 3; i++) {
+                int e[] = {stat(P("hello.txt"), &a) ? errno : 0, stat(P("no such name"), &a) ? errno : 0, (fd = open(P("hello.txt"), O_RDONLY)) < 0 ? errno : 0};
+                close(fd);
+                if (who == 5 ? e[0] || e[1] != ENOENT || e[2] : e[0] != EACCES || e[1] != EACCES || e[2] != EACCES) _exit(2 + i);
+            }
+            _exit(0);
+        }
+        wait(&st);
+        CHECK(!st, "user %d: status %x", who, st);
+    }
+    AGAIN(0);
+    CHECK(!stat(P("hello.txt"), &a) && a.st_uid == 0, "mounted without the options: %d:%d", a.st_uid, a.st_gid);
+    // かぶせたものが見えて、外せばもどる
+    CHECK(!stat(P("deep/d1"), &a) && !mount("t", P("deep"), "tmpfs", 0, 0), "a mount on a folder: %s", strerror(errno));
+    CHECK(stat(P("deep/d1"), &c) && errno == ENOENT && !mkdir(P("deep/d1"), 0700) && !stat(P("deep/d1"), &c) && c.st_dev != a.st_dev, "the folder under a mount is seen");
+    CHECK(!umount(P("deep")) && !stat(P("deep/d1"), &c) && c.st_dev == a.st_dev && c.st_ino == a.st_ino, "the folder is not back: %s", strerror(errno));
+    // 圧縮した 2 つを、かわるがわる
+    static const char *const Z[] = {"packed/text.txt", "packed/mixed.bin"};
+    struct sha s[2];
+    char want[2][70], hex[70];
+    int f[2];
+    ssize_t k[2] = {1, 1};
+    for (int i = 0; i < 2; i++) hash(P(Z[i]), want[i]), sha_start(&s[i]), f[i] = open(P(Z[i]), O_RDONLY);
+    while (k[0] > 0 || k[1] > 0)
+        for (int i = 0; i < 2; i++) if (k[i] > 0 && (k[i] = read(f[i], buf, 5000 + 777 * i)) > 0) sha_add(&s[i], buf, k[i]);
+    for (int i = 0; i < 2; i++) {
+        sha_end(&s[i], hex), close(f[i]);
+        CHECK(!k[i] && !strcmp(hex, want[i]), "%s, read in turns", Z[i]);
+    }
+    // 使っているあいだに外す: 名前では見えず、開いたものは読めて、閉じれば装置を手放す
+    static u8 x[5000], y[5000], ent[1 << 16];
+    fd = open(P("pieces.bin"), O_RDONLY), d = open(P("many"), O_RDONLY | O_DIRECTORY);
+    CHECK(fd >= 0 && d >= 0 && pread(fd, x, sizeof x, 300000) == sizeof x, "open: %s", strerror(errno));
+    CHECK(umount(at) && errno == EBUSY, "umount of a busy one: %s", strerror(errno));
+    CHECK(!umount2(at, MNT_DETACH) && stat(P("hello.txt"), &a) && errno == ENOENT, "a name after MNT_DETACH: %s", strerror(errno));
+    CHECK(pread(fd, y, sizeof y, 300000) == sizeof y && !memcmp(x, y, sizeof x) && !fstat(fd, &a), "read after MNT_DETACH: %s", strerror(errno));
+    int names = 0, g;
+    while ((g = syscall(SYS_getdents64, d, ent, sizeof ent)) > 0) for (int o = 0; o < g; o += *(unsigned short *)(ent + o + 16)) names++;
+    CHECK(names == 262, "%d names after MNT_DETACH, not 262", names);
+    CHECK((g = open(disk, O_RDONLY | O_EXCL)) < 0 && errno == EBUSY, "the device is free while a file is open");
+    close(fd), close(d);
+    CHECK((g = open(disk, O_RDONLY | O_EXCL)) >= 0, "the device after the last close: %s", strerror(errno));
+    close(g);
+    CHECK(!mount(disk, at, "ntfs3", MS_RDONLY, 0) && !stat(P("hello.txt"), &a) && !umount(at), "mount after MNT_DETACH: %s", strerror(errno));
+    CHECK((g = open(disk, O_RDONLY | O_EXCL)) >= 0, "the device after umount: %s", strerror(errno));
+    close(g);
+    CHECK(!mount(disk, at, "ntfs3", MS_RDONLY, 0), "mount: %s", strerror(errno));
+    printf("%s what is remembered is fast and not stale\n", bad > b0 ? "FAIL" : "ok  ");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     if (geteuid()) { printf("ok   needs root\n"); return 0; }
@@ -409,7 +489,7 @@ int main(int argc, char **argv) {
         e = mount(disk, at, "ntfs3", 0, 0) ? errno : 0;
         CHECK(!e, "mount again: %s", strerror(e));
         good(argv[2]);
-        shared(), asked();
+        shared(), asked(), kept();
         CHECK(!umount(at), "umount: %s", strerror(errno));
     }
     if (strstr(disk, "nvme")) {

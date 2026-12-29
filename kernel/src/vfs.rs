@@ -2847,10 +2847,16 @@ static SWEEP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::n
 /// マウント mnt のもの (Spot) を手放した
 // [lockless]
 pub fn let_go(mnt: u32) {
-    use core::sync::atomic::Ordering::Relaxed;
-    if LOOSE.load(Relaxed) >> (mnt % 64) & 1 != 0 {
-        SWEEP.store(true, Relaxed);
+    if adrift(mnt) {
+        SWEEP.store(true, core::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// マウント mnt は、外したか、はなれたものかもしれない: その最後の 1 つを閉じる人が、返る前に片づける (大きなロックなしの close は、
+/// 棚にしまったり、あとで落としたりするので、使わない)
+// [lockless]
+pub fn adrift(mnt: u32) -> bool {
+    LOOSE.load(core::sync::atomic::Ordering::Relaxed) >> (mnt % 64) & 1 != 0
 }
 
 /// 表から外した木 (上から) を LIMBO に。connected でなければ、つながったままなのは外せないもの (fixed: 外すと、その下にかくれて

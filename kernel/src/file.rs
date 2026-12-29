@@ -1335,9 +1335,11 @@ pub fn fast_install(t: &mut proc::Files, fd: usize, file: FileRef, cloexec: bool
 
 /// 閉じるとき、ふつうの道で片づけるものがある: 持ち主 (F_SETOWN、F_SETSIG) か、見ている人 (Weak: リース、O_ASYNC の表)。
 /// 棚にしまうと、閉じたのにリースが残り、同じファイルを開きなおした口が前の持ち主を持っていた
+/// 外したマウントのもの (vfs::adrift) も: 閉じて返る前に、ファイルシステムと装置を手放す (Linux の fput の task_work)
 // [lockless]
 fn watched(f: &FileRef) -> bool {
-    Rc::weak_count(f) != 0 || unsafe { (*f.as_ptr()).fown.is_some() }
+    let of = unsafe { &*f.as_ptr() };
+    Rc::weak_count(f) != 0 || of.fown.is_some() || matches!(&of.kind, Kind::Inode(_, at) if crate::vfs::adrift(at.mnt()))
 }
 
 /// 大きなロックなしの close (syscall::fast): ロック (flock / OFD、この表の POSIX のロック) も IN_OPEN / IN_CLOSE の見張りも
