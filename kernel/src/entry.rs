@@ -33,7 +33,9 @@ pub fn enter(tf: &mut TrapFrame, ev: Event, info: u64) {
     let from_user = !matches!(ev, Event::Irq { user: false });
     // いま入っているシステムコールの番号 (ほかの入り方は -1: Linux の regs->syscallno。/proc/PID/syscall)
     if from_user {
-        proc::current().sysno = if let Event::Syscall = ev { tf.sysno() as i32 as i64 } else { -1 };
+        let (p, call) = (proc::current(), matches!(ev, Event::Syscall));
+        p.sysno = if call { tf.sysno() as i32 as i64 } else { -1 };
+        crate::rseq::entered(p, !call);
     } else {
         // カーネルが割り込みを受けるところ (proc::open_air) では、1 つ受けたら先へ進む: つぎつぎに来ても、そこから出られる
         // (のこりは、つぎに開けたときか、ユーザーへ戻ったときに)
@@ -81,6 +83,10 @@ pub fn enter(tf: &mut TrapFrame, ev: Event, info: u64) {
                 crate::smp::FAST_FAULTS.fetch_add(1, Ordering::Relaxed);
                 crate::smp::FAULTS.fetch_add(1, Ordering::Relaxed);
                 events_due_fast(|| crate::smp::Cause::Fault);
+                // 大きなロックを待つあいだに、membarrier の頼みに答えた
+                if from_user {
+                    crate::rseq::leave(proc::current(), tf);
+                }
                 return;
             }
         }

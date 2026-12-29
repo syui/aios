@@ -1,7 +1,9 @@
 // rseq(2) (restartable sequences): 頼みかたとまちがい、番号 (cpu_id、mm_cid)、ひと続きの命令のやりなおし (切りかえ、シグナル、
-// membarrier、ほかのスレッドの membarrier と重なったとき)、fork と clone と exec、CPU を移りながらの fork、おかしな rseq_cs。Linux 7.4 と同じ答え
+// membarrier、ほかのスレッドの membarrier と重なったとき)、fork と clone と exec、CPU を移りながらの fork、おかしな rseq_cs、
+// tracer がシステムコールの番号を書いたとき。Linux 7.4 と同じ答え
 // gcc -O2 -static -pthread -o rseq test/rseq.c
 //   ふつうの libc は自分で rseq を頼むので、GLIBC_TUNABLES=glibc.pthread.rseq=0 で自分をもう一度起こしてから
+//   sudo ./rseq null: 番地 0 に頼む (写せるのは CAP_SYS_RAWIO のある人だけ)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -15,10 +17,15 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <ucontext.h>
+#ifdef __aarch64__
+#include <elf.h>
+#endif
 #include <unistd.h>
 
 #define SIG 0x53053053
@@ -247,6 +254,45 @@ static int bad_cs(long how) {
 }
 
 extern struct cs __start___rseq_cs[], __stop___rseq_cs[];
+#ifdef __aarch64__
+// ひと続きの命令の途中に来たシグナルで止まっているあいだに、tracer がシステムコールの番号 (NT_ARM_SYSTEM_CALL) を書いても、
+// 割り込みで入ったことは変わらない: ハンドラのもどる先は、やりなおしの場所
+static int renumbered(long a) {
+  (void)a;
+  static volatile int in;
+  volatile int *seen = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  pid_t c = fork();
+  if (!c) {
+    got = at_pc = 0;
+    signal(SIGALRM, SIG_DFL);
+    alarm(5);
+    struct sigaction s = {.sa_sigaction = handler, .sa_flags = SA_SIGINFO};
+    sigaction(SIGUSR1, &s, NULL);
+    ptrace(PTRACE_TRACEME, 0, 0, 0);
+    raise(SIGSTOP);
+    while (!got) {
+      in = 0;
+      *seen = 1;
+      spin(area, &in);
+    }
+    for (struct cs *x = __start___rseq_cs; x < __stop___rseq_cs; x++) if (x->abort == at_pc) _exit(0);
+    _exit(3);
+  }
+  int st;
+  waitpid(c, &st, 0);
+  ptrace(PTRACE_CONT, c, 0, 0);
+  for (long t = ms(); !*seen && ms() - t < 5000;);
+  usleep(50000);
+  kill(c, SIGUSR1);
+  while (waitpid(c, &st, 0) == c && WIFSTOPPED(st)) {
+    int s = WSTOPSIG(st), nr = SYS_getppid;
+    struct iovec v = {&nr, sizeof nr};
+    if (s == SIGUSR1 && ptrace(PTRACE_SETREGSET, c, NT_ARM_SYSTEM_CALL, &v)) return 4;
+    ptrace(PTRACE_CONT, c, 0, s);
+  }
+  return WIFEXITED(st) ? WEXITSTATUS(st) : 5;
+}
+#endif
 static void restarts(void) {
   struct R *r = area;
   static volatile int in;
@@ -280,6 +326,9 @@ static void restarts(void) {
   check("signal: returns to the abort handler", where > 0, 1);
   check("signal: cs is cleared", at_cs, 0);
   pin(-1);
+#ifdef __aarch64__
+  check("signal: a tracer writes the syscall number", in_child(renumbered, 0), 0);
+#endif
   check("wrong signature", in_child(bad_cs, 0), 1000 + SIGSEGV);
   check("cs in the kernel", in_child(bad_cs, 1), 1000 + SIGSEGV);
   check("cs at nothing", in_child(bad_cs, 2), 1000 + SIGSEGV);
@@ -443,6 +492,21 @@ static int forks(long a) {
   return bad != 0;
 }
 
+// 番地 0 への頼みは、頼んでいないのと同じ: 何度でもでき、mm_cid を使わない
+static int at_null(void) {
+  if (mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)) {
+    printf("rseq null: cannot map address 0: %s\n", strerror(errno));
+    return 0;
+  }
+  int done = 0;
+  for (int i = 0; i < 20; i++) done += rq(NULL, 32, 0, SIG) == 0;
+  check("address 0: again and again", done, 20);
+  check("address 0: then a real one", rq(area, 32, 0, SIG), 0);
+  check("address 0: takes no mm_cid", ((struct R *)area)->cid, 0);
+  printf("rseq null: %d failed\n", fails);
+  return fails != 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   if (argc > 1 && !strcmp(argv[1], "probe")) return rq(area, 32, 0, SIG) || rq(area, 32, UNREG, SIG);
@@ -452,6 +516,7 @@ int main(int argc, char **argv) {
     execv("/proc/self/exe", argv);
     return 2;
   }
+  if (argc > 1 && !strcmp(argv[1], "null")) return at_null();
   alarm(200);
   ncpu = sysconf(_SC_NPROCESSORS_ONLN);
   errors();

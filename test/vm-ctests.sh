@@ -306,6 +306,8 @@ run)
     [ "$t" = togglerace ] && root="./$t /tmp 5"
     # procsys の fs.pipe-max-size と vm.memfd_noexec は root で (書いて、もとに戻す)
     [ "$t" = procsys ] && [ "$(id -u)" != 0 ] && root="sudo -n ./$t"
+    # rseq は、番地 0 への頼みだけ root で
+    [ "$t" = rseq ] && root="sudo -n ./$t null"
     # 時間切れ (300 秒) のまぎわに、まだ動いているそのテストのスレッドの様子 (/proc/ai/threads: 状態、システムコール、
     # 待っているもの) を残す。まれにしか止まらないものも、止まったときのわけが見える
     rm -f "$t.hang" "$t.dog"

@@ -208,6 +208,8 @@ rseq.rs。スレッドが置いた struct rseq (glibc は起動とスレッド�
 - 長さ 32 の古い形は切りかえのたびに番号を書き、長い新しい形 (auxv の AT_RSEQ_FEATURE_SIZE は 33、AT_RSEQ_ALIGN は 64) は変わったとき
   だけ書く。新しい形で、読むだけのところ (cpu_id など) を書きかえていれば SIGSEGV
 - fork は受けつぎ、CLONE_VM と exec では消える。PTRACE_GET_RSEQ_CONFIGURATION で見える
+- 新しい形は、割り込みかフォルトで入ったときだけやりなおす (Rseq::irq)。システムコールの番号では見ない: 番号は tracer が書きかえられる
+- 番地 0 への頼み (CAP_SYS_RAWIO があれば写せる) は 0 を返すが、頼んでいないのと同じ
 - 時間を少しのばす頼み (CONFIG_RSEQ_SLICE_EXTENSION) はない: prctl の PR_RSEQ_SLICE_EXTENSION は ENOTSUPP (524)
 
 書くのは大きなロックを放してから (rseq::leave)、切りかわったときだけ。test/rseq.c は Linux 7.4 でもみな合格。
