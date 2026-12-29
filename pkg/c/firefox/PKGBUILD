@@ -12,7 +12,7 @@
 #   いちどに走らせる数は FIREFOX_JOBS (なければ mach が決める)
 pkgname=firefox
 pkgver=162.0.2
-pkgrel=1
+pkgrel=2
 pkgdesc='Mozilla Firefox web browser (Wayland only, for aios)'
 arch=('aarch64' 'x86_64')
 license=('MPL-2.0')
@@ -29,9 +29,11 @@ source=("https://archive.mozilla.org/pub/firefox/releases/$pkgver/source/firefox
         aios-configure.patch
         wayland-without-dbus.patch
         buffersurface-widgetutils.patch
-        aios-prefs.js)
+        storage-sync-pref.patch
+        aios-prefs.js
+        aios-storage.js)
 sha256sums=('179f6e2001555ac363f766f7cd1d846799e134b45f27edf870491ad776fd33e9'
-            SKIP SKIP SKIP SKIP SKIP SKIP SKIP)
+            SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP)
 if [ "$CARCH" = x86_64 ]; then
   depends=('glibc' 'gtk3' 'alsa-lib')
   optdepends=()
@@ -48,9 +50,10 @@ prepare() {
   # musl の pthread_t (ポインタ) のための audio_thread_priority のパッチは、159.0 の 0.38.0 に入ったのでいらない
   # buffersurface-widgetutils.patch: 162.0 の BufferSurface.cpp は GdkIsWaylandDisplay を使うのに WidgetUtilsGtk.h を
   # 読まない (X11 のあるビルドでは unified の前のファイルが読んでいた)。Wayland だけのビルドで止まる。上流の main と同じ
+  # storage-sync-pref.patch: データベースを書くたびにディスクを待つのを、設定でやめられるように (中に理由。既定は aios-storage.js)
   local p musl='fix-fortify-system-wrappers musl-no-linux-prctl sandbox-sched_setscheduler aios-configure'
   [ "$CARCH" = x86_64 ] && musl=
-  for p in $musl wayland-without-dbus buffersurface-widgetutils; do
+  for p in $musl wayland-without-dbus buffersurface-widgetutils storage-sync-pref; do
     patch -p1 < "$srcdir/$p.patch"
   done
 }
@@ -206,5 +209,6 @@ package() {
   ln -sf ../lib/firefox/firefox "$pkgdir$PREFIX/bin/firefox"
   # aios の既定の設定 (GPU のない aarch64 では、画面の更新を 1 秒に 30 回に。中に理由)
   [ "$CARCH" = x86_64 ] || install -Dm644 "$srcdir/aios-prefs.js" "$pkgdir$PREFIX/lib/firefox/defaults/pref/aios-prefs.js"
+  install -Dm644 "$srcdir/aios-storage.js" "$pkgdir$PREFIX/lib/firefox/defaults/pref/aios-storage.js"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
