@@ -129,7 +129,6 @@ fn everywhere(root: usize, with: With, only: Option<usize>) {
     // ここまでの読み書きは、下で「載せていない」「眠っている」と見るより前に見える
     fence(Ordering::SeqCst);
     let me = id();
-    let e = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
     let there = |c: usize| root == 0 || may_be_loaded(c, root);
     let mut wait = 0u64;
     // 眠っている CPU は、起きるときにバリアを通る (smp::set_idle)
@@ -140,8 +139,14 @@ fn everywhere(root: usize, with: With, only: Option<usize>) {
         if with == With::Rseq {
             ASK[c].rseq.store_mb(true);
         }
-        ASK[c].need.fetch_max(e, Ordering::SeqCst);
         wait |= 1 << c;
+    }
+    // 番号は、相手みなに印を書いたあとで取る: 相手は need を読んでから印を見るので、e より後の番号に答えた相手は、この印も見ている。
+    // 先に番号を取ると、印を書くまえに、同時に頼んだほかの CPU の後の番号に相手が答えて done がこちらを追いこし、印を見ないまま
+    // 済んだことになる (x86_64 の TLB の頼み (arch の smpboot.rs の add) と同じ順)
+    let e = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+    for c in (0..online()).filter(|&c| wait >> c & 1 != 0) {
+        ASK[c].need.fetch_max(e, Ordering::SeqCst);
         // lockless-ok: 割り込みの装置に 1 つ書くだけ (だれのロックもいらない)
         crate::irq::send_ipi(target(c));
     }

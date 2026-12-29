@@ -1,5 +1,5 @@
 // rseq(2) (restartable sequences): 頼みかたとまちがい、番号 (cpu_id、mm_cid)、ひと続きの命令のやりなおし (切りかえ、シグナル、
-// membarrier)、fork と clone と exec、CPU を移りながらの fork、おかしな rseq_cs。Linux 7.4 と同じ答え
+// membarrier、ほかのスレッドの membarrier と重なったとき)、fork と clone と exec、CPU を移りながらの fork、おかしな rseq_cs。Linux 7.4 と同じ答え
 // gcc -O2 -static -pthread -o rseq test/rseq.c
 //   ふつうの libc は自分で rseq を頼むので、GLIBC_TUNABLES=glibc.pthread.rseq=0 で自分をもう一度起こしてから
 #define _GNU_SOURCE
@@ -329,7 +329,7 @@ static void counts(void) {
 }
 
 // ---- membarrier ----
-enum { REG_RSEQ = 256, RSEQ = 128 };
+enum { REG_RSEQ = 256, RSEQ = 128, REG_PRIVATE = 16, PRIVATE = 8 };
 static volatile int inside, aborts, quit;
 static void *spinner(void *a) {
   struct R r __attribute__((aligned(64)));
@@ -339,8 +339,42 @@ static void *spinner(void *a) {
   while (!quit) {
     spin(&r, &inside);
     __atomic_add_fetch(&aborts, 1, __ATOMIC_SEQ_CST);
+    // 次の inside より先に見えるように
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
   }
   return (void *)rq(&r, len_, UNREG, SIG);
+}
+// ほかのスレッドも、ひっきりなしに (やりなおしのいらない) membarrier を呼んでいるとき。頼みが追いこされても、答えが返ったら、前からの
+// ひと続きの命令はもう 1 つも進まない: 返ったあとに inside が書かれ、そのときまだ aborts が b のままなら、書いたのは前からのもの
+static void *caller(void *a) {
+  pin((long)a);
+  while (!quit) mb(PRIVATE, 0, 0);
+  return NULL;
+}
+static void overtaken(void) {
+  pthread_t s, t[4];
+  int n = ncpu - 2 > 4 ? 4 : ncpu - 2, on = 0;
+  quit = aborts = inside = 0;
+  check("membarrier: register the plain one", mb(REG_PRIVATE, 0, 0), 0);
+  // 頼む相手は番号の順なので、ひと続きの命令は、おしまいの CPU で
+  pthread_create(&s, NULL, spinner, (void *)(long)(ncpu - 1));
+  for (long i = 0; i < n; i++) pthread_create(&t[i], NULL, caller, (void *)(i + 1));
+  long calls = 0;
+  for (long e = ms(); ms() - e < 3000; calls++) {
+    int b = __atomic_load_n(&aborts, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&inside, 0, __ATOMIC_SEQ_CST);
+    while (!__atomic_load_n(&inside, __ATOMIC_SEQ_CST));
+    mb(RSEQ, 0, 0);
+    __atomic_store_n(&inside, 0, __ATOMIC_SEQ_CST);
+    while (!__atomic_load_n(&inside, __ATOMIC_SEQ_CST));
+    on += __atomic_load_n(&aborts, __ATOMIC_SEQ_CST) == b;
+  }
+  check("membarrier: went on after the answer, while others ask too", on, 0);
+  if (on) printf("  (%d of %ld calls)\n", on, calls);
+  quit = 1;
+  mb(RSEQ, 0, 0);
+  pthread_join(s, NULL);
+  for (int i = 0; i < n; i++) pthread_join(t[i], NULL);
 }
 static int unasked(long a) { (void)a; return -mb(RSEQ, 0, 0); }
 static void barriers(char *self) {
@@ -371,6 +405,7 @@ static void barriers(char *self) {
   quit = 1;
   mb(RSEQ, 0, 0);
   pthread_join(t, NULL);
+  if (ncpu > 2) overtaken();
   pin(-1);
 }
 
