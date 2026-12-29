@@ -378,15 +378,16 @@ fn input_method(p: &mut Probe, seat: u32, draft: Option<(u32, u32)>) -> ! {
     }
 }
 
-/// 同じ絵をもう一度 commit する (frame コールバックもたのむ)
-/// つぎの絵の字を伝える
+/// つぎの絵の字を伝える (はじめの字は、太字のように 2 度: aiwm は 1 つに数える)
 fn tell(p: &mut Probe, teller: u32, surface: u32, pushed: bool) {
     p.conn.send(teller, 1, &[Arg::O(surface)]);
-    for (y, w, t) in [(40, 60, if pushed { "おした" } else { "おす" }), (100, 80, "なまえ"), (140, 80, "なまえ")] {
+    let first = (40, 60, if pushed { "おした" } else { "おす" });
+    for (y, w, t) in [first, first, (100, 80, "なまえ"), (140, 80, "なまえ")] {
         p.conn.send(teller, 2, &[Arg::O(surface), Arg::I(20), Arg::I(y), Arg::I(w), Arg::I(20), Arg::S(t)]);
     }
 }
 
+/// 同じ絵をもう一度 commit する (frame コールバックもたのむ)
 fn draw(p: &mut Probe, surface: u32, buf: Option<(u32, i32, i32, *mut u8)>, frame: &mut u32, again: bool) {
     let Some((b, w, h, _)) = buf else { return };
     p.conn.send(surface, 1, &[Arg::O(b), Arg::I(0), Arg::I(0)]);

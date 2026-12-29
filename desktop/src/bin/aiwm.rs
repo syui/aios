@@ -709,7 +709,7 @@ struct Win {
     surface: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Rect {
     x: i32,
     y: i32,
@@ -2133,7 +2133,10 @@ impl Wm {
                 let (sid, at, text) = (m.uint(), Rect { x: m.int(), y: m.int(), w: m.int(), h: m.int() }, m.string());
                 let all = c.surfaces.get_mut(&sid).and_then(|s| s.pending_words.as_mut());
                 if let Some(all) = all.filter(|all| all.len() < WORDS && text.len() <= WORD && !text.trim().is_empty()) {
-                    all.push((at, text));
+                    // 太く見せるために、2 度かさねて描いた字は、1 つ
+                    if all.last().is_none_or(|l| l.0 != at || l.1 != text) {
+                        all.push((at, text));
+                    }
                 }
             }
             (K::WordsManager, _) => {}
