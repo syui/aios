@@ -26,7 +26,7 @@ work = os.path.abspath(os.environ.get("AIOS_WORK", out))
 # もの (aios の timesyncd と init) がいるもの
 SKIP = {
     "apparmor", "cpuid", "cpuvuln", "deleg", "fasync", "perf3", "ptrace4", "rdpmc", "signalfd", "landlock-eexist",
-    "pagecache", "procfiles", "ptrace3", "sigtramp", "seccomp", "vmsplice",
+    "pagecache", "procfiles", "ptrace3", "sigtramp", "vmsplice",
     "procknobs",
     "timesyncd", "initctl",
 }

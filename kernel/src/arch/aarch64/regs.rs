@@ -152,6 +152,11 @@ pub fn syscall_stop(tf: &mut TrapFrame, entry: bool) -> u64 {
 /// seccomp の TRACE の止まりの前: レジスタはそのまま
 pub fn seccomp_stop(_tf: &mut TrapFrame) {}
 
+/// seccomp の TRAP のハンドラに見せるレジスタを、呼んだときのものに (Linux の syscall_rollback): x0 は 1 つめの引数
+pub fn syscall_rollback(tf: &mut TrapFrame, _nr: u64, a0: u64) {
+    tf.x[0] = a0;
+}
+
 /// 止まりのあと: x7 をもどす (tracer が書いても捨てる)
 pub fn syscall_resume(tf: &mut TrapFrame, saved: u64) {
     tf.x[7] = saved;

@@ -188,7 +188,7 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
             }
             crate::security::Permit::Trap(errno) => {
                 signal::force_sigsys(nr, tf.pc(), errno);
-                tf.set_ret((-ENOSYS) as u64);
+                crate::arch::regs::syscall_rollback(tf, nr, a[0]);
                 crate::debug::trace_sys_exit(nr, -ENOSYS);
                 return None;
             }
