@@ -749,7 +749,8 @@ def main():
     elif op == 'log':
         n = int(a[1]) if len(a) > 1 else 40
         t = screen(open(LOG, 'rb').read()[-200000:].decode('utf-8', 'replace'))
-        print('\n'.join(t.split('\n')[-n:]))
+        # get が運んだ base64 のような長い行は、頭だけ (何が起きたかが、うもれないように)
+        print('\n'.join(l if len(l) <= 400 else '%s ... (%d characters)' % (l[:100], len(l)) for l in t.split('\n')[-n:]))
     elif op == 'status':
         if not os.path.exists(CTL):
             print('{"running":false}')
