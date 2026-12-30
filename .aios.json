@@ -1,7 +1,7 @@
 {
   "branch": "main",
   "arch": ["aarch64", "x86_64"],
-  "updated": "2026-12-29",
+  "updated": "2026-12-30",
   "repo": {
     "rust":    { "lang": "Rust",  "prefix": "/usr" },
     "c":       { "lang": "C/C++", "prefix": "/opt/c" },
@@ -41,7 +41,8 @@
       "aish-sys":  ["sys", "pkg"],
       "aish-ai":   ["claude", "local"]
     },
-    "mcp":     "aish --mcp (run, job, and the plugins' tools)"
+    "mcp":     "aish --mcp (run, job, and the plugins' tools)",
+    "tool":    "tool NAME KEY=VALUE... (the plugins' tools from the shell; tool alone lists them). tool review: other Claudes look for bugs in the changes"
   },
 
   "kernel": {
