@@ -347,6 +347,7 @@ fn exec_depth(
     let per_clear = ((setuid.is_some() || setgid.is_some()) && !keep) || caps.gained;
     let lay = crate::aslr::layout(crate::proc::try_current().map_or(0, |p| p.exec_personality(per_clear)));
     let mut pt = PageTable::new().ok_or(-ENOMEM)?;
+    pt.building(true);
     let rawio = c.ns.user.is_none() && caps.eff >> crate::cred::CAP_SYS_RAWIO & 1 != 0;
     let main = load_elf(&mut pt, &file, &ino, size, lay.pie, (&exe, &at), Some(&head[..n]), rawio)?;
     // Linux は戻れないところの先で写すので、exec は成功し、新しいプログラムが SIGSEGV で終わる
@@ -481,6 +482,7 @@ fn exec_depth(
     }
     // あけたところ (sp_gap) は書かない (0 のまま。ページにふれない)
     pt.copy_out(sp, &img[..random + 16 - sp]).and_then(|_| pt.copy_out(base, &img[base - sp..])).ok_or(-ENOMEM)?;
+    pt.building(false);
 
     Ok(Image { euid, egid, caps, pagetable: pt, entry, sp, brk, vdso, mmap: lay.mmap, per_clear, exe: at, exe_id: ino.id(), args, bprm, nondump, auxv: saved, held, scripts })
 }

@@ -19,7 +19,7 @@ sys.dont_write_bytecode = True
 import deadusb as d
 
 STALL = 6
-HELD = {"silent": 5, "swap": 100}
+HELD = 5
 FINE = r"^$|^e2fsck |^Pass |could be narrower|Optimize|FILE SYSTEM WAS MODIFIED|non-contiguous|recovering journal|[Cc]learing orphaned inode|[Tt]runcating orphaned inode"
 
 
@@ -59,7 +59,7 @@ def one(kernel, arm, name):
             bad.append("the others stood still for %s ms" % wait.group(1))
         if float(held.group(2)) > 1000:
             bad.append("the kernel waited for the disk with the big lock held: " + held.group(0))
-        if int(held.group(1)) > HELD[name]:  # 黙ったのがそのうちの 1 つなら、機械がまるごと止まっていた
+        if int(held.group(1)) > HELD:  # 黙ったのがそのうちの 1 つなら、機械がまるごと止まっていた
             bad.append("too many waits with the big lock held: " + held.group(1))
         if name == "silent" and len(silent) < 3:
             bad.append("only %d requests got no answer" % len(silent))

@@ -2609,6 +2609,8 @@ pub struct PageTable {
     spare: hugefork::Spare,
     /// alone のあいだに、写しているファイルを切った人が見に来たもの (drop_file の引数: ファイル, はじめ, おわり, private に書いたものもか)
     dropped: Vec<((usize, u64), usize, usize, bool)>,
+    /// exec が作っているとちゅう: まだだれの mm でもなく、作っている人だけがさわる (building)
+    fresh: bool,
 }
 
 /// 親から外した L3 のテーブル (2 MiB ぶん) の並び。中のページは写ったまま。TLB を消し、ロックなしでたどる CPU も待ったので、もうだれも
@@ -3723,7 +3725,20 @@ impl PageTable {
         let root = kalloc::alloc()? as *mut u64;
         init_root(root);
         TABLES.fetch_add(1, Ordering::Relaxed);
-        Some(Self { root, vmas: BTreeMap::new(), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), edits: AtomicUsize::new(0), uneven: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0), commit: 0, guards: 0, files: crate::mappers::Seat::new(), loose: Vec::new(), alone: AtomicU32::new(0), moving: (0, 0), shape: 0, nohuge: 0, spare: hugefork::Spare::new(), dropped: Vec::new() })
+        Some(Self { root, vmas: BTreeMap::new(), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), edits: AtomicUsize::new(0), uneven: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0), commit: 0, guards: 0, files: crate::mappers::Seat::new(), loose: Vec::new(), alone: AtomicU32::new(0), moving: (0, 0), shape: 0, nohuge: 0, spare: hugefork::Spare::new(), dropped: Vec::new(), fresh: false })
+    }
+
+    /// exec がこの表を作りはじめた (true) か、作り終えた (false。だれかの mm になる前に)。そのあいだ、カーネルが写すときの
+    /// フォルトは、自分の表のものと同じに、ディスクも、空くのも、眠って待つ。前は、足りないと、スワップへ追い出したものを大きな
+    /// ロックを持ったままその場で書いた (swap::push_now): 遅いディスクでは、exec 1 回で、どの CPU も 1 秒カーネルに入れなかった
+    pub fn building(&mut self, on: bool) {
+        self.fresh = on;
+    }
+
+    /// 眠っているあいだに、なくならない表か: いまのプロセスのものか、いま作っているもの (building)。ほかの人の表 (ptrace など) は、
+    /// その人が終わればなくなる
+    fn stays(&self) -> bool {
+        if self.fresh { crate::proc::may_throttle() } else { crate::proc::try_current().is_some_and(|p| p.pt().id() == self.id()) }
     }
 
     /// exit で (大きなロックを持って、自分だけの表に。このあとすぐ捨てること): ページとテーブルを返すのは、この CPU が
@@ -5507,8 +5522,7 @@ impl PageTable {
         let timed = crate::smp::draw_here();
         let t0 = if timed { crate::timer::uptime_ns() } else { 0 };
         let mut kind = 0usize;
-        // ほかの人の表 (ptrace など) は、眠っているあいだになくなるかもしれない
-        let mut sleepy = Sleepy { wait: wait && crate::proc::try_current().is_some_and(|p| p.pt().id() == self.id()), ..Sleepy::default() };
+        let mut sleepy = Sleepy { wait: wait && self.stays(), ..Sleepy::default() };
         let mut r = self.fault_page_awake(va, write, force, &mut kind, &mut sleepy);
         // cgroup の memory.max をこえた: 回収するか、入れものの中のものを OOM で殺して、やりなおす (Linux の try_charge の
         // retry。いまのタスクが殺されたか、殺せるものがなければ Killed)
@@ -6006,8 +6020,8 @@ impl PageTable {
     /// true ならやりなおす。待つのは、ユーザーが自分でさわったとき (entry.rs) と同じ。前は EFAULT にしていて、上限までいった入れものの
     /// 中では、スワップへ追い出されたバッファからの write が「Bad address」になった
     fn wait_room(&self, e: &FaultErr) -> bool {
-        let own = crate::proc::try_current().is_some_and(|p| p.pt().id() == self.id() && !p.killed && !crate::signal::fatal_pending(p));
-        if !own || !crate::proc::may_throttle() {
+        let alive = crate::proc::try_current().is_some_and(|p| !p.killed && !crate::signal::fatal_pending(p));
+        if !alive || !self.stays() || !crate::proc::may_throttle() {
             return false;
         }
         let _s = crate::proc::memstall();
@@ -6165,7 +6179,7 @@ impl PageTable {
         while done < len {
             let n = (PGSIZE - (va & (PGSIZE - 1))).min(len - done);
             if force {
-                f(self.user_pa(va, write, force)?, done, n);
+                f(self.user_page(va, write, force, true)?, done, n);
             } else {
                 self.with_page(va, write, |pa| f(pa, done, n))?;
             }
