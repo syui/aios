@@ -3,15 +3,15 @@
 #   ビルドには meson、ninja、qemu-aarch64 (途中で aios 用のものを動かす) が要る
 #   道具 (fc-match、fc-list、fc-cache …) も Arch と同じに入れる (aime は候補の窓のフォントを fc-match で探す)
 pkgname=fontconfig
-pkgver=2.18.4
-pkgrel=2
+pkgver=2.19.0
+pkgrel=1
 pkgdesc='Library for configuring and customizing font access (shared, for aios)'
 arch=('aarch64')
 license=('HPND AND Unicode-DFS-2016')
 depends=('musl' 'freetype2' 'expat')
 makedepends=('meson' 'ninja' 'qemu-user')
 source=("https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/$pkgver/fontconfig-$pkgver.tar.xz")
-sha256sums=('95013637eff5f81d4871dd16cd098c273264c16d0f9f0b27cc43b81b2794bee3')
+sha256sums=('726aa8ef573c08ae3a721ed537dea45070bd23f531b369a5b65034f4e3553227')
 
 prepare() {
   rm -rf "fontconfig-$pkgver"

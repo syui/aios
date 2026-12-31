@@ -86,7 +86,7 @@ TOOLS = [
     ("nft conntrack aa", "nft --version; conntrack --version 2>&1 | cut -d' ' -f1,2; apparmor_parser --version | head -1", r"^nftables v1\.\S+.*\nconntrack v1\.\S+\nAppArmor parser version \d"),
     ("openssl", "printf abc | openssl dgst -sha256 | cut -d' ' -f2", r"^ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad$"),
     ("redis", "redis-server --port 6390 --save '' --daemonize yes > /dev/null; sleep 2; redis-cli -p 6390 set k v; redis-cli -p 6390 get k; redis-cli -p 6390 shutdown nosave", r"^OK\nv"),
-    ("gitea", "gitea --version | cut -d' ' -f1-3", r"^gitea version 28\."),
+    ("gitea", "gitea --version | cut -d' ' -f1-3", r"^gitea version 29\."),
     ("cc (base-devel, zig)", "printf '#include <stdio.h>\\nint main(void){puts(\"hi\");}\\n' > /tmp/hi.c; cc -O2 -o /tmp/hi /tmp/hi.c && /tmp/hi; file -b /tmp/hi | cut -d, -f2", r"^hi\n x86-64$", 1200),
     ("go gofmt", "go version | cut -d' ' -f3,4; echo 'package main;func main(){}' | gofmt | head -1", r"^go1\.\S+ linux/amd64\npackage main$"),
     ("protoc (uname linux)", "echo linux | sudo tee /proc/sys/kernel/uname > /dev/null; protoc --version; echo aios | sudo tee /proc/sys/kernel/uname > /dev/null", r"^libprotoc \d"),
