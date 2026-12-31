@@ -44,6 +44,9 @@ httpd -p 80 -h /www
 nc -l -p 90 -e sleep 1000 &
 nc -l -p 91 -e sleep 1 &
 nc -l -p 92 -e sleep 1000 &
+# 93: つながったら待つ口を閉じ、つながりはのこす。2 つ目は、そのあとで同じポートに (sshd のやりなおしと同じ)
+nc -l -p 93 -e sleep 1000 &
+(until grep -q ':005D [0-9A-F:]* 01 ' /proc/net/tcp /proc/net/tcp6; do sleep 0.2; done; nc -l -p 93 -e sleep 1000) &
 for f in far lossy; do echo "$f: $(wget -q -O - http://10.0.9.1/$f | md5sum)"; done
 for e in /sys/class/input/input*; do echo "input: $(cat $e/name) $(readlink -f $e | sed 's,.*/devices/,,; s,input/input.*,input,')"; done
 echo "x86-net: ready"
@@ -205,6 +208,21 @@ class Peer:
                 if time.time() >= end:
                     return None
                 self.cv.wait(max(0.01, end - time.time()))
+
+    def again(self, sport, dport):
+        """dport に 1 つつないでのこし、待ちなおしたものにもつながるか (だめなら何が来たか)"""
+        self.tcp(sport, dport, 1000, 0, SYN)
+        a = self.wait(sport, lambda g: g[5] & (SYN | RST), 5)
+        if not a or not a[5] & SYN:
+            return "no first SYN-ACK: %s" % (a,)
+        self.tcp(sport, dport, 1001, a[3] + 1, ACK)
+        for i in range(1, 11):
+            time.sleep(0.5)
+            self.tcp(sport + i, dport, 1000, 0, SYN)
+            b = self.wait(sport + i, lambda g: g[5] & (SYN | RST), 5)
+            if b and b[5] & SYN:
+                return None
+        return "nobody listens again: %s" % (b,)
 
     def fetch(self, sport, late, path=b"/hello"):
         """SYN に答えが来てから late 秒おいて 3 つ目の手。GET の答えの中身 (だめなら何が来たか)"""
@@ -574,6 +592,9 @@ def main():
             peer.tcp(5300, 91, 1001, a[3] + 1, ACK | PSH, b"never read")
         g = a and peer.wait(5300, lambda g: g[5] & (FIN | RST), 8)
         check("closing with unread data sends a RST", g and g[5] & RST, (a, g))
+        # 外から来たつながりがのこっていても、SO_REUSEADDR なら同じポートで待ちなおせる
+        r = peer.again(5400, 93)
+        check("a port can be listened on again while a connection to it stays", r is None, r)
         m = socket.socket(socket.AF_UNIX)
         m.connect(mon)
         m.sendall(b"system_powerdown\n")

@@ -10058,6 +10058,9 @@ fn ext_child(u: &InetRef, h: SocketHandle) {
             x.dst = true;
             x.mss_cache = 1460 - 12;
             x.sndbuf = 87040;
+            // 待つ口を閉じて、つながりを残したまま、同じポートで待ちなおせるように (sshd のやりなおし)
+            x.reuse = l.reuse;
+            x.reuseport = l.reuseport;
             x.nodelay = l.nodelay;
             x.keepalive = l.keepalive;
             (x.keepidle, x.keepintvl, x.keepcnt) = (l.keepidle, l.keepintvl, l.keepcnt);

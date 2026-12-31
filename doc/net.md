@@ -56,7 +56,8 @@ tcp_sacktag_write_queue、RACK、PRR と同じ考え)。穴のうしろに 3 つ
 
 たしかめ: `python3 test/x86-net.py BUSYBOX` は、QEMU の user のつなぎかた (SYN-ACK にすぐ答える) では見えないところを、
 イーサネットのフレームを自分で話す相手で見る: ACK の遅い相手、つながりかけのまま答えない相手、いちどにたくさんの SYN、ACK を
-ためる相手にむだに送りなおさないこと、落ちた 1 つだけを送りなおすこと、200 ms はなれた相手から (落ちるものがあっても) 速く
+ためる相手にむだに送りなおさないこと、落ちた 1 つだけを送りなおすこと、つながりがのこっていても同じポートで
+待ちなおせること (SO_REUSEADDR。sshd のやりなおし)、200 ms はなれた相手から (落ちるものがあっても) 速く
 落とせること (12 MiB が 2.7 秒。64 KiB の箱のままだと 50 秒)、200 ms はなれた相手へ (落ちるものがあっても) 速く送れること
 (12 MiB が 2.9 秒、ところどころ落ちれば 13.0 秒、続けて 100 こ落ちれば 7.4 秒、相手が途中で 1 秒止まれば 3.8 秒。同じ相手へ
 Linux 7.3.9 は 3.0、12.4、7.4、3.9 秒。SACK を見なければ 100 こで 27.6 秒、32 KiB の箱のままだと 77 秒)。
@@ -642,7 +643,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
   /proc/net/mcfilter6 (igmp6_mcf_seq_show: 送り元と INCLUDE / EXCLUDE の数)
 - sysctl: /proc/sys/net/ipv6/conf/{all,default,lo,eth0}/ (addrconf::CONF。ip -6 link の IFLA_INET6_CONF にも)。accept_dad、
   accept_ra、autoconf、dad_transmits、hop_limit、mtu、use_tempaddr などを書けて、効くのは eth0 のもの。addr_gen_mode、
-  disable_ipv6、forwarding は読むだけ (Linux は書ける)
+  disable_ipv6、forwarding は読むだけ (Linux は書ける。doc/todo.json の disable-ipv6)
 
 ### 近所さがしの失敗 (ARP と NS)
 
