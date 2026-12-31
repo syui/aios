@@ -695,11 +695,11 @@ impl Socket {
                     return Err(-EAGAIN);
                 }
                 // 自分の番地あて (::1 も) は lo から
-                let lo = dst == 1 || crate::addrconf::is_mine(dst);
+                let lo = crate::addrconf::to_me(dst);
                 let src = if lo {
                     dst
                 } else {
-                    crate::addrconf::lookup(dst).ok_or(-ENETUNREACH)?;
+                    crate::addrconf::lookup(dst).ok_or_else(|| crate::addrconf::no_route(0))?;
                     crate::addrconf::source_for(dst).ok_or(-ENETUNREACH)?
                 };
                 let mc = dst >> 120 == 0xff;
@@ -784,7 +784,10 @@ impl Socket {
                     IpAddress::Ipv6(d) if v6 => d.to_bits(),
                     _ => return Err(-EAFNOSUPPORT),
                 };
-                if !if v6 { dst == 1 || crate::addrconf::is_mine(dst) || crate::addrconf::lookup(dst).is_some() } else { net::routed4(dst as u32) } {
+                if v6 && !crate::addrconf::to_me(dst) && crate::addrconf::lookup(dst).is_none() {
+                    return Err(crate::addrconf::no_route(0));
+                }
+                if !v6 && !net::routed4(dst as u32) {
                     return Err(-ENETUNREACH);
                 }
                 if !v6 {
@@ -1346,6 +1349,11 @@ fn sock_args(domain: u64, typ: u64) -> Result<(u64, u64, u64), i64> {
     Ok((d as u64, typ & 0xf, typ & !0xf))
 }
 
+/// IPv6 のない機械 (ipv6.disable=1) の AF_INET6 は、ない family (__sock_create の net_families。型や protocol より先)
+fn no_ipv6(domain: u64) -> Result<(), i64> {
+    if domain == AF_INET6 && crate::addrconf::off() { Err(-EAFNOSUPPORT) } else { Ok(()) }
+}
+
 fn add_fd(s: Socket, cloexec: bool) -> R {
     s.sync_match();
     let rc = Rc::new(RefCell::new(s));
@@ -1362,6 +1370,7 @@ pub fn socketpair(domain: u64, typ: u64, protocol: u64, sv: usize) -> R {
     let (domain, t, flags) = sock_args(domain, typ)?;
     // AppArmor の create は口ごとに (Linux は sock_create を 2 度)
     aa_create(domain, t, protocol)?;
+    no_ipv6(domain)?;
     if domain == AF_INET || domain == AF_INET6 {
         inet_check(t, protocol, domain == AF_INET6)?;
         aa_create(domain, t, protocol)?;
@@ -1425,6 +1434,7 @@ fn nl_recv(f: &FileRef, n: &crate::netlink::NetlinkRef, iov: &[(usize, usize)], 
 pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
     let (domain, t, flags) = sock_args(domain, typ)?;
     aa_create(domain, t, protocol)?;
+    no_ipv6(domain)?;
     let cloexec = flags & SOCK_CLOEXEC != 0;
     if domain == AF_NETLINK {
         let n = crate::netlink::create(t, protocol)?;

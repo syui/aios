@@ -833,7 +833,8 @@ fn route_msg(msg: &[u8], typ: u16, dump: bool, nlflags: u16, me: u32, strict: bo
         return -EPERM;
     }
     let seq = u32::from_le_bytes(msg[8..12].try_into().unwrap());
-    let family = body[0];
+    // IPv6 のない機械 (ipv6.disable=1): AF_INET6 の口は登録されていないので、PF_UNSPEC のもの (rtnl_get_link)
+    let family = if body[0] == AF_INET6 && crate::addrconf::off() { 0 } else { body[0] };
     // 分けた NET の中で変えられるのは lo だけ: UP / DOWN と、その番地を先に置くこと (ほかの番地や道は、aios ではまだ NET ごとにない)
     if kind != 2 && typ != RTM_NEWLINK && crate::ns::net().is_some() {
         return if typ == RTM_NEWADDR && family == AF_INET { new_lo_addr4(body, nlflags) } else { -EOPNOTSUPP };
@@ -1092,7 +1093,18 @@ pub fn link_down() -> Option<Vec<u8>> {
 
 /// 近所の表を空にする (neigh_ifdown と、リンクが切れたときの neigh_carrier_down)
 pub fn neigh_flush() {
-    for e in core::mem::take(NEIGH.get()) {
+    neigh_drop(|_| true);
+}
+
+/// IPv6 の近所だけ (disable_ipv6: nd_tbl の neigh_ifdown)
+pub fn neigh_flush6() {
+    neigh_drop(|e| e.v6);
+}
+
+fn neigh_drop(gone: impl Fn(&Neigh) -> bool) {
+    let (bye, keep) = core::mem::take(NEIGH.get()).into_iter().partition::<Vec<Neigh>, _>(|e| gone(e));
+    *NEIGH.get() = keep;
+    for e in bye {
         let mut d = Vec::new();
         put_neigh(&mut d, RTM_DELNEIGH, &e, 0, 0, 0);
         notify(RTNLGRP_NEIGH, d);
@@ -1127,10 +1139,9 @@ pub fn view_addrs() -> Vec<Addr> {
 
 /// いまのプロセスから見える IPv6 の番地。分けた NET の中は、lo が UP のときの ::1 だけ (DOWN で消える: addrconf_ifdown)
 pub fn view_addrs6() -> Vec<Addr6> {
-    match crate::ns::net_lo() {
+    match crate::ns::net() {
         None => addrs6(),
-        Some(crate::ns::Lo::Up) => addrs6().into_iter().filter(|a| a.index == LO_INDEX && a.addr == 1).take(1).collect(),
-        Some(_) => Vec::new(),
+        Some(n) => lo_addr6(n).into_iter().collect(),
     }
 }
 
@@ -1152,10 +1163,9 @@ fn view_routes() -> Vec<Route> {
 
 /// いまのプロセスから見える IPv6 の道。分けた NET の中は、lo が UP のときの ::1/128 の local の道だけ
 fn view_routes6() -> Vec<Route6> {
-    match crate::ns::net_lo() {
+    match crate::ns::net() {
         None => routes6(),
-        Some(crate::ns::Lo::Up) => routes6().into_iter().filter(|r| r.oif == LO_INDEX && r.dst == 1).collect(),
-        Some(_) => Vec::new(),
+        Some(n) => lo_route6(n).into_iter().collect(),
     }
 }
 
@@ -1167,7 +1177,7 @@ fn netns_route_ok(body: &[u8], family: u8) -> bool {
     let a = attrs_of(&body[12..]);
     match (family, a.get(&RTA_DST)) {
         (AF_INET, Some(d)) if d.len() == 4 => d[0] == 127,
-        (AF_INET6, Some(d)) if d.len() == 16 => u128::from_be_bytes((*d).try_into().unwrap()) == 1,
+        (AF_INET6, Some(d)) if d.len() == 16 => u128::from_be_bytes((*d).try_into().unwrap()) == 1 && crate::ns::net().is_some_and(crate::addrconf::has_lo6),
         _ => false,
     }
 }
@@ -1258,16 +1268,21 @@ fn link_af(lo: bool) -> Vec<u8> {
     let mut inet = Vec::new();
     attr(&mut inet, 1, &c4.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
     attr(&mut v, AF_INET as u16, &inet);
+    if crate::addrconf::off() {
+        return v;
+    }
     // AF_INET6: FLAGS (IF_READY と、eth0 は IF_RS_SENT と IF_RA_RCVD: addrconf::if_flags)、CACHEINFO (max_reasm_len、tstamp、reachable_time、
     // retrans_time)、CONF、STATS (IPSTATS_MIB_MAX の 38: [0] は数)、ICMP6STATS (ICMP6_MIB_MAX の 7)、TOKEN、ADDR_GEN_MODE
     let mut i6 = Vec::new();
-    attr_u32(&mut i6, 1, if lo { 0x8000_0000 } else { crate::addrconf::if_flags() });
+    let ci = if lo { crate::addrconf::CONF_LO } else { crate::addrconf::CONF_ETH };
+    let no6 = crate::addrconf::disable_ipv6(ci);
+    attr_u32(&mut i6, 1, if !lo { crate::addrconf::if_flags() } else if no6 == 0 { 0x8000_0000 } else { 0 });
     attr(&mut i6, 5, &[65535u32, 0, 30000, 1000].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
     // DEVCONF_* のうち /proc/sys/net/ipv6/conf で変えられるもの (addrconf::CONF): HOPLIMIT、MTU6、ACCEPT_RA、AUTOCONF、
     // DAD_TRANSMITS、USE_TEMPADDR、TEMP_VALID_LFT、TEMP_PREFERED_LFT、REGEN_MAX_RETRY、MAX_DESYNC_FACTOR、MAX_ADDRESSES、
-    // ACCEPT_DAD
+    // DISABLE_IPV6、ACCEPT_DAD
     let mut c6 = INET6_CONF_ETH;
-    let c = crate::addrconf::CONF.get()[if lo { crate::addrconf::CONF_LO } else { crate::addrconf::CONF_ETH }];
+    let c = crate::addrconf::CONF.get()[ci];
     for (i, v) in [
         (1, c.hop_limit),
         (2, c.mtu),
@@ -1280,6 +1295,7 @@ fn link_af(lo: bool) -> Vec<u8> {
         (13, c.regen_max_retry),
         (14, c.max_desync_factor),
         (15, c.max_addresses),
+        (26, no6),
         (27, c.accept_dad),
     ] {
         c6[i] = v;
@@ -1439,11 +1455,16 @@ pub fn mc4_notify(index: i32, g: u32, joined: bool) {
 /// eth0 の装置のマルチキャストの MAC (dev->mc: 入れた順) と、それを使う組の数。ff02::1 (ipv6_add_dev)、224.0.0.1
 /// (ip_mc_up)、そのあとの組を入った順に: IPv6 (scope が link-local より狭いもの (ff01::) はのぞく: igmp6_group_added)
 /// と IPv4 (ip_mc_filter_add)
+/// eth0 の IPv6 が切ってあれば IPv4 のものだけ (ipv6_mc_down)
 pub fn eth_macs() -> Vec<([u8; 6], u32)> {
     let mut v: Vec<([u8; 6], u32)> = alloc::vec![([0x33, 0x33, 0, 0, 0, 1], 1), ([0x01, 0x00, 0x5e, 0, 0, 1], 1)];
+    let v4only = crate::addrconf::eth_off();
+    if v4only {
+        v.remove(0);
+    }
     let mut gs: Vec<(u64, [u8; 6])> = crate::igmp::eth_groups().into_iter().map(|(seq, g)| (seq, crate::igmp::mac_of(g))).collect();
     for (seq, g, _) in crate::addrconf::mc_list_seq(ETH_INDEX) {
-        if g == crate::addrconf::ALL_NODES || ((g >> 112) & 0xf) < 2 {
+        if v4only || g == crate::addrconf::ALL_NODES || ((g >> 112) & 0xf) < 2 {
             continue;
         }
         let b = g.to_be_bytes();
@@ -1763,6 +1784,7 @@ const RTCF_LOCAL: u32 = 0x8000_0000;
 const NLM_F_DUMP_FILTERED: u16 = 0x20;
 const ENETUNREACH: i64 = 101;
 const EHOSTUNREACH: i64 = 113;
+const EACCES: i64 = 13;
 const LOOPBACK: u32 = 0x7f00_0001;
 const LBCAST: u32 = 0xffff_ffff;
 
@@ -2877,7 +2899,7 @@ fn neigh_entry(t: &mut Vec<Neigh>, ip: u128, v6: bool, now: u64) -> &mut Neigh {
 
 /// 自分の番地か (::1 と eth0 のもの)
 fn local_ip6(a: u128) -> bool {
-    a == 1 || crate::addrconf::is_mine(a)
+    crate::addrconf::to_me(a)
 }
 
 /// Ethernet の IPv6 の ICMPv6 の近所さがし (hop limit 255) なら (ICMPv6 の type, 送り元, 中身)
@@ -3103,7 +3125,7 @@ fn get_neigh(body: &[u8], seq: u32, me: u32, out: &mut Vec<Vec<u8>>) -> i64 {
     if a.keys().any(|&k| k > NDA_MAX || k != NDA_DST) || !a.contains_key(&NDA_DST) {
         return crate::why::inval();
     }
-    if body[0] != AF_INET && body[0] != AF_INET6 {
+    if body[0] != AF_INET && (body[0] != AF_INET6 || crate::addrconf::off()) {
         return -EAFNOSUPPORT;
     }
     let dst = a[&NDA_DST];
@@ -3146,7 +3168,7 @@ pub struct Addr6 {
 
 /// IPv6 のアドレス: lo の ::1/128 (init_loopback: IFA_HOST、IFA_F_PERMANENT、IFAPROT_KERNEL_LO) と eth0 のもの (addrconf)
 pub fn addrs6() -> Vec<Addr6> {
-    let mut v = alloc::vec![Addr6 { index: LO_INDEX, addr: 1, prefix: 128, scope: RT_SCOPE_HOST, flags: IFA_F_PERMANENT, proto: 1, preferred: u32::MAX, valid: u32::MAX, cstamp: 0, tstamp: 0 }];
+    let mut v: Vec<Addr6> = lo_addr6(0).into_iter().collect();
     // idev->addr_list の順 (ipv6_link_dev_addr): scope の値 (site 0x40、link 0x20、global 0) の大きいものが先、同じなら
     // 新しいものが先
     let mut a = crate::addrconf::addrs();
@@ -3155,6 +3177,11 @@ pub fn addrs6() -> Vec<Addr6> {
         v.push(addr6_of(x));
     }
     v
+}
+
+/// NET の lo の ::1 (UP で、disable_ipv6 でなければ)
+fn lo_addr6(netns: u64) -> Option<Addr6> {
+    crate::addrconf::has_lo6(netns).then_some(Addr6 { index: LO_INDEX, addr: 1, prefix: 128, scope: RT_SCOPE_HOST, flags: IFA_F_PERMANENT, proto: 1, preferred: u32::MAX, valid: u32::MAX, cstamp: 0, tstamp: 0 })
 }
 
 /// eth0 の番地を netlink の形に
@@ -3269,7 +3296,7 @@ fn new_addr6(body: &[u8], nlflags: u16) -> i64 {
         return crate::why::inval();
     }
     if index != ETH_INDEX {
-        return -EOPNOTSUPP;
+        return if crate::addrconf::has_lo6(0) { -EOPNOTSUPP } else { -EACCES };
     }
     if let Some(_old) = crate::addrconf::find(pfx) {
         if nlflags & NLM_F_EXCL != 0 || nlflags & NLM_F_REPLACE == 0 {
@@ -3287,6 +3314,10 @@ fn new_addr6(body: &[u8], nlflags: u16) -> i64 {
     }
     if flags & 0x100 != 0 && plen != 64 {
         return crate::why::inval();
+    }
+    // addrconf_add_dev: disable_ipv6 の口には足せない
+    if crate::addrconf::eth_off() {
+        return -EACCES;
     }
     if pfx == 0 || pfx == 1 || pfx >> 120 == 0xff {
         return -99;
@@ -3390,6 +3421,13 @@ fn change_route6(body: &[u8], add: bool, nlflags: u16) -> i64 {
     if crate::addrconf::is_link_local(gw) && oif == 0 {
         return crate::why::inval();
     }
+    // disable_ipv6 の口の道は足せない (fib6_nh_init)。link-local でないゲートウェイは、先にそこへの道がない (ip6_validate_gw)
+    if gw != 0 && !crate::addrconf::is_link_local(gw) && crate::addrconf::eth_off() {
+        return -EHOSTUNREACH;
+    }
+    if oif != 0 && if oif == ETH_INDEX { crate::addrconf::eth_off() } else { !crate::addrconf::has_lo6(0) } {
+        return -EACCES;
+    }
     if oif != 0 && oif != ETH_INDEX {
         return -EOPNOTSUPP;
     }
@@ -3419,13 +3457,13 @@ fn route6_of(r: &crate::addrconf::Route) -> Route6 {
 }
 
 /// 知らせたときの IPv6 の番地と道 (RA や時間切れで変わったら、くらべて知らせる)
-/// 番地 (番地、長さ、flags、proto) と道 (あて先、長さ、ゲートウェイ、metric、proto、type、口) のくらべる形
-type Snap6 = (Vec<(u128, u8, u32, u8)>, Vec<(u128, u8, u128, u32, u8, u8, i32)>);
+/// 番地 (番地、長さ、flags、proto、口) と道 (あて先、長さ、ゲートウェイ、metric、proto、type、口) のくらべる形
+type Snap6 = (Vec<(u128, u8, u32, u8, i32)>, Vec<(u128, u8, u128, u32, u8, u8, i32)>);
 static SNAP6: Bkl<Option<Snap6>> = Bkl::new(None);
 
 fn snap6_now() -> Snap6 {
     // カーネルが作った番地は DAD がおわるまで知らせない
-    let a = addrs6().iter().filter(|x| !crate::addrconf::quiet(x.addr)).map(|x| (x.addr, x.prefix, x.flags, x.proto)).collect();
+    let a = addrs6().iter().filter(|x| !crate::addrconf::quiet(x.addr)).map(|x| (x.addr, x.prefix, x.flags, x.proto, x.index)).collect();
     let r = routes6().iter().map(|x| (x.dst, x.len, x.gw, x.metric, x.proto, x.typ, x.oif)).collect();
     (a, r)
 }
@@ -3446,8 +3484,8 @@ pub fn changed6() {
     let routes = routes6();
     // なくなったもの: 前の番地と道は、いまの表にないので形だけ作る。flags だけ変わったもの (DAD がおわった、
     // しくじった) は消えていない (下の RTM_NEWADDR だけ)
-    for &(addr, prefix, flags, proto) in oa.iter().filter(|x| !na.contains(x) && !na.iter().any(|y| y.0 == x.0 && y.1 == x.1)) {
-        let a = Addr6 { index: ETH_INDEX, addr, prefix, scope: crate::addrconf::rt_scope(addr), flags, proto, preferred: 0, valid: 0, cstamp: 0, tstamp: 0 };
+    for &(addr, prefix, flags, proto, index) in oa.iter().filter(|x| !na.contains(x) && !na.iter().any(|y| y.0 == x.0 && y.1 == x.1)) {
+        let a = Addr6 { index, addr, prefix, scope: crate::addrconf::rt_scope(addr), flags, proto, preferred: 0, valid: 0, cstamp: 0, tstamp: 0 };
         ev_addr6(&a, RTM_DELADDR);
     }
     for &(dst, len, gw, metric, proto, typ, oif) in or.iter().filter(|x| !nr.contains(x)) {
@@ -3458,7 +3496,8 @@ pub fn changed6() {
     for r in routes.iter().filter(|x| x.typ != RTN_LOCAL && !or.contains(&key_r(x))) {
         ev_route6(r, RTM_NEWROUTE);
     }
-    for a in addrs.iter().filter(|x| !oa.contains(&(x.addr, x.prefix, x.flags, x.proto)) && na.contains(&(x.addr, x.prefix, x.flags, x.proto))) {
+    let key_a = |x: &Addr6| (x.addr, x.prefix, x.flags, x.proto, x.index);
+    for a in addrs.iter().filter(|x| !oa.contains(&key_a(x)) && na.contains(&key_a(x))) {
         ev_addr6(a, RTM_NEWADDR);
     }
     for r in routes.iter().filter(|x| x.typ == RTN_LOCAL && !or.contains(&key_r(x))) {
@@ -3531,16 +3570,19 @@ pub struct Route6 {
 /// IPv6 の道の表: lo の local ::1、eth0 の道 (addrconf: fe80::/64、RA の prefix と既定の道、ff00::/8) と、eth0 の番地の
 /// local の道 (dump では口が eth0、get の答えは lo)
 pub fn routes6() -> Vec<Route6> {
-    use crate::addrconf::{RTF_LOCAL, RTF_NONEXTHOP, RTF_UP};
-    let local = |a: u128, oif: i32| Route6 { dst: a, len: 128, gw: 0, metric: 0, proto: RTPROT_KERNEL, typ: RTN_LOCAL, oif, expires: None, hoplimit: 0, prefsrc: 0, rtf: RTF_UP | RTF_NONEXTHOP | RTF_LOCAL };
-    let mut v = alloc::vec![local(1, LO_INDEX)];
+    let mut v: Vec<Route6> = lo_route6(0).into_iter().collect();
     for r in crate::addrconf::routes() {
         v.push(Route6 { dst: r.dst, len: r.len, gw: r.gw, metric: r.metric, proto: r.proto, typ: r.typ, oif: ETH_INDEX, expires: r.expires, hoplimit: r.hoplimit, prefsrc: 0, rtf: r.flags });
     }
     for a in crate::addrconf::usable_addrs() {
-        v.push(local(a.addr, ETH_INDEX));
+        v.push(local_route6(a.addr));
     }
     v
+}
+
+/// NET の lo の ::1 の local の道
+fn lo_route6(netns: u64) -> Option<Route6> {
+    crate::addrconf::has_lo6(netns).then(|| Route6 { oif: LO_INDEX, ..local_route6(1) })
 }
 
 /// RTM_NEWROUTE (rt6_fill_node の属性の順: RTA_TABLE、RTA_DST、(RTA_PREFSRC)、(RTA_METRICS)、RTA_PRIORITY、
@@ -3604,7 +3646,11 @@ fn get_route6(body: &[u8], seq: u32, me: u32, out: &mut Vec<Vec<u8>>) -> i64 {
     let a = attrs_of(&body[12..]);
     let dst = a.get(&RTA_DST).filter(|v| v.len() >= 16).map_or(0, |v| u128::from_be_bytes(v[..16].try_into().unwrap()));
     let mut mtu = 0;
-    let r = if dst == 1 || crate::addrconf::is_mine(dst) {
+    let local = match crate::ns::net() {
+        Some(n) => dst == 1 && crate::addrconf::has_lo6(n),
+        None => crate::addrconf::to_me(dst),
+    };
+    let r = if local {
         Route6 { dst, len: 128, gw: 0, metric: 0, proto: RTPROT_KERNEL, typ: RTN_LOCAL, oif: LO_INDEX, expires: None, hoplimit: 0, prefsrc: dst, rtf: 0 }
     } else {
         let Some(x) = crate::addrconf::lookup(dst) else { return -ENETUNREACH };

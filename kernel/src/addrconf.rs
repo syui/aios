@@ -19,7 +19,7 @@
 // smoltcp には、ここの番地と既定のルーターを net.rs が渡す (近所さがし (NS/NA) と echo の答えは smoltcp がする)
 use crate::cell::Bkl;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 pub const IFA_F_MANAGETEMPADDR: u32 = 0x100;
 pub const IFA_F_PERMANENT: u32 = 0x80;
@@ -27,8 +27,8 @@ pub const IFA_F_TENTATIVE: u32 = 0x40;
 pub const IFA_F_TEMPORARY: u32 = 0x01;
 const IFA_F_DADFAILED: u32 = 0x08;
 const IFA_F_NODAD: u32 = 0x02;
-/// /proc/sys/net/ipv6/conf の口ごとの値 (Linux の ipv6_devconf。addr_gen_mode、disable_ipv6、forwarding は読むだけで
-/// sysctl.rs に)。効くのは eth0 のもの (と DAD の all の accept_dad): hop_limit と mtu (RA でも変わる)、accept_ra (0 なら
+/// /proc/sys/net/ipv6/conf の口ごとの値 (Linux の ipv6_devconf。addr_gen_mode と forwarding は読むだけで sysctl.rs に。
+/// disable_ipv6 は下の「IPv6 を切る」)。効くのは eth0 のもの (と DAD の all の accept_dad): hop_limit と mtu (RA でも変わる)、accept_ra (0 なら
 /// RA を見ない)、autoconf (0 なら SLAAC の番地を作らない)、accept_dad (all か eth0 が 1 以上なら DAD)、dad_transmits
 /// (DAD の NS の数)、一時アドレス (use_tempaddr、temp_valid_lft、temp_prefered_lft、regen_max_retry、max_desync_factor、
 /// max_addresses、regen_min_advance: 下の「一時アドレス」)
@@ -47,10 +47,12 @@ pub struct DevConf {
     pub max_desync_factor: i32,
     pub max_addresses: i32,
     pub regen_min_advance: i32,
+    pub disable_ipv6: i32,
 }
 
 /// CONF の並び: all、default、lo、eth0
 pub const CONF_ALL: usize = 0;
+pub const CONF_DEFAULT: usize = 1;
 pub const CONF_LO: usize = 2;
 pub const CONF_ETH: usize = 3;
 
@@ -69,6 +71,7 @@ const fn devconf(accept_dad: i32, mtu: i32, use_tempaddr: i32) -> DevConf {
         max_desync_factor: 600,
         max_addresses: 16,
         regen_min_advance: 2,
+        disable_ipv6: 0,
     }
 }
 
@@ -82,6 +85,118 @@ pub fn dev_mtu(i: usize) -> i32 {
         CONF_ETH => 1500,
         _ => i32::MAX,
     }
+}
+
+// ---- IPv6 を切る ----
+//
+// net.ipv6.conf.*.disable_ipv6 (Linux の addrconf_disable_ipv6 と dev_disable_change): 0 でなければその口は IPv6 を使わない。
+// all に書くと default とどの口にも写り、default はあとからできる口のもの。切ると口の番地と道がみな消え (addrconf_ifdown)、
+// 来た IPv6 は決まり (nftables) の前に捨て (ip6_rcv_core)、出さず (ip6_output)、番地も道も足せない (EACCES)。もどすと、口が
+// 上がったときと同じにはじめから (link-local、DAD、RS)。lo は ::1 が消えて、もどる。分けた NET のものは netconf.rs に。
+// 起動の引数 ipv6.disable=1 は、IPv6 のない機械にする: AF_INET6 のソケットは EAFNOSUPPORT で、/proc/sys/net/ipv6 と /proc/net
+// の IPv6 のファイルはなく、netlink の AF_INET6 は PF_UNSPEC のものになる。もどすには起動しなおす。ipv6.disable_ipv6=1 は
+// default の disable_ipv6 のはじめの値 (口も、分けた NET も、ここから)
+
+static OFF: AtomicBool = AtomicBool::new(false);
+static BOOT_DISABLE: AtomicI32 = AtomicI32::new(0);
+/// はじめの NET の lo と eth0 が切れているか (CONF の写し。::1 かを見るところは大きなロックを持たないことがある)
+static LO_OFF: AtomicBool = AtomicBool::new(false);
+static ETH_OFF: AtomicBool = AtomicBool::new(false);
+
+/// 起動の引数を読む (net::init の前)
+pub fn boot() {
+    let arg = |k| crate::dtb::arg(k).and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+    if arg("ipv6.disable") != 0 {
+        OFF.store(true, Ordering::Relaxed);
+        println!("ipv6: off until the next boot (ipv6.disable)");
+    }
+    let v = arg("ipv6.disable_ipv6");
+    BOOT_DISABLE.store(v, Ordering::Relaxed);
+    for c in CONF.get()[CONF_DEFAULT..].iter_mut() {
+        c.disable_ipv6 = v;
+    }
+    LO_OFF.store(off() || v != 0, Ordering::Relaxed);
+    ETH_OFF.store(off() || v != 0, Ordering::Relaxed);
+}
+
+/// IPv6 のない機械か (ipv6.disable=1)
+pub fn off() -> bool {
+    OFF.load(Ordering::Relaxed)
+}
+
+/// 分けた NET の disable_ipv6 のはじめの値
+pub fn boot_disable() -> i32 {
+    BOOT_DISABLE.load(Ordering::Relaxed)
+}
+
+/// はじめの NET の eth0 は IPv6 を使わないか
+pub fn eth_off() -> bool {
+    ETH_OFF.load(Ordering::Relaxed)
+}
+
+/// NET の番号 netns (0 ははじめのもの) の lo に ::1 があるか
+pub fn has_lo6(netns: u64) -> bool {
+    if netns == 0 {
+        return !LO_OFF.load(Ordering::Relaxed);
+    }
+    !off() && crate::ns::lo_state(netns) == crate::ns::Lo::Up && crate::netconf::get(netns).disable_ipv6[CONF_LO] == 0
+}
+
+/// はじめの NET の自分の番地か (::1 と、eth0 の使えるもの)
+pub fn to_me(a: u128) -> bool {
+    if a == 1 { has_lo6(0) } else { is_mine(a) }
+}
+
+/// 道がないときのエラー (ip6_dst_lookup_tail): 送り元にできる番地が 1 つもなければ、道より先に EADDRNOTAVAIL
+pub fn no_route(netns: u64) -> i64 {
+    const ENETUNREACH: i64 = 101;
+    const EADDRNOTAVAIL: i64 = 99;
+    let any = has_lo6(netns) || (netns == 0 && ST.get().as_ref().is_some_and(|s| s.addrs.iter().any(|x| x.usable())));
+    if any { -ENETUNREACH } else { -EADDRNOTAVAIL }
+}
+
+/// いまのプロセスの NET の disable_ipv6 (CONF の i 番)。eth0 ははじめの NET だけのもの (プロセスのない、起動のとちゅうの
+/// 口の知らせからも呼ばれる)
+pub fn disable_ipv6(i: usize) -> i32 {
+    if i != CONF_ETH && let Some(n) = crate::ns::net() {
+        return crate::netconf::get(n).disable_ipv6[i];
+    }
+    CONF.get()[i].disable_ipv6
+}
+
+/// disable_ipv6 に書く (いまのプロセスの NET のもの。分けた NET に eth0 はない)
+pub fn set_disable_ipv6(i: usize, v: i32) {
+    if crate::ns::net().is_some() {
+        return crate::netconf::change(|c| match i {
+            CONF_ALL => c.disable_ipv6 = [v; 3],
+            CONF_ETH => {}
+            _ => c.disable_ipv6[i] = v,
+        });
+    }
+    let c = CONF.get();
+    match i {
+        CONF_ALL => c.iter_mut().for_each(|x| x.disable_ipv6 = v),
+        _ => c[i].disable_ipv6 = v,
+    }
+    let (lo, eth) = (c[CONF_LO].disable_ipv6 != 0, c[CONF_ETH].disable_ipv6 != 0);
+    let lo_changed = LO_OFF.swap(lo, Ordering::Relaxed) != lo;
+    let eth_changed = ETH_OFF.swap(eth, Ordering::Relaxed) != eth;
+    if eth_changed && eth {
+        down();
+    }
+    if lo_changed || eth_changed {
+        changed();
+        crate::net::switched6();
+    }
+}
+
+/// eth0 の口ができた (ipv6_add_dev: 値は default から)。前の口で切ったままのものは、切ったままに
+pub fn eth_added() {
+    let c = CONF.get();
+    if c[CONF_ETH].disable_ipv6 == 0 {
+        c[CONF_ETH].disable_ipv6 = c[CONF_DEFAULT].disable_ipv6;
+    }
+    ETH_OFF.store(off() || c[CONF_ETH].disable_ipv6 != 0, Ordering::Relaxed);
 }
 
 /// DAD をするか (addrconf_dad_begin: all と口の accept_dad のどちらかが 1 以上)
@@ -304,8 +419,12 @@ pub fn mld_src() -> Option<u128> {
     ST.get().as_ref().map(|s| s.addrs.iter().find(|a| is_link_local(a.addr) && a.usable()).map_or(0, |a| a.addr))
 }
 
-/// eth0 のリンクが上がった (net.rs の attach か config_changed): link-local の番地を
+/// eth0 のリンクが上がった (net.rs の attach か config_changed) か、disable_ipv6 が 0 にもどった: link-local の番地を。
+/// ソケットの入っている組は報告しなおす (ipv6_mc_up)。切れていれば何もしない
 pub fn init(mac: [u8; 6]) {
+    if eth_off() {
+        return;
+    }
     let now = ms();
     let ll = 0xfe80u128 << 112 | eui64(mac);
     let (dad, nonce) = dad_start(now);
@@ -315,9 +434,10 @@ pub fn init(mac: [u8; 6]) {
     let next_rs = if dad.is_some() { u64::MAX } else { now };
     *ST.get() = Some(State { mac, addrs: alloc::vec![a], prefixes: Vec::new(), uprefixes: Vec::new(), uroutes: Vec::new(), router: None, ra_seen: false, next_rs, rs_gap: 4000, rs_sent: false, ra_rcvd: false, pmtu: Vec::new(), desync: u32::MAX });
     changed();
+    crate::mld::rejoin(crate::netlink::ETH_INDEX);
 }
 
-/// eth0 の IPv6 が始まっていないか (リンクがまだ上がらないか、eth0 がない)
+/// eth0 の IPv6 が始まっていないか (リンクがまだ上がらないか、eth0 がないか、disable_ipv6)
 pub fn is_down() -> bool {
     ST.get().is_none()
 }
@@ -348,8 +468,12 @@ pub fn is_mine(a: u128) -> bool {
     a != 0 && ST.get().as_ref().is_some_and(|s| s.addrs.iter().any(|x| x.addr == a && x.usable()))
 }
 
-/// eth0 の inet6_dev の if_flags (rtnetlink の IFLA_INET6_FLAGS): IF_READY (0x80000000)、IF_RS_SENT (0x10)、IF_RA_RCVD (0x20)
+/// eth0 の inet6_dev の if_flags (rtnetlink の IFLA_INET6_FLAGS): IF_READY (0x80000000)、IF_RS_SENT (0x10)、IF_RA_RCVD (0x20)。
+/// 切れていれば 0
 pub fn if_flags() -> u32 {
+    if eth_off() {
+        return 0;
+    }
     ST.get().as_ref().map_or(0x8000_0000, |s| 0x8000_0000 | if s.rs_sent { 0x10 } else { 0 } | if s.ra_rcvd { 0x20 } else { 0 })
 }
 

@@ -755,7 +755,7 @@ fn reply6_at(ip: &[u8], rj: Reject, from_eth: bool, pkttype: u8) -> Option<Vec<u
 fn icmp6_send(ip: &[u8], typ: u8, code: u8, info: u32) -> Option<Vec<u8>> {
     let src = u128::from_be_bytes(ip[8..24].try_into().unwrap());
     let dst = u128::from_be_bytes(ip[24..40].try_into().unwrap());
-    let local = |a: u128| a == 1 || crate::addrconf::is_mine(a);
+    let local = crate::addrconf::to_me;
     let from = if local(dst) { dst } else { src };
     if !local(src) && !ratelimit6(src) {
         return None;

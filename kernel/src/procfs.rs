@@ -429,6 +429,11 @@ const NET_STUBS: [(&str, &str); 13] = [
     ("netstat", ""),
 ];
 
+/// NET_STUBS のうち、いまあるもの: IPv6 のもの (名前に 6 がある) は、IPv6 のない機械 (ipv6.disable=1) にはない
+fn net_stubs() -> impl Iterator<Item = (u8, &'static str)> {
+    NET_STUBS.iter().enumerate().filter(|(_, x)| !(x.0.contains('6') && crate::addrconf::off())).map(|(i, x)| (i as u8, x.0))
+}
+
 /// プロセス pid のスレッド。代表は、終わっていても回収されるまで (Linux の nr_threads と proc_task_readdir)
 fn threads(pid: u32) -> Vec<&'static mut Proc> {
     proc::group(pid).filter(|t| t.state != State::Zombie || t.is_leader()).collect()
@@ -2453,7 +2458,7 @@ impl Inode for ProcInode {
             (Node::NetDir, "unix") => Node::NetUnix,
             (Node::NetDir, "dev") => Node::NetDev,
             (Node::NetDir, "nf_conntrack") => Node::NetConntrack,
-            (Node::NetDir, n) if NET_STUBS.iter().any(|(s, _)| *s == n) => Node::NetStub(NET_STUBS.iter().position(|(s, _)| *s == n).unwrap() as u8),
+            (Node::NetDir, n) if let Some((i, _)) = net_stubs().find(|x| x.1 == n) => Node::NetStub(i),
             (Node::Root, "sys") => Node::SysDir(0, 0),
             (Node::SysDir(i, d), _) => match crate::sysctl::lookup(i as usize, d as usize, name).ok_or(-ENOENT)? {
                 (j, true) => Node::Sys(j as u16),
@@ -2671,8 +2676,8 @@ impl Inode for ProcInode {
                 add("unix".into(), Node::NetUnix);
                 add("dev".into(), Node::NetDev);
                 add("nf_conntrack".into(), Node::NetConntrack);
-                for (i, (n, _)) in NET_STUBS.iter().enumerate() {
-                    add((*n).into(), Node::NetStub(i as u8));
+                for (i, n) in net_stubs() {
+                    add(n.into(), Node::NetStub(i));
                 }
             }
             Node::SysDir(i, d) => {

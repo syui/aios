@@ -435,7 +435,7 @@ fn is_local(ip: &[u8]) -> bool {
 
 /// 自分の番地 (::1 も) あての ICMPv6 のエラー (type が 128 より小さいもの) のフレームか: inet.rs の icmp6_error に渡す
 fn icmp6_err_to_me(f: &[u8]) -> bool {
-    let to_me = |a: u128| a == 1 || crate::addrconf::is_mine(a);
+    let to_me = crate::addrconf::to_me;
     f.len() >= 54 + 48 && f[12..14] == [0x86, 0xdd] && f[20] == 58 && f[54] < 128 && to_me(u128::from_be_bytes(f[38..54].try_into().unwrap()))
 }
 
@@ -454,10 +454,7 @@ fn loops_back(f: &[u8]) -> bool {
     if f.len() < 14 {
         return false;
     }
-    let mine6 = |b: &[u8]| {
-        let a = u128::from_be_bytes(b.try_into().unwrap());
-        a == 1 || crate::addrconf::is_mine(a)
-    };
+    let mine6 = |b: &[u8]| crate::addrconf::to_me(u128::from_be_bytes(b.try_into().unwrap()));
     match u16::from_be_bytes([f[12], f[13]]) {
         0x0800 if f.len() >= 34 => is_local(&f[30..34]),
         0x0806 if f.len() >= 42 => is_local(&f[38..42]),
@@ -590,6 +587,8 @@ impl TxToken for Tx<'_> {
                 }
                 self.0.lo.push_back(buf);
             }
+        } else if len >= 14 && buf[12..14] == [0x86, 0xdd] && crate::addrconf::eth_off() {
+            // eth0 の IPv6 は切ってある (ip6_output の disable_ipv6: だまって捨てる)
         } else if self.0.filter_out(&mut buf, false) {
             if len >= 14 && buf[12..14] == [8, 6] {
                 crate::netlink::arp_out(&buf);
@@ -809,7 +808,8 @@ impl NetDev {
         match f[12..14] {
             [8, 0] => ours && ipv4_ok(f),
             [0x86, 0xdd] => {
-                if !ours || !ipv6_ok(f) {
+                // eth0 の IPv6 が切ってあれば、決まりの前に捨てる (ip6_rcv_core の disable_ipv6)
+                if !ours || crate::addrconf::eth_off() || !ipv6_ok(f) {
                     return false;
                 }
                 let a = |o: usize| u128::from_be_bytes(f[o..o + 16].try_into().unwrap());
@@ -1065,7 +1065,9 @@ fn set_addrs(iface: &mut Interface, eth: Option<Ipv4Cidr>) {
             let _ = a.push(IpCidr::Ipv6(smoltcp::wire::Ipv6Cidr::new(smoltcp::wire::Ipv6Address::from_bits(x.addr), x.prefix)));
         }
         // ::1 (raw の ICMPv6 を lo で折りかえす: 受けて echo に答える。送り元には ::1 あてのときだけ)
-        let _ = a.push(IpCidr::Ipv6(smoltcp::wire::Ipv6Cidr::new(smoltcp::wire::Ipv6Address::LOCALHOST, 128)));
+        if crate::addrconf::has_lo6(0) {
+            let _ = a.push(IpCidr::Ipv6(smoltcp::wire::Ipv6Cidr::new(smoltcp::wire::Ipv6Address::LOCALHOST, 128)));
+        }
     });
 }
 
@@ -1155,6 +1157,7 @@ pub fn attach(nic: Box<dyn Nic>) -> bool {
     if let Some(irq) = irq {
         crate::irqact::request(irq, |_| intr());
     }
+    crate::addrconf::eth_added();
     if link {
         crate::addrconf::init(mac);
     }
@@ -1181,6 +1184,19 @@ pub fn detach() {
     sync6(n);
     crate::netlink::link_gone(bye);
     println!("net: {} is gone", IFNAME);
+    poll();
+}
+
+/// lo か eth0 の disable_ipv6 が変わった (addrconf::set_disable_ipv6: 番地と道の表はもう変わっている): 切ったなら近所の表も
+/// からに (neigh_ifdown)、もどしたならリンクが上がったときと同じにはじめから。書いた人にもどる前に、smoltcp と netlink にも
+pub fn switched6() {
+    let Some(n) = get() else { return };
+    if crate::addrconf::eth_off() {
+        crate::netlink::neigh_flush6();
+    } else if crate::addrconf::is_down() && n.dev.nic.is_some() && n.dev.link {
+        crate::addrconf::init(n.dev.mac);
+    }
+    sync6(n);
     poll();
 }
 

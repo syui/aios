@@ -642,8 +642,24 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
   scope id のない link-local や組あても道のとおり eth0 へ。/proc/net/igmp6 (igmp6_mc_seq_show: 組、users、flags) と
   /proc/net/mcfilter6 (igmp6_mcf_seq_show: 送り元と INCLUDE / EXCLUDE の数)
 - sysctl: /proc/sys/net/ipv6/conf/{all,default,lo,eth0}/ (addrconf::CONF。ip -6 link の IFLA_INET6_CONF にも)。accept_dad、
-  accept_ra、autoconf、dad_transmits、hop_limit、mtu、use_tempaddr などを書けて、効くのは eth0 のもの。addr_gen_mode、
-  disable_ipv6、forwarding は読むだけ (Linux は書ける。doc/todo.json の disable-ipv6)
+  accept_ra、autoconf、dad_transmits、hop_limit、mtu、use_tempaddr などを書けて、効くのは eth0 のもの。addr_gen_mode と
+  forwarding は読むだけ (Linux は書ける)。disable_ipv6 はつぎの節
+
+### IPv6 を切る
+
+2 とおり。名前も答えも Linux と同じ (kernel/src/addrconf.rs の「IPv6 を切る」)。
+
+| すること | どうなるか |
+|---|---|
+| `sysctl net.ipv6.conf.all.disable_ipv6=1` | どの口も IPv6 を使わない。番地 (fe80:: と ::1 も) と道と近所がみな消えて、来た IPv6 はファイアウォールの前に捨て、1 つも出さない。番地や道は足せない (EACCES)。AF_INET6 のソケットは作れて、`::` で待つものは IPv4 だけを受ける。0 でもどる |
+| 起動の引数 `ipv6.disable=1` | IPv6 のない機械。AF_INET6 のソケットは EAFNOSUPPORT で、/proc/sys/net/ipv6、/proc/net の if_inet6 や tcp6 などもない。もどすには起動しなおす |
+
+- 起動のたびに切るには、/etc/aios.json の `sysctl` に `"net.ipv6.conf.all.disable_ipv6": 1` を書くか、起動の引数に足す。sysctl が
+  入るのは init が動いてからなので、それまでの IPv6 も出したくなければ引数のほうで
+- `all` は `default` とどの口にも写る。`default` はあとからできる口 (USB の LAN をさしなおしたとき) のもの。口ひとつなら `eth0` か
+  `lo` に。`lo` だけ切ると、`::1` あては eth0 の既定の道から外へ出る (Linux も同じ) ので、切るなら `all` で
+- 起動の引数 `ipv6.disable_ipv6=1` は、`default` と口の disable_ipv6 のはじめの値
+- 分けた NET の all、default、lo は、その NET だけのもの (外のものは変わらず、外で切っても中の `::1` はそのまま)。eth0 は中から見えない
 
 ### 近所さがしの失敗 (ARP と NS)
 
@@ -670,6 +686,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `test/ldiff.sh --root --net inet6net` | eth0: SLAAC、番地、道、送り元、外への TCP、ping6、近くの番地、sysctl | 78 行同じ |
 | `test/ldiff.sh --root --net dad6` | DAD | 40 行同じ |
 | `test/ldiff.sh --root --net sysctl6` | /proc/sys/net/ipv6/conf | 88 行同じ |
+| `test/ldiff.sh --root --net noipv6` | IPv6 を切る: disable_ipv6 (番地と道、知らせ、ソケット、もどす、分けた NET)。起動の引数で切ったときも | 447 行、引数なら 43 行同じ (x86_64 の Linux 7.3.11 と) |
 | `test/ldiff.sh --root --net ndsilence` | 近所さがしのだまる時間と失敗 | 17 行同じ |
 | `test/ldiff.sh --root --net neighq` | 近所さがしの失敗で、待っていたパケットをみな捨てる | 40 行同じ |
 | `test/ldiff.sh --root --net rtnl6` | ip -6 addr と route を足して入れかえて消す、errno、知らせ | 67 行同じ |
@@ -706,7 +723,8 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `test/ldiff.sh --root --net temp6` | 一時アドレス | 83 行同じ |
 | `test/ldiff.sh --root --net frag6` | 断片 (eth0 の tx_packets と tx_bytes で数える) | 160 行同じ |
 
-inet6net、ndsilence、rtnl6 は ctests にも (root で)。
+inet6net、ndsilence、rtnl6 は ctests にも (root で)。`python3 test/noipv6.py BUSYBOX` は、IPv6 を切った aios の線の上を見る (近所さがしと
+ping と SYN を送っても、IPv6 のフレームが 1 つも出てこない)。
 
 ## 分けた NET の中から見えるもの
 

@@ -18,16 +18,22 @@ pub struct NetConf {
     pub keepalive: [i32; 3],
     /// net.ipv4.tcp_congestion_control (tcpinfo::CONG の番号)
     pub cong: u8,
+    /// net.ipv6.conf.{all,default,lo}.disable_ipv6 (分けた NET だけ。はじめの NET のものは addrconf::CONF)
+    pub disable_ipv6: [i32; 3],
 }
 
-const DEFAULT: NetConf = NetConf { somaxconn: 4096, dgram_qlen: 10, ports: (32768, 60999), prot_sock: 1024, keepalive: [7200, 75, 9], cong: 0 };
+const DEFAULT: NetConf = NetConf { somaxconn: 4096, dgram_qlen: 10, ports: (32768, 60999), prot_sock: 1024, keepalive: [7200, 75, 9], cong: 0, disable_ipv6: [0; 3] };
 
 static CONF: Bkl<BTreeMap<u64, NetConf>> = Bkl::new(BTreeMap::new());
 
 /// netns (0 ははじめの NET) の値
 pub fn get(netns: u64) -> NetConf {
     let m = CONF.get();
-    m.get(&netns).copied().unwrap_or_else(|| NetConf { cong: m.get(&0).map_or(0, |c| c.cong), ..DEFAULT })
+    m.get(&netns).copied().unwrap_or_else(|| {
+        // all は 0 から、default と lo は起動の引数の ipv6.disable_ipv6 から (addrconf_init_net)
+        let v = crate::addrconf::boot_disable();
+        NetConf { cong: m.get(&0).map_or(0, |c| c.cong), disable_ipv6: [0, v, v], ..DEFAULT }
+    })
 }
 
 /// いまのプロセスの NET の値

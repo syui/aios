@@ -328,6 +328,13 @@ pub fn changed(ifindex: i32, g: u128, joined: bool) {
     ifc_event(k, g);
 }
 
+/// 口の IPv6 が (また) はじまった: ソケットの入っている組をみな報告する (ipv6_mc_up)
+pub fn rejoin(ifindex: i32) {
+    for (_, g, _) in list(ifindex) {
+        changed(ifindex, g, true);
+    }
+}
+
 /// 送り元をいまの状態で受けているか (sf_markstate / sf_setstate の new_in)
 fn is_in_now(sfcount: [u32; 2], s: &Sf) -> bool {
     if sfcount[EXCLUDE] != 0 { sfcount[EXCLUDE] == s.count[EXCLUDE] && s.count[INCLUDE] == 0 } else { s.count[INCLUDE] != 0 }
@@ -650,6 +657,9 @@ fn frames(mac: [u8; 6], src: u128, recs: Vec<Rec>, mtu: usize) -> Vec<Vec<u8>> {
 pub fn tick(lo: bool) -> Vec<Vec<u8>> {
     let Some(mac) = crate::net::mac() else { return Vec::new() };
     let src = if lo {
+        if !crate::addrconf::has_lo6(0) {
+            return Vec::new();
+        }
         0
     } else {
         let Some(a) = crate::addrconf::mld_src() else { return Vec::new() };

@@ -79,6 +79,9 @@ const NET_SCOPED: &[&str] = &[
     "net/ipv4/tcp_keepalive_intvl",
     "net/ipv4/tcp_keepalive_probes",
     "net/ipv4/tcp_keepalive_time",
+    "net/ipv6/conf/all/disable_ipv6",
+    "net/ipv6/conf/default/disable_ipv6",
+    "net/ipv6/conf/lo/disable_ipv6",
     "net/unix/max_dgram_qlen",
 ];
 
@@ -183,6 +186,10 @@ fn conf_set(i: usize, key: &str, s: &str) -> Result<(), i64> {
     };
     if !ok {
         return Err(crate::why::inval());
+    }
+    if key == "disable_ipv6" {
+        crate::addrconf::set_disable_ipv6(i, v);
+        return Ok(());
     }
     let c = &mut crate::addrconf::CONF.get()[i];
     match key {
@@ -612,13 +619,13 @@ pub static TABLE: &[Entry] = &[
     Entry { path: "net/ipv4/tcp_max_tw_buckets", get: || format!("{}", crate::inet::wait_max()), set: Some(|s| { crate::inet::set_wait_max(num(s, 1, i32::MAX as usize)?); Ok(()) }) },
     // SYN cookies (syncookie.rs): 0 使わない、1 つながりかけがいっぱいのとき、2 いつも
     Entry { path: "net/ipv4/tcp_syncookies", get: || format!("{}", crate::syncookie::mode()), set: Some(|s| { crate::syncookie::set_mode(num(s, 0, 2)? as u32); Ok(()) }) },
-    // IPv6 の口ごとの値 (addrconf::CONF: all と default と lo と eth0)。addr_gen_mode、disable_ipv6、forwarding は読むだけ
+    // IPv6 の口ごとの値 (addrconf::CONF: all と default と lo と eth0)。addr_gen_mode と forwarding は読むだけ
     Entry { path: "net/ipv6/conf/all/accept_dad", get: || conf_get(0, |c| c.accept_dad), set: Some(|s| conf_set(0, "accept_dad", s)) },
     Entry { path: "net/ipv6/conf/all/accept_ra", get: || conf_get(0, |c| c.accept_ra), set: Some(|s| conf_set(0, "accept_ra", s)) },
     Entry { path: "net/ipv6/conf/all/addr_gen_mode", get: || "0".to_string(), set: None },
     Entry { path: "net/ipv6/conf/all/autoconf", get: || conf_get(0, |c| c.autoconf), set: Some(|s| conf_set(0, "autoconf", s)) },
     Entry { path: "net/ipv6/conf/all/dad_transmits", get: || conf_get(0, |c| c.dad_transmits), set: Some(|s| conf_set(0, "dad_transmits", s)) },
-    Entry { path: "net/ipv6/conf/all/disable_ipv6", get: || "0".to_string(), set: None },
+    Entry { path: "net/ipv6/conf/all/disable_ipv6", get: || format!("{}", crate::addrconf::disable_ipv6(0)), set: Some(|s| conf_set(0, "disable_ipv6", s)) },
     Entry { path: "net/ipv6/conf/all/forwarding", get: || "0".to_string(), set: None },
     Entry { path: "net/ipv6/conf/all/hop_limit", get: || conf_get(0, |c| c.hop_limit), set: Some(|s| conf_set(0, "hop_limit", s)) },
     Entry { path: "net/ipv6/conf/all/max_addresses", get: || conf_get(0, |c| c.max_addresses), set: Some(|s| conf_set(0, "max_addresses", s)) },
@@ -634,7 +641,7 @@ pub static TABLE: &[Entry] = &[
     Entry { path: "net/ipv6/conf/default/addr_gen_mode", get: || "0".to_string(), set: None },
     Entry { path: "net/ipv6/conf/default/autoconf", get: || conf_get(1, |c| c.autoconf), set: Some(|s| conf_set(1, "autoconf", s)) },
     Entry { path: "net/ipv6/conf/default/dad_transmits", get: || conf_get(1, |c| c.dad_transmits), set: Some(|s| conf_set(1, "dad_transmits", s)) },
-    Entry { path: "net/ipv6/conf/default/disable_ipv6", get: || "0".to_string(), set: None },
+    Entry { path: "net/ipv6/conf/default/disable_ipv6", get: || format!("{}", crate::addrconf::disable_ipv6(1)), set: Some(|s| conf_set(1, "disable_ipv6", s)) },
     Entry { path: "net/ipv6/conf/default/forwarding", get: || "0".to_string(), set: None },
     Entry { path: "net/ipv6/conf/default/hop_limit", get: || conf_get(1, |c| c.hop_limit), set: Some(|s| conf_set(1, "hop_limit", s)) },
     Entry { path: "net/ipv6/conf/default/max_addresses", get: || conf_get(1, |c| c.max_addresses), set: Some(|s| conf_set(1, "max_addresses", s)) },
@@ -650,7 +657,7 @@ pub static TABLE: &[Entry] = &[
     Entry { path: "net/ipv6/conf/lo/addr_gen_mode", get: || "0".to_string(), set: None },
     Entry { path: "net/ipv6/conf/lo/autoconf", get: || conf_get(2, |c| c.autoconf), set: Some(|s| conf_set(2, "autoconf", s)) },
     Entry { path: "net/ipv6/conf/lo/dad_transmits", get: || conf_get(2, |c| c.dad_transmits), set: Some(|s| conf_set(2, "dad_transmits", s)) },
-    Entry { path: "net/ipv6/conf/lo/disable_ipv6", get: || "0".to_string(), set: None },
+    Entry { path: "net/ipv6/conf/lo/disable_ipv6", get: || format!("{}", crate::addrconf::disable_ipv6(2)), set: Some(|s| conf_set(2, "disable_ipv6", s)) },
     Entry { path: "net/ipv6/conf/lo/forwarding", get: || "0".to_string(), set: None },
     Entry { path: "net/ipv6/conf/lo/hop_limit", get: || conf_get(2, |c| c.hop_limit), set: Some(|s| conf_set(2, "hop_limit", s)) },
     Entry { path: "net/ipv6/conf/lo/max_addresses", get: || conf_get(2, |c| c.max_addresses), set: Some(|s| conf_set(2, "max_addresses", s)) },
@@ -666,7 +673,7 @@ pub static TABLE: &[Entry] = &[
     Entry { path: "net/ipv6/conf/eth0/addr_gen_mode", get: || "0".to_string(), set: None },
     Entry { path: "net/ipv6/conf/eth0/autoconf", get: || conf_get(3, |c| c.autoconf), set: Some(|s| conf_set(3, "autoconf", s)) },
     Entry { path: "net/ipv6/conf/eth0/dad_transmits", get: || conf_get(3, |c| c.dad_transmits), set: Some(|s| conf_set(3, "dad_transmits", s)) },
-    Entry { path: "net/ipv6/conf/eth0/disable_ipv6", get: || "0".to_string(), set: None },
+    Entry { path: "net/ipv6/conf/eth0/disable_ipv6", get: || format!("{}", crate::addrconf::disable_ipv6(3)), set: Some(|s| conf_set(3, "disable_ipv6", s)) },
     Entry { path: "net/ipv6/conf/eth0/forwarding", get: || "0".to_string(), set: None },
     Entry { path: "net/ipv6/conf/eth0/hop_limit", get: || conf_get(3, |c| c.hop_limit), set: Some(|s| conf_set(3, "hop_limit", s)) },
     Entry { path: "net/ipv6/conf/eth0/max_addresses", get: || conf_get(3, |c| c.max_addresses), set: Some(|s| conf_set(3, "max_addresses", s)) },
@@ -686,9 +693,11 @@ fn prefix(path: &str, d: usize) -> impl Iterator<Item = &str> {
 
 const USER_DISPATCH: &str = "kernel/syscall_user_dispatch";
 
-/// この CPU にはないもの
+/// いまはないもの: この CPU にはないもの、IPv6 のない機械 (ipv6.disable=1) の net/ipv6、分けた NET の中の eth0 のもの
 fn absent(j: usize) -> bool {
-    !crate::arch::regs::USER_DISPATCH && TABLE[j].path == USER_DISPATCH
+    let p = TABLE[j].path;
+    (!crate::arch::regs::USER_DISPATCH && p == USER_DISPATCH)
+        || (p.starts_with("net/ipv6/") && (crate::addrconf::off() || (p.starts_with("net/ipv6/conf/eth0/") && crate::ns::net().is_some())))
 }
 
 /// 表の i 番のパスの、はじめの d 個が、j 番のものと同じか

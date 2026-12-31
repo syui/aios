@@ -259,6 +259,7 @@ pub extern "C" fn kmain() -> ! {
     // 実験のために切ったところ (aios.off=)
     parts::init();
     aslr::init();
+    addrconf::boot();
     // LSM をつなぐ (Linux の security_init と CONFIG_LSM="landlock,apparmor": capability は cred.rs の has_cap でいつも先)。
     // 切ったもの (aios.off=) もつなぐ: 動かしたまま入れなおせるように、切ったかはそれぞれがフックの中で見る
     security::register(&landlock::LSM);

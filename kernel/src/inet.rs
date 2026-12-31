@@ -1054,10 +1054,13 @@ fn via6(netns: u64, daddr: u128, oif: i32) -> Result<Via, i64> {
         return Ok(Via::Normal);
     }
     if oif == crate::netlink::LO_INDEX {
-        return if daddr == LOOPBACK6 { Ok(Via::Local(oif)) } else { Err(-ENETUNREACH) };
+        return if daddr == LOOPBACK6 && is_local6(daddr, netns) { Ok(Via::Local(oif)) } else { Err(crate::addrconf::no_route(netns)) };
     }
     if oif != crate::netlink::ETH_INDEX || netns != 0 {
         return Err(-ENETUNREACH);
+    }
+    if crate::addrconf::eth_off() {
+        return Err(crate::addrconf::no_route(netns));
     }
     Ok(if daddr == LOOPBACK6 {
         Via::Drop(oif)
@@ -1108,31 +1111,26 @@ fn v6_needs_scope(a: u128) -> bool {
     a >> 118 == 0x3fa || (v6_multicast(a) && matches!((a >> 112) & 0xf, 1 | 2))
 }
 
-/// aios の中の IPv6 のアドレスか (::1 と eth0 のもの)。分けた NET は lo が UP のときの ::1 だけ
+/// aios の中の IPv6 のアドレスか (::1 と eth0 のもの)。分けた NET は lo が UP のときの ::1 だけ。::1 は、lo の disable_ipv6 で
+/// なくなる
 pub fn is_local6(a: u128, netns: u64) -> bool {
-    if netns != 0 {
-        return a == LOOPBACK6 && crate::ns::lo_state(netns) == crate::ns::Lo::Up;
-    }
-    a == LOOPBACK6 || crate::addrconf::is_mine(a)
+    if a == LOOPBACK6 { crate::addrconf::has_lo6(netns) } else { netns == 0 && crate::addrconf::is_mine(a) }
 }
 
 /// IPv6 のあて先へのみち (ip6_route_output と ip6_dst_lookup_tail): (あて先, 送り元, 自分あてか)。自分の番地へは
 /// lo (送り元はあて先そのもの)、ほかは addrconf の道の表 (なければ ENETUNREACH) で、送り元は決めていなければ
-/// ipv6_dev_get_saddr。scope のいる番地と組あての口が eth0 でなければ ENETUNREACH (lo には組あての道がない)。分けた
-/// NET の中は ::1 だけ
+/// ipv6_dev_get_saddr。送り元にできる番地が 1 つもなければ EADDRNOTAVAIL (addrconf::no_route)。scope のいる番地と組あての口が
+/// eth0 でなければ ENETUNREACH (lo には組あての道がない)。分けた NET の中は ::1 だけ。lo だけ切ってあると、::1 も eth0 の
+/// 既定の道から外へ (Linux と同じ)
 fn route6(netns: u64, daddr: u128, saddr: u128, scope: u32, prefs: u32) -> Result<(u128, u128, bool), i64> {
     if (v6_needs_scope(daddr) || v6_multicast(daddr)) && scope != 0 && scope != crate::netlink::ETH_INDEX as u32 {
         return Err(-ENETUNREACH);
     }
-    // 分けた NET の lo が UP でなければ ::1 はない (送り元を選べない: Linux は EADDRNOTAVAIL)
-    if netns != 0 && daddr == LOOPBACK6 && !is_local6(daddr, netns) {
-        return Err(-EADDRNOTAVAIL);
-    }
-    if daddr == LOOPBACK6 || (netns == 0 && is_local6(daddr, netns)) {
+    if is_local6(daddr, netns) {
         return Ok((daddr, if saddr != 0 { saddr } else { daddr }, true));
     }
     if netns != 0 || crate::addrconf::lookup(daddr).is_none() {
-        return Err(-ENETUNREACH);
+        return Err(if saddr != 0 { -ENETUNREACH } else { crate::addrconf::no_route(netns) });
     }
     let src = if saddr != 0 { saddr } else { crate::addrconf::source_for_prefs(daddr, prefs).ok_or(-ENETUNREACH)? };
     Ok((daddr, src, false))
@@ -9807,7 +9805,7 @@ pub fn icmp6_error(ip: &[u8]) {
     let inner = &ip[48..];
     let Some((thoff, proto, _)) = crate::nfhook::v6_l4(inner) else { return };
     // 自分あてに送られたもの (送り元が ::1 か自分の番地) は lo で受けた
-    let ifindex = if offender == 1 || crate::addrconf::is_mine(offender) { 1 } else { crate::netlink::ETH_INDEX as u32 };
+    let ifindex = if crate::addrconf::to_me(offender) { 1 } else { crate::netlink::ETH_INDEX as u32 };
     // 中が ICMPv6 のものは raw の ICMPv6 のソケットに (raw6_icmp_error)
     if proto == 58 && inner.len() >= thoff + 4 {
         crate::socket::icmp6_err(ip, 48 + thoff, ifindex);
