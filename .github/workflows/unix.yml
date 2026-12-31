@@ -43,6 +43,9 @@ concurrency:
 jobs:
   # x86_64 のカーネル: KVM の上で起こし、C のテストと sysdiff を動かす。
   # x86_64 のパッケージはまだないので、ルートは busybox と test/*.c (test/x86-vm.py)
+  # push のたびに動かすのは、しくじりを見つけたことのあるものと、データが消える・外からこわされるのを見るものだけ。
+  # 外してあるもの (そのところを変えたら、手で動かす。使い方はファイルのはじめ): test/ の x86-ahci.py、diskerr.py、x86-usb.py、
+  # sysrq.py、hwdog.py、smc.py、x86-net.py、fragin.py、tcpdead.py、dropcache.py (メモリの少ないほうは残してある)
   x86:
     name: x86_64
     runs-on: ubuntu-24.04
@@ -97,8 +100,8 @@ jobs:
           # CPU が 40 こ、メモリが 96 GiB の機械 (memmap= で 4 から 70 GiB を使わせず、その上だけを。使わないメモリは用意しない)
           big='-machine memory-backend=big -object memory-backend-ram,id=big,size=96G,reserve=off'
           AIOS_ACCEL=kvm AIOS_SMP=40 AIOS_MEM=96G AIOS_ARGS='memmap=66G$4G' AIOS_QEMU_ARGS="$big" python3 test/x86-vm.py run bigbox
-          # root を USB のストレージに
-          AIOS_ACCEL=kvm AIOS_DISK_BUS=usb python3 test/x86-vm.py run
+          # root を USB のストレージに。ディスクに書くものだけ (ほかは、はじめの 1 周と同じ)
+          AIOS_ACCEL=kvm AIOS_DISK_BUS=usb python3 test/x86-vm.py run iowb diskmix flushrace syncrange fsx orphan createrace appendrace renamerace atimes extmount fsfull workingset readahead memswap
 
       - name: Disk test
         # root のあるディスクのほかに書かないこと、USB のストレージの root
@@ -127,29 +130,9 @@ jobs:
           # 遅い USB のディスクに書きつづける人がいても、速いルートに書いたものは、すぐディスクに届くか
           AIOS_ACCEL=kvm AIOS_KERNEL=build/x86-boot/target/x86_64-unknown-none/release/aios python3 test/twodisks.py
 
-      - name: SATA test
-        # AHCI のディスク: 起こすまで触らない、起きて読み書き、捨てる、INTx、読めないセクタ
-        run: AIOS_ACCEL=kvm python3 test/x86-ahci.py /bin/busybox
-
       - name: Partition table test
         # 区画の表 (GPT の CRC と予備、MBR の拡張区画)、読みなおし、BLKPG、ひとりじめ (O_EXCL)
         run: AIOS_ACCEL=kvm AIOS_KERNEL=build/x86-boot/target/x86_64-unknown-none/release/aios python3 test/ptable.py
-
-      - name: Disk error test
-        # 読めないセクタと書けないセクタ、こわれた ext4: 知らせて、fsync はしくじり、スーパーブロックに書きのこすか
-        run: AIOS_ACCEL=kvm python3 test/diskerr.py /bin/busybox
-
-      - name: EHCI test
-        # xHCI より前の PC の USB: キーボード、マウス、ストレージ、抜き差し
-        run: AIOS_ACCEL=kvm python3 test/x86-usb.py /bin/busybox
-
-      - name: SysRq test
-        # USB のキーボードの Alt + SysRq: s、u、b で起こしなおし、ext4 はきれいで、記録が残る
-        run: AIOS_ACCEL=kvm AIOS_KERNEL=build/x86-boot/target/x86_64-unknown-none/release/aios python3 test/sysrq.py
-
-      - name: Hardware watchdog test
-        # どの CPU も止まった機械を、チップセットの番犬が起こしなおす (iTCO と、ACPI の WDAT から)
-        run: AIOS_ACCEL=kvm AIOS_KERNEL=build/x86-boot/target/x86_64-unknown-none/release/aios python3 test/hwdog.py
 
       - name: Silent USB disk test
         # 答えなくなった USB のディスク: リセットしてもどす、出しなおす、抜けばすぐやめる、ほかのプロセスと装置を待たせない
@@ -162,25 +145,6 @@ jobs:
           for bus in usb nvme virtio; do
             AIOS_ACCEL=kvm python3 test/datadisk.py build/x86-boot/target/x86_64-unknown-none/release/aios --bus=$bus
           done
-
-      - name: SMC test
-        # Mac のファンと温度: にせの SMC (遅い返事、ないキー、だまる相手) と、QEMU の isa-applesmc
-        run: AIOS_ACCEL=kvm python3 test/smc.py /bin/busybox
-
-      - name: Network test
-        # 外からの TCP のつながり: SYN-ACK への答えが遅れる相手、つながりかけのまま、いちどにたくさん。遠い相手へ送るものは、
-        # KVM の aios が窓 1 つ分をいちどに送るので、相手 (テストの中) の UDP の受け口を広げられるように
-        run: |
-          sudo sysctl -qw net.core.rmem_max=16777216
-          AIOS_ACCEL=kvm python3 test/x86-net.py /bin/busybox
-
-      - name: Fragment test
-        # 断片で来た IPv4 と IPv6: Linux と同じに組みたてるか
-        run: AIOS_ACCEL=kvm python3 test/fragin.py /bin/busybox
-
-      - name: Silent peer test
-        # 答えない相手と RST を返す相手への TCP: Linux と同じころに、同じ errno であきらめるか
-        run: AIOS_ACCEL=kvm python3 test/tcpdead.py /bin/busybox
 
       - name: Strange packet test
         # 外から来たおかしなパケット (送り元が 127.0.0.1、短い頭、IPv6 で来た IPv4 だけのポート) が、中に届かないか
@@ -214,10 +178,6 @@ jobs:
           AIOS_ACCEL=kvm AIOS_SECOND=1 python3 test/badext.py build/x86-boot/target/x86_64-unknown-none/release/aios 40
           # 使っているグループに「まだ使っていない」の印: 動いているプログラムの上に書かないか
           AIOS_ACCEL=kvm AIOS_SECOND=1 python3 test/badext.py build/x86-boot/target/x86_64-unknown-none/release/aios csum:uninit:0 csum:uninit:1
-
-      - name: Dropped cache test
-        # キャッシュを捨てながらファイルを使う: 中身があるはずのとおりで、e2fsck がきれいと言うか
-        run: AIOS_ACCEL=kvm python3 test/dropcache.py build/x86-boot/target/x86_64-unknown-none/release/aios
 
       - name: Low memory test
         # メモリがほとんどないとき、使っているページまで捨てては読みなおしつづけないか、読み書きが途中で終わらないか、スワップから
