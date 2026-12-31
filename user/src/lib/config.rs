@@ -526,6 +526,11 @@ pub fn exec(s: &Step, path_env: &str) -> (bool, String) {
             Ok(o) => (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
             Err(e) => (false, format!("{}: {}", cmd[0], e)),
         },
+        // /proc/sys には、となりのファイルを作れない (file::put): じかに書く
+        Act::Write(p, c) if p.starts_with("/proc/sys/") => match fs::write(p, c) {
+            Ok(()) => (true, String::new()),
+            Err(e) => (false, format!("{}: {}", p, e)),
+        },
         Act::Write(p, c) => {
             if let Some(d) = std::path::Path::new(p).parent() {
                 let _ = fs::create_dir_all(d);
