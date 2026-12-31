@@ -254,6 +254,8 @@ aarch64 とちがうところ:
   Arch のものを使う。Arch の `ffmpeg` は zeromq の先で util-linux と shadow を連れてきて、base とぶつかるので、それを使うものだけは、
   glibc で作る (Arch の gcc や clang を入れた部屋で `CARCH=x86_64 bin/mkpkg.sh pkg/c/NAME`):
 - **ffmpeg-libs** (x86_64 だけ): libav* の共有ライブラリ。so の名前と版は Arch の ffmpeg と同じで、かわりになる (provides)
+- **kmod** (x86_64 だけ): libkmod の共有ライブラリだけ。Arch の qemu と pciutils (lspci) がリンクする。Arch の kmod は、コマンドが base と
+  同じ名前のファイルなので入らない。Zig で作るので、部屋はいらない
 - **firefox**: Arch の gtk3 と alsa-lib だけを使う。
   Arch の clang、rust、gtk3 を入れた部屋で `CARCH=x86_64 FIREFOX_JOBS=N bin/mkpkg.sh pkg/c/firefox` (10 個で 42 分)。
   H.264 と AAC は `ap -S ffmpeg-libs` で (VP9、AV1、Opus、MP3 は、なくても)
@@ -277,9 +279,9 @@ aarch64 とちがうところ:
   止めて言う。ほかの人も置きかえてしまう `replaces` とちがい、自分で入れる人だけ
 - git も aarch64 と同じ静的なもの (`ap -S git`)。Arch の git は shadow をつれてきて、base と同じ名前のファイルがあるので入らない。
   clone と push は https (curl と mbedTLS) と ssh で
-- Arch の filesystem、sh、kmod のかわりは base (provides)。Arch の util-linux、shadow は、base と同じ名前のファイルがあるので
-  入らない。bash と iproute2 (ss) は aarch64 と同じ静的なもの (前は base が bash を provides していたので、bash に依存する mcpfs を
-  入れても /bin/bash がなかった)
+- Arch の filesystem、sh のかわりは base (provides)。kmod のかわりは、コマンドが base、ライブラリが上の kmod。Arch の util-linux、
+  shadow は、base と同じ名前のファイルがあるので入らない。bash と iproute2 (ss) は aarch64 と同じ静的なもの (前は base が bash を
+  provides していたので、bash に依存する mcpfs を入れても /bin/bash がなかった)
 - `NoExtract` (man、ヘッダー、翻訳、NVIDIA の Wine と Xorg のもの) は pacman.conf と同じ。広げないので場所をとらない
 - `nvidia`: ライブラリと GPU のファームウェアは Arch の nvidia-utils にある。aikernel の中の RM とまったく同じ版でないと
   動かないので、aikernel が `nvidia-rm=版` を持ち、nvidia がそれと `nvidia-utils=版` に依存する (合わなければ ap が知らせる)。

@@ -554,17 +554,27 @@ fn open_pkg<'a>(path: &str, progress: &'a mut dyn FnMut(u64)) -> io::Result<Box<
     Ok(tar_reader(Box::new(BufReader::with_capacity(256 * 1024, c))))
 }
 
-/// パッケージのファイルの .PKGINFO だけ (先頭にあるので、そこまでしか広げない)。-U が入れる前に依存を見る
+/// パッケージのファイルの .PKGINFO だけ。-U が入れる前に依存を見る。tar のはじめに、. で始まるファイル (.BUILDINFO、.MTREE、
+/// .PKGINFO、.INSTALL) が並んでいて、順は決まっていない (Arch のものは .PKGINFO が 3 つめのことがある)。中身まで来たら、ない
 fn file_pkginfo(path: &str) -> Option<Desc> {
     let mut quiet = |_: u64| {};
-    let mut ar = tar::Archive::new(open_pkg(path, &mut quiet).ok()?);
-    let mut e = ar.entries().ok()?.next()?.ok()?;
-    if e.path().ok()?.to_string_lossy() != ".PKGINFO" {
-        return None;
+    pkginfo_in(open_pkg(path, &mut quiet).ok()?)
+}
+
+fn pkginfo_in(r: impl Read) -> Option<Desc> {
+    for e in tar::Archive::new(r).entries().ok()? {
+        let mut e = e.ok()?;
+        let name = e.path().ok()?.to_string_lossy().into_owned();
+        if name == ".PKGINFO" {
+            let mut s = String::new();
+            e.read_to_string(&mut s).ok()?;
+            return Some(parse_pkginfo(&s));
+        }
+        if !name.starts_with('.') || name.contains('/') {
+            return None;
+        }
     }
-    let mut s = String::new();
-    e.read_to_string(&mut s).ok()?;
-    Some(parse_pkginfo(&s))
+    None
 }
 
 /// ファイルの sha256 (少しずつ読む)
@@ -1593,7 +1603,9 @@ fn upgrade_all(repos: &[Repo], extra: &[String]) {
         }
     }
     if targets.is_empty() && later.is_empty() {
-        println!(" there is nothing to do");
+        if !add_missing(repos) {
+            println!(" there is nothing to do");
+        }
         return;
     }
     if !targets.is_empty() {
@@ -1603,6 +1615,27 @@ fn upgrade_all(repos: &[Repo], extra: &[String]) {
     if !later.is_empty() {
         sync_install(&repos, &later, &later);
     }
+    add_missing(&repos);
+}
+
+/// 入っているものの依存で、足りないものを入れる。入れたものがあれば true。上げたものが provides をやめると、上げていない
+/// ものの依存が足りなくなる (base が kmod を provides していたのを、kmod のパッケージに分けたとき)
+fn add_missing(repos: &[Repo]) -> bool {
+    let missing = missing_deps();
+    if missing.is_empty() {
+        return false;
+    }
+    // どこにもないものは言うだけ (それで、あるものまで入らなくならないように)
+    let sync = sync_all(repos);
+    let (have, none): (Vec<String>, Vec<String>) = missing.into_iter().partition(|m| sync.contains_key(&provider(&sync, m)));
+    for m in &none {
+        eprintln!("warning: {} is needed, but it is not installed and no repository has it", m);
+    }
+    if !have.is_empty() {
+        println!(":: installing missing dependencies: {}", have.join(" "));
+        sync_install(repos, &have, &[]);
+    }
+    !have.is_empty()
 }
 
 /// 更新で /etc/aipkg.conf が新しくなり、リポジトリが増えていたら、そのデータベースも取ってくる
@@ -1818,11 +1851,7 @@ fn main() {
             install(t, true, &[], None);
         }
         // 入れたもの (新しい base など) の依存の依存が、まだ足りなければ
-        let missing = missing_deps();
-        if !missing.is_empty() {
-            println!(":: installing missing dependencies: {}", missing.join(" "));
-            sync_install(&repos, &missing, &[]);
-        }
+        add_missing(&repos);
     } else if flags.contains(&'R') {
         remove(&targets, flags.contains(&'s'));
     } else if flags.contains(&'Q') && flags.contains(&'u') {

@@ -18,8 +18,8 @@ def check(name, got, *want):
     bad += bool(miss)
 
 
-def pkg(name, ver, files, script=None, built=1000, **keys):
-    """files: 名前 → 中身 (bytes / str)、(中身, mode)、リンクなら ("->", 先)。できたファイルの (名前, 中身)"""
+def pkg(name, ver, files, script=None, built=1000, first=(), **keys):
+    """first: .PKGINFO より前に置くもの (Arch のものは .BUILDINFO、.MTREE、.PKGINFO の順のことがある)。files: 名前 → 中身 (bytes / str)、(中身, mode)、リンクなら ("->", 先)。できたファイルの (名前, 中身)"""
     info = "pkgname = %s\npkgver = %s\npkgdesc = test\nbuilddate = %d\narch = any\n" % (name, ver, built)
     info += "".join("%s = %s\n" % (k, x) for k, v in keys.items() for x in v)
     b = io.BytesIO()
@@ -34,6 +34,8 @@ def pkg(name, ver, files, script=None, built=1000, **keys):
             else:
                 i.size = len(data)
             t.addfile(i, io.BytesIO(data) if data is not None else None)
+        for n in first:
+            add(n, b"x = y\n")
         add(".PKGINFO", info.encode())
         if script:
             add(".INSTALL", script.encode())
@@ -356,6 +358,50 @@ try:
     with open(R + "/var/cache/aipkg/b-1-1-any.pkg.tar.zst", "rb") as f:
         check("the cached file is taken as it is", f.read() == b1[1], True)
     check("and undone", ap("undo") + (read("usr/lib/b") or ""), "[0]b1")
+
+    # Arch のパッケージ: .PKGINFO が tar の 3 つめ。依存されているもの (版つきの provides でも) を戻せる
+    arch = (".BUILDINFO", ".MTREE")
+    lib1, lib2 = (pkg("lib", "%d-1" % v, {"usr/lib/lib.so": "lib%d" % v}, first=arch, provides=["lib.so=0-64"]) for v in (1, 2))
+    app = pkg("app", "1-1", {"usr/lib/app": "app"}, depend=["lib", "lib.so=0-64"])
+    repo(lib1, app)
+    ap("-Sy app")
+    t1 = tree()
+    repo(lib2, app)
+    ap("-Syu")
+    n = last()["run"]
+    check("Arch's order in the tar: -n", ap("undo -n"), "lib 2-1 -> 1-1", "[0]", lambda o: "needs" not in o)
+    # 中身を読めないものは、抜かさずに、そう言う (記録の sha256 は合わせておく)
+    kept = R + "/var/cache/aipkg/lib-1-1-any.pkg.tar.zst"
+    shutil.copy(kept, R + "/keep")
+    z = subprocess.run(["zstd", "-q"], input=bytes(1024), stdout=subprocess.PIPE, check=True).stdout
+    good, sums = read("var/log/aipkg.log"), [hashlib.sha256(x).hexdigest() for x in (lib1[1], z)]
+    with open(kept, "wb") as o:
+        o.write(z)
+    write("var/log/aipkg.log", good.replace(*sums))
+    check("a package that cannot be read", ap("undo %d" % n), "has no .PKGINFO that can be read", "nothing was changed", "[1]", lambda o: "needs" not in o)
+    shutil.move(R + "/keep", kept)
+    write("var/log/aipkg.log", good)
+    check("Arch's order in the tar: undo", ap("undo %d" % n), "[0]")
+    check("as before", same(t1), [])
+
+    # 上げたものが provides をやめて、上げていないものの依存が足りなくなる: -Syu がそれも入れて、undo は両方を戻す
+    big1, big2 = pkg("big", "1-1", {"usr/lib/big": "1"}, provides=["part"]), pkg("big", "2-1", {"usr/lib/big": "2"})
+    part, user1 = pkg("part", "1-1", {"usr/lib/part": "p"}), pkg("user1", "1-1", {"usr/lib/user1": "u"}, depend=["part"])
+    repo(big1, user1)
+    ap("-Sy big user1")
+    t1 = tree()
+    repo(big2, user1)
+    check("nobody has what is missing", ap("-Syu"), "warning: part is needed", "[0]")
+    repo(big2, user1, part)
+    check("a dependency that is missing, with nothing to upgrade", ap("-Syu"), "installing missing dependencies: part", "[0]", lambda o: "nothing to do" not in o)
+    n = last()["run"]
+    check("what is needed is not taken away", ap("undo"), "user1 needs part", "nothing was changed", "[1]")
+    check("the older one first", ap("undo %d" % (n - 1)) + ap("undo %d" % n), "big 2-1 -> 1-1", "- part 1-1", lambda o: o.count("[0]") == 2)
+    check("back to the old one", same(t1), [])
+    check("an upgrade that leaves a dependency missing", ap("-Syu") + ap("-Q part"), "part 1-1")
+    check("and nothing more to do", ap("-Syu"), "nothing to do", "[0]")
+    check("undo takes both back", ap("undo") + ap("-Q part"), "- part 1-1", "big 2-1 -> 1-1", "was not found")
+    check("as before the split", same(t1), [])
 finally:
     shutil.rmtree(R)
 print("apundo: %d failed" % bad)

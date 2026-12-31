@@ -157,6 +157,9 @@ AI は `aios get log.pkg` (aish の `get`) で読み、`aios do pkg undo` (`do` 
 - 記録は `/var/log/aipkg.log` (1 行に 1 つの変化の JSON。だれでも読める)。この記録を書くようになる前の ap がしたことは入っていない
 - 書きかえる ap は 1 度に 1 つ (`/var/lib/aipkg/lock`)。ほかが動いていれば、終わるのを待つ。パッケージの post_install の中の ap は待たない
 
+上げたものが、ほかのものの要る provides をやめて依存が足りなくなったら、`ap -Syu` がその場で入れる (どこにもなければ warning)。同じ回なので、
+`ap undo` でいっしょに戻る。
+
 しくみは user/src/lib/undo.rs と pkglog.rs。たしかめるのは `sudo python3 test/apundo.py BIN` (chroot の中で本物の ap を動かす。VM はいらない)。
 
 ## いつ、何が起きたか (aios log と aios why)

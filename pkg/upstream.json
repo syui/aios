@@ -77,6 +77,7 @@
   {"from":"pkgbuild","git":"https://github.com/AcademySoftwareFoundation/Imath.git","name":"imath","tag":"^v(3\\.2\\.[0-9]+)$"},
   {"from":"arch:iproute2","name":"iproute2","nvchecker":{"git":"https://git.kernel.org/pub/scm/network/iproute2/iproute2.git","prefix":"v","source":"git"}},
   {"from":"pkgbuild","git":"https://github.com/jqlang/jq.git","name":"jq","tag":"^jq\\-([0-9][0-9A-Za-z.]*)$"},
+  {"from":"pkgbuild","name":"kmod","nvchecker":{"join":true,"regex":"kmod-([0-9.]+)\\.tar\\.xz","source":"regex","url":"https://cdn.kernel.org/pub/linux/utils/kernel/kmod/"}},
   {"from":"pkgbuild","name":"less","nvchecker":{"join":true,"regex":"less-([0-9]+)\\.tar\\.gz","source":"regex","url":"https://www.greenwoodsoftware.com/less/download.html"}},
   {"from":"arch:libarchive","name":"libarchive","nvchecker":{"git":"https://github.com/libarchive/libarchive.git","prefix":"v","source":"git"}},
   {"from":"pkgbuild","git":"https://github.com/ebiggers/libdeflate.git","name":"libdeflate","tag":"^v([0-9][0-9.]*)$"},

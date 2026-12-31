@@ -417,7 +417,11 @@ pub fn undo(args: &[String], repos: &[Repo]) {
     for c in p.todo.iter().filter(|c| c.from.is_some()) {
         match source(c, &sync) {
             Ok(Source::Cache(file, sha)) => {
-                restored.extend(file_pkginfo(&format!("{}/{}", CACHE, file)));
+                match file_pkginfo(&format!("{}/{}", CACHE, file)) {
+                    Some(d) => restored.push(d),
+                    // 抜かして依存を見ると、ほかのものが「X needs Y」と言って、わけがちがって見える
+                    None => bad.push(format!("{}: {}/{} has no .PKGINFO that can be read", c.pkg, CACHE, file)),
+                }
                 from.push((c.clone(), format!("{}/{}", CACHE, file), sha));
             }
             Ok(Source::Repo(ri, file, sha)) => {

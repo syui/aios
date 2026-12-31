@@ -1,0 +1,47 @@
+# kmod: カーネルのモジュールを扱うライブラリ libkmod (x86_64 の glibc)。Arch の qemu (ndctl の先で) と pciutils (lspci) がリンクする
+#   Arch の kmod のかわり。そのコマンド (modprobe、lsmod など) は base と同じ名前のファイルなので入らない。ここはライブラリだけで、
+#   コマンドは base のもののまま。aikernel にモジュールはないので、圧縮したモジュールと署名を読むところ (zstd xz zlib openssl) は外す
+#   名前の版 (LIBKMOD_5 など) は libkmod.sym のもので、Arch のものと同じ。aarch64 で要るものはない
+pkgname=kmod
+pkgver=34.4
+pkgrel=1
+pkgdesc='Library to handle kernel modules: libkmod (shared, glibc). The commands are in base'
+arch=('x86_64')
+url='https://git.kernel.org/pub/scm/utils/kernel/kmod/kmod.git'
+license=('LGPL-2.1-or-later')
+depends=('glibc')
+provides=('libkmod.so=2-64')
+source=("https://cdn.kernel.org/pub/linux/utils/kernel/kmod/kmod-$pkgver.tar.xz")
+sha256sums=('4c7942dda4793d08f975270322db582c9701438afd4d76ed9e6e7cf4094cb967')
+_latest_url=https://cdn.kernel.org/pub/linux/utils/kernel/kmod/
+_latest_regex='kmod-([0-9.]+)\.tar\.xz'
+
+prepare() {
+  rm -rf "kmod-$pkgver"
+  tar -xf "kmod-$pkgver.tar.xz"
+}
+
+build() {
+  . "$startdir/../zig.sh"
+  zig_env
+  cd "kmod-$pkgver"
+  export CC='zig cc -target x86_64-linux-gnu.2.28'
+  unset LDFLAGS
+  ./configure --host=x86_64-linux-gnu --prefix=/usr --sysconfdir=/etc --disable-manpages --disable-tools --disable-test-modules
+  # config.h だけ使う。つなぐのは自分で (Mac では、libtool が Mac の ld を使おうとして、何も作らずに成功と言う)
+  # libtool の CURRENT:REVISION:AGE から、ファイルの名前 (7:1:5 → libkmod.so.2.5.1)
+  local so=$(awk -F= '/^LIBKMOD_(CURRENT|REVISION|AGE)=/ { v[$1] = $2 } END { printf "libkmod.so.%d.%d.%d",
+    v["LIBKMOD_CURRENT"] - v["LIBKMOD_AGE"], v["LIBKMOD_AGE"], v["LIBKMOD_REVISION"] }' Makefile.am)
+  $CC -std=gnu11 $CFLAGS -fPIC -shared -s -fvisibility=hidden -ffunction-sections -fdata-sections -include config.h -I. \
+    -DSYSCONFDIR='"/etc"' -DDISTCONFDIR='"/usr/lib"' -DMODULE_DIRECTORY='"/lib/modules"' \
+    -Wl,--gc-sections -Wl,-z,defs -Wl,-z,relro,-z,now -Wl,-soname,libkmod.so.2 -Wl,--version-script=libkmod/libkmod.sym \
+    -o "$so" libkmod/libkmod.c libkmod/libkmod-{builtin,config,elf,file,index,list,module,signature}.c shared/*.c
+}
+
+package() {
+  cd "kmod-$pkgver"
+  local so=$(echo libkmod.so.2.*)
+  install -Dm755 "$so" "$pkgdir/usr/lib/$so"
+  ln -s "$so" "$pkgdir/usr/lib/libkmod.so.2"
+  install -Dm644 libkmod/COPYING "$pkgdir/usr/share/licenses/$pkgname/COPYING"
+}

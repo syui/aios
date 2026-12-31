@@ -1,7 +1,7 @@
 {
   "branch": "main",
   "arch": ["aarch64", "x86_64"],
-  "updated": "2026-12-31",
+  "updated": "2027-01-01",
   "repo": {
     "rust":    { "lang": "Rust",  "prefix": "/usr" },
     "c":       { "lang": "C/C++", "prefix": "/opt/c" },
@@ -160,6 +160,7 @@
         "imath": "3.2.3",
         "iproute2": "7.4.0",
         "jq": "1.8.2",
+        "kmod": "34.4",
         "less": "710",
         "libarchive": "3.8.12",
         "libdeflate": "1.27",
@@ -237,7 +238,7 @@
         "pystring", "python", "vlc", "vulkan-loader", "vulkan-tools", "wayland", "yaml-cpp"
       ],
       "x86_64": [
-        "aihex", "ailang", "aish-suggest", "aish-video", "aisum", "aivideo", "cef-shim", "ffmpeg-libs", "nvidia"
+        "aihex", "ailang", "aish-suggest", "aish-video", "aisum", "aivideo", "cef-shim", "ffmpeg-libs", "kmod", "nvidia"
       ]
     }
   }
