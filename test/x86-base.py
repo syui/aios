@@ -48,6 +48,8 @@ CHECKS = [
     ("tput clear", "TERM=xterm-256color tput colors; TERM=linux clear | wc -c", r"^256\n *\d+$"),
     ("less", "echo page | less -F -X", r"^page$"),
     ("ssh-keygen", "ssh-keygen -q -t mldsa44-ed25519 -N '' -f /tmp/k && cut -d' ' -f1 /tmp/k.pub", r"^ssh-mldsa44-ed25519$"),
+    # 10.7 の上流の既定は ecdsa で、OpenSSL なしでは作れない (pkg/c/openssh が ed25519 にもどす)
+    ("ssh-keygen (no -t)", "ssh-keygen -q -N '' -f /tmp/k0 && cut -d' ' -f1 /tmp/k0.pub", r"^ssh-ed25519$"),
     ("curl http", "curl -fsS http://10.0.2.2:%(port)d/x86_64/rust/aios.db | gzip -dc | tar -tf - | grep -c desc", r"^[1-9]"),
     ("curl https", "curl -fsS -o /dev/null -w '%%{http_code}' https://git.syui.ai/", r"^200$"),
     ("ap -Sy and -S", "echo | sudo ap -Sy less 2>&1 | tail -1; ap -Q less", r"less 710"),

@@ -1,7 +1,7 @@
 {
   "branch": "main",
   "arch": ["aarch64", "x86_64"],
-  "updated": "2026-12-30",
+  "updated": "2026-12-31",
   "repo": {
     "rust":    { "lang": "Rust",  "prefix": "/usr" },
     "c":       { "lang": "C/C++", "prefix": "/opt/c" },
@@ -187,7 +187,7 @@
         "openexr": "3.5.5",
         "openimageio": "3.2.3.0",
         "openjph": "0.33.0",
-        "openssh": "10.6p2",
+        "openssh": "10.7p2",
         "openssl": "4.1.1",
         "opensubdiv": "3.8.0",
         "pango": "1.59.0",
@@ -206,7 +206,7 @@
         "tmux": "3.8a",
         "toybox": "0.8.15",
         "tree": "2.3.2",
-        "vim": "9.2.1600",
+        "vim": "9.2.1646",
         "vlc": "3.0.24",
         "vulkan-headers": "1.4.372",
         "vulkan-loader": "1.4.372",

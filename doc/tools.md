@@ -386,7 +386,7 @@ aios confirm                            # いまのファイアウォールで�
 
 ## ssh (量子計算機に強い鍵: mldsa44-ed25519)
 
-aios の openssh (10.6p2、OpenSSL なし。pkg/c/openssh) は、鍵の交換 (mlkem768x25519) も署名の鍵 (mldsa44-ed25519:
+aios の openssh (10.7p2、OpenSSL なし。pkg/c/openssh) は、鍵の交換 (mlkem768x25519) も署名の鍵 (mldsa44-ed25519:
 ML-DSA-44 と Ed25519 をあわせた IANA の ssh-mldsa44-ed25519。openssh の中の libcrux) も量子計算機に強い。
 
 - `ssh-keygen -t mldsa44-ed25519` で鍵。`ssh-keygen -Y sign` / `verify`、git のコミットの署名 (`gpg.format ssh`) もできる
