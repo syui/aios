@@ -1,10 +1,11 @@
 # Arch Linux から取るもの (x86_64)
 
-x86_64 の aios が、`ap` で Arch Linux の置き場から取るパッケージの一覧 (2026-12-17 に、置き場の db の依存をたどって数えたもの)。aarch64 は Arch からは
+x86_64 の aios が、`ap` で Arch Linux の置き場から取るパッケージの一覧 (2026-12-31 に、置き場の db の依存をたどって数えたもの)。aarch64 は Arch からは
 何も取らない (C のものも pkg/c で作る)。わけと決めかたは doc/pkg.md の「x86_64」。
 
-- 置き場: `https://archive.archlinux.org/repos/2026/12/16/{core,extra}/os/x86_64` (日付で止めた Arch Linux Archive)。
-  db の sha256 を `/etc/aipkg.conf` で決めているので、日付を書きかえるまで、数も版も中身も変わらない
+- 置き場: `https://archive.archlinux.org/repos/2026/12/31/{core,extra}/os/x86_64` (日付で止めた Arch Linux Archive)。
+  db の sha256 を `/etc/aipkg.conf` で決めているので、日付を書きかえるまで、数も版も中身も変わらない。直っていない CVE も
+  そのままなので、glibc などの知らせ (oss-security、LWN) が出たら進める (pkg_check は、ここの CVE をまだ見ない)
 - 大きさは、落とす大きさ / パッケージの中身の大きさ (MB = 100 万バイト)。NoExtract (man、ヘッダー、翻訳など) は広げないので、
   ディスクではこれより小さい
 
@@ -84,9 +85,9 @@ Arch から取るものを、NVIDIA とゲームに本当に要るものだけ�
 | --- | --- | --- | ---: | ---: | --- |
 | nvidia-utils | 620.85.02-1 | extra | 353.66 | 1062.0 | nvidia |
 | icu | 78.3-1 | core | 12.27 | 45.3 | libxml2 |
-| glibc | 2.44+r95+ga19add984c22-1 | core | 10.89 | 53.1 | airse alsa-lib cef-shim egl-gbm egl-wayland egl-wayland2 ほか 21 |
+| glibc | 2.44+r118+gac9a357efef1-1 | core | 10.88 | 53.1 | airse alsa-lib cef-shim egl-gbm egl-wayland egl-wayland2 ほか 21 |
 | libx11 | 1.8.14-1 | extra | 2.12 | 10.3 | airse egl-x11 libxext |
-| linux-api-headers | 7.3-1 | core | 1.60 | 7.4 | glibc |
+| linux-api-headers | 7.4-1 | core | 1.61 | 7.5 | glibc |
 | ncurses | 6.6-2 | core | 1.23 | 4.3 | readline |
 | libxcb | 1.17.0-1 | extra | 1.02 | 4.1 | airse egl-x11 libx11 |
 | libstdc++ | 16.2.1+r23+gd564253eb6c8-1 | core | 0.88 | 2.9 | icu ncurses |
@@ -97,7 +98,7 @@ Arch から取るものを、NVIDIA とゲームに本当に要るものだけ�
 | libglvnd | 1.7.1-1 | extra | 0.34 | 3.5 | eglexternalplatform nvidia-utils |
 | tzdata | 2026f-1 | core | 0.31 | 1.7 | glibc |
 | xorgproto | 2026.1-1 | extra | 0.25 | 1.5 | libx11 libxau libxdmcp libxext |
-| vulkan-icd-loader | 1.4.363.0-1 | extra | 0.19 | 0.7 | airse nvidia |
+| vulkan-icd-loader | 1.4.370.0-1 | extra | 0.18 | 0.6 | airse nvidia |
 | wayland | 1.26.0-1 | extra | 0.15 | 0.9 | egl-wayland egl-wayland2 |
 | expat | 2.11.0-1 | core | 0.15 | 0.6 | airse wayland |
 | xcb-proto | 1.17.0-4 | extra | 0.13 | 1.1 | libxcb |
@@ -109,7 +110,7 @@ Arch から取るものを、NVIDIA とゲームに本当に要るものだけ�
 | egl-wayland2 | 1.0.3-1 | extra | 0.04 | 0.1 | nvidia-utils |
 | egl-wayland | 4:1.1.24-1 | extra | 0.04 | 0.1 | nvidia-utils |
 | libxdmcp | 1.1.5-2 | extra | 0.03 | 0.1 | libxcb |
-| libpciaccess | 0.19-1 | extra | 0.02 | 0.1 | libdrm |
+| libpciaccess | 0.19.1-1 | extra | 0.02 | 0.1 | libdrm |
 | egl-gbm | 1.1.4-1 | extra | 0.01 | 0.0 | nvidia-utils |
 | libxau | 1.0.12-1 | extra | 0.01 | 0.0 | libxcb |
 | eglexternalplatform | 1.2.1-1 | extra | 0.01 | 0.0 | egl-gbm egl-wayland egl-wayland2 egl-x11 |
