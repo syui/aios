@@ -637,7 +637,8 @@ bin/aiear-serve.py HOST            # Mac で: 耳と頭をつなぐ (声の元�
   (Mac のメニューバーに印が出る)。はじめは、動かした端末にマイクを使う許しがいる。文は、話し終わって 0.6 秒ほどで出る (そのうち 0.5 秒は、
   終わったかを待つ長さ。`AIEAR_QUIET`)
 - 頭は、起こしたままの Claude Code 1 つ (`--model`、はじめは sonnet)。返事は、できた文から aivoice へ。使えるツールは aish の `desk` (画面を見る、動かす) と
-  `health` だけで、Mac のファイルにもシェルにもさわれない (`bin/aish-ssh.py` の `AISH_TOOLS`)。鍵もログインも Mac にあり、HOST には置かない
+  `health` だけで、Mac のファイルにもシェルにもさわれない (`bin/aish-ssh.py` の `AISH_TOOLS`)。鍵もログインも Mac にあり、HOST には置かない。
+  話しかけた文と返事は、Claude Code のいつもの会話と同じように Mac に残る (`~/.claude/projects`)
 - `--deaf` は、この Mac の耳をつながない (ほかの耳を使うとき)。`--mute` は、声の元を起こさない。`--debug` は、聞いた文と返事を端末に出す
 - まだ: 電話を耳にするもの、話した人を聞きわけること (on のあいだは、だれの声でも、名前を呼べば届く)
 - たしかめ: `sh test/aiear.sh` (aios の中で。マイクも、音も、画面も使わない)

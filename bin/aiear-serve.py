@@ -5,7 +5,8 @@
 頭は claude を 1 つ起こしたままにして、話しかけられた文を渡し、返事を 1 文ずつ aivoice に話させる。使えるのは、向こうの画面を見て
 動かすツール (TOOLS) だけで、この Mac のファイルやシェルには、さわれない。声の元 (bin/aivoice-serve.py) も、いっしょに起こす
 (--mute なら起こさない: 字幕だけ)。--deaf なら、この Mac の耳はつながない (ほかの耳を使うとき)。切れたら、つなぎなおす。Ctrl+C で終わる。
-聞こえた文と返事は、どこにも書かない (--debug なら、端末に出す)。"""
+話しかけられた文と返事は、Claude Code がいつもの会話と同じように、この Mac に残す (~/.claude/projects)。呼ばれていない文は、
+向こうの aiear が捨てるので、頭には来ない。--debug なら、聞こえた文をみな端末に出す。"""
 import argparse, json, os, re, signal, subprocess, sys, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -161,8 +162,8 @@ class Mind:
                 return
             s, self.rest = (self.rest[:m.end()], self.rest[m.end():]) if m else (self.rest, '')
             s = s.strip()
-            # 声にならないもの (見出し、コマンド、コードのわく、表) は、書かれても読まない
-            if re.search(r'\w', s) and s[0] not in '#$`|':
+            # 声にならないもの (見出し、コマンド、コードのわく、表、箇条書きのただし書き) は、書かれても読まない
+            if re.search(r'\w', s) and s[0] not in '#$`|-':
                 if self.t0:
                     log('first sentence after %.2f s' % (time.time() - self.t0))
                     self.t0 = 0.0
