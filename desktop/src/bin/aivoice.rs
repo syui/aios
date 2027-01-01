@@ -11,7 +11,7 @@
 //   aivoice listen [--ahead MS]    できごとを 1 行に 1 つの JSON で (queued start sound end)。--ahead は、声の鳴る何 ms 前に start が
 //                                  ほしいか (合図から絵になるまでに時間のかかるゲームなど。そのぶん、声を待たせる)
 //   aivoice source                 声の元になる: 頼まれた文が標準出力に 1 行ずつ出るので、できた声を標準入力に書く。
-//                                  鍵を持つ機械から ssh HOST aivoice source とつなげば、鍵をこの機械に置かなくてよい
+//                                  鍵を持つ機械から ssh HOST aivoice source とつなげば、鍵をこの機械に置かなくてよい。とめられた文は {"cancel": 番号}
 // 声の形: S16LE・48 kHz・1 チャンネルの音をそのまま、同じ形の wav、ElevenLabs の stream/with-timestamps の答え
 //   (output_format=pcm_48000。1 行 1 つの JSON で、audio_base64 と、字ごとの時刻 alignment)
 // 設定は ~/.config/ai.syui.os/voice/config (1 行に「名前 値」): source (声の元のコマンド。sh -c で動かし、標準入力に文、標準出力に
@@ -375,6 +375,13 @@ impl Hub {
             // 待つ側は sound を持って見るので、持ってから知らせる (見たあと、待つまえに知らせないように)
             let _s = lock(&j.sound);
             j.came.notify_all();
+        }
+        // 声の元にも言う: もう作らなくてよい
+        let gone: Vec<(u64, u64)> = lock(&self.asked_of).iter().filter(|(_, a)| a.1.stopped()).map(|(id, a)| (a.0, *id)).collect();
+        for s in lock(&self.sources).iter() {
+            for (_, id) in gone.iter().filter(|g| g.0 == s.0) {
+                let _ = s.1.try_send(json!({ "cancel": id }).to_string() + "\n");
+            }
         }
         n
     }

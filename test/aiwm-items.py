@@ -8,7 +8,7 @@
 #   - 押すとアイコンの下に窓。つまみで音量が変わり、外を押すか、アイコンをもう一度押すか、Esc で消える。キーボードは前の窓へもどる
 #   - 音量のキー、壁紙の窓の中でも。aivol の up、set、mute、output。ほかのプログラム (amixer) が変えたら、アイコンと覚えているものも
 #   - aplay の音が、出口と音量のとおり (asoundrc)。aiwm を起こしなおすと、もとの音量
-#   - 「#1185fe 字 @ai.syui.ai」のように字のあとにことばがあれば (ailog)、アイコンの右にことば。ailog は右のアイコンのいちばん左で、ことばのところを押しても窓のプログラムが動く
+#   - 「#1185fe 字 @ai.syui.ai」のように字のあとにことばがあれば (ailog)、アイコンの右にことば。ailog は右のアイコンのいちばん左で、ことばのところを押しても窓のプログラムが動く。窓を出さずに終わるものなら、続けて押せる
 import importlib.util, os, re, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -246,6 +246,9 @@ sudo install -m 755 /tmp/ailog /usr/bin/ailog''')
         q.click()
         time.sleep(1)
         check('  a click on the words runs the panel', 'panel' in sh('cat /tmp/ailog.ran'), sh('cat /tmp/ailog.ran; tail -3 /tmp/aiwm.log'))
+        q.click()
+        time.sleep(1)
+        check('  it ended without a window: the next click runs it again at once', sh('wc -l < /tmp/ailog.ran') == '2', sh('cat /tmp/ailog.ran'))
 
 
 wall.CONF, wall.steps = CONF, steps

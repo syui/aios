@@ -5,7 +5,8 @@
 次の呼びだしでつなぎなおし、前にいた部屋とディレクトリに戻ってから動かす。戻れないか、消えた変数を使いそうなら、動かさずに
 そう言う。つながらないあいだも、道具の一覧は覚えから出す (~/.cache/ai.syui.os/sh)。
 HOST がいくつもあれば、前から順に、答えたものに。はじめのが答えなかったら、はじめて使うときに、もう 1 度だけためす。
-前とちがうマシンになったら、つぎの呼びだしは動かさずに、そう言う。"""
+前とちがうマシンになったら、つぎの呼びだしは動かさずに、そう言う。
+環境変数 AISH_TOOLS (空白で区切った名前) があれば、そのツールだけを見せて、ほかは断る。"""
 import json, os, re, select, shlex, subprocess, sys, time
 
 HOSTS = sys.argv[1:]
@@ -13,6 +14,12 @@ SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'Serv
        '-o', 'ServerAliveCountMax=3']
 MEMO = os.path.expanduser('~/.cache/ai.syui.os/sh/mcp-%s.json' % '_'.join(HOSTS).replace('/', '_'))
 MINE = 'aish-ssh'
+ONLY = os.environ.get('AISH_TOOLS', '').split()
+
+
+def shown(tools):
+    """tools/list の答えを、ONLY のものだけに"""
+    return {**tools, 'tools': [t for t in tools.get('tools', []) if t.get('name') in ONLY]} if ONLY else tools
 
 
 class Lines:
@@ -177,14 +184,17 @@ class Proxy:
             why = self.child is None and self.connect()
             if why and 'init' not in self.memo:
                 sys.exit('aish-ssh.py: ' + why)
-            return self.say({'jsonrpc': '2.0', 'id': i, 'result': self.memo['init']})
+            # 見せないツールの使いかたは、言わない
+            return self.say({'jsonrpc': '2.0', 'id': i, 'result': {k: v for k, v in self.memo['init'].items() if not ONLY or k != 'instructions'}})
         if method == 'notifications/initialized' or (i is None and self.child is None):
             return
+        if method == 'tools/call' and ONLY and m.get('params', {}).get('name') not in ONLY:
+            return self.fail(i, method, 'not allowed here: only %s' % ' '.join(ONLY))
         now = self.child is None
         if now:
             why = self.connect()
             if why and method == 'tools/list' and 'tools' in self.memo:
-                return self.say({'jsonrpc': '2.0', 'id': i, 'result': self.memo['tools']})
+                return self.say({'jsonrpc': '2.0', 'id': i, 'result': shown(self.memo['tools'])})
             if why:
                 return self.fail(i, method, 'cannot connect: %s' % why)
             self.say({'jsonrpc': '2.0', 'method': 'notifications/tools/list_changed'})
@@ -221,6 +231,7 @@ class Proxy:
         was = None if 'method' in m else self.wait.pop(m.get('id'), {}).get('method')
         if was == 'tools/list' and 'result' in m:
             self.keep('tools', m['result'])
+            m['result'] = shown(m['result'])
         if was == 'tools/call' and isinstance(m.get('result'), dict):
             self.here(m['result'])
             note = self.note.pop(m['id'], None)

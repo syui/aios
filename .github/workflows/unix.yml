@@ -269,6 +269,9 @@ jobs:
           # 声を出すところ (音は出さずに。sh も、いま作った aish で)
           (cd desktop && cargo build --release --target aarch64-unknown-linux-musl --bin aivoice)
           user/target/aarch64-unknown-linux-musl/release/aish test/aivoice.sh desktop/target/aarch64-unknown-linux-musl/release/aivoice
+          # 話しかけるところ (マイクなしで)
+          (cd desktop && cargo build --release --target aarch64-unknown-linux-musl --bin aiear && cargo test --release --target aarch64-unknown-linux-musl --bin aiear)
+          user/target/aarch64-unknown-linux-musl/release/aish test/aiear.sh desktop/target/aarch64-unknown-linux-musl/release/aiear desktop/target/aarch64-unknown-linux-musl/release/aivoice
           # 知らせ (画面なしで: 受け口、カードに出すもの、バーのアイコン)
           (cd desktop && cargo build --release --target aarch64-unknown-linux-musl --bin ainotify && cargo test --release --target aarch64-unknown-linux-musl --bin ainotify)
           AISH=user/target/aarch64-unknown-linux-musl/release/aish user/target/aarch64-unknown-linux-musl/release/aish test/ainotify.sh desktop/target/aarch64-unknown-linux-musl/release/ainotify shell/target/aarch64-unknown-linux-musl/release

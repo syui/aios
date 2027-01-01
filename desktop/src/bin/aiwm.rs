@@ -103,7 +103,7 @@ const AI: &str = "#f6e717 \u{e001}";
 const AI_W: i32 = 40;
 const AI_FONT: f32 = 20.0;
 /// バーの右のアイコン: 既定のプログラム (入っているものだけ出る)、字の大きさ、押せる幅、動かしなおすまでの時間
-const ITEMS: [&str; 10] = ["ailog", "aifile", "aiclip", "aikey", "aivideo", "aibox", "aibt", "aivol", "aime", "ainotify"];
+const ITEMS: [&str; 11] = ["ailog", "aifile", "aiclip", "aikey", "aivideo", "aibox", "aibt", "aiear", "aivol", "aime", "ainotify"];
 const ITEM_FONT: f32 = 16.0;
 const ITEM_W: i32 = 32;
 const ITEM_RETRY_MS: u32 = 5000;
@@ -1038,12 +1038,12 @@ struct Wm {
     /// 動かしている status_command
     status_cmd: Option<String>,
     clock: String,
-    /// バーの右のアイコンと、出ているパネル、パネルを待っているアイコン (何番目か、どのモニターか、押した時刻)
+    /// バーの右のアイコンと、出ているパネル、パネルを待っているアイコン (何番目か、どのモニターか、押した時刻、動かしたプログラム)
     items: Vec<Item>,
     panel: Option<Panel>,
     /// バーのアイコンのプログラムの知らせの窓 (app_id が「名前.card」): 右上に、上から
     cards: Vec<Win>,
-    opening: Option<(usize, usize, u32)>,
+    opening: Option<(usize, usize, u32, i32)>,
     /// 閉じるようにいったパネルの窓 (終わるまで)
     closing: Vec<Win>,
     /// 入力メソッドと、それにつないでいる入力欄 (クライアント, zwp_text_input_v3)
@@ -1370,15 +1370,22 @@ impl Wm {
         self.serial
     }
 
-    fn spawn(&self, cmd: &str) {
+    /// 起こしたプログラムの番号 (起こせなければ 0)
+    fn spawn(&self, cmd: &str) -> i32 {
         let mut c = std::process::Command::new("/bin/sh");
         c.arg("-c").arg(format!("exec {}", cmd));
         for (k, v) in &self.env {
             c.env(k, v);
         }
         match c.spawn() {
-            Ok(k) => self.kids.borrow_mut().push(k.id() as i32),
-            Err(e) => eprintln!("aiwm: exec {}: {}", cmd, e),
+            Ok(k) => {
+                self.kids.borrow_mut().push(k.id() as i32);
+                k.id() as i32
+            }
+            Err(e) => {
+                eprintln!("aiwm: exec {}: {}", cmd, e);
+                0
+            }
         }
     }
 
@@ -1689,6 +1696,8 @@ impl Wm {
                     break;
                 }
                 self.kids.borrow_mut().retain(|&k| k != pid);
+                // 窓を出さずに終わった (押すと切りかわるだけのもの): すぐに、また押せる
+                self.opening.take_if(|o| o.3 == pid);
                 // その番号は、もうほかの子のものになりうる
                 for f in std::iter::once(&mut self.status_feed).chain(self.items.iter_mut().map(|i| &mut i.feed)).filter(|f| f.pid == pid) {
                     f.pid = 0;
@@ -4247,7 +4256,9 @@ impl Wm {
 
     fn act(&mut self, a: &Action) {
         match a {
-            Action::Exec(cmd) => self.spawn(cmd),
+            Action::Exec(cmd) => {
+                self.spawn(cmd);
+            }
             Action::Kill => {
                 if let Some(f) = self.focus {
                     self.ask_close(f);
@@ -5740,11 +5751,11 @@ impl Wm {
     /// アイコンを押した: パネルのプログラムを動かす (窓が来たら place_new が置く)
     fn open_item(&mut self, i: usize) {
         let now = wl::now_ms();
-        if self.opening.is_some_and(|(n, _, t)| n == i && now.wrapping_sub(t) < PANEL_WAIT_MS) {
+        if self.opening.is_some_and(|(n, _, t, _)| n == i && now.wrapping_sub(t) < PANEL_WAIT_MS) {
             return;
         }
-        self.opening = Some((i, self.at, now));
-        self.spawn(&format!("{} panel", self.items[i].cmd));
+        let pid = self.spawn(&format!("{} panel", self.items[i].cmd));
+        self.opening = Some((i, self.at, now, pid));
     }
 
     fn fill_rect(&mut self, r: Rect, rgb: u32, y0: i32, y1: i32) {

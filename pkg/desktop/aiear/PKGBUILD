@@ -1,0 +1,26 @@
+# aiear: 声で AI とやりとりするところの、スイッチ (いつも聞いているか、いないか) と、聞こえた文のふりわけ。aiwm のバーにアイコンが出る。
+#   声を文字にするもの (耳) と、答えるもの (頭) は、ほかの機械からつなぐ。音は来ないし、鍵もログインも入っていない
+pkgname=aiear
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='Talk to an AI on aios: one switch for always listening, with an icon in the bar'
+arch=('aarch64' 'x86_64')
+url='https://github.com/syui/aios'
+depends=('base')
+optdepends=('aivoice: 返事を声で')
+makedepends=('rustup')
+
+pkgver() {
+  cd "$startdir/../../.."
+  printf '0.0.1.r%s.g%s' "$(git rev-list --count HEAD -- desktop)" "$(git log -1 --format=%h -- desktop)"
+}
+
+build() {
+  cd "$startdir/../../../desktop"
+  unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked --target $CARCH-unknown-linux-musl --bin aiear
+}
+
+package() {
+  install -Dm755 "$srcdir/target/$CARCH-unknown-linux-musl/release/aiear" "$pkgdir/usr/bin/aiear"
+}

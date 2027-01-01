@@ -578,6 +578,7 @@ aivoice caption on                 # いつも字幕を出す (aiwm の画面の
   aplay に渡してから聞こえるまでは 30 ms (RTX の HDMI で、鳴っている音を録る口で測った。設定の `lead`)
 - 自分だけのもの (`$XDG_RUNTIME_DIR/aivoice/door` は 0600)。砂場 (aibox) の中のものは、`aibox -w $XDG_RUNTIME_DIR/aivoice` で
   見せたときだけ届き、できるのは say とようすを見ることだけ
+- とめられた文は、つないでいる声の元に `{"cancel": 番号}` と出る (もう作らなくてよい)
 - たしかめ: `sh test/aivoice.sh` (aios の中で。音は出さない)
 - Cirrus CS4206 / CS4207 (2009 年から 2012 年ごろの Mac。Linux の cs420x.c): スピーカーとヘッドホンのアンプの電源が codec の GPIO に
   つないであって、入れないと音が出ない。GPIO 1 (iMac の一部は 2) と 3 を、いつも両方入れる。本物の Mac のスピーカーで mp3
@@ -602,6 +603,44 @@ Linux の arm64 と同じ決め方 (proton-pack.c と cpufeature.c): MIDR の安
 SSBS: prctl の PR_GET/SET_SPECULATION_CTRL (PR_SPEC_STORE_BYPASS) と /proc/PID/status の `Speculation_Store_Bypass` は Linux
 と同じ。印はスレッドごとで fork で受けつぎ、DISABLE_NOEXEC は exec で外れ、PSTATE.SSBS はスケジューラが切りかえのたびに印
 から決めなおす (Linux の __switch_to と同じ)。
+
+### 話しかける (aiear)
+
+`ap -S aiear`。声で AI とやりとりするところ (desktop/src/bin/aiear.rs)。**いつも聞いているか、聞いていないか**の 1 つのスイッチで、
+aiwm のバーのマイクのアイコンか、Mod+m か、`aiear toggle` で入れかわる。起きたときは、いつも off。
+
+```sh
+aiear on                           # 聞きはじめる (off でやめる)
+aiear                              # ようす
+aiear listen                       # できごと (1 行に 1 つの JSON): state part heard passed stop error
+bin/aiear-serve.py HOST            # Mac で: 耳と頭をつなぐ (声の元も)
+```
+
+- aiear がするのは、スイッチと、聞こえた文をどうするかだけ。**耳** (声を文字にするもの) と**頭** (答えるもの) は外からつなぐ。
+  aiear に来るのは文字だけで、音は来ないし、どこにも残さない
+  - 耳は `ssh HOST aiear source`: `{"on": true}` と `{"on": false}` が出るので、そのあいだだけ聞いて、`{"part": とちゅうの文}` と
+    `{"text": 文, "from", "to"}` (いまの何 ms 前か) を返す。耳がなければ、on でも、だれも聞いていない
+  - 頭は `ssh HOST aiear mind`: `{"text": 文}` と `{"stop": true}` が出るので、考えているあいだを `{"busy": true}` と `{"busy": false}` で
+    言う。返事の声は aivoice に頼む
+- **名前** (アイ) を呼ばれた文から話がはじまり、あとは 30 秒だまるまで呼ばなくてよい。呼ばれていない文は、頭にも、できごとにも、
+  画面にも出さない (聞いた、捨てた、だけ)。名前だけの短いことばは聞きまちがえられやすいので、まちがえて書かれるもの (はい、愛) も名前と見る
+- 話しているあいだ (aivoice のできごとで知る): 自分の声が耳に入ったものは、言っている文とくらべて捨てる。うなずき (うんうん) も捨てる。
+  「とめて」「待って」なら、声と頭をすぐにとめる。ほかの話なら、声をとめて、そちらを聞く
+- アイコン: 灰色の消したマイクは off、白は呼ばれるのを待っている、青は話のとちゅう、黄色は考えている、赤は on なのに耳か頭がつながっていない
+- 設定は `~/.config/ai.syui.os/ear/config` (1 行に「名前 値」): `name アイ はい` (呼ばれかた)、`call off` (名前がなくても、聞こえた文をみな
+  渡す)、`stay 30` (秒)、`show off` (聞こえている文を、画面の下に出さない)
+- 自分だけのもの (`$XDG_RUNTIME_DIR/aiear/door` は 0600)。砂場 (aibox) の中のものにわかるのは、ようすだけ
+
+`bin/aiear-serve.py` は、Mac を耳と頭にする:
+
+- 耳は desktop/mac/aiear.swift (macOS 26 からの SpeechAnalyzer)。文字にするのは Mac の中で、音は外に出ない。マイクを開くのは on のあいだだけ
+  (Mac のメニューバーに印が出る)。はじめは、動かした端末にマイクを使う許しがいる。文は、話し終わって 0.6 秒ほどで出る (そのうち 0.5 秒は、
+  終わったかを待つ長さ。`AIEAR_QUIET`)
+- 頭は、起こしたままの Claude Code 1 つ (`--model`、はじめは sonnet)。返事は、できた文から aivoice へ。使えるツールは aish の `desk` (画面を見る、動かす) と
+  `health` だけで、Mac のファイルにもシェルにもさわれない (`bin/aish-ssh.py` の `AISH_TOOLS`)。鍵もログインも Mac にあり、HOST には置かない
+- `--deaf` は、この Mac の耳をつながない (ほかの耳を使うとき)。`--mute` は、声の元を起こさない。`--debug` は、聞いた文と返事を端末に出す
+- まだ: 電話を耳にするもの、話した人を聞きわけること (on のあいだは、だれの声でも、名前を呼べば届く)
+- たしかめ: `sh test/aiear.sh` (aios の中で。マイクも、音も、画面も使わない)
 
 ### x86_64 (AMD の Zen からと、Intel)
 
@@ -956,12 +995,13 @@ bindsym $mod+t exec aiterm --opacity 1          # 同じキーは、あとに書
 ### バーのアイコンと、押すと出る窓 (item)
 
 Mac のメニューバーのように、時計の左にアイコンが並び、押すとその下に小さな窓が出る。もう一度押すか、外を押すか、Esc で消える。
-`bar { }` に何も書かなければ `ailog` (atproto のアカウント)、`aifile` (ファイル。押すと、ふつうの窓が開く。Mod+o でも)、`aiclip` (クリップボードの履歴)、`aikey` (キーの入れかえ)、`aivideo` (録画と配信)、`aibox` (部屋: 新しい端末の開くところ。doc/tools.md)、`aibt` (Bluetooth)、`aivol` (音量)、`aime` (日本語入力。doc/tools.md)、`ainotify` (知らせ) で、入っているものだけが出る (あとで入れても 5 秒ほどで出る)。
+`bar { }` に何も書かなければ `ailog` (atproto のアカウント)、`aifile` (ファイル。押すと、ふつうの窓が開く。Mod+o でも)、`aiclip` (クリップボードの履歴)、`aikey` (キーの入れかえ)、`aivideo` (録画と配信)、`aibox` (部屋: 新しい端末の開くところ。doc/tools.md)、`aibt` (Bluetooth)、`aiear` (話しかける。上の「話しかける」)、`aivol` (音量)、`aime` (日本語入力。doc/tools.md)、`ainotify` (知らせ) で、入っているものだけが出る (あとで入れても 5 秒ほどで出る)。
 aiwm が決めているのは次の 4 つだけなので、ほかのプログラムも `item 名前` で足せる:
 
 - `名前 bar` を動かしておき、標準出力に 1 行書くたびに、その 1 字目 (aifont にある Nerd Fonts の字) をアイコンにする (「#5fd7ff 字」なら、その色で)。
   そのあとにことばがあれば (「#1185fe 字 @ai.syui.ai」)、アイコンの右にふつうの色で書き、押せる幅もそのぶん広くなる (200 より長ければ … に)。終わったら 5 秒後に動かしなおす
-- アイコンを押すと `名前 panel` を動かし、app_id が `名前` の窓を、アイコンの下に、枠なしで、いちばん上に置く。キーボードもその窓へ
+- アイコンを押すと `名前 panel` を動かし、app_id が `名前` の窓を、アイコンの下に、枠なしで、いちばん上に置く。キーボードもその窓へ。
+  窓を出さずに終わってもよい (`aiear` のように、押すたびに切りかわるもの)
 - 消すときは xdg_toplevel.close を送り、終わるのを待たずに消す。押したのは下の窓に届かない
 - app_id が `名前.card` の窓は知らせ: 1 つ目のモニターの右上 (バーが上なら、その下) に、いちばん上に置く。キーもポインタも渡さない
   (押したものは下の窓に届く)。壁紙の中にいるときも、全画面の窓の上にも出る。aiwm の絵なので、録画にも入る
