@@ -187,7 +187,7 @@ impl WriteJob {
                 return Ok(());
             }
             if self.own {
-                return crate::blkcg::paid(|| self.ino.write_page(off, unsafe { core::slice::from_raw_parts(self.page, n) }));
+                return writing_back(|| crate::blkcg::paid(|| self.ino.write_page(off, unsafe { core::slice::from_raw_parts(self.page, n) })));
             }
             self.ino.page_written(off, false)
         };
@@ -243,7 +243,7 @@ fn run_batch(b: &[WriteJob], sleep: bool) -> Result<(), i64> {
         }
         buf.extend_from_slice(unsafe { core::slice::from_raw_parts(j.page, take) });
     }
-    let r = crate::blkcg::paid(|| b[0].ino.write_page(off, &buf));
+    let r = writing_back(|| crate::blkcg::paid(|| b[0].ino.write_page(off, &buf)));
     if r.is_err() {
         println!("vm: write back of a shared mapping failed");
     }
@@ -486,6 +486,45 @@ pub fn own_wrote(id: (usize, u64), off: usize, buf: &[u8]) {
 /// own_wrote と同じ。[from, to) を 0 に (穴あけ、切りつめ、伸ばすとき)
 pub fn own_zeroed(id: (usize, u64), from: usize, to: usize) {
     own_parts(id, from, to, |p, n, _| unsafe { core::ptr::write_bytes(p, 0, n) });
+}
+
+/// 写しで書いたページを書き出している人 (write_page を呼んでいるタスク。0 は空き)。書き出す中身は写しのページそのものなので、そこから
+/// 来た own_changed は、写しからページを外さない: 書き出しは、表から領域を外しているとちゅう (munmap、プロセスの終わり) からも来る
+/// ので、同じ表にもう 1 度入らない
+static WRITING_BACK: Bkl<[usize; 16]> = Bkl::new([0; 16]);
+
+fn writer_id() -> usize {
+    crate::proc::cur_index().unwrap_or(crate::proc::NPROC + crate::smp::id()) + 1
+}
+
+/// f (write_page) のあいだ、いまのタスクは書き出している人 (眠ってもよい: タスクごとに覚える)
+fn writing_back<R>(f: impl FnOnce() -> R) -> R {
+    let me = writer_id();
+    let slot = WRITING_BACK.get().iter().position(|&w| w == 0);
+    if let Some(i) = slot {
+        WRITING_BACK.get()[i] = me;
+    }
+    let r = f();
+    if let Some(i) = slot {
+        WRITING_BACK.get()[i] = 0;
+    }
+    r
+}
+
+/// ページで持たないファイルシステム (ブロックが 1 ページでない ext4、vfat) が、ファイル id のページ [first, last] の中身を変えおわった
+/// (書いた、切りつめた、穴をあけた。変える前の file_changed と組で、その「後」のかわりに): 表にあるそのファイルのページを捨て
+/// (file_changed)、私有 (MAP_PRIVATE) で写して読んだだけのページ (読んだ写し) を、どの写しからも外す。次に触れたら、新しい中身を
+/// 読む。Linux では、まだ書いていない私有の写しはページキャッシュのページそのものなので、write はすぐ映る。前は、写している
+/// ところは古い中身の写しを持ったままだった (表から先に外れたものも)。共有の写しのページは own_wrote がその場で書きかえている。
+/// 私有の写しに書いたページ (コピーオンライト) は、その人のものなので残す。変えているあいだ (眠ったとき) に読まれて写されたものも
+/// あるので、変えおわってから呼ぶ。読んだのに、まだ写していない人は、OWN_CHANGES を見て読みなおす (file_page_or_hole、Sleepy::take)
+pub fn own_changed(id: (usize, u64), first: usize, last: usize) {
+    file_changed(id);
+    OWN_CHANGES.fetch_add(1, Ordering::SeqCst);
+    if first > last || !mapped(id) || WRITING_BACK.get().contains(&writer_id()) {
+        return;
+    }
+    crate::mappers::each(id, false, |pt, from| pt.drop_some(id, first, last, from, Cut::Stale, &mut false));
 }
 
 /// ページで持たないファイルシステムの read_at が読んだ buf (ファイル id の off から) を、共有の写しにあるところは、写しの中身に
@@ -1139,6 +1178,10 @@ pub fn shrink_cache_try(n: usize) -> usize {
 
 /// file_changed の数 (読みこんでいるあいだに変わったら、表に入れない)
 static CHANGES: AtomicUsize = AtomicUsize::new(0);
+/// own_changed の数 (ページで持たないファイルの中身が変わって、私有の写しから読んだページを外した)。読んでいるあいだに変わったら、
+/// その読んだ写しは写さずに読みなおす。CHANGES (どのファイルのどの書きこみでも進む) で見ると、FUSE の私有の写しが、ほかの人が
+/// 何か書くたびに読みなおすことになる
+static OWN_CHANGES: AtomicUsize = AtomicUsize::new(0);
 
 /// 表のロックを放さずに見るページの数 (forget_file と uncache: ほかの CPU のフォルトと read も取る)
 const SOME: usize = 512;
@@ -1722,6 +1765,11 @@ fn file_page(ino: &InodeRef, foff: usize, ra: &FaultRa) -> Option<*mut u8> {
 /// file_page と同じ。ただし穴 (ブロックがない) なら Some(None) で、写しの表に 0 のページを作らない
 /// (read から。0 のページは写す file_page だけが作る: 写すのをやめるときに表から外れる)
 fn file_page_or_hole(ino: &InodeRef, foff: usize, ra: &FaultRa) -> Option<Option<*mut u8>> {
+    file_page_or_hole_n(ino, foff, ra, 0)
+}
+
+/// file_page_or_hole の中身。tries は、読みなおした数
+fn file_page_or_hole_n(ino: &InodeRef, foff: usize, ra: &FaultRa, tries: u8) -> Option<Option<*mut u8>> {
     let exec = ra.exec;
     if foff % PGSIZE != 0 {
         return None;
@@ -1759,7 +1807,7 @@ fn file_page_or_hole(ino: &InodeRef, foff: usize, ra: &FaultRa) -> Option<Option
         drop(c);
         crate::println!("pcmiss ino {:?} off {:#x} ver {:?} had {:?} n {}", ino.id(), foff, ver, have, n);
     }
-    let changes = CHANGES.load(Ordering::SeqCst);
+    let (changes, own_changes) = (CHANGES.load(Ordering::SeqCst), OWN_CHANGES.load(Ordering::SeqCst));
     // ファイルのページそのもの (ファイルシステムが持っている 1 枚)。穴なら、写しの表が持つ 0 のページ (表には入れない)。
     // ページで持たないものなら読んだ写し
     let (page, owned) = match ino.page_frame(foff, false, ra) {
@@ -1785,7 +1833,15 @@ fn file_page_or_hole(ino: &InodeRef, foff: usize, ra: &FaultRa) -> Option<Option
         }
         Err(_) => return None,
     };
-    Some(Some(keep_page(key, ver, page, (owned, owned && ino.page_cacheable()), exec, changes)))
+    let page = keep_page(key, ver, page, (owned, owned && ino.page_cacheable()), exec, changes);
+    // 読んだ写し: 読んでいるあいだ (ディスクを待って眠ったとき) に、ページで持たないどこかのファイルが変わったら、読みなおす。ファイルを
+    // 変えた人が写しから外したあと (own_changed) で、その前に読んだ中身を写さない。いつも変わっているときのために、8 回まで
+    // (Sleepy::take と同じ)
+    if !owned && tries < 8 && OWN_CHANGES.load(Ordering::SeqCst) != own_changes {
+        kalloc::put(page);
+        return file_page_or_hole_n(ino, foff, ra, tries + 1);
+    }
+    Some(Some(page))
 }
 
 /// fault-around のまわりのページ: ページキャッシュか、ファイルシステムのキャッシュにあるものだけ (ディスクは読まない。
@@ -2407,6 +2463,8 @@ struct Sleepy {
 struct SleepyPage {
     key: ((usize, u64), usize),
     changes: usize,
+    /// 読みはじめたときの OWN_CHANGES
+    own_changes: usize,
     page: *mut u8,
 }
 
@@ -2433,11 +2491,11 @@ impl Sleepy {
         }
         let Some((ino, page)) = self.want.take() else { return Err(FaultErr::Bus) };
         self.have = None;
-        let changes = CHANGES.load(Ordering::SeqCst);
+        let (changes, own_changes) = (CHANGES.load(Ordering::SeqCst), OWN_CHANGES.load(Ordering::SeqCst));
         let ver = file_ver(&ino);
         self.ver = Some((ino.id(), ver));
         let Some((foff, ra)) = page else { return Ok(()) };
-        let got = SleepyPage { key: (ino.id(), foff), changes, page: alloc_file().ok_or(FaultErr::NoMem)? };
+        let got = SleepyPage { key: (ino.id(), foff), changes, own_changes, page: alloc_file().ok_or(FaultErr::NoMem)? };
         let size = ver.1 as usize;
         if foff < size {
             let buf = unsafe { core::slice::from_raw_parts_mut(got.page, (size - foff).min(PGSIZE)) };
@@ -2459,11 +2517,13 @@ impl Sleepy {
     }
 
     /// 読んであれば渡す。なければ、ほしいと書いて Sleep。fresh (みなで見る写しの表に入れる) なら、読んでいるあいだに
-    /// ファイルが変わったものは読みなおす (ほかの人が書いて書き戻したあとに、前の中身を入れない)。どこかのファイルが
-    /// いつも変わっているときのために、8 回まで
+    /// ファイルが変わったものは読みなおす (ほかの人が書いて書き戻したあとに、前の中身を入れない)。fresh でなくても、ページで
+    /// 持たないどこかのファイルが変わって、私有の写しから読んだページが外された (own_changed) なら読みなおす (外したあとで、
+    /// 前の中身を写さない)。いつも変わっているときのために、8 回まで
     fn take(&mut self, ino: &InodeRef, foff: usize, ra: &FaultRa, fresh: bool) -> Result<SleepyPage, FaultErr> {
         if let Some(h) = self.have.take().filter(|h| h.key == (ino.id(), foff)) {
-            if !fresh || h.changes == CHANGES.load(Ordering::SeqCst) || self.stale >= 8 {
+            let same = (!fresh || h.changes == CHANGES.load(Ordering::SeqCst)) && h.own_changes == OWN_CHANGES.load(Ordering::SeqCst);
+            if same || self.stale >= 8 {
                 return Ok(h);
             }
             self.stale += 1;
@@ -2607,8 +2667,8 @@ pub struct PageTable {
     pub nohuge: u8,
     /// 大きなページを fork で分けあうあいだ、小さくもどすときのために持っておく表 (hugefork.rs)
     spare: hugefork::Spare,
-    /// alone のあいだに、写しているファイルを切った人が見に来たもの (drop_file の引数: ファイル, はじめ, おわり, private に書いたものもか)
-    dropped: Vec<((usize, u64), usize, usize, bool)>,
+    /// alone のあいだに、写しているファイルを切った人が見に来たもの (drop_some の引数: ファイル, はじめ, おわり, 外しかた)
+    dropped: Vec<((usize, u64), usize, usize, Cut)>,
     /// exec が作っているとちゅう: まだだれの mm でもなく、作っている人だけがさわる (building)
     fresh: bool,
 }
@@ -2658,6 +2718,17 @@ const RSS_KINDS: usize = 4;
 
 /// hist に覚える数
 const HIST: usize = 512;
+
+/// 写しているファイルのページの外しかた (PageTable::drop_some)
+#[derive(Clone, Copy, PartialEq)]
+enum Cut {
+    /// 穴あけ: private に書いたもの (無名のページか、スワップ) は残す
+    Hole,
+    /// 切りつめ: private に書いたものも
+    Trunc,
+    /// 中身が変わった (own_changed): 私有の写しの、読んだだけのページだけ
+    Stale,
+}
 
 /// 表を変えている途中 (PageTable::mutating)。落とすと終わり。
 /// &mut self のメソッドの中で持つので、表そのものではなく数えるところだけを指す (表はそのあいだ動かない)
@@ -4269,18 +4340,30 @@ impl PageTable {
     /// ファイル id のページ [first, last] を写しているところを外す (領域は残す。次に触れたら作りなおすか SIGBUS)。private に書いたもの (無名の
     /// ページか、スワップ) は、cows のときだけ。のこしたら left に。引数と答えは file_some
     pub fn drop_file(&mut self, id: (usize, u64), first: usize, last: usize, from: usize, cows: bool, left: &mut bool) -> Option<usize> {
+        self.drop_some(id, first, last, from, if cows { Cut::Trunc } else { Cut::Hole }, left)
+    }
+
+    /// drop_file の中身。how が Stale なら (vm::own_changed: ページで持たないファイルの中身が変わった)、私有の写しの、読んだだけのページ
+    /// (ページキャッシュの読んだ写し) だけを外す: 共有の写しのページはその場で書きかわっていて、private に書いたものはその人のもの
+    fn drop_some(&mut self, id: (usize, u64), first: usize, last: usize, from: usize, how: Cut, left: &mut bool) -> Option<usize> {
         let _m = self.mutating();
-        if self.alone.load(Ordering::SeqCst) != 0 && self.dropped.last() != Some(&(id, first, last, cows)) {
-            self.dropped.push((id, first, last, cows));
+        if self.alone.load(Ordering::SeqCst) != 0 && self.dropped.last() != Some(&(id, first, last, how)) {
+            self.dropped.push((id, first, last, how));
         }
         self.update_hiwater();
         let mut g = Gather::new(self.root_pa());
         let next = self.file_some(id, &[(first, last)], from, false, |v, va, pte| unsafe {
-            // 共有なら、写したページの PTE にはかならず種類の印がある
-            let own = !v.shared && (is_swap(*pte) || *pte & PTE_KIND == 0);
-            if own && !cows {
-                *left = true;
-                return;
+            if how == Cut::Stale {
+                if v.shared || is_swap(*pte) || *pte & PTE_KIND != PTE_FILE {
+                    return;
+                }
+            } else {
+                // 共有なら、写したページの PTE にはかならず種類の印がある
+                let own = !v.shared && (is_swap(*pte) || *pte & PTE_KIND == 0);
+                if own && how == Cut::Hole {
+                    *left = true;
+                    return;
+                }
             }
             if is_swap(*pte) {
                 swap::free(slot_of(*pte));
@@ -6978,10 +7061,10 @@ impl PageTable {
         // そのあいだに、写しているファイルをだれかが切った: 子は、まだだれも見に来ないので、同じところをここで外す。切っているとちゅうなら、
         // その人がもう 1 度みなを見る
         let mut n = 0;
-        while let Some(&(id, first, last, cows)) = self.dropped.get(n) {
+        while let Some(&(id, first, last, how)) = self.dropped.get(n) {
             let mut from = Some(0);
             while let Some(at) = from {
-                from = new.drop_file(id, first, last, at, cows, &mut false);
+                from = new.drop_some(id, first, last, at, how, &mut false);
                 crate::proc::give_way();
             }
             n += 1;

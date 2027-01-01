@@ -8405,6 +8405,16 @@ impl ExtInode {
         self.fs.write_inode(self.ino, &r)
     }
 
+    /// 切りつめか fallocate で、中身を変えおわった: ページキャッシュ (vm.rs) にある分を捨てる。ページで持たない (ブロックが 1 ページで
+    /// ない) なら、私有で写して読んだ人の写しも外す (vm::own_changed。どこが変わったかは見ない: ファイルのどこでも)
+    fn content_changed(&self) {
+        if self.fs.bsize == PGSIZE {
+            crate::vm::file_changed(self.id());
+        } else {
+            crate::vm::own_changed(self.id(), 0, usize::MAX);
+        }
+    }
+
     /// fallocate の 1 回分 (ext4 のロックの中で): mode のことを at から、HOLD_NS くらいまで。答えは、どこまでしたか
     fn fallocate_from(&self, mode: u32, off: u64, at: u64, end: u64, modified: &dyn Fn() -> Result<(), i64>) -> Result<u64, i64> {
         const KEEP_SIZE: u32 = 0x01;
@@ -8451,7 +8461,7 @@ impl ExtInode {
             self.fs.write_inode(self.ino, &r)?;
             res
         });
-        crate::vm::file_changed(self.id());
+        self.content_changed();
         res
     }
 
@@ -8890,7 +8900,7 @@ impl ExtInode {
             // 中身が変わる: ページキャッシュ (vm.rs) にある分を、前と後に捨てる
             crate::vm::file_changed(id);
             let r = self.not_swapfile().and_then(|_| self.write_op(|| self.cut_blocks(len)));
-            crate::vm::file_changed(id);
+            self.content_changed();
             r
         })
     }
@@ -9117,7 +9127,9 @@ impl ExtInode {
                 crate::vm::write_permit(id, at);
             }
         } else {
-            crate::vm::file_changed(id);
+            // 私有で写して読んだ人にも映るように、読んだ写しを外す (vm::own_changed)。終わりの先から書いたなら、もとの終わりから
+            let (first, end) = (at.min(size0) / PGSIZE, (at + buf.len()).div_ceil(PGSIZE));
+            crate::vm::own_changed(id, first, end.saturating_sub(1));
         }
         r.map(|n| (n, at))
     }

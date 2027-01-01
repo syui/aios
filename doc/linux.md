@@ -332,6 +332,12 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
   ファイルのページ。Inode::page_frame) を、read() / write()、MAP_SHARED と MAP_PRIVATE の読むだけの写し、ページキャッシュが
   みなそのまま見る (Linux のページキャッシュと同じ作り)。写しに書いたページは書き出す印をつけなおす (page_mkwrite と同じく
   はじめは更新時刻も)。write() はそのページをその場で書きかえる (vm::file_writing と file_written)
+- ページで持たないファイルシステム (ブロックが 4 KiB でない ext4、vfat) の写しは、読んだ写しのページを持つ (vm.rs の own)。write は、
+  共有の写しのページをその場で書きかえ (own_wrote)、私有 (MAP_PRIVATE) で写して読んだだけのページを、書く・切りつめる・穴を
+  あけるのが終わったときに、どの写しからも外す (vm::own_changed。次に触れたら読みなおす。私有の写しに書いたページはそのまま):
+  Linux と同じく、まだ書いていない私有の写しに write がすぐ映る。読んだのに、まだ写していなかった人は、読みなおす
+  (OWN_CHANGES)。test/privwrite.c が、ext4 と tmpfs と、1 KiB のブロックの ext4 と FAT の像でたしかめる (Linux 6.18 の ext4 と
+  1 KiB の ext4 でも ok)。別々のページになった共有の写しへの、メモリでの書きこみは、まだ映らない (todo の own-shared-store)
 - 写しで書いたページを書き出したら (ときどきの書き出し、fsync、msync、sync)、書いていないことにもどして、どの写しも書き
   こみ禁止にする (vm::sync_shared と take_dirty: Linux の clear_page_dirty_for_io と page_mkclean)。また書けばフォルトで
   印がつき、更新時刻も進む。前は印をそのままにして、写しているあいだずっと、書き出しと fsync のたびに同じページを
