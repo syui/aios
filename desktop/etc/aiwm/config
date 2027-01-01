@@ -116,7 +116,8 @@ bindsym $mod+Shift+v exec aiclip panel
 bindsym $mod+Shift+r exec aivideo toggle
 
 # 話しかける (ap -S aiear)。押すたびに、いつも聞いているのと、聞いていないのが入れかわる。バーのマイクのアイコンでも
-bindsym $mod+m exec aiear toggle
+#   --inhibited をつけたキーは、壁紙の窓 (ゲーム) の中に入っているときも効く
+bindsym --inhibited $mod+m exec aiear toggle
 
 # aibox の部屋: 新しい端末の開くところを、外と部屋のあいだで切りかえる (もう開いている端末はそのまま)。部屋は、バーの箱のアイコンで選ぶ
 bindsym $mod+Shift+b exec aibox toggle

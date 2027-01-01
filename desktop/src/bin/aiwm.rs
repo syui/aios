@@ -4195,9 +4195,9 @@ impl Wm {
             let (d, _) = self.mods.mask();
             // 壁紙の中では、出る操作だけ (ほかのキーはみんな中の窓へ)。壁紙がなければ、入る操作はただのキー
             let wall = |b: &Binding| matches!(b.action, Action::Wallpaper);
-            // 音量などのキー (XF86Audio…) は、中にいても aiwm が使う
+            // 音量などのキー (XF86Audio…) と、--inhibited と書いたものは、中にいても aiwm が使う
             let (inside, walls) = (self.in_wall(), !self.walls.is_empty());
-            let mine = |b: &Binding| b.mods == d && if wall(b) { walls } else { !inside || b.keys.iter().all(|&k| keys::is_media(k)) };
+            let mine = |b: &Binding| b.mods == d && if wall(b) { walls } else { !inside || b.inside || b.keys.iter().all(|&k| keys::is_media(k)) };
             if let Some(i) = self.config.binds.iter().position(|b| b.keys == [code] && mine(b)) {
                 self.eaten.push(code);
                 let w = self.focus;

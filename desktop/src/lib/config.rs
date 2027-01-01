@@ -57,6 +57,8 @@ pub struct Binding {
     /// 押す順のキー。2 つ以上なら、そろえて押しつづけたとき (HOLD_MS)
     pub keys: Vec<u16>,
     pub action: Action,
+    /// --inhibited: 壁紙の窓の中に入っているときも (sway の、キーを窓がひとりじめしているときも、と同じ印)
+    pub inside: bool,
 }
 
 /// output NAME ...: モニター 1 枚の決まり (名前は DP-1、HDMI-A-1 など。起きたときに aiwm のログに出る)
@@ -221,11 +223,13 @@ impl Reader {
         let c = &mut self.conf;
         match words.as_slice() {
             ["include", file] => return self.include(file, path, depth),
-            ["bindsym", combo, cmd @ ..] => {
+            ["bindsym", rest @ ..] => {
+                let inside = rest.first() == Some(&"--inhibited");
+                let [combo, cmd @ ..] = &rest[inside as usize..] else { return Err(format!("ignored: {}", line)) };
                 let (mods, keys) = parse_combo(combo).ok_or(format!("unknown key {}", combo))?;
                 let action = parse_action(cmd).ok_or(format!("unknown command {}", cmd.join(" ")))?;
                 c.binds.retain(|b| (b.mods, &b.keys) != (mods, &keys));
-                c.binds.push(Binding { mods, keys, action });
+                c.binds.push(Binding { mods, keys, action, inside });
             }
             ["unbindsym", combo] => {
                 let (mods, keys) = parse_combo(combo).ok_or(format!("unknown key {}", combo))?;
@@ -508,6 +512,13 @@ mod tests {
         assert_eq!((c.bg, &c.monitors), (0x102030, &vec![dp, Monitor { name: "HDMI-A-1".into(), off: true, ..Monitor::default() }]));
         assert_eq!(c.errors.iter().map(|e| e.split("config:").last().unwrap()).collect::<Vec<_>>(), ["5: output: ignored: pos 0", "6: output: ignored: mode big"]);
         assert_eq!(parse_mode("1920x1080@59.94Hz"), Some((1920, 1080, Some(59.94))));
+    }
+
+    #[test]
+    fn inside_too() {
+        let c = read("inside", &[("config", "bindsym --inhibited Mod4+m kill\nbindsym Mod4+q exit\nbindsym --locked Mod4+a kill\nbindsym --inhibited\n")]);
+        assert_eq!(c.binds.iter().map(|b| (b.keys.len(), b.inside)).collect::<Vec<_>>(), [(1, true), (1, false)]);
+        assert_eq!(c.errors.len(), 2, "{:?}", c.errors);
     }
 
     #[test]

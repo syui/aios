@@ -6,7 +6,7 @@
 #   - バーの左の ai のアイコンを押すと、このコンピュータについての窓。右の端はワークスペースの番号
 #   - プログラムが入っていなければアイコンは出ず、入れると数秒で出る。/etc/aiwm/config に item と書かなくても
 #   - 押すとアイコンの下に窓。つまみで音量が変わり、外を押すか、アイコンをもう一度押すか、Esc で消える。キーボードは前の窓へもどる
-#   - 音量のキー、壁紙の窓の中でも。aivol の up、set、mute、output。ほかのプログラム (amixer) が変えたら、アイコンと覚えているものも
+#   - 音量のキー、壁紙の窓の中でも (--inhibited と書いたキーも)。aivol の up、set、mute、output。ほかのプログラム (amixer) が変えたら、アイコンと覚えているものも
 #   - aplay の音が、出口と音量のとおり (asoundrc)。aiwm を起こしなおすと、もとの音量
 #   - 「#1185fe 字 @ai.syui.ai」のように字のあとにことばがあれば (ailog)、アイコンの右にことば。ailog は右のアイコンのいちばん左で、ことばのところを押しても窓のプログラムが動く。窓を出さずに終わるものなら、続けて押せる
 import importlib.util, os, re, sys, time
@@ -32,6 +32,8 @@ output * bg #203040 solid_color
 for_window [app_id="w"] wallpaper enable
 bindsym Mod1+a exec /tmp/wlprobe a a04040 > /tmp/a.log
 bindsym Mod1+s exec /tmp/wlprobe w 406040 > /tmp/w.log
+bindsym --inhibited Mod1+i exec echo >> /tmp/inhibited
+bindsym Mod1+u exec echo >> /tmp/plain
 '''
 wall.BINS.append('aivol')
 wall.ARGS = '-device intel-hda,id=hda -device hda-output,bus=hda.0,audiodev=w -audiodev wav,id=w,path=%s,out.frequency=48000,out.fixed-settings=on' % snd.REC
@@ -188,6 +190,11 @@ def steps(q):
     time.sleep(0.4)
     v = sh('aivol')
     check('  inside the wallpaper window too', inner and re.search(r'\b(4[89]|5[012])%$', v) and 'key 115 1' not in log('w'), (v, log('w')[-4:]))
+    q.tap('alt', 'i')
+    q.tap('alt', 'u')
+    time.sleep(0.5)
+    o = sh('ls /tmp/inhibited /tmp/plain 2>/dev/null')
+    check('  and a key bound with --inhibited, but no other', o == '/tmp/inhibited' and 'key 23 1' not in log('w') and 'key 22 1' in log('w'), (o, log('w')[-6:]))
     q.chord(500)
 
     sh("amixer -q -c0 cset name='PCM Playback Volume' 255")

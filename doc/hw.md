@@ -607,7 +607,8 @@ SSBS: prctl の PR_GET/SET_SPECULATION_CTRL (PR_SPEC_STORE_BYPASS) と /proc/PID
 ### 話しかける (aiear)
 
 `ap -S aiear`。声で AI とやりとりするところ (desktop/src/bin/aiear.rs)。**いつも聞いているか、聞いていないか**の 1 つのスイッチで、
-aiwm のバーのマイクのアイコンか、Mod+m か、`aiear toggle` で入れかわる。起きたときは、いつも off。
+aiwm のバーのマイクのアイコンか、Mod+m か、`aiear toggle` で入れかわる。Mod+m は、壁紙の窓 (ゲーム) の中にいても効く。
+切りかわると、画面の下に少しのあいだ、そう出る。起きたときは、いつも off。
 
 ```sh
 aiear on                           # 聞きはじめる (off でやめる)
@@ -628,7 +629,7 @@ bin/aiear-serve.py HOST            # Mac で: 耳と頭をつなぐ (声の元�
   「とめて」「待って」なら、声と頭をすぐにとめる。ほかの話なら、声をとめて、そちらを聞く
 - アイコン: 灰色の消したマイクは off、白は呼ばれるのを待っている、青は話のとちゅう、黄色は考えている、赤は on なのに耳か頭がつながっていない
 - 設定は `~/.config/ai.syui.os/ear/config` (1 行に「名前 値」): `name アイ はい` (呼ばれかた)、`call off` (名前がなくても、聞こえた文をみな
-  渡す)、`stay 30` (秒)、`show off` (聞こえている文を、画面の下に出さない)
+  渡す)、`stay 30` (秒)、`show off` (聞こえている文も、切りかわったことも、画面の下に出さない)
 - 自分だけのもの (`$XDG_RUNTIME_DIR/aiear/door` は 0600)。砂場 (aibox) の中のものにわかるのは、ようすだけ
 
 `bin/aiear-serve.py` は、Mac を耳と頭にする:
@@ -1008,7 +1009,8 @@ aiwm が決めているのは次の 4 つだけなので、ほかのプログラ
   (押したものは下の窓に届く)。壁紙の中にいるときも、全画面の窓の上にも出る。aiwm の絵なので、録画にも入る
 
 窓の絵は ai/kit の linux/window (角の丸い、少し透ける四角と、字とスイッチ)。音量のキー (`XF86AudioRaiseVolume` など) は、
-壁紙の窓の中に入っているときも aiwm が使う。たしかめ: `test/aiwm-items.py --kernel .`
+壁紙の窓の中に入っているときも aiwm が使う。ほかのキーも `bindsym --inhibited $mod+m exec …` と書けば、中でも aiwm が使う
+(sway の `--inhibited` と同じく、キーを窓がひとりじめしているときも、の印)。たしかめ: `test/aiwm-items.py --kernel .`
 
 ### atproto のアカウント (ailog)
 

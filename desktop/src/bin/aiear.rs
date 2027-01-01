@@ -12,7 +12,7 @@
 //   - aivoice が話しているあいだに聞こえた文は、自分の声なら捨てる (言っている文とくらべる)。うなずきも。「とめて」なら、声も頭もとめる。
 //     ほかの話なら、声をとめて、そちらを聞く
 // 設定は ~/.config/ai.syui.os/ear/config (1 行に「名前 値」): name (呼ばれかた。空白で区切る)、call (on off)、stay (秒)、show (on なら、
-//   話しているあいだ、聞こえた文を画面の下に出す)
+//   話しているあいだ、聞こえた文を画面の下に出す。on と off に切りかわったことも)
 // しくみ: aiear run が $XDG_RUNTIME_DIR/aiear/door で待つ。だれかが使うときに起き、off でだれもいなければ、10 分で終わる。起きたときは off。
 //   砂場 (aibox) の中のものには、ようすだけ
 #[path = "../lib/peer.rs"]
@@ -172,6 +172,8 @@ struct State {
     /// 耳がしくじったわけ
     error: String,
     shown: bool,
+    /// on と off の知らせを、いつ消すか
+    notice: Option<Instant>,
     /// とめてと言われた時刻: その文のつづきは、もう聞かない
     hushed: Option<Instant>,
 }
@@ -249,7 +251,27 @@ impl Hub {
         }
         self.clear();
         self.told();
+        self.notice(on);
         on
+    }
+
+    /// 切りかわったことを、画面の下に少しだけ (ゲームの中では、バーが見えない)
+    fn notice(&self, on: bool) {
+        if !Config::load().show {
+            return;
+        }
+        let (deaf, mindless) = (lock(&self.ears).is_empty(), lock(&self.minds).is_empty());
+        let s = match () {
+            _ if !on => "聞くのをやめたよ",
+            _ if !deaf && !mindless => "聞いているよ",
+            _ if deaf => "on にしたけれど、耳がつながっていないよ",
+            _ => "on にしたけれど、答えるものがつながっていないよ",
+        };
+        {
+            let mut st = lock(&self.state);
+            (st.shown, st.notice) = (true, Some(Instant::now() + Duration::from_millis(1500)));
+        }
+        screen(&format!("say {}\n", s));
     }
 
     /// aivoice のできごとを聞くのを、やめる
@@ -313,7 +335,10 @@ impl Hub {
             match self.decide(&c, &t, now, now) {
                 Do::Stop => self.stop(),
                 Do::Give if c.show && !lock(&self.state).speaking() => {
-                    lock(&self.state).shown = true;
+                    {
+                        let mut s = lock(&self.state);
+                        (s.shown, s.notice) = (true, None);
+                    }
                     screen(&format!("say {}\n", t.split_whitespace().collect::<Vec<_>>().join(" ")));
                 }
                 _ => return,
@@ -377,11 +402,14 @@ impl Hub {
         self.told();
     }
 
-    /// 話の時間が切れたのを見る
+    /// 話の時間が切れたのと、知らせを消すときを見る
     fn watch(&self) -> ! {
         let mut talking = false;
         loop {
             std::thread::sleep(Duration::from_millis(300));
+            if lock(&self.state).notice.take_if(|t| *t <= Instant::now()).is_some() {
+                self.clear();
+            }
             let now = { lock(&self.state).talking() };
             if talking != now {
                 talking = now;
