@@ -6,13 +6,14 @@
 //       {"part": 聞いているとちゅうの文}、{"text": 文, "from": はじまり, "to": おわり} (いまの何 ms 前か)、{"error": わけ}
 //   aiear mind            頭になる: 標準出力に {"text": 話しかけられた文} と {"stop": true} (やめて) が出る。考えているあいだは、標準入力に
 //       {"busy": true}、終わったら {"busy": false}。声は aivoice に頼む
+//   aiear config          いまの設定 (知らない名前や、数でない数があれば、そう言う)
 //   aiear bar / panel     aiwm が動かす (バーの item。アイコンを押すたびに、on と off が入れかわる)
 // 音は、ここには来ない。来るのは文字だけで、どこにも残さない。自分に言われたのでない文は、頭にも渡さない
 //   - 名前 (アイ) を呼ばれたら、話がはじまる。あとは stay 秒だまるまで、呼ばなくてよい。call off なら、聞こえた文はみな渡す
 //   - aivoice が話しているあいだに聞こえた文は、自分の声なら捨てる (言っている文とくらべる)。うなずきも。「とめて」なら、声も頭もとめる。
 //     ほかの話なら、声をとめて、そちらを聞く
-// 設定は ~/.config/ai.syui.os/ear/config (1 行に「名前 値」): name (呼ばれかた。空白で区切る)、call (on off)、stay (秒)、show (on なら、
-//   話しているあいだ、聞こえた文を画面の下に出す。on と off に切りかわったことも)
+// 設定は /etc/aiear/config (既定は desktop/etc/aiear/config) で、~/.config/ai.syui.os/ear/config に書いた行が勝つ。1 行に「名前 値」、ことばは
+//   空白で区切る。聞こえるたびに読むので、書けばすぐ効く。どれが何かは doc/hw.md、いまのものは aiear config
 // しくみ: aiear run が $XDG_RUNTIME_DIR/aiear/door で待つ。だれかが使うときに起き、off でだれもいなければ、10 分で終わる。起きたときは off。
 //   砂場 (aibox) の中のものには、ようすだけ
 #[path = "../lib/peer.rs"]
@@ -36,15 +37,9 @@ use std::time::{Duration, Instant};
 /// 読まずにためてよい行の数。こえた相手は切る
 const BEHIND: usize = 256;
 const IDLE: Duration = Duration::from_secs(600);
-/// 声が鳴り終わってからも、部屋にのこる長さ
-const TAIL: Duration = Duration::from_millis(400);
 const TEXT: usize = 2000;
-/// 呼ばれかた: アイと、そう呼んだときに、認識がまちがえて書くもの (ねえアイ は 例は)
-const NAME: [&str; 6] = ["アイ", "あい", "愛", "AI", "はい", "例は"];
-/// 声と頭をとめることば (それだけを言ったとき)
-const STOP: [&str; 11] = ["とめて", "止めて", "とまって", "止まって", "まって", "待って", "ストップ", "だまって", "黙って", "静かにして", "もういいよ"];
-/// うなずき
-const NOD: [&str; 14] = ["うん", "ううん", "はい", "そう", "そうそう", "へえ", "へー", "ほう", "なるほど", "そっか", "そうか", "そうなんだ", "えっと", "あの"];
+/// 既定の設定。ここにある名前だけが、設定できるもの
+const DEFAULT: &str = include_str!("../../etc/aiear/config");
 
 const MIC: &str = "\u{f036c}";
 const MIC_OFF: &str = "\u{f036d}";
@@ -64,28 +59,64 @@ fn run_dir() -> PathBuf {
 
 // ---- 設定 ----
 
-struct Config {
-    name: Vec<String>,
-    call: bool,
-    stay: Duration,
-    show: bool,
-}
+/// 名前と値。既定、機械のもの、自分のもの、の順に重ねる
+struct Config(Vec<(String, String)>);
 
 impl Config {
     fn load() -> Config {
-        let mut c = Config { name: NAME.map(String::from).into(), call: true, stay: Duration::from_secs(30), show: true };
-        for l in std::fs::read_to_string(place::config("ear").join("config")).unwrap_or_default().lines() {
-            let Some((k, v)) = l.trim().split_once(char::is_whitespace) else { continue };
-            let v = v.trim();
-            match k {
-                "name" => c.name = v.split_whitespace().map(String::from).collect(),
-                "call" => c.call = v != "off",
-                "stay" => c.stay = v.parse().map_or(c.stay, Duration::from_secs),
-                "show" => c.show = v != "off",
-                _ => eprintln!("aiear: unknown setting {}", k),
+        Config::read().0
+    }
+
+    /// 設定と、読めなかった行
+    fn read() -> (Config, Vec<String>) {
+        let files = ["/etc/aiear/config".into(), place::config("ear").join("config")];
+        Config::of(files.iter().map(|p: &PathBuf| std::fs::read_to_string(p).unwrap_or_default()))
+    }
+
+    fn of(files: impl Iterator<Item = String>) -> (Config, Vec<String>) {
+        let split = |l: &str| l.split_once(char::is_whitespace).map_or((l.to_string(), String::new()), |(k, v)| (k.into(), v.trim().into()));
+        let lines = |f: &str| f.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(split).collect::<Vec<_>>();
+        let (mut c, mut bad) = (lines(DEFAULT), vec![]);
+        for (k, v) in files.flat_map(|f| lines(&f)) {
+            let number = |v: &str| v.parse::<u64>().is_ok();
+            match c.iter_mut().find(|x| x.0 == k) {
+                None => bad.push(format!("unknown setting: {}", k)),
+                Some(x) if number(&x.1) && !number(&v) => bad.push(format!("not a number: {} {}", k, v)),
+                Some(x) => x.1 = v,
             }
         }
-        c
+        (Config(c), bad)
+    }
+
+    fn get(&self, k: &str) -> &str {
+        self.0.iter().find(|x| x.0 == k).map_or("", |x| &x.1)
+    }
+
+    fn on(&self, k: &str) -> bool {
+        self.get(k) != "off"
+    }
+
+    fn number(&self, k: &str) -> u64 {
+        self.get(k).parse().unwrap_or(0)
+    }
+
+    fn words(&self, k: &str) -> impl Iterator<Item = &str> {
+        self.get(k).split_whitespace()
+    }
+
+    /// 聞こえた文とくらべる形で
+    fn letters(&self, k: &str) -> Vec<String> {
+        self.words(k).map(letters).filter(|w| !w.is_empty()).collect()
+    }
+
+    /// 声が鳴り終わってからも、部屋にのこる長さ
+    fn tail(&self) -> Duration {
+        Duration::from_millis(self.number("tail"))
+    }
+
+    /// 呼ばれてから、呼ばれなくてもよい長さ
+    fn stay(&self) -> Duration {
+        Duration::from_secs(self.number("stay"))
     }
 }
 
@@ -105,14 +136,14 @@ fn kanji(c: char) -> bool {
 
 /// 名前を呼んでいるか。そのあとの文を返す。名前だけで 1 つのことばのとき (うしろが、くぎりか、ちがう種類の字) だけ: アイスや、愛する は、ちがう。
 /// くぎりは書かれないことがあるので、漢字の名前のあとの漢字 (愛星のお話) は、呼んだほうと見る
-fn called<'a>(text: &'a str, names: &[String]) -> Option<&'a str> {
+fn called<'a>(text: &'a str, c: &Config) -> Option<&'a str> {
     let head = |s: &'a str| s.trim_start_matches(|c: char| !c.is_alphanumeric());
     let t = head(text);
     // ねえアイ (「え」や「、」が落ちることもある)
-    for t in [Some(t), t.strip_prefix("ねえ"), t.strip_prefix("ねぇ"), t.strip_prefix("ね")].into_iter().flatten().map(head) {
-        for n in names {
+    for t in std::iter::once(t).chain(c.words("hey").filter_map(|w| t.strip_prefix(w))).map(head) {
+        for n in c.words("name") {
             let Some(rest) = t.get(..n.len()).filter(|h| h.to_lowercase() == n.to_lowercase()).map(|_| &t[n.len()..]) else { continue };
-            let rest = ["ちゃん", "さん"].iter().find_map(|w| rest.strip_prefix(w)).unwrap_or(rest);
+            let rest = c.words("title").find_map(|w| rest.strip_prefix(w)).unwrap_or(rest);
             let end = match rest.chars().next() {
                 None => true,
                 Some(c) if !c.is_alphanumeric() => c != 'ー',
@@ -127,14 +158,15 @@ fn called<'a>(text: &'a str, names: &[String]) -> Option<&'a str> {
 }
 
 /// とめてほしいと言っているか (名前を呼んでからでも)
-fn stops(text: &str, names: &[String]) -> bool {
-    let t = letters(called(text, names).unwrap_or(text));
-    STOP.iter().any(|w| t.strip_prefix(w).is_some_and(|r| ["", "ね", "よ", "ください"].contains(&r) || STOP.contains(&r)))
+fn stops(text: &str, c: &Config) -> bool {
+    let t = letters(called(text, c).unwrap_or(text));
+    let (stop, end) = (c.letters("stop"), c.letters("stop-end"));
+    stop.iter().any(|w| t.strip_prefix(w.as_str()).is_some_and(|r| r.is_empty() || stop.iter().chain(&end).any(|w| w == r)))
 }
 
-fn nods(text: &str) -> bool {
-    let mut t = letters(text);
-    while let Some(w) = NOD.iter().filter(|w| t.starts_with(**w)).max_by_key(|w| w.len()) {
+fn nods(text: &str, c: &Config) -> bool {
+    let (mut t, nod) = (letters(text), c.letters("nod"));
+    while let Some(w) = nod.iter().filter(|w| t.starts_with(w.as_str())).max_by_key(|w| w.len()) {
         t.drain(..w.len());
     }
     t.chars().count() < 2
@@ -188,8 +220,8 @@ impl State {
     }
 
     /// from から to までのあいだに、話していたこと
-    fn over(&self, from: Instant, to: Instant) -> Option<String> {
-        let t: Vec<&str> = self.said.iter().filter(|s| s.from < to && s.to.is_none_or(|e| e + TAIL > from)).map(|s| s.text.as_str()).collect();
+    fn over(&self, from: Instant, to: Instant, tail: Duration) -> Option<String> {
+        let t: Vec<&str> = self.said.iter().filter(|s| s.from < to && s.to.is_none_or(|e| e + tail > from)).map(|s| s.text.as_str()).collect();
         (!t.is_empty()).then(|| t.join(" "))
     }
 }
@@ -238,6 +270,11 @@ impl Hub {
         send(&self.listeners, &v);
     }
 
+    /// 耳に言うこと: 聞くかどうかと、聞きとってほしい名前
+    fn to_ear(&self) -> Value {
+        json!({ "on": lock(&self.state).on, "name": Config::load().words("name").next() })
+    }
+
     fn switch(&self, on: Option<bool>) -> bool {
         let on = {
             let mut s = lock(&self.state);
@@ -245,7 +282,7 @@ impl Hub {
             (s.talk, s.error) = (None, String::new());
             s.on
         };
-        send(&self.ears, &json!({ "on": on }));
+        send(&self.ears, &self.to_ear());
         if !on {
             self.deaf();
         }
@@ -257,19 +294,20 @@ impl Hub {
 
     /// 切りかわったことを、画面の下に少しだけ (ゲームの中では、バーが見えない)
     fn notice(&self, on: bool) {
-        if !Config::load().show {
+        let c = Config::load();
+        if !c.on("show") {
             return;
         }
         let (deaf, mindless) = (lock(&self.ears).is_empty(), lock(&self.minds).is_empty());
-        let s = match () {
-            _ if !on => "聞くのをやめたよ",
-            _ if !deaf && !mindless => "聞いているよ",
-            _ if deaf => "on にしたけれど、耳がつながっていないよ",
-            _ => "on にしたけれど、答えるものがつながっていないよ",
-        };
+        let s = c.get(match () {
+            _ if !on => "say-off",
+            _ if deaf => "say-no-ear",
+            _ if mindless => "say-no-mind",
+            _ => "say-on",
+        });
         {
             let mut st = lock(&self.state);
-            (st.shown, st.notice) = (true, Some(Instant::now() + Duration::from_millis(1500)));
+            (st.shown, st.notice) = (true, Some(Instant::now() + Duration::from_millis(c.number("notice"))));
         }
         screen(&format!("say {}\n", s));
     }
@@ -294,17 +332,17 @@ impl Hub {
         if !s.on {
             return Do::Pass("off");
         }
-        if s.hushed.is_some_and(|t| from < t + TAIL * 2) && stops(text, &c.name) {
+        if s.hushed.is_some_and(|t| from < t + c.tail() * 2) && stops(text, c) {
             return Do::Pass("stopped");
         }
-        let over = s.over(from, to);
-        if (over.is_some() || s.busy) && stops(text, &c.name) && over.as_deref().is_none_or(|o| !STOP.iter().any(|w| letters(o).contains(w))) {
+        let over = s.over(from, to, c.tail());
+        if (over.is_some() || s.busy) && stops(text, c) && over.as_deref().is_none_or(|o| !c.letters("stop").iter().any(|w| letters(o).contains(w))) {
             return Do::Stop;
         }
         if let Some(said) = over {
-            return if echo(text, &said) { Do::Pass("echo") } else if nods(text) { Do::Pass("nod") } else { Do::Give };
+            return if echo(text, &said) { Do::Pass("echo") } else if nods(text, c) { Do::Pass("nod") } else { Do::Give };
         }
-        if !c.call || s.talking() || called(text, &c.name).is_some() { Do::Give } else { Do::Pass("not called") }
+        if !c.on("call") || s.talking() || called(text, c).is_some() { Do::Give } else { Do::Pass("not called") }
     }
 
     /// 声をとめる
@@ -334,7 +372,7 @@ impl Hub {
             // とめてほしいときは、言いおわるのを待たない
             match self.decide(&c, &t, now, now) {
                 Do::Stop => self.stop(),
-                Do::Give if c.show && !lock(&self.state).speaking() => {
+                Do::Give if c.on("show") && !lock(&self.state).speaking() => {
                     {
                         let mut s = lock(&self.state);
                         (s.shown, s.notice) = (true, None);
@@ -349,7 +387,7 @@ impl Hub {
             match self.decide(&c, &t, ago("from"), ago("to")) {
                 Do::Give => {
                     self.hush();
-                    lock(&self.state).talk = Some(now + c.stay);
+                    lock(&self.state).talk = Some(now + c.stay());
                     send(&self.minds, &json!({ "text": t }));
                     send(&self.listeners, &json!({ "event": "heard", "text": t }));
                     self.told();
@@ -366,7 +404,7 @@ impl Hub {
             let mut s = lock(&self.state);
             s.busy = on;
             if !on {
-                s.talk = Some(Instant::now() + Config::load().stay);
+                s.talk = Some(Instant::now() + Config::load().stay());
             }
         }
         if on {
@@ -390,7 +428,7 @@ impl Hub {
                     let id = v["id"].as_u64().unwrap_or(0);
                     s.said.iter_mut().filter(|x| x.id == id).for_each(|x| x.to = Some(now));
                     if s.talk.is_some() {
-                        s.talk = Some(now + Config::load().stay);
+                        s.talk = Some(now + Config::load().stay());
                     }
                     while s.said.front().is_some_and(|x| x.to.is_some_and(|t| now.duration_since(t) > Duration::from_secs(60))) {
                         s.said.pop_front();
@@ -495,7 +533,7 @@ fn guest(hub: &Arc<Hub>, c: UnixStream) -> Result<(), String> {
     let (tx, rx) = sync_channel(BEHIND);
     let me = hub.next.fetch_add(1, Ordering::SeqCst);
     if kind == "source" {
-        let _ = tx.try_send(format!("{}\n", json!({ "on": lock(&hub.state).on })));
+        let _ = tx.try_send(format!("{}\n", hub.to_ear()));
         lock(&hub.state).error.clear();
     }
     lock(ends).push((me, tx));
@@ -670,7 +708,14 @@ fn main() {
         "listen" => ask(&connect(), json!({ "listen": true }), show),
         "source" | "mind" => both(&op),
         "bar" => bar(),
-        _ => die("usage: aiear [on | off | toggle | listen | source | mind]"),
+        "config" => {
+            let (c, bad) = Config::read();
+            c.0.iter().for_each(|(k, v)| _ = show(format!("{} {}", k, v).trim_end()));
+            if !bad.is_empty() {
+                die(bad.join(", "));
+            }
+        }
+        _ => die("usage: aiear [on | off | toggle | listen | source | mind | config]"),
     }
 }
 
@@ -678,13 +723,23 @@ fn main() {
 mod tests {
     use super::*;
 
-    fn names() -> Vec<String> {
-        NAME.map(String::from).into()
+    fn with(mine: &str) -> Config {
+        Config::of([mine.to_string()].into_iter()).0
+    }
+
+    #[test]
+    fn settings() {
+        let (c, bad) = Config::of(["stay 5\nnod\n".into(), "# a\nstop やめて  おわり\nstay long\nnam x\nshow off\n".into()].into_iter());
+        assert_eq!(bad, ["not a number: stay long", "unknown setting: nam"]);
+        assert_eq!((c.stay().as_secs(), c.on("show"), c.on("call"), c.words("name").next()), (5, false, true, Some("アイ")));
+        assert!(stops("やめてね", &c) && !stops("とめて", &c) && !nods("うんうん", &c));
+        let c = with("name ドライ\nhey おーい\ntitle くん");
+        assert_eq!((called("おーい、ドライくん、起きて", &c), called("アイ、起きて", &c)), (Some("起きて"), None));
     }
 
     #[test]
     fn the_name() {
-        let n = names();
+        let n = with("");
         for (t, rest) in [("アイ、端末を開いて", "端末を開いて"), ("アイ端末を開いて。", "端末を開いて。"), ("はい、端末を開いて。", "端末を開いて。"), ("愛", ""), ("ねはい、画面", "画面"), ("ねえ、AI。窓", "窓"), ("ai, open", "open"), ("愛星のお話をして。", "星のお話をして。"), ("愛ちゃん、こんにちは。", "こんにちは。"), ("例は、窓を開いて", "窓を開いて")] {
             assert_eq!(called(t, &n), Some(rest), "{}", t);
         }
@@ -695,14 +750,14 @@ mod tests {
 
     #[test]
     fn words() {
-        let n = names();
+        let n = with("");
         for t in ["止めて。", "アイ、とめて", "ストップ、ストップ", "待ってね"] {
             assert!(stops(t, &n), "{}", t);
         }
         for t in ["音楽を止めて", "待っていたよ", "うん"] {
             assert!(!stops(t, &n), "{}", t);
         }
-        assert!(nods("うん、うん。") && nods("はい、なるほど") && !nods("うん、窓を閉じて"));
+        assert!(nods("うん、うん。", &n) && nods("はい、なるほど", &n) && !nods("うん、窓を閉じて", &n));
         let said = "いまから端末を開いて、ファイルの一覧を見てみるね。";
         assert!(echo("今から端末を開いてファイルの一覧を見て", said));
         assert!(!echo("それより窓を閉じて", said));
@@ -710,7 +765,7 @@ mod tests {
 
     #[test]
     fn what_to_do() {
-        let (h, c, now) = (Hub::default(), Config::load(), Instant::now());
+        let (h, c, now) = (Hub::default(), with(""), Instant::now());
         let d = |t: &str| h.decide(&c, t, now, now);
         assert_eq!(d("アイ、やあ"), Do::Pass("off"));
         lock(&h.state).on = true;
@@ -724,7 +779,7 @@ mod tests {
         h.voice(&json!({ "event": "end", "id": 1 }));
         // 部屋にのこる声
         assert_eq!(h.decide(&c, "いい天気だね", later, later), Do::Pass("echo"));
-        let after = Instant::now() + TAIL * 2;
+        let after = Instant::now() + c.tail() * 2;
         assert_eq!(h.decide(&c, "いい天気だね", after, after), Do::Give);
     }
 

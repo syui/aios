@@ -9,6 +9,7 @@ url='https://github.com/syui/aios'
 depends=('base')
 optdepends=('aivoice: 返事を声で')
 makedepends=('rustup')
+backup=(etc/aiear/config)
 
 pkgver() {
   cd "$startdir/../../.."
@@ -23,4 +24,5 @@ build() {
 
 package() {
   install -Dm755 "$srcdir/target/$CARCH-unknown-linux-musl/release/aiear" "$pkgdir/usr/bin/aiear"
+  install -Dm644 "$startdir/../../../desktop/etc/aiear/config" "$pkgdir/etc/aiear/config"
 }

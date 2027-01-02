@@ -16,9 +16,10 @@ till() { n=0; until eval "$1"; do n=$((n + 1)); [ $n -gt 100 ] && return 1; slee
 state() { "$E" | grep -q "\"$1\":$2"; }
 hear() { printf '{"text":"%s","from":%s,"to":%s}\n' "$1" "${2:-50}" "${3:-0}" >&3; }
 last() { sed -n '$p' "$1"; }
-echo "stay 2" > "$D/config/ai.syui.os/ear/config"
+printf 'stay 2\nstop とめて やめて\n' > "$D/config/ai.syui.os/ear/config"
 echo "player exec sleep 30" > "$D/config/ai.syui.os/voice/config"
 
+has "the settings: mine over the others" "$("$E" config | tr '\n' ' ')" 'stay 2 stop とめて やめて '
 has "off at first" "$("$E")" '"on":false'
 mkfifo "$D/ear" "$D/mind"
 "$E" source < "$D/ear" > "$D/to-ear" & exec 3> "$D/ear"
@@ -28,7 +29,7 @@ mkfifo "$D/ear" "$D/mind"
 till 'state ear true && state mind true && [ -s "$D/bar" ]'
 hear 'アイ、やあ'; till 'grep -q "\"off\"" "$D/ev"'; ok "off: nothing is heard" "$? $(cat "$D/to-mind")" "0 "
 has "on" "$("$E" toggle)" '"on":true'
-till '[ "$(wc -l < "$D/to-ear")" = 2 ]'; ok "  the ear is told" "$(tr -d '\n' < "$D/to-ear")" '{"on":false}{"on":true}'
+till '[ "$(wc -l < "$D/to-ear")" = 2 ]'; ok "  the ear is told" "$(tr -d '\n' < "$D/to-ear")" '{"name":"アイ","on":false}{"name":"アイ","on":true}'
 hear 'ないしょの話'; till 'grep -q "not called" "$D/ev"'; ok "not called: not for me" "$? $(cat "$D/to-mind")" "0 "
 ok "  and told to nobody" "$(grep -c 'ないしょ' "$D/ev")" 0
 hear 'アイ、窓を開いて'; till '[ -s "$D/to-mind" ]'; ok "called" "$(cat "$D/to-mind")" '{"text":"アイ、窓を開いて"}'
@@ -55,7 +56,7 @@ if command -v "$V" > /dev/null; then
   exec 5>&-
 fi
 echo '{"error":"no microphone"}' >&3; till '"$E" | grep -q "no microphone"'; ok "an ear that fails" $? 0
-"$E" off > /dev/null; till '[ "$(last "$D/to-ear")" = "{\"on\":false}" ]'; ok "off" $? 0
+"$E" off > /dev/null; till '[ "$(last "$D/to-ear")" = "{\"name\":\"アイ\",\"on\":false}" ]'; ok "off" $? 0
 command -v "$V" > /dev/null && { till '"$V" | grep -q "\"listeners\":0"'; ok "  and nobody listens to the voice" $? 0; }
 ok "the icon: off, nobody there or on, talking" "$(sed 's/ .*//; s/^[^#].*/on/' "$D/bar" | awk '!s[$0]++' | sort | tr '\n' ' ')" "#5fd7ff #7a7f8c #f6e717 #ff8787 on "
 ok "the door is only mine" "$(stat -c %a "$D/run/aiear" "$D/run/aiear/door" | tr '\n' ' ')" "700 600 "
