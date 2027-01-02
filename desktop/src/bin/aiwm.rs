@@ -5055,7 +5055,7 @@ impl Wm {
         }
         self.go_to(out);
         if let Some(i) = item {
-            self.open_item(i);
+            self.open_item(i, code);
             return true;
         }
         if let Some(n) = self.bar_hit(x, y) {
@@ -5758,13 +5758,13 @@ impl Wm {
         self.mark_bar();
     }
 
-    /// アイコンを押した: パネルのプログラムを動かす (窓が来たら place_new が置く)
-    fn open_item(&mut self, i: usize) {
+    /// アイコンを押した: パネルのプログラムを動かす (窓が来たら place_new が置く)。右のボタンなら、そう伝える (ちがうことをするかは、プログラムしだい)
+    fn open_item(&mut self, i: usize, code: u16) {
         let now = wl::now_ms();
         if self.opening.is_some_and(|(n, _, t, _)| n == i && now.wrapping_sub(t) < PANEL_WAIT_MS) {
             return;
         }
-        let pid = self.spawn(&format!("{} panel", self.items[i].cmd));
+        let pid = self.spawn(&format!("{}{} panel", if code == keys::BTN_RIGHT { "env AIWM_BUTTON=right " } else { "" }, self.items[i].cmd));
         self.opening = Some((i, self.at, now, pid));
     }
 

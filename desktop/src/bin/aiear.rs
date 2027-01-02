@@ -1,14 +1,15 @@
 // aiear: 話しかけられるところ。いつも聞いているか、聞いていないかの、スイッチは 1 つ。聞くもの (耳) と、答えるもの (頭) は、外からつなぐ
 //   aiear                 いまのようす
 //   aiear on|off|toggle   聞きはじめる、やめる
+//   aiear mode [NAME]     頭に、どこまでさせるか (talk look ask free)。選ぶのは人で、起きたときは設定の mode
 //   aiear listen          できごとを 1 行に 1 つの JSON で (state part heard passed stop error)
 //   aiear source          耳になる: 標準出力に {"on": true} か {"on": false} が出るので、そのあいだだけ聞いて、文字にしたものを標準入力に
 //       {"part": 聞いているとちゅうの文}、{"text": 文, "from": はじまり, "to": おわり} (いまの何 ms 前か)、{"error": わけ}
 //   aiear mind            頭になる: 標準出力に {"text": 話しかけられた文, "caption": 返事を字幕に出してよいか} と
 //       {"stop": true} (やめて) が出る。考えているあいだは、標準入力に
-//       {"busy": true}、終わったら {"busy": false}。声は aivoice に頼む
+//       {"busy": true}、終わったら {"busy": false}。声は aivoice に頼む。してよいかを聞いているあいだは {"ask": すること}、答えが来たら {"ask": ""}
 //   aiear config          いまの設定 (知らない名前や、数でない数があれば、そう言う)
-//   aiear bar / panel     aiwm が動かす (バーの item。アイコンを押すたびに、on と off が入れかわる)
+//   aiear bar / panel     aiwm が動かす (バーの item。アイコンを押すたびに、on と off が入れかわる。右のボタンなら、mode を選ぶ窓)
 // 話しかけた文は、答えおわるまで、右上のカード (ainotify) に。録画中と配信中は出さない (show live なら出す)
 // 音は、ここには来ない。来るのは文字だけで、どこにも残さない。自分に言われたのでない文は、頭にも渡さない
 //   - 名前 (アイ) を呼ばれたら、話がはじまる。あとは stay 秒だまるまで、呼ばなくてよい。call off なら、聞こえた文はみな渡す
@@ -18,6 +19,7 @@
 //   空白で区切る。聞こえるたびに読むので、書けばすぐ効く。どれが何かは doc/hw.md、いまのものは aiear config
 // しくみ: aiear run が $XDG_RUNTIME_DIR/aiear/door で待つ。だれかが使うときに起き、off でだれもいなければ、10 分で終わる。起きたときは off。
 //   砂場 (aibox) の中のものには、ようすだけ
+use aikit_window as panel;
 #[path = "../lib/air.rs"]
 mod air;
 #[path = "../lib/peer.rs"]
@@ -47,8 +49,21 @@ const CALM: Duration = Duration::from_secs(2);
 /// 既定の設定。ここにある名前だけが、設定できるもの
 const DEFAULT: &str = include_str!("../../etc/aiear/config");
 
+const CHECK: &str = "\u{f012c}";
 const MIC: &str = "\u{f036c}";
 const MIC_OFF: &str = "\u{f036d}";
+
+/// 頭に、どこまでさせるか: 名前、英語、日本語
+const MODES: [(&str, &str, &str); 4] = [
+    ("talk", "Talk and play", "話す・ゲーム"),
+    ("look", "Shell: only look", "シェル: 見るだけ"),
+    ("ask", "Shell: ask first", "シェル: きいてから"),
+    ("free", "Shell: go ahead", "シェル: まかせる"),
+];
+
+fn mode(s: &str) -> Option<(&'static str, &'static str)> {
+    MODES.iter().find(|m| m.0 == s).map(|m| (m.0, if panel::japanese() { m.2 } else { m.1 }))
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -221,6 +236,10 @@ struct State {
     card: Option<Instant>,
     /// とめてと言われた時刻: その文のつづきは、もう聞かない
     hushed: Option<Instant>,
+    /// 選ばれた mode (なければ、設定の)
+    mode: Option<&'static str>,
+    /// 頭が、してよいかを聞いて、答えを待っている: うなずきも答え
+    asking: bool,
 }
 
 impl State {
@@ -269,8 +288,10 @@ fn send(to: &Ends, v: &Value) {
 impl Hub {
     fn status(&self) -> Value {
         let (ear, mind) = (!lock(&self.ears).is_empty(), !lock(&self.minds).is_empty());
+        let set = Config::load();
         let s = lock(&self.state);
-        let mut v = json!({ "on": s.on, "ear": ear, "mind": mind, "talking": s.talking(), "busy": s.busy, "speaking": s.speaking() });
+        let mode = s.mode.or(mode(set.get("mode")).map(|m| m.0)).unwrap_or(MODES[0].0);
+        let mut v = json!({ "on": s.on, "mode": mode, "ear": ear, "mind": mind, "talking": s.talking(), "busy": s.busy, "speaking": s.speaking() });
         if !s.error.is_empty() {
             v["error"] = json!(s.error);
         }
@@ -306,6 +327,29 @@ impl Hub {
         on
     }
 
+    fn choose(&self, name: &str) -> Result<(), String> {
+        let (name, label) = mode(name).ok_or_else(|| format!("no mode {}: {}", name, MODES.map(|m| m.0).join(" ")))?;
+        lock(&self.state).mode = Some(name);
+        self.told();
+        let c = Config::load();
+        if c.on("show") {
+            self.flash(&c, label);
+        }
+        Ok(())
+    }
+
+    /// 頭が、してよいかを聞いている (空の字なら、答えが来た)。何をするのかは、声では言いきれないので、カードに
+    fn asks(&self, what: &str) {
+        let was = std::mem::replace(&mut lock(&self.state).asking, !what.is_empty());
+        let c = Config::load();
+        if !what.is_empty() && c.shows() {
+            let live = if c.get("show") == "live" { &["--live"][..] } else { &[] };
+            notify([&["send", "--id", "aiear-ask", "--kind", "warn", "--keep"][..], live, &["--", what]].concat());
+        } else if was {
+            notify(vec!["clear", "aiear-ask"]);
+        }
+    }
+
     /// 切りかわったことを、画面の下に少しだけ (ゲームの中では、バーが見えない)
     fn notice(&self, on: bool) {
         let c = Config::load();
@@ -319,6 +363,10 @@ impl Hub {
             _ if mindless => "say-no-mind",
             _ => "say-on",
         });
+        self.flash(&c, s);
+    }
+
+    fn flash(&self, c: &Config, s: &str) {
         {
             let mut st = lock(&self.state);
             (st.shown, st.notice) = (true, Some(Instant::now() + Duration::from_millis(c.number("notice"))));
@@ -368,7 +416,7 @@ impl Hub {
             return Do::Stop;
         }
         if let Some(said) = over {
-            return if echo(text, &said) { Do::Pass("echo") } else if nods(text, c) { Do::Pass("nod") } else { Do::Give };
+            return if echo(text, &said) { Do::Pass("echo") } else if nods(text, c) && !s.asking { Do::Pass("nod") } else { Do::Give };
         }
         if !c.on("call") || s.talking() || called(text, c).is_some() { Do::Give } else { Do::Pass("not called") }
     }
@@ -415,9 +463,13 @@ impl Hub {
             match self.decide(&c, &t, ago("from"), ago("to")) {
                 Do::Give => {
                     self.hush();
-                    lock(&self.state).talk = Some(now + c.stay());
+                    let asked = {
+                        let mut s = lock(&self.state);
+                        s.talk = Some(now + c.stay());
+                        s.asking
+                    };
                     let shows = c.shows();
-                    if shows {
+                    if shows && !asked {
                         self.card(&c, &t);
                     }
                     send(&self.minds, &json!({ "text": t, "caption": shows }));
@@ -584,6 +636,9 @@ fn guest(hub: &Arc<Hub>, c: UnixStream) -> Result<(), String> {
         if is("on") || is("toggle") {
             hub.switch(v["on"].as_bool());
         }
+        if let Some(m) = v["mode"].as_str() {
+            hub.choose(m)?;
+        }
         return to.write_all(format!("{}\n", hub.status()).as_bytes()).map_err(io);
     };
     let (tx, rx) = sync_channel(BEHIND);
@@ -600,7 +655,10 @@ fn guest(hub: &Arc<Hub>, c: UnixStream) -> Result<(), String> {
         let v: Value = serde_json::from_str(&l).unwrap_or_default();
         match kind {
             "source" => hub.heard(&v),
-            "mind" => v["busy"].as_bool().into_iter().for_each(|b| hub.busy(b)),
+            "mind" => {
+                v["ask"].as_str().into_iter().for_each(|a| hub.asks(&a.chars().take(TEXT).collect::<String>()));
+                v["busy"].as_bool().into_iter().for_each(|b| hub.busy(b));
+            }
             _ => {}
         }
         l.clear();
@@ -608,6 +666,7 @@ fn guest(hub: &Arc<Hub>, c: UnixStream) -> Result<(), String> {
     lock(ends).retain(|e| e.0 != me);
     if kind == "mind" && lock(&hub.minds).is_empty() {
         lock(&hub.state).busy = false;
+        hub.asks("");
     }
     hub.told();
     Ok(())
@@ -722,7 +781,7 @@ fn both(kind: &str) {
     }
 }
 
-/// バーのアイコン: 切ってある、だれもつないでいない、呼ばれるのを待っている、話している、考えている
+/// バーのアイコン: 切ってある、だれもつないでいない、呼ばれるのを待っている、話している、考えている。シェルを渡しているなら、そう書く
 fn icon(v: &Value) -> String {
     let is = |k: &str| v[k] == true;
     let (color, mic) = match () {
@@ -732,7 +791,83 @@ fn icon(v: &Value) -> String {
         _ if is("talking") => ("#5fd7ff ", MIC),
         _ => ("", MIC),
     };
-    format!("{}{}", color, mic)
+    let shell = v["mode"].as_str().is_some_and(|m| m != MODES[0].0);
+    format!("{}{}{}", color, mic, if !shell { "" } else if panel::japanese() { " シェル" } else { " shell" })
+}
+
+/// 右のボタンで押すと出る窓: スイッチと、mode。えらんだら、しまう
+fn menu() -> Result<(), String> {
+    use panel::{Event, Panel, Rect, keys};
+    const W: i32 = 230;
+    const ROW: i32 = 34;
+    const TOP: i32 = 8;
+    let now = |v: Value| {
+        let mut s = Value::Null;
+        ask(&connect(), v, |l| {
+            s = serde_json::from_str(l).unwrap_or_default();
+            false
+        });
+        s
+    };
+    let (s, ja) = (now(json!({ "status": true })), panel::japanese());
+    let on = s["on"] == true;
+    let switch = match (on, ja) {
+        (true, true) => "聞くのをやめる",
+        (true, false) => "Stop listening",
+        (false, true) => "聞く",
+        (false, false) => "Listen",
+    };
+    let at = |i: usize| Rect { x: 8, y: TOP + ROW * i as i32 + if i > 0 { 13 } else { 0 }, w: W - 16, h: ROW };
+    let rows = MODES.len() + 1;
+    let h = at(rows - 1).y + ROW + TOP;
+    let mut p = Panel::open("aiear", "aiear", W, h)?;
+    let mut over = None;
+    loop {
+        p.clear();
+        p.image.fill(Rect { x: 16, y: TOP + ROW + 6, w: W - 32, h: 1 }, panel::LINE);
+        for i in 0..rows {
+            let (r, here) = (at(i), i > 0 && s["mode"] == MODES[i - 1].0);
+            if over == Some(i) {
+                p.image.round(r, 8, panel::FILL, 255);
+            }
+            p.icon(if i == 0 { if on { MIC_OFF } else { MIC } } else if here { CHECK } else { "" }, r.x + 18, r.y + r.h / 2, 16.0, panel::ACCENT);
+            p.draw_in(if i == 0 { switch } else { mode(MODES[i - 1].0).unwrap().1 }, r.x + 36, r.y + r.h / 2 + 5, r.w - 44, panel::FONT_SIZE, panel::FG);
+        }
+        p.show();
+        let (events, _) = p.wait(&[], -1);
+        if p.closed {
+            return Ok(());
+        }
+        let row = |x, y| (0..rows).find(|i| at(*i).has(x, y));
+        for e in events {
+            let chosen = match e {
+                Event::Down(x, y) => row(x, y),
+                Event::Key(keys::KEY_ENTER, _) => over,
+                Event::Key(keys::KEY_ESC, _) => return Ok(()),
+                Event::Key(keys::KEY_DOWN, _) => {
+                    over = Some(over.map_or(0, |i| (i + 1) % rows));
+                    None
+                }
+                Event::Key(keys::KEY_UP, _) => {
+                    over = Some(over.map_or(rows - 1, |i| (i + rows - 1) % rows));
+                    None
+                }
+                Event::Move(x, y) => {
+                    over = row(x, y);
+                    None
+                }
+                Event::Leave => {
+                    over = None;
+                    None
+                }
+                _ => None,
+            };
+            if let Some(i) = chosen {
+                now(if i == 0 { json!({ "on": !on }) } else { json!({ "mode": MODES[i - 1].0 }) });
+                return Ok(());
+            }
+        }
+    }
 }
 
 fn bar() {
@@ -760,7 +895,15 @@ fn main() {
         "" => ask(&connect(), json!({ "status": true }), show),
         "on" | "off" => ask(&connect(), json!({ "on": op == "on" }), show),
         "toggle" => ask(&connect(), json!({ "toggle": true }), show),
+        "panel" if std::env::var("AIWM_BUTTON").is_ok_and(|b| b == "right") => menu().unwrap_or_else(|e| die(e)),
         "panel" => ask(&connect(), json!({ "toggle": true }), |_| true),
+        "mode" => match std::env::args().nth(2) {
+            Some(m) => ask(&connect(), json!({ "mode": m }), show),
+            None => ask(&connect(), json!({ "status": true }), |l| {
+                let now = serde_json::from_str::<Value>(l).unwrap_or_default();
+                MODES.iter().all(|m| show(&format!("{} {}  {}", if now["mode"] == m.0 { "*" } else { " " }, m.0, mode(m.0).unwrap().1)))
+            }),
+        },
         "listen" => ask(&connect(), json!({ "listen": true }), show),
         "source" | "mind" => both(&op),
         "bar" => bar(),
@@ -771,7 +914,7 @@ fn main() {
                 die(bad.join(", "));
             }
         }
-        _ => die("usage: aiear [on | off | toggle | listen | source | mind | config]"),
+        _ => die("usage: aiear [on | off | toggle | mode [NAME] | listen | source | mind | config]"),
     }
 }
 
@@ -837,6 +980,28 @@ mod tests {
         assert_eq!(h.decide(&c, "いい天気だね", later, later), Do::Pass("echo"));
         let after = Instant::now() + c.tail() * 2;
         assert_eq!(h.decide(&c, "いい天気だね", after, after), Do::Give);
+    }
+
+    /// してよいかを聞いているあいだは、かぶった「はい」も答え
+    #[test]
+    fn asking() {
+        let (h, c) = (Hub::default(), with(""));
+        lock(&h.state).on = true;
+        h.voice(&json!({ "event": "start", "id": 1, "text": "ログを消すね。していい？", "in_ms": 0 }));
+        let later = Instant::now() + Duration::from_millis(1);
+        let d = |t: &str| h.decide(&c, t, later, later);
+        assert_eq!(d("はい。"), Do::Pass("nod"));
+        lock(&h.state).asking = true;
+        assert_eq!((d("はい。"), d("していい"), d("とめて")), (Do::Give, Do::Pass("echo"), Do::Stop));
+    }
+
+    #[test]
+    fn modes() {
+        let h = Hub::default();
+        assert!(h.status()["mode"] == "talk" && h.choose("root").is_err() && h.status()["mode"] == "talk");
+        lock(&h.state).mode = Some("ask");
+        assert_eq!(h.status()["mode"], "ask");
+        assert!(icon(&json!({ "on": true, "ear": true, "mind": true, "mode": "ask" })).starts_with(&format!("{} ", MIC)));
     }
 
     #[test]

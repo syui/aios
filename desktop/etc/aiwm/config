@@ -115,7 +115,7 @@ bindsym $mod+Shift+v exec aiclip panel
 # 録画 (ap -S aivideo)。もう 1 度押すと、とまる
 bindsym $mod+Shift+r exec aivideo toggle
 
-# 話しかける (ap -S aiear)。押すたびに、いつも聞いているのと、聞いていないのが入れかわる。バーのマイクのアイコンでも
+# 話しかける (ap -S aiear)。押すたびに、いつも聞いているのと、聞いていないのが入れかわる。バーのマイクのアイコンでも (右のボタンなら、シェルを渡すかを選ぶ)
 #   --inhibited をつけたキーは、壁紙の窓 (ゲーム) の中に入っているときも効く
 bindsym --inhibited $mod+m exec aiear toggle
 

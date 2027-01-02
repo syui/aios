@@ -23,6 +23,11 @@ echo "player exec sleep 30" > "$D/config/ai.syui.os/voice/config"
 
 has "the settings: mine over the others" "$("$E" config | tr '\n' ' ')" 'stay 2 stop とめて やめて '
 has "off at first" "$("$E")" '"on":false'
+has "  only talk" "$("$E")" '"mode":"talk"'
+has "a mode there is not" "$("$E" mode root 2>&1)" 'no mode root: talk look ask free'
+has "a mode, chosen" "$("$E" mode ask)" '"mode":"ask"'
+ok "  the list" "$("$E" mode | sed -n 's/^\* \([a-z]*\) .*/\1/p')" ask
+"$E" mode talk > /dev/null
 mkfifo "$D/ear" "$D/mind"
 "$E" source < "$D/ear" > "$D/to-ear" & exec 3> "$D/ear"
 "$E" mind < "$D/mind" > "$D/to-mind" & exec 4> "$D/mind"
@@ -38,9 +43,12 @@ hear 'アイ、窓を開いて'; till '[ -s "$D/to-mind" ]'; ok "called" "$(cat 
 till '[ -s "$D/cards" ]'; ok "  the words are on a card" "$(cat "$D/cards")" 'send --id aiear --kind busy -- アイ、窓を開いて'
 echo '{"busy":true}' >&4; till 'state busy true'; ok "  the mind is busy" $? 0
 sleep 2.5; ok "  the card stays until the answer" "$(grep -c clear "$D/cards")" 0
+echo '{"ask":"run: rm x"}' >&4; till 'grep -q aiear-ask "$D/cards"'; ok "it asks: what, on a card" "$? $(last "$D/cards")" '0 send --id aiear-ask --kind warn --keep -- run: rm x'
+hear 'はい'; till '[ "$(wc -l < "$D/to-mind")" = 2 ]'; has "  the answer" "$(last "$D/to-mind")" '"text":"はい"'
+echo '{"ask":""}' >&4; till 'grep -q "clear aiear-ask" "$D/cards"'; ok "  and the card goes" $? 0
 echo '{"busy":false}' >&4; till 'state busy false'
-hear 'それから閉じて'; till '[ "$(wc -l < "$D/to-mind")" = 2 ]'; has "  and no name after that" "$(last "$D/to-mind")" 'それから閉じて'
-till 'state talking false'; hear 'もうひとつ'; till '[ "$(grep -c "not called" "$D/ev")" = 2 ]'; ok "  for a while" "$? $(wc -l < "$D/to-mind" | tr -d ' ')" "0 2"
+hear 'それから閉じて'; till '[ "$(wc -l < "$D/to-mind")" = 3 ]'; has "  and no name after that" "$(last "$D/to-mind")" 'それから閉じて'
+till 'state talking false'; hear 'もうひとつ'; till '[ "$(grep -c "not called" "$D/ev")" = 2 ]'; ok "  for a while" "$? $(wc -l < "$D/to-mind" | tr -d ' ')" "0 3"
 
 # 話しているあいだ
 if command -v "$V" > /dev/null; then
@@ -75,6 +83,7 @@ if command -v aibox > /dev/null; then
   box() { aibox -w "$D/run" -w "$D" -- "$E" "$@" 2>&1; }
   has "from a sandbox: the state" "$(box)" '"on":false'
   has "  not the switch" "$(box on)" "refused"
+  has "  nor the mode" "$(box mode free)" "refused"
   has "  nor the ear" "$(box source < /dev/null)" "refused"
   has "  nor the mind" "$(box mind < /dev/null)" "refused"
 fi
