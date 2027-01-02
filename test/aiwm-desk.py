@@ -11,6 +11,7 @@
 #   - ことばが画面の下に出て、消える。声 (aivoice) といっしょなら、言った字から色がつく
 #   - 撮った絵は、QEMU が見ている画面と同じ。窓だけ、一部だけも。場所は絵の画素で言える。aish --mcp は絵として渡す
 #   - 人がマウスを使うと止まる。押したままのボタンは、頼みがとだえたら離す
+#   - 窓がポインタを留めているあいだ (ゲームの中) は、動かした長さだけが届く。見えないバーの字は、ないと言う
 #   - 口は自分だけ (0600)。ほかのユーザーと、aibox の中からは使えない
 import base64, importlib.util, json, os, re, struct, subprocess, threading, time, zlib
 
@@ -25,6 +26,7 @@ A, B = (0xa0, 0x40, 0x40), (0x40, 0x60, 0x40)
 CONF = re.sub(r'(?m)^exec \$term$', '', open(ROOT + '/desktop/etc/aiwm/config').read()) + '''
 output * bg #203040 solid_color
 for_window [app_id="s"] floating enable
+for_window [app_id="g"] wallpaper enable
 '''
 TGT = os.environ.get('CARGO_TARGET_DIR', ROOT + '/desktop/target') + '/aarch64-unknown-linux-musl/release'
 OUT = lambda d, n: os.path.join(os.environ.get('CARGO_TARGET_DIR', ROOT + '/%s/target' % d), 'aarch64-unknown-linux-musl/release', n)
@@ -313,6 +315,34 @@ def steps(q):
 
     r = desk(**{'win': 's', 'do': ['kill']})
     check('close a window', box(B) is None and log('s')[-1] == 'close' and [w['id'] for w in r.get('windows', [])] == [a], r)
+
+    # ゲームの中: 窓がポインタを留めている
+    desk(**{'do': ['exec /tmp/wlprobe g 306030 lock > /tmp/g.log'], 'wait': 3})
+    r = desk(**{'do': ['wallpaper toggle'], 'wait': 1})
+    check('inside a window that holds the pointer', 'locked' in log('g') and r.get('inside_wallpaper', True) is True, (r, log('g')[-5:]))
+
+    def turned(*calls):
+        """頼んで、届いた動きの合計"""
+        n = len(log('g'))
+        r = desks(*calls)
+        time.sleep(0.3)
+        rel = [tuple(map(float, l.split()[1:])) for l in log('g')[n:] if l.startswith('rel ')]
+        return r, len(rel), [round(sum(c)) for c in zip(*rel)] or [0, 0]
+
+    x0, y0 = desk().get('pointer')
+    r, n, d = turned({'move': [x0 + 300, y0 - 100]})
+    check('  a move in many steps: as far as asked, once', n > 5 and d == [300, -100] and r[0].get('pointer') == [x0 + 300, y0 - 100], (r, n, d))
+    r, n, d = turned({'move': [x0 + 100, y0]}, {'move': [x0, y0]})
+    check('  the next ones go on from there', d == [-300, 100], (r, n, d))
+    desk(move=[x0 + 200, y0])
+    q.move(40, 0)
+    time.sleep(0.3)
+    r, n, d = turned({'move': [x0 + 50, y0]})
+    check('  after a person moved it: from the place it is held at', d == [50, 0], (r, n, d))
+    r, n, d = turned({'find': 'ai', 'win': 'bar', 'click': []}, {'read': True})
+    check('  the bar is not there to read or to click', 'error' in r[0] and 'bar' not in r[1].get('words', {}) and n == 0 and not any(l.startswith('button') for l in log('g')), (r, n))
+    r = desk(**{'do': ['wallpaper toggle'], 'wait': 1, 'read': True})
+    check('  and is back outside', 'bar' in r.get('words', {}) and log('g')[-1:] != [] and 'unlocked' in log('g'), (r, log('g')[-4:]))
 
 
 if __name__ == '__main__':

@@ -4132,6 +4132,9 @@ impl Wm {
                 }
             }
         }
+        if !todo.is_empty() {
+            self.hand.at = None;
+        }
         for (cid, id, want) in todo {
             let c = self.clients.get_mut(&cid).unwrap();
             let l = c.constraints.get_mut(&id).unwrap();
@@ -4400,6 +4403,11 @@ impl Wm {
         }
     }
 
+    /// AI から見たポインタの場所: 留められているあいだは、さいごに頼んだところ
+    fn hand_at(&self) -> (i32, i32) {
+        self.hand.at.filter(|_| self.ptr_win.is_some_and(|w| self.locked(w))).unwrap_or(self.ptr)
+    }
+
     fn let_go(&mut self) {
         for code in std::mem::take(&mut self.hand.held) {
             self.button(code, 0);
@@ -4425,7 +4433,8 @@ impl Wm {
         if let Err(e) = done {
             v.insert("error".into(), e.into());
         }
-        v.insert("pointer".into(), vec![self.ptr.0, self.ptr.1].into());
+        let at = self.hand_at();
+        v.insert("pointer".into(), vec![at.0, at.1].into());
         v.insert("person".into(), self.hand.person.into());
         format!("{}\n", serde_json::Value::Object(v))
     }
@@ -4455,8 +4464,9 @@ impl Wm {
                 }
             }
             Ask::Point(x, y) => {
-                let to = self.on_screen((x, y));
-                self.motion(to.0 - self.ptr.0, to.1 - self.ptr.1, to);
+                let (from, to) = (self.hand_at(), self.on_screen((x, y)));
+                self.motion(to.0 - from.0, to.1 - from.1, to);
+                self.hand.at = Some(to);
                 self.hand.moved(now);
             }
             Ask::Button(code, true) => {
@@ -4678,7 +4688,7 @@ impl Wm {
         let row = |r: Rect, t: &str| json!([r.x, r.y, r.w, r.h, t]);
         let (mut all, mut silent) = (vec![], vec![]);
         for i in 0..self.outs.len() {
-            let Some(b) = self.bar_rect(i).filter(|_| !self.full(i)) else { continue };
+            let Some(b) = self.bar_rect(i).filter(|_| !self.full(i) && (i != 0 || !self.inside)) else { continue };
             let name = self.app_name(i);
             let (clock, x) = self.bar_right(i);
             let wide = |t: &str| self.text.as_ref().map_or(0, |f| f.width(t, BAR_FONT));

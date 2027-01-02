@@ -5,7 +5,8 @@
 //     since [N]                  番号 N のあとに、どの窓の絵のどこが変わったか、静かになってからのミリ秒 (still_ms)、いまの番号 (turn)。
 //                                N がなければ番号だけ。まだキーやボタンを読んでいない窓は waiting に。さいごの頼みから 10 秒くらべる (feel.rs)
 //     do [窓] 命令                sway の書き方の命令 (config.rs)。窓 (see の id) を言えば、それを作業中にしてから
-//     point X Y                  ポインタをそこへ (場所はどれも、モニターをみな並べた絵の中の画素)
+//     point X Y                  ポインタをそこへ (場所はどれも、モニターをみな並べた絵の中の画素)。窓がポインタを留めていれば (ゲームの中)、
+//                                前に言ったところからの動きだけが届く
 //     button left|right|middle 1|0   押す、離す
 //     wheel N                    ホイールを N 段 (正で下)
 //     key Ctrl+s                 キーを押して離す (bindsym の書き方)。作業中の窓に、そのまま
@@ -158,6 +159,8 @@ pub struct Hand {
     asked: u32,
     /// さいごに動かした時刻と、さいごに押したところ
     moved: Option<u32>,
+    /// 窓がポインタを留めているあいだに、さいごに頼まれたところ (ポインタは動かないので、つぎの動きはここから数える)
+    pub at: Option<(i32, i32)>,
     wave: Option<(i32, i32, u32)>,
     said: Option<Said>,
     mark: Option<((i32, i32, i32, i32), u32)>,
@@ -227,7 +230,7 @@ impl Hand {
     pub fn person(&mut self, now: u32) {
         self.person = self.person.wrapping_add(1);
         self.seen = Some(now);
-        self.moved = None;
+        (self.moved, self.at) = (None, None);
     }
 
     /// 人のマウスが d だけ動いた。使ったとみるなら true
