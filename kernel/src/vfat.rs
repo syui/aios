@@ -1257,8 +1257,10 @@ impl Inode for FatNode {
     fn write_at(&self, off: usize, buf: &[u8]) -> Result<usize, i64> {
         let _l = self.fs.lock();
         self.fs.check_rw()?;
-        // 中身が変わる: ページキャッシュ (vm.rs) にある分を、前と後に捨てる
+        // 中身が変わる: ページキャッシュ (vm.rs) にある分を、前と後に捨てる。後では、私有で写して読んだ人の写しも外す (vm::own_changed:
+        // 終わりの先から書いたなら、もとの終わりから)
         crate::vm::file_changed(self.id());
+        let mut first = off / PGSIZE;
         let r = (|| -> Result<usize, i64> {
         let mut e = self.entry().ok_or(-EISDIR)?;
         if e[11] & ATTR_DIR != 0 {
@@ -1312,6 +1314,7 @@ impl Inode for FatNode {
         let chain = self.fs.chain(cluster_of(&e));
         // いまの終わりより先から書くなら、あいだ (もとからあったクラスタの、終わりのあと) を 0 に
         let size = u32_at(&e, 28) as usize;
+        first = first.min(size / PGSIZE);
         let hole = off.min(had * cs);
         if hole > size {
             self.fs.file_io(&chain, size, hole - size, |base, o, _, n| self.fs.io(base, o, n, |t, r| t[r].fill(0), true))?;
@@ -1330,7 +1333,7 @@ impl Inode for FatNode {
         self.save(&e)?;
         Ok(buf.len())
             })();
-        crate::vm::file_changed(self.id());
+        crate::vm::own_changed(self.id(), first, (off + buf.len()).div_ceil(PGSIZE).saturating_sub(1));
         r
     }
 
@@ -1399,7 +1402,7 @@ impl Inode for FatNode {
         self.fs.put_dirs()?;
         self.fs.put_fat()
             })();
-        crate::vm::file_changed(self.id());
+        crate::vm::own_changed(self.id(), 0, usize::MAX);
         r
     }
 
