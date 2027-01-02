@@ -564,7 +564,8 @@ aivoice caption on                 # いつも字幕を出す (aiwm の画面の
   - この機械で作る: `~/.config/ai.syui.os/voice/config` に `source exec sh /usr/share/aivoice/elevenlabs.sh` と書き、鍵を
     `voice/elevenlabs` (自分だけが読めるファイル) に。コマンドは、標準入力の文を、標準出力に上の 3 つの形のどれかで返せば、なんでもよい
   - ほかの機械で作る: 鍵のある機械で `bin/aivoice-serve.py HOST`。中は `ssh HOST aivoice source` で、頼まれた文が
-    `{"id","text"}` の行で出てくるので、声を番号をつけて返す。鍵は、この機械に来ない
+    `{"id","text"}` の行で出てくるので、声を番号をつけて返す。鍵は、この機械に来ない。綴りから読めない語は、鍵と同じ所の
+    `TTS_READINGS` (`name=よみ,other=よみ`) で、声だけ読みかえる (字幕はもとの字のまま。`test/aivoice-readings.py`)
 - できごと: `queued` (頼まれた)、`start` (`at` は聞こえはじめる時刻、CLOCK_MONOTONIC の ns。`in_ms` はいまからの長さ)、`sound`
   (`chars` は字と、はじまりとおわりの ms。`levels` は音の大きさで 1 秒に 60、`from` 番目から)、`end` (`how`: done stopped silent failed)。
   字と大きさは、鳴るより先に届く。口は `at` からの時間で、どの字かを引けばよい。頼むときの `--with '{"face":"joy","act":"wave"}'` は、
