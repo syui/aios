@@ -103,6 +103,8 @@ package() {
   ln -s aish "$pkgdir/usr/bin/sh"
   # aipkg の短い名前 (sudo ap -Syu。sudo はシェルの alias を見ないのでリンクにする)
   ln -s aipkg "$pkgdir/usr/bin/ap"
+  # pacman の vercmp (Arch のパッケージの .INSTALL が使う)
+  ln -s aipkg "$pkgdir/usr/bin/vercmp"
 
   cp -r "$top/etc" "$pkgdir/etc"
   if [ "$CARCH" = x86_64 ]; then

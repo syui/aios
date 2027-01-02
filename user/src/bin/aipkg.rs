@@ -272,14 +272,15 @@ fn parse_pkginfo(s: &str) -> Desc {
 
 // ---- バージョン比較 (pacman の vercmp と同じ) ----
 
-fn split_evr(v: &str) -> (u64, &str, &str) {
+/// epoch (数字だけのとき。なければ 0)、版、pkgrel
+fn split_evr(v: &str) -> (&str, &str, Option<&str>) {
     let (epoch, rest) = match v.split_once(':') {
-        Some((e, r)) => (e.parse().unwrap_or(0), r),
-        None => (0, v),
+        Some((e, r)) if e.bytes().all(|c| c.is_ascii_digit()) => (if e.is_empty() { "0" } else { e }, r),
+        _ => ("0", v),
     };
     match rest.rsplit_once('-') {
-        Some((ver, rel)) => (epoch, ver, rel),
-        None => (epoch, rest, ""),
+        Some((ver, rel)) => (epoch, ver, Some(rel)),
+        None => (epoch, rest, None),
     }
 }
 
@@ -332,9 +333,26 @@ fn rpmvercmp(a: &str, b: &str) -> std::cmp::Ordering {
 fn vercmp(a: &str, b: &str) -> std::cmp::Ordering {
     let (ea, va, ra) = split_evr(a);
     let (eb, vb, rb) = split_evr(b);
-    ea.cmp(&eb).then_with(|| rpmvercmp(va, vb)).then_with(|| {
-        if ra.is_empty() || rb.is_empty() { std::cmp::Ordering::Equal } else { rpmvercmp(ra, rb) }
+    rpmvercmp(ea, eb).then_with(|| rpmvercmp(va, vb)).then_with(|| match (ra, rb) {
+        (Some(ra), Some(rb)) => rpmvercmp(ra, rb),
+        _ => std::cmp::Ordering::Equal,
     })
+}
+
+/// vercmp という名前で呼ばれたとき (Arch のパッケージの .INSTALL が、前の版を見るのに使う)。答えも終わりの番号も pacman のものと同じ
+fn vercmp_main(args: &[String]) -> i32 {
+    let usage = "Usage: vercmp <ver1> <ver2>";
+    let help = args.first().is_some_and(|a| a == "-h" || a == "--help");
+    if help || args.is_empty() {
+        eprintln!("{}\n\nPrints -1, 0 or 1: ver1 is older than ver2, the same, or newer.", usage);
+        return if help { 0 } else { 2 };
+    }
+    let [a, b] = args else {
+        eprintln!("error: {} argument(s) specified\n\n{}", args.len(), usage);
+        return 1;
+    };
+    println!("{}", vercmp(a, b) as i32);
+    0
 }
 
 // ---- 設定とリポジトリ ----
@@ -1756,6 +1774,9 @@ fn parse_args(args: &[String]) -> Result<Parsed, Option<String>> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if std::env::args().next().is_some_and(|a| a.rsplit('/').next() == Some("vercmp")) {
+        exit(vercmp_main(&args));
+    }
     // image: パッケージから container image を (root でなくてよい)
     if args.first().map(String::as_str) == Some("image") {
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
@@ -2075,6 +2096,12 @@ mod tests {
             ("7.1rc3-1", "7.1-1", -1),
             ("r1666.g14afc0ac-1", "r1670.gb4980d5f-1", -1),
             ("20261225-1", "20261224-9", 1),
+            (":1", "1", 0),
+            ("a:1", "1", -1),
+            ("99999999999999999999:1", "1:1", 1),
+            ("1-", "1", 0),
+            ("1-", "1-1", -1),
+            ("", "1", -1),
         ] {
             assert_eq!(vercmp(a, b) as i32, want, "{} {}", a, b);
             assert_eq!(vercmp(b, a) as i32, -want, "{} {}", b, a);

@@ -173,6 +173,7 @@ pkg/c/zig.sh が zig に -ffile-prefix-map を渡して `/usr/src/...` に書き
 ## 入れる・上げる・外す (ap)
 
 user/src/bin/aipkg.rs。形は pacman と同じ (`ap --help`)。版のくらべかたも pacman の vercmp と同じ (1.0rc1 は 1.0 より古い)。
+`vercmp 1.0-1 1.0-2` (-1、0、1 のどれか) も同じプログラムで、Arch のパッケージの .INSTALL が、前の版を見て設定を移すときに使う。
 
 - 書きかえるあいだは `/var/lib/aipkg/lock` に錠をかける。ほかの ap が動いていれば、待たずに止まる (.INSTALL の中の ap も)
 - 設定ファイル (`backup`) を手で変えてあれば、上げるときはそのまま使い、新しいものは `.pacnew` に。外すときと、新しい版が

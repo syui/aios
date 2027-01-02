@@ -153,6 +153,7 @@ try:
         os.makedirs(R + "/" + d)
     os.chmod(R, 0o755)
     shutil.copy(BIN + "/aipkg", R + "/bin/ap")
+    os.symlink("ap", R + "/bin/vercmp")
     shutil.copy(BIN + "/aish", R + "/bin/sh")
     write("etc/aipkg.conf", "[options]\nArchitecture = auto\n\n[t]\nServer = file:///repo\nSigLevel = Never\n")
     write("etc/passwd", "root:x:0:0::/root:/bin/sh\nai:x:1000:1000::/home/ai:/bin/sh\n")
@@ -294,6 +295,13 @@ try:
     with open(R + "/inner.pkg.tar.zst", "wb") as o:
         o.write(pkg("inner", "1-1", {"usr/lib/inner": "i"})[1])
     g = pkg("g", "1-1", {"usr/lib/g": "g"}, script="post_install() {\n  ap -U /inner.pkg.tar.zst\n}\n")
+    # post_upgrade の中の vercmp (Arch の fontconfig などが、前の版を見る)
+    v = [pkg("v", x, {"usr/lib/v": x}, script="post_upgrade() {\n  echo \"from $2: $(vercmp $2 1:2.0-1)\"\n}\n") for x in ("1:1.9-1", "1:2.0-1", "1:2.1-1")]
+    repo(v[0])
+    ap("-Sy v")
+    for i, want in ((1, "from 1:1.9-1: -1\n"), (2, "from 1:2.0-1: 0\n")):
+        repo(v[i])
+        check("vercmp inside post_upgrade", ap("-Syu"), want)
     many = [pkg("m%d" % i, "1-1", {"usr/lib/m%d" % i: os.urandom(200000).hex()}) for i in range(8)]
     repo(g, *many)
     ap("-Sy")
