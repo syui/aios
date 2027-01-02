@@ -86,7 +86,8 @@ final class Ear {
         } else {
             let e = AVAudioEngine(), from = e.inputNode.outputFormat(forBus: 0), level = self.level
             guard from.sampleRate > 0, let conv = AVAudioConverter(from: from, to: to) else { throw Oops("no microphone") }
-            e.inputNode.installTap(onBus: 0, bufferSize: 2048, format: from) { b, _ in
+            // 音は、音のスレッドで来る: @Sendable がないと、MainActor のものと見られて、そこで落ちる
+            e.inputNode.installTap(onBus: 0, bufferSize: 2048, format: from) { @Sendable b, _ in
                 level.add(b)
                 if let o = convert(b, conv, to) { c.yield(AnalyzerInput(buffer: o)) }
             }

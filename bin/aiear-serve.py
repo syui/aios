@@ -120,7 +120,10 @@ class Ear:
                 log('<', v['text'], v['to'])
             if 'ready' not in v:
                 self.pipe.send(v)
-        end(p)
+        n = end(p)
+        if n and self.on and not quit.is_set():
+            log('the ear ended (%d): off and on starts it again' % n)
+            self.pipe.send({'error': 'the ear ended (%d)' % n})
 
 
 class Mind:
