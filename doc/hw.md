@@ -615,7 +615,6 @@ aiwm のバーのマイクのアイコンか、Mod+m か、`aiear toggle` で入
 aiear on                           # 聞きはじめる (off でやめる)
 aiear                              # ようす
 aiear listen                       # できごと (1 行に 1 つの JSON): state part heard passed stop error
-bin/aiear-serve.py HOST            # Mac で: 耳と頭をつなぐ (声の元も)
 ```
 
 - aiear がするのは、スイッチと、聞こえた文をどうするかだけ。**耳** (声を文字にするもの) と**頭** (答えるもの) は外からつなぐ。
@@ -645,19 +644,18 @@ bin/aiear-serve.py HOST            # Mac で: 耳と頭をつなぐ (声の元�
   | `notice`、`say-…` | 切りかわったことを出しておくミリ秒と、そのことば |
 - 自分だけのもの (`$XDG_RUNTIME_DIR/aiear/door` は 0600)。砂場 (aibox) の中のものにわかるのは、ようすだけ
 
-`bin/aiear-serve.py` は、Mac を耳と頭にする:
+Mac のアプリ aiear.app (git.syui.ai の ai/ear) が、耳と頭と声の元になる。aios がなくても、Mac だけで話せる。つなぐときは、アプリの設定に
+`"aios": { "host": "HOST" }` (ssh の接続先) と書く:
 
-- 耳は desktop/mac/aiear.swift (macOS 26 からの SpeechAnalyzer)。文字にするのは Mac の中で、音は外に出ない。マイクを開くのは on のあいだだけ
-  (Mac のメニューバーに印が出る)。はじめは、動かした端末にマイクを使う許しがいる。文は、話し終わって 0.6 秒ほどで出る (そのうち 0.5 秒は、
-  終わったかを待つ長さ。設定の `quiet`)
-- 頭は、起こしたままの Claude Code 1 つ (`model`、はじめは sonnet)。返事は、できた文から aivoice へ。使えるツールは aish の `desk` (画面を見る、動かす) と
-  `health` だけで、Mac のファイルにもシェルにもさわれない (`bin/aish-ssh.py` の `AISH_TOOLS`)。鍵もログインも Mac にあり、HOST には置かない。
-  会話は Mac にも残さない (`keep on` なら、Claude Code のいつもの会話と同じように `~/.claude/projects` に残る)
-- 外へ出るもの: 話しかけた文と、頭が見た画面 (字か絵) は Claude へ、返事の文は声を作るところ (ElevenLabs) へ。呼ばれていない文と、音は、出ない
-- 設定は desktop/etc/aiear/serve で、Mac の `~/.config/ai.syui.os/ear/serve` に書いた行が勝つ: `model`、`effort`、`tools` (使えるツール)、`keep`、`by`
-  (話す人の名前)、`locale`、`quiet`、`still` (だまったまま働いていたら `say-still` を言うまでの秒。0 なら言わない)。`--model NAME` のように、その場でも。話しかたの決まりは desktop/etc/aiear/prompt で、Mac の
-  `~/.config/ai.syui.os/ear/prompt` があれば、代わりにそれ
-- `--deaf` は、この Mac の耳をつながない (ほかの耳を使うとき)。`--mute` は、声の元を起こさない。`--debug` は、聞いた文と返事を端末に出す
+- スイッチは、どちらの側でも効く。HOST が返事をしないあいだは Mac だけで話し、間をあけてつなぎなおす。つないでいるあいだの、文の
+  ふりわけ (上の設定)、画面の字、声は HOST のもの
+- 耳は macOS の SpeechAnalyzer。文字にするのは Mac の中で、音は外に出ない。マイクを開くのは on のあいだだけ (Mac のメニューバーに印が出る)。
+  文は、話し終わって 0.6 秒ほどで出る (そのうち 0.5 秒は、終わったかを待つ長さ。アプリの設定の `quiet`)
+- 頭は、起こしたままの Claude Code 1 つ。返事は、できた文から aivoice へ。使える道具は、アプリの設定の `aios.tools` (はじめは aish の `desk` と
+  `health`) と、`mcp` に書いたもの (記憶など) の、名前を書いたものだけで、Mac のファイルにもシェルにもさわれない。鍵もログインも Mac にあり、
+  HOST には置かない。会話は Mac にも残さない (`mind.keep` が true なら残る)
+- 外へ出るもの: 話しかけた文と、頭が見た画面 (字か絵) と、道具の答えは Claude へ、返事の文は声を作るところ (ElevenLabs) へ。呼ばれていない文と、
+  音は、出ない
 - まだ: 電話を耳にするもの、話した人を聞きわけること (on のあいだは、だれの声でも、名前を呼べば届く)
 - たしかめ: `sh test/aiear.sh` (aios の中で。マイクも、音も、画面も使わない)
 
