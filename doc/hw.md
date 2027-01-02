@@ -654,7 +654,7 @@ bin/aiear-serve.py HOST            # Mac で: 耳と頭をつなぐ (声の元�
   会話は Mac にも残さない (`keep on` なら、Claude Code のいつもの会話と同じように `~/.claude/projects` に残る)
 - 外へ出るもの: 話しかけた文と、頭が見た画面 (字か絵) は Claude へ、返事の文は声を作るところ (ElevenLabs) へ。呼ばれていない文と、音は、出ない
 - 設定は desktop/etc/aiear/serve で、Mac の `~/.config/ai.syui.os/ear/serve` に書いた行が勝つ: `model`、`effort`、`tools` (使えるツール)、`keep`、`by`
-  (話す人の名前)、`locale`、`quiet`。`--model NAME` のように、その場でも。話しかたの決まりは desktop/etc/aiear/prompt で、Mac の
+  (話す人の名前)、`locale`、`quiet`、`still` (だまったまま働いていたら `say-still` を言うまでの秒。0 なら言わない)。`--model NAME` のように、その場でも。話しかたの決まりは desktop/etc/aiear/prompt で、Mac の
   `~/.config/ai.syui.os/ear/prompt` があれば、代わりにそれ
 - `--deaf` は、この Mac の耳をつながない (ほかの耳を使うとき)。`--mute` は、声の元を起こさない。`--debug` は、聞いた文と返事を端末に出す
 - まだ: 電話を耳にするもの、話した人を聞きわけること (on のあいだは、だれの声でも、名前を呼べば届く)

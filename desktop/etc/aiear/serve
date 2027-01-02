@@ -5,3 +5,5 @@ keep off
 by ai
 locale ja-JP
 quiet 0.5
+still 8
+say-still まだやっているよ。

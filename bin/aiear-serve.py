@@ -130,9 +130,13 @@ class Mind:
     """claude 1 つ。文を渡し、返事を 1 文ずつ声に"""
     def __init__(self):
         self.p, self.lock, self.asked, self.cut, self.rest, self.t0 = None, threading.Lock(), 0, False, '', 0.0
+        # さいごに声を出した (か、頼まれた) 時刻と、だまっていてよい長さ
+        self.spoke, self.quiet = 0.0, 0.0
         self.open()
         self.voice = Pipe(['aivoice', 'say', '--by', args.by])
         self.pipe = Pipe(['aiear', 'mind'], self.hear)
+        if float(args.still) > 0:
+            threading.Thread(target=self.still, daemon=True).start()
 
     def open(self):
         mcp = {'mcpServers': {'aish': {'command': ROOT + '/bin/aish-ssh.py', 'args': [args.host], 'env': {'AISH_TOOLS': args.tools}}}}
@@ -160,10 +164,25 @@ class Mind:
                 if self.asked:
                     self.interrupt()
                 self.asked, self.t0 = self.asked + 1, time.time()
+                self.spoke, self.quiet = self.t0, float(args.still)
                 self.pipe.send({'busy': True})
                 self.write({'type': 'user', 'message': {'role': 'user', 'content': v['text']}})
             elif v.get('stop') and self.asked:
                 self.interrupt()
+
+    def still(self):
+        """だまったまま長く働いていたら、そう言う。つぎは、倍の長さだまっていてから"""
+        while not quit.wait(0.5):
+            with self.lock:
+                if self.asked and not self.cut and time.time() - self.spoke > self.quiet:
+                    self.speak(args.say_still)
+                    self.quiet *= 2
+
+    def speak(self, s):
+        self.spoke = time.time()
+        if args.debug:
+            log('>', s)
+        self.voice.send({'text': s})
 
     def interrupt(self):
         self.cut, self.rest = True, ''
@@ -183,9 +202,8 @@ class Mind:
                 if self.t0:
                     log('first sentence after %.2f s' % (time.time() - self.t0))
                     self.t0 = 0.0
-                if args.debug:
-                    log('>', s)
-                self.voice.send({'text': s})
+                self.speak(s)
+                self.quiet = float(args.still)
             if not m:
                 return
 
