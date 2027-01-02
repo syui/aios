@@ -5,7 +5,7 @@
 //                                CMD を動かして、そのあいだ作業中のカードを、終わったら結果 (できた、しくじった) とかかった時間を出す
 //   ainotify wait [--after SEQ] [SEC]
 //                                次の知らせが来るまで待つ (1 行に 1 つの JSON。SEQ よりあとのものがもうあれば、すぐ)。来なければ 1 で終わる
-//   ainotify clear [ID]          カードから消す (ID がなければ、みな。一覧には残る)
+//   ainotify clear [ID]          カードから消す (ID がなければ、みな。一覧には残る。途中のものを ID で消せば、一覧からも)
 //   ainotify list [N]            さいきんの知らせ (1 行に 1 つの JSON、古いものから)
 //   ainotify listen              来た知らせと、カードから消えたもの (1 行に 1 つの JSON)
 //   ainotify quiet [on|off]      今は出さない (知らせは一覧にだけ入る)
@@ -35,6 +35,8 @@
 // 受け口は $XDG_RUNTIME_DIR/ainotify/door (自分だけ)。砂場 (aibox) の中のプログラムは send だけ
 // 設定は ~/.config/ai.syui.os/notify/config: quiet (on か off)、show (カードに出しておく秒)、size (カードの大きさ %)、avatar (on か off。off なら取りに行かない)、
 // atproto (on か off。既定は on)、reasons (知らせにする通知の種類。既定は mention reply quote。ほかに like repost follow)
+#[path = "../lib/air.rs"]
+mod air;
 #[path = "../lib/peer.rs"]
 mod peer;
 #[path = "../../../user/src/lib/place.rs"]
@@ -163,12 +165,8 @@ fn set_config(key: &str, value: &str) -> std::io::Result<()> {
     std::fs::rename(new, p)
 }
 
-/// 録画中か配信中か (aivideo のようすのファイル。書いたものが生きているときだけ)
 fn on_air() -> bool {
-    let s = std::fs::read_to_string(runtime().join("aivideo.state")).unwrap_or_default();
-    let get = |k: &str| s.lines().find_map(|l| l.strip_prefix(k).and_then(|v| v.strip_prefix(' '))).unwrap_or("").trim().to_string();
-    let pid: i32 = get("pid").parse().unwrap_or(0);
-    matches!(get("mode").as_str(), "record" | "live") && pid > 0 && unsafe { libc::kill(pid, 0) } == 0
+    air::on_air(&runtime())
 }
 
 // ---- 受け口 ----
@@ -542,7 +540,12 @@ fn guest(hub: &Arc<Mutex<Hub>>, wake: RawFd, c: UnixStream) -> Result<(), String
             None => json!({ "seq": seq, "shown": true }),
         }
     } else if is("clear") {
-        json!({ "cleared": lock(hub).clear(v["clear"].as_str()) })
+        let (mut h, id) = (lock(hub), v["clear"].as_str());
+        // 途中のものを名ざしで消すのは、取り下げるとき: 結果はもう来ないので、一覧にも残さない
+        if let Some(i) = id {
+            h.notes.retain(|n| n.id != i || !n.ongoing());
+        }
+        json!({ "cleared": h.clear(id) })
     } else if let Some(on) = v["quiet"].as_bool() {
         set_config("quiet", if on { "on" } else { "off" }).map_err(io)?;
         let mut h = lock(hub);

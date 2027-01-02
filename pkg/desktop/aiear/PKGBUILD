@@ -7,7 +7,7 @@ pkgdesc='Talk to an AI on aios: one switch for always listening, with an icon in
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
 depends=('base')
-optdepends=('aivoice: 返事を声で')
+optdepends=('aivoice: 返事を声で' 'ainotify: 話しかけた文をカードに')
 makedepends=('rustup')
 backup=(etc/aiear/config)
 

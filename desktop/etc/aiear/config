@@ -8,6 +8,7 @@ stop-end ね よ ください
 nod うん ううん はい そう そうそう へえ へー ほう なるほど そっか そうか そうなんだ えっと あの
 tail 400
 show on
+me
 notice 1500
 say-on 聞いているよ
 say-off 聞くのをやめたよ

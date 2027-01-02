@@ -4,6 +4,7 @@
 #   - スイッチは 1 つで、起きたときは off。耳には on と off が届き、off のあいだに来た文は捨てる
 #   - 名前を呼ばれた文だけが頭に届き、そのあとは呼ばなくてもよく、stay 秒で閉じる。呼ばれていない文は、できごとにも出さない
 #   - 話しているあいだ: 自分の声とうなずきは捨てる。とめて で声と頭がとまる。ほかの話なら、声をとめて渡す
+#   - 話しかけた文は、答えおわるまでカード (ainotify) に。録画中と配信中は出さず、返事の字幕もつけない。show live なら出す
 #   - とめられた文は、声の元にも伝わる。バーのアイコン。砂場の中からは、ようすだけ。入口は自分だけ (0700 と 0600)
 E=${1:-aiear}; V=${2:-aivoice}
 D=$(mktemp -d); export XDG_RUNTIME_DIR=$D/run XDG_CONFIG_HOME=$D/config PATH=$D/bin:$PATH
@@ -17,6 +18,7 @@ state() { "$E" | grep -q "\"$1\":$2"; }
 hear() { printf '{"text":"%s","from":%s,"to":%s}\n' "$1" "${2:-50}" "${3:-0}" >&3; }
 last() { sed -n '$p' "$1"; }
 printf 'stay 2\nstop とめて やめて\n' > "$D/config/ai.syui.os/ear/config"
+printf '#!/bin/sh\necho "$*" >> "%s/cards"\n' "$D" > "$D/bin/ainotify"; chmod +x "$D/bin/ainotify"; : > "$D/cards"
 echo "player exec sleep 30" > "$D/config/ai.syui.os/voice/config"
 
 has "the settings: mine over the others" "$("$E" config | tr '\n' ' ')" 'stay 2 stop とめて やめて '
@@ -32,8 +34,10 @@ has "on" "$("$E" toggle)" '"on":true'
 till '[ "$(wc -l < "$D/to-ear")" = 2 ]'; ok "  the ear is told" "$(tr -d '\n' < "$D/to-ear")" '{"name":"アイ","on":false}{"name":"アイ","on":true}'
 hear 'ないしょの話'; till 'grep -q "not called" "$D/ev"'; ok "not called: not for me" "$? $(cat "$D/to-mind")" "0 "
 ok "  and told to nobody" "$(grep -c 'ないしょ' "$D/ev")" 0
-hear 'アイ、窓を開いて'; till '[ -s "$D/to-mind" ]'; ok "called" "$(cat "$D/to-mind")" '{"text":"アイ、窓を開いて"}'
+hear 'アイ、窓を開いて'; till '[ -s "$D/to-mind" ]'; ok "called" "$(cat "$D/to-mind")" '{"caption":true,"text":"アイ、窓を開いて"}'
+till '[ -s "$D/cards" ]'; ok "  the words are on a card" "$(cat "$D/cards")" 'send --id aiear --kind busy -- アイ、窓を開いて'
 echo '{"busy":true}' >&4; till 'state busy true'; ok "  the mind is busy" $? 0
+sleep 2.5; ok "  the card stays until the answer" "$(grep -c clear "$D/cards")" 0
 echo '{"busy":false}' >&4; till 'state busy false'
 hear 'それから閉じて'; till '[ "$(wc -l < "$D/to-mind")" = 2 ]'; has "  and no name after that" "$(last "$D/to-mind")" 'それから閉じて'
 till 'state talking false'; hear 'もうひとつ'; till '[ "$(grep -c "not called" "$D/ev")" = 2 ]'; ok "  for a while" "$? $(wc -l < "$D/to-mind" | tr -d ' ')" "0 2"
@@ -52,9 +56,16 @@ if command -v "$V" > /dev/null; then
   till 'grep -q cancel "$D/jobs"'; has "  and what makes the voice" "$(last "$D/jobs")" "\"cancel\":$id"
   hear 'とめて' 400; till 'grep -q "\"stopped\"" "$D/ev"'; ok "  once" "$? $(grep -c stop "$D/to-mind")" "0 1"
   sleep 1; talk 'むかしむかし'
-  hear '窓を閉じてほしいな'; till 'state speaking false'; has "another word is heard instead" "$? $(last "$D/to-mind")" '0 {"text":"窓を閉じてほしいな"}'
+  hear '窓を閉じてほしいな'; till 'state speaking false'; has "another word is heard instead" "$? $(last "$D/to-mind")" '0 {"caption":true,"text":"窓を閉じてほしいな"}'
   exec 5>&-
 fi
+till '[ "$(last "$D/cards")" = "clear aiear" ]'; ok "the card goes after the answer" $? 0
+printf 'mode live\npid %s\n' $$ > "$D/run/aivideo.state"; : > "$D/cards"
+hear 'アイ、ひみつ'; till 'grep -q "ひみつ" "$D/to-mind"'; ok "on air: no caption" "$? $(last "$D/to-mind")" '0 {"caption":false,"text":"アイ、ひみつ"}'
+sleep 0.3; ok "  and no card" "$(cat "$D/cards")" ''
+printf 'show live\nme syui.ai\n' >> "$D/config/ai.syui.os/ear/config"
+hear 'アイ、見せて'; till '[ -s "$D/cards" ]'; ok "  show live: with my name" "$(cat "$D/cards") $(last "$D/to-mind")" 'send --id aiear --kind busy --by syui.ai --live -- アイ、見せて {"caption":true,"text":"アイ、見せて"}'
+rm "$D/run/aivideo.state"
 echo '{"error":"no microphone"}' >&3; till '"$E" | grep -q "no microphone"'; ok "an ear that fails" $? 0
 "$E" off > /dev/null; till '[ "$(last "$D/to-ear")" = "{\"name\":\"アイ\",\"on\":false}" ]'; ok "off" $? 0
 command -v "$V" > /dev/null && { till '"$V" | grep -q "\"listeners\":0"'; ok "  and nobody listens to the voice" $? 0; }

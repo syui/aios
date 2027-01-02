@@ -4,10 +4,12 @@
 //   aiear listen          できごとを 1 行に 1 つの JSON で (state part heard passed stop error)
 //   aiear source          耳になる: 標準出力に {"on": true} か {"on": false} が出るので、そのあいだだけ聞いて、文字にしたものを標準入力に
 //       {"part": 聞いているとちゅうの文}、{"text": 文, "from": はじまり, "to": おわり} (いまの何 ms 前か)、{"error": わけ}
-//   aiear mind            頭になる: 標準出力に {"text": 話しかけられた文} と {"stop": true} (やめて) が出る。考えているあいだは、標準入力に
+//   aiear mind            頭になる: 標準出力に {"text": 話しかけられた文, "caption": 返事を字幕に出してよいか} と
+//       {"stop": true} (やめて) が出る。考えているあいだは、標準入力に
 //       {"busy": true}、終わったら {"busy": false}。声は aivoice に頼む
 //   aiear config          いまの設定 (知らない名前や、数でない数があれば、そう言う)
 //   aiear bar / panel     aiwm が動かす (バーの item。アイコンを押すたびに、on と off が入れかわる)
+// 話しかけた文は、答えおわるまで、右上のカード (ainotify) に。録画中と配信中は出さない (show live なら出す)
 // 音は、ここには来ない。来るのは文字だけで、どこにも残さない。自分に言われたのでない文は、頭にも渡さない
 //   - 名前 (アイ) を呼ばれたら、話がはじまる。あとは stay 秒だまるまで、呼ばなくてよい。call off なら、聞こえた文はみな渡す
 //   - aivoice が話しているあいだに聞こえた文は、自分の声なら捨てる (言っている文とくらべる)。うなずきも。「とめて」なら、声も頭もとめる。
@@ -16,6 +18,8 @@
 //   空白で区切る。聞こえるたびに読むので、書けばすぐ効く。どれが何かは doc/hw.md、いまのものは aiear config
 // しくみ: aiear run が $XDG_RUNTIME_DIR/aiear/door で待つ。だれかが使うときに起き、off でだれもいなければ、10 分で終わる。起きたときは off。
 //   砂場 (aibox) の中のものには、ようすだけ
+#[path = "../lib/air.rs"]
+mod air;
 #[path = "../lib/peer.rs"]
 mod peer;
 #[path = "../../../user/src/lib/place.rs"]
@@ -31,13 +35,15 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio, exit};
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 /// 読まずにためてよい行の数。こえた相手は切る
 const BEHIND: usize = 256;
 const IDLE: Duration = Duration::from_secs(600);
 const TEXT: usize = 2000;
+/// 答えおわってから、話しかけた文のカードを消すまで (考えおわってから声が出るまでより、長く)
+const CALM: Duration = Duration::from_secs(2);
 /// 既定の設定。ここにある名前だけが、設定できるもの
 const DEFAULT: &str = include_str!("../../etc/aiear/config");
 
@@ -94,6 +100,11 @@ impl Config {
 
     fn on(&self, k: &str) -> bool {
         self.get(k) != "off"
+    }
+
+    /// 話の文を、画面に出してよいか: show が on なら、録画中と配信中は出さない
+    fn shows(&self) -> bool {
+        self.get("show") == "live" || self.on("show") && !air::on_air(&run_dir())
     }
 
     fn number(&self, k: &str) -> u64 {
@@ -206,6 +217,8 @@ struct State {
     shown: bool,
     /// on と off の知らせを、いつ消すか
     notice: Option<Instant>,
+    /// 話しかけた文のカードが出ていれば、さいごに答えていた時刻
+    card: Option<Instant>,
     /// とめてと言われた時刻: その文のつづきは、もう聞かない
     hushed: Option<Instant>,
 }
@@ -285,6 +298,7 @@ impl Hub {
         send(&self.ears, &self.to_ear());
         if !on {
             self.deaf();
+            self.uncard();
         }
         self.clear();
         self.told();
@@ -324,6 +338,20 @@ impl Hub {
     fn clear(&self) {
         if std::mem::take(&mut lock(&self.state).shown) {
             screen("say\n");
+        }
+    }
+
+    /// 話しかけた文を、右上のカードに (ainotify)。答えおわるまで出しておく
+    fn card(&self, c: &Config, text: &str) {
+        let (me, live) = (c.get("me"), c.get("show") == "live");
+        let by = if me.is_empty() { vec![] } else { vec!["--by", me] };
+        notify([&["send", "--id", "aiear", "--kind", "busy"][..], &by, if live { &["--live"] } else { &[] }, &["--", text]].concat());
+        lock(&self.state).card = Some(Instant::now());
+    }
+
+    fn uncard(&self) {
+        if lock(&self.state).card.take().is_some() {
+            notify(vec!["clear", "aiear"]);
         }
     }
 
@@ -372,7 +400,7 @@ impl Hub {
             // とめてほしいときは、言いおわるのを待たない
             match self.decide(&c, &t, now, now) {
                 Do::Stop => self.stop(),
-                Do::Give if c.on("show") && !lock(&self.state).speaking() => {
+                Do::Give if c.shows() && !lock(&self.state).speaking() => {
                     {
                         let mut s = lock(&self.state);
                         (s.shown, s.notice) = (true, None);
@@ -388,7 +416,11 @@ impl Hub {
                 Do::Give => {
                     self.hush();
                     lock(&self.state).talk = Some(now + c.stay());
-                    send(&self.minds, &json!({ "text": t }));
+                    let shows = c.shows();
+                    if shows {
+                        self.card(&c, &t);
+                    }
+                    send(&self.minds, &json!({ "text": t, "caption": shows }));
                     send(&self.listeners, &json!({ "event": "heard", "text": t }));
                     self.told();
                 }
@@ -440,7 +472,7 @@ impl Hub {
         self.told();
     }
 
-    /// 話の時間が切れたのと、知らせを消すときを見る
+    /// 話の時間が切れたのと、知らせとカードを消すときを見る
     fn watch(&self) -> ! {
         let mut talking = false;
         loop {
@@ -448,7 +480,16 @@ impl Hub {
             if lock(&self.state).notice.take_if(|t| *t <= Instant::now()).is_some() {
                 self.clear();
             }
-            let now = { lock(&self.state).talking() };
+            let (now, calm) = {
+                let mut s = lock(&self.state);
+                if s.card.is_some() && (s.busy || s.speaking()) {
+                    s.card = Some(Instant::now());
+                }
+                (s.talking(), s.card.is_some_and(|t| t.elapsed() > CALM))
+            };
+            if calm {
+                self.uncard();
+            }
             if talking != now {
                 talking = now;
                 self.told();
@@ -497,6 +538,21 @@ fn screen(line: &str) {
         std::io::copy(&mut c, &mut std::io::sink())
     };
     let _ = talk();
+}
+
+/// ainotify に頼む。順に、うしろで (なければ、何もしない)
+fn notify(args: Vec<&str>) {
+    static TO: OnceLock<mpsc::Sender<Vec<String>>> = OnceLock::new();
+    let to = TO.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Vec<String>>();
+        std::thread::spawn(move || {
+            for a in rx {
+                let _ = Command::new("ainotify").args(a).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            }
+        });
+        tx
+    });
+    let _ = to.send(args.into_iter().map(String::from).collect());
 }
 
 // ---- 入口 ----

@@ -78,6 +78,9 @@ ok "clear ID" "$(card)" "四つ目 三つ目 "
 "$N" clear
 ok "clear" "$(card)" ""
 ok "  the list stays" "$("$N" list 2)" "$("$N" list | tail -2)"
+"$N" send --id w --kind busy 取り下げる
+"$N" clear w
+ok "clear an ongoing one by its ID: gone from the list too" "$(card)$("$N" list | grep -c '"id":"w"')" 0
 
 "$N" send すぐ消える
 "$N" send --keep 残る
@@ -129,7 +132,7 @@ has "nothing to send" "$(printf ' \n' | "$N" send 2>&1)" "nothing to send"
 
 "$N" clear
 sleep 0.2
-ok "listen: notes and clears" "$(grep -c '"event":"note"' "$D/ev") $(grep -c '"event":"clear"' "$D/ev")" "17 15"
+ok "listen: notes and clears" "$(grep -c '"event":"note"' "$D/ev") $(grep -c '"event":"clear"' "$D/ev")" "18 16"
 has "  with who and what" "$(grep "\"event\":\"note\"" "$D/ev" | grep "\"id\":\"c\"" | tail -1)" '"by":"syui"'
 ok "the door is only mine" "$(stat -c %a "$XDG_RUNTIME_DIR/ainotify" "$XDG_RUNTIME_DIR/ainotify/door" | tr '\n' ' ')" "700 600 "
 has "a second one does not start" "$("$N" bar 2>&1)" "already running"
