@@ -53,12 +53,12 @@ const CHECK: &str = "\u{f012c}";
 const MIC: &str = "\u{f036c}";
 const MIC_OFF: &str = "\u{f036d}";
 
-/// 頭に、どこまでさせるか: 名前、英語、日本語
+/// 頭に、どこまでさせるか: 名前、英語、日本語。はじめのものが、ふつう
 const MODES: [(&str, &str, &str); 4] = [
-    ("talk", "Talk and play", "話す・ゲーム"),
-    ("look", "Shell: only look", "シェル: 見るだけ"),
-    ("ask", "Shell: ask first", "シェル: きいてから"),
-    ("free", "Shell: go ahead", "シェル: まかせる"),
+    ("free", "Go ahead", "まかせる"),
+    ("ask", "Ask first", "きいてから"),
+    ("look", "Only look", "見るだけ"),
+    ("talk", "No shell", "シェルなし"),
 ];
 
 fn mode(s: &str) -> Option<(&'static str, &'static str)> {
@@ -781,7 +781,7 @@ fn both(kind: &str) {
     }
 }
 
-/// バーのアイコン: 切ってある、だれもつないでいない、呼ばれるのを待っている、話している、考えている。シェルを渡しているなら、そう書く
+/// バーのアイコン: 切ってある、だれもつないでいない、呼ばれるのを待っている、話している、考えている。まかせるのでないなら、そのモードも
 fn icon(v: &Value) -> String {
     let is = |k: &str| v[k] == true;
     let (color, mic) = match () {
@@ -791,8 +791,8 @@ fn icon(v: &Value) -> String {
         _ if is("talking") => ("#5fd7ff ", MIC),
         _ => ("", MIC),
     };
-    let shell = v["mode"].as_str().is_some_and(|m| m != MODES[0].0);
-    format!("{}{}{}", color, mic, if !shell { "" } else if panel::japanese() { " シェル" } else { " shell" })
+    let less = v["mode"].as_str().filter(|m| *m != MODES[0].0).and_then(mode);
+    format!("{}{}{}", color, mic, less.map_or(String::new(), |m| format!(" {}", m.1)))
 }
 
 /// 右のボタンで押すと出る窓: スイッチと、mode。えらんだら、しまう
@@ -998,7 +998,7 @@ mod tests {
     #[test]
     fn modes() {
         let h = Hub::default();
-        assert!(h.status()["mode"] == "talk" && h.choose("root").is_err() && h.status()["mode"] == "talk");
+        assert!(h.status()["mode"] == "free" && h.choose("root").is_err() && h.status()["mode"] == "free");
         lock(&h.state).mode = Some("ask");
         assert_eq!(h.status()["mode"], "ask");
         assert!(icon(&json!({ "on": true, "ear": true, "mind": true, "mode": "ask" })).starts_with(&format!("{} ", MIC)));

@@ -23,11 +23,11 @@ echo "player exec sleep 30" > "$D/config/ai.syui.os/voice/config"
 
 has "the settings: mine over the others" "$("$E" config | tr '\n' ' ')" 'stay 2 stop とめて やめて '
 has "off at first" "$("$E")" '"on":false'
-has "  only talk" "$("$E")" '"mode":"talk"'
-has "a mode there is not" "$("$E" mode root 2>&1)" 'no mode root: talk look ask free'
+has "  everything" "$("$E")" '"mode":"free"'
+has "a mode there is not" "$("$E" mode root 2>&1)" 'no mode root: free ask look talk'
 has "a mode, chosen" "$("$E" mode ask)" '"mode":"ask"'
 ok "  the list" "$("$E" mode | sed -n 's/^\* \([a-z]*\) .*/\1/p')" ask
-"$E" mode talk > /dev/null
+"$E" mode free > /dev/null
 mkfifo "$D/ear" "$D/mind"
 "$E" source < "$D/ear" > "$D/to-ear" & exec 3> "$D/ear"
 "$E" mind < "$D/mind" > "$D/to-mind" & exec 4> "$D/mind"
@@ -83,7 +83,7 @@ if command -v aibox > /dev/null; then
   box() { aibox -w "$D/run" -w "$D" -- "$E" "$@" 2>&1; }
   has "from a sandbox: the state" "$(box)" '"on":false'
   has "  not the switch" "$(box on)" "refused"
-  has "  nor the mode" "$(box mode free)" "refused"
+  has "  nor the mode" "$(box mode talk)" "refused"
   has "  nor the ear" "$(box source < /dev/null)" "refused"
   has "  nor the mind" "$(box mind < /dev/null)" "refused"
 fi
