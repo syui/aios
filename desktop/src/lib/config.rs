@@ -45,6 +45,8 @@ pub enum Action {
     Fullscreen(Option<bool>),
     /// floating enable / disable / toggle (None): 作業中の窓を浮かせる / タイルに戻す
     Float(Option<bool>),
+    /// tiling enable / disable / toggle (None): いまのワークスペースの窓を、みな並べる / もとのように浮かせる
+    Tile(Option<bool>),
     /// wallpaper toggle: 壁紙の窓の中に入る / 出る
     Wallpaper,
     /// 設定を読みなおす
@@ -362,6 +364,7 @@ pub fn parse_action(cmd: &[&str]) -> Option<Action> {
         ["fullscreen"] => Action::Fullscreen(None),
         ["fullscreen", how] => Action::Fullscreen(switch(how)?),
         ["floating", how] => Action::Float(switch(how)?),
+        ["tiling", how] => Action::Tile(switch(how)?),
         ["wallpaper", "toggle"] => Action::Wallpaper,
         ["reload"] => Action::Reload,
         ["exit"] => Action::Exit,
@@ -489,6 +492,7 @@ mod tests {
         assert_eq!(say("move absolute position 10 20"), Some(Action::MoveAt(10, 20)));
         assert_eq!((say("resize set 640 480"), say("resize set 0 480"), say("resize set 640")), (Some(Action::ResizeTo(640, 480)), None, None));
         assert_eq!((say("floating enable"), say("floating toggle"), say("floating")), (Some(Action::Float(Some(true))), Some(Action::Float(None)), None));
+        assert_eq!((say("tiling toggle"), say("tiling disable"), say("tiling")), (Some(Action::Tile(None)), Some(Action::Tile(Some(false))), None));
         assert_eq!((say("fullscreen disable"), say("fullscreen")), (Some(Action::Fullscreen(Some(false))), Some(Action::Fullscreen(None))));
         assert_eq!(say("move left 20 px"), Some(Action::Move(-1, 0, 20)));
         for s in ["move container to workspace number 3", "move window to workspace 3", "move to workspace 3", "move workspace number 3"] {

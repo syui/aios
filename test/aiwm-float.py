@@ -9,6 +9,7 @@
 #   - 全画面にして、もどすと、もとの場所と大きさ。タイルに戻して、また浮かせられる
 #   - 題の帯をつかんで動かせる。右の端の赤いボタンを押して、その上で離すと閉じる (外で離せば閉じない)。窓の角は丸い
 #   - その左の緑のボタンで、並べるのと浮かせるのを切りかえる
+#   - $mod+t (tiling toggle) で、みな並ぶ。あとから開いた窓も。もう一度で、もとの場所と大きさ
 #   - 窓の中で押したまま外へ出ても、離すまで動きはその窓に届く
 import importlib.util, os, re, sys, time
 
@@ -201,6 +202,25 @@ def steps(q):
     time.sleep(0.5)
     f = box(A)
     check('  and floats again, at three quarters', f and f[2:] == (t[2] * 3 // 4, t[3] * 3 // 4) and f[0] == t[0] + t[2] // 8, (t, f))
+
+    was = box(A), box(B)
+    q.tap('alt', 't')
+    time.sleep(0.7)
+    a, b = box(A), box(B)
+    check('$mod+t: side by side', a and b and abs(a[2] - b[2]) < 4 and a[2] > sw * 0.45 and min(a[3], b[3]) > sh * 0.9, (a, b))
+    q.tap('alt', 'z')
+    time.sleep(1.5)
+    z = box((0x30, 0x60, 0xa0))
+    check('  a new window too', z and abs(z[2] - sw // 3) < 20 and z[3] > sh * 0.9, z)
+    q.tap('alt', 'shift', 'q')
+    q.tap('alt', 't')
+    time.sleep(0.7)
+    back = [(box(A), box(B))]
+    # 作業中の窓が変わっていれば、重なり方だけがちがう
+    q.tap('alt', 'left')
+    time.sleep(0.3)
+    back.append((box(A), box(B)))
+    check('  again: where they were, at their size', was in back, (was, back))
 
 
 wall.CONF, wall.steps = CONF, steps

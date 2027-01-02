@@ -1,7 +1,7 @@
 # aiwm の設定 (sway と同じ書き方)。~/.config/ai.syui.os/wm/config があれば、こちらの代わりにそれを読む
 #   自分の設定には、このファイルを読みこむ include と、足したいものだけを書けばよい。新しい版の既定は、そのまま入ってくる:
 #     include /etc/aiwm/config
-#     bindsym $mod+t exec aiterm --opacity 1
+#     bindsym $mod+n exec aiterm --opacity 1
 #   同じキーの bindsym は、あとに書いたほうになる。外すなら unbindsym $mod+b。$mod や $term を変えるなら、include の前に set
 #   読みなおすのは $mod+Shift+c か、端末で aiwm reload (窓はそのまま)。書きまちがいをさがすのは aiwm -C
 #   exec は起きたときだけ、exec_always は読みなおしたときにも動く。for_window は、あとから開いた窓にきく
@@ -70,10 +70,11 @@ bindsym $mod+w layout tabbed
 bindsym $mod+f fullscreen
 
 # 浮かせる窓: ダイアログ (親のある窓) と大きさの決まった窓は、タイルに入れずに浮かせる
-#   $mod+Shift+space で浮かせる / タイルに戻す。$mod+space で、浮いた窓とタイルの窓のあいだを移る
+#   $mod+t で、いまのワークスペースの窓をみな並べる / もとのように浮かせる。$mod+Shift+space は、作業中の窓だけ。$mod+space で、浮いた窓とタイルの窓のあいだを移る
 #   大きさは $mod+Ctrl+矢印。マウスなら、題の帯をドラッグして動かす ($mod を押しながらなら窓のどこでも、右ボタンで大きさ)
 #   ほかに浮かせたいものは for_window [app_id="..."] floating enable (app_id で。".*" なら、どの窓も浮かせる)
 floating_modifier $mod
+bindsym $mod+t tiling toggle
 bindsym $mod+Shift+space floating toggle
 bindsym $mod+space focus mode_toggle
 bindsym $mod+Ctrl+Left resize shrink width 20 px

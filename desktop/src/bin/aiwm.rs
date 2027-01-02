@@ -799,13 +799,15 @@ struct Ws {
     focus: Option<Win>,
     layout: Layout,
     fullscreen: Option<Win>,
+    /// tiling: for_window で浮かせる窓も、並べておく
+    tiled: bool,
     /// どのモニターのものか
     out: usize,
 }
 
 impl Ws {
     fn new(out: usize) -> Ws {
-        Ws { wins: vec![], floats: vec![], focus: None, layout: Layout::SplitH, fullscreen: None, out }
+        Ws { wins: vec![], floats: vec![], focus: None, layout: Layout::SplitH, fullscreen: None, tiled: false, out }
     }
 
     fn has(&self, w: Win) -> bool {
@@ -1005,6 +1007,8 @@ struct Wm {
     float_at: HashMap<(usize, u32), (i32, i32)>,
     /// 人が決めた、浮いた窓の大きさ (なければ窓にまかせる)
     float_to: HashMap<(usize, u32), (i32, i32)>,
+    /// tiling で並べる前の、場所と大きさ
+    float_was: HashMap<(usize, u32), Rect>,
     /// floating_modifier + ドラッグでつかんでいる、浮いた窓
     drag: Option<Drag>,
     /// 押しっぱなしでくり返す操作 (浮いた窓の move と resize) の、キーと何番目の bindsym か
@@ -1152,6 +1156,7 @@ fn main() {
         popups: vec![],
         float_at: HashMap::new(),
         float_to: HashMap::new(),
+        float_was: HashMap::new(),
         drag: None,
         again: None,
         over: None,
@@ -3365,10 +3370,17 @@ impl Wm {
         self.relayout();
     }
 
-    /// 新しい窓を浮かせるか: 親がある (ダイアログ)、大きさが決まっている、場所を言った、for_window で決めた app_id
+    /// 新しい窓を浮かせるか: いつも浮くものか、for_window で決めた app_id (そのワークスペースを tiling で並べているときは、並べる)
     fn wants_float(&self, w: Win) -> bool {
         let Some(s) = self.clients.get(&w.client).and_then(|c| c.surfaces.get(&w.surface)) else { return false };
-        s.parent_top.is_some() || (s.min_size.0 > 0 && s.min_size == s.max_size) || s.place.is_some() || named(&self.config.float_apps, &s.app_id)
+        let n = self.ws_of(w).unwrap_or(self.outs[self.at].ws);
+        self.always_floats(w) || named(&self.config.float_apps, &s.app_id) && !self.spaces.get(&n).is_some_and(|s| s.tiled)
+    }
+
+    /// いつも浮く窓: 親がある (ダイアログ)、大きさが決まっている、場所を言った
+    fn always_floats(&self, w: Win) -> bool {
+        let Some(s) = self.clients.get(&w.client).and_then(|c| c.surfaces.get(&w.surface)) else { return false };
+        s.parent_top.is_some() || (s.min_size.0 > 0 && s.min_size == s.max_size) || s.place.is_some()
     }
 
     /// 新しい窓を壁紙の層に置くか (for_window で決めた app_id。その窓のダイアログはふつうに浮かせる)
@@ -3493,6 +3505,43 @@ impl Wm {
                 self.float_resize(w, r.w * 3 / 4, r.h * 3 / 4);
             }
         }
+        self.relayout();
+    }
+
+    /// いまのワークスペースの窓を、左にあるものから並べる (いつも浮く窓のほかは、みな)。もどすと、もとの場所と大きさで浮く。
+    /// 言われなければ、浮いた窓があるなら並べ、なければもどす
+    fn tile(&mut self, want: Option<bool>) {
+        let ws = self.cur_ws();
+        ws.fullscreen = None;
+        let (floats, wins, tiled) = (ws.floats.clone(), ws.wins.clone(), ws.tiled);
+        let mut loose: Vec<Win> = floats.into_iter().filter(|w| !self.always_floats(*w)).collect();
+        let on = want.unwrap_or(if loose.is_empty() && wins.is_empty() { !tiled } else { !loose.is_empty() });
+        self.cur_ws().tiled = on;
+        if on {
+            loose.sort_by_key(|w| self.rect_of(*w).map(|r| (r.x, r.y)));
+            for w in loose {
+                let was = self.rect_of(w);
+                self.toggle_float(w);
+                if let Some(r) = was {
+                    self.float_was.insert((w.client, w.surface), r);
+                }
+            }
+            self.relayout();
+            return;
+        }
+        // はじめから並んでいた窓は、いまの場所の少し内側に
+        let wins: Vec<(Win, Option<Rect>)> = wins.into_iter().map(|w| (w, self.rect_of(w).map(|r| Rect { x: r.x + r.w / 8, y: r.y + r.h / 8, w: r.w * 3 / 4, h: r.h * 3 / 4 }))).collect();
+        for (w, r) in wins {
+            let was = self.float_was.remove(&(w.client, w.surface));
+            self.toggle_float(w);
+            if let Some(r) = was.or(r) {
+                self.float_at.insert((w.client, w.surface), (r.x, r.y));
+                self.float_resize(w, r.w, r.h);
+            }
+        }
+        // 作業中の窓を、いちばん上へ
+        let f = self.cur_ws().focus;
+        self.set_focus(f);
         self.relayout();
     }
 
@@ -3766,6 +3815,7 @@ impl Wm {
         let Some(n) = self.ws_of(w) else { return };
         self.float_at.remove(&(w.client, w.surface));
         self.float_to.remove(&(w.client, w.surface));
+        self.float_was.remove(&(w.client, w.surface));
         if self.drag.is_some_and(|d| d.win == w) {
             self.drag = None;
         }
@@ -4378,6 +4428,7 @@ impl Wm {
                     self.toggle_float(w);
                 }
             }
+            Action::Tile(want) => self.tile(*want),
             Action::Wallpaper => {
                 let on = !self.in_wall();
                 self.at = if on { 0 } else { self.at };
@@ -4598,7 +4649,7 @@ impl Wm {
                 Layout::SplitV => "splitv",
                 Layout::Tabbed => "tabbed",
             };
-            json!({ "n": n, "screen": self.outs[s.out].name, "layout": layout, "windows": s.wins.len() + s.floats.len() })
+            json!({ "n": n, "screen": self.outs[s.out].name, "layout": layout, "tiling": s.tiled, "windows": s.wins.len() + s.floats.len() })
         });
         let wins = self.spaces.iter().flat_map(|(n, s)| s.wins.iter().chain(&s.floats).map(move |w| (*w, Some(*n), s.fullscreen == Some(*w))));
         let all = wins.chain(self.walls.iter().map(|w| (*w, None, false))).chain(self.panel.map(|p| (p.win, None, false)));

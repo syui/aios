@@ -1002,7 +1002,7 @@ sway と同じ書き方 (desktop/src/lib/config.rs)。読むのは `~/.config/ai
 set $mod Mod4                                   # 既定の $mod や $term を変えるなら、include の前に
 include /etc/aiwm/config
 for_window [app_id=".*"] floating enable
-bindsym $mod+t exec aiterm --opacity 1          # 同じキーは、あとに書いたほう。外すのは unbindsym $mod+b
+bindsym $mod+n exec aiterm --opacity 1          # 同じキーは、あとに書いたほう。外すのは unbindsym $mod+b
 ```
 
 - `include` は `~/` と、ファイルの名前の `*` を 1 つ使える。/ ではじまらなければ、書いてあるファイルのとなりから。同じファイルは 1 度だけ
@@ -1022,6 +1022,9 @@ bindsym $mod+t exec aiterm --opacity 1          # 同じキーは、あとに書
 動かす (`move left 20 px`)、大きさを変える (`resize grow width 20 px`)、ほかの窓へ移る (`focus left`。移った窓がいちばん上) が
 でき、動かすのと大きさは、押しつづけると続く。マウスなら題の帯をつかんで動かす (`floating_modifier` を押しながらなら窓のどこでも。
 右ボタンで大きさを変える)。
+
+`$mod+t` (`tiling toggle`) は、いまのワークスペースの窓を、左にあるものからみな並べる。そのあいだに開いた窓も並ぶ (ダイアログなど、いつも浮くもののほかは)。
+もう一度押すと、もとの場所と大きさで浮く。並べ方は `$mod+e` と `$mod+w`。
 
 - 大きさは、人が決めるまで窓にまかせる (configure は 0x0)。決めたあとは、窓の min_size と max_size のあいだで、画面まで
 - 動かしても、つかめるところ (64 画素) は画面に残る。同じところに出る窓は、ずらして重ねる
