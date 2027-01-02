@@ -5,6 +5,7 @@
 #   - 名前を呼ばれた文だけが頭に届き、そのあとは呼ばなくてもよく、stay 秒で閉じる。呼ばれていない文は、できごとにも出さない
 #   - 話しているあいだ: 自分の声とうなずきは捨てる。とめて で声と頭がとまる。ほかの話なら、声をとめて渡す
 #   - 話しかけた文は、答えおわるまでカード (ainotify) に。録画中と配信中は出さず、返事の字幕もつけない。show live なら出す
+#   - プログラムが新しくなったら、だれも切らずに、同じプロセスのまま新しいものになる。スイッチとモードはそのまま
 #   - とめられた文は、声の元にも伝わる。バーのアイコン。砂場の中からは、ようすだけ。入口は自分だけ (0700 と 0600)
 E=${1:-aiear}; V=${2:-aivoice}
 D=$(mktemp -d); export XDG_RUNTIME_DIR=$D/run XDG_CONFIG_HOME=$D/config PATH=$D/bin:$PATH
@@ -13,13 +14,15 @@ case $V in */*) ln -s "$(cd "${V%/*}" && pwd)/${V##*/}" "$D/bin/aivoice"; V=aivo
 bad=0
 ok() { if [ "$2" = "$3" ]; then echo "ok $1"; else echo "FAIL $1: '$2', not '$3'"; bad=$((bad + 1)); fi; }
 has() { case "$2" in *"$3"*) echo "ok $1" ;; *) echo "FAIL $1: no '$3' in '$2'"; bad=$((bad + 1)) ;; esac; }
-till() { n=0; until eval "$1"; do n=$((n + 1)); [ $n -gt 100 ] && return 1; sleep 0.05; done; }
+till() { t=0; until eval "$1"; do t=$((t + 1)); [ $t -gt ${2:-100} ] && return 1; sleep 0.05; done; }
 state() { "$E" | grep -q "\"$1\":$2"; }
 hear() { printf '{"text":"%s","from":%s,"to":%s}\n' "$1" "${2:-50}" "${3:-0}" >&3; }
 last() { sed -n '$p' "$1"; }
 printf 'stay 2\nstop とめて やめて\n' > "$D/config/ai.syui.os/ear/config"
 printf '#!/bin/sh\necho "$*" >> "%s/cards"\n' "$D" > "$D/bin/ainotify"; chmod +x "$D/bin/ainotify"; : > "$D/cards"
 echo "player exec sleep 30" > "$D/config/ai.syui.os/voice/config"
+# 入れかえて見るので、写しを使う
+cp "$(command -v "$E")" "$D/bin/aiear"; E=$D/bin/aiear
 
 has "the settings: mine over the others" "$("$E" config | tr '\n' ' ')" 'stay 2 stop とめて やめて '
 has "off at first" "$("$E")" '"on":false'
@@ -79,6 +82,13 @@ printf 'show live\nme syui.ai\n' >> "$D/config/ai.syui.os/ear/config"
 hear 'アイ、見せて'; till '[ -s "$D/cards" ]'; ok "  show live: with my name" "$(cat "$D/cards") $(last "$D/to-mind")" 'send --id aiear --kind busy --by syui.ai --live -- アイ、見せて {"caption":true,"text":"アイ、見せて"}'
 rm "$D/run/aivideo.state"
 echo '{"error":"no microphone"}' >&3; till '"$E" | grep -q "no microphone"'; ok "an ear that fails" $? 0
+pid=$(for p in /proc/[0-9]*; do [ "$(readlink $p/exe)" = "$E" ] && grep -qz '^run$' $p/cmdline && echo "${p#/proc/}"; done)
+"$E" mode ask > /dev/null; n=$(wc -l < "$D/to-ear")
+cp "$E" "$D/bin/new"; mv "$D/bin/new" "$E"; has "a newer program: this one is old" "$(readlink "/proc/$pid/exe")" '(deleted)'
+till '[ "$(readlink "/proc/$pid/exe")" = "$E" ]' 600; ok "  it becomes the new one" $? 0
+has "  still on, in its mode, with all" "$("$E")" '"ear":true,"error":"no microphone","mind":true,"mode":"ask","on":true'
+hear 'アイ、まだいる'; till 'grep -q "まだいる" "$D/to-mind" && grep -q "heard.*まだいる" "$D/ev"'; ok "  nobody was cut" "$? $(wc -l < "$D/to-ear")" "0 $n"
+command -v "$V" > /dev/null && { till '"$V" | grep -q "\"listeners\":1"'; ok "  and one listens to the voice" $? 0; }
 "$E" off > /dev/null; till '[ "$(last "$D/to-ear")" = "{\"name\":\"アイ\",\"on\":false}" ]'; ok "off" $? 0
 command -v "$V" > /dev/null && { till '"$V" | grep -q "\"listeners\":0"'; ok "  and nobody listens to the voice" $? 0; }
 ok "the icon: off, nobody there or on, talking" "$(sed 's/ .*//; s/^[^#].*/on/' "$D/bar" | awk '!s[$0]++' | sort | tr '\n' ' ')" "#5fd7ff #7a7f8c #f6e717 #ff8787 on "

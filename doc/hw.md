@@ -580,6 +580,8 @@ aivoice caption on                 # いつも字幕を出す (aiwm の画面の
 - 自分だけのもの (`$XDG_RUNTIME_DIR/aivoice/door` は 0600)。砂場 (aibox) の中のものは、`aibox -w $XDG_RUNTIME_DIR/aivoice` で
   見せたときだけ届き、できるのは say とようすを見ることだけ
 - とめられた文は、つないでいる声の元に `{"cancel": 番号}` と出る (もう作らなくてよい)
+- パッケージを新しくすると、うしろで動いている `aivoice run` は、話していないときに (10 秒ごとに見る)、同じプロセスのまま新しいものになる
+  (desktop/src/lib/renew.rs)。入口と、つないだままの人 (声の元、`listen`) を渡すので、だれも切れない。`aiear run` も同じで、スイッチとモードもそのまま
 - たしかめ: `sh test/aivoice.sh` (aios の中で。音は出さない)
 - Cirrus CS4206 / CS4207 (2009 年から 2012 年ごろの Mac。Linux の cs420x.c): スピーカーとヘッドホンのアンプの電源が codec の GPIO に
   つないであって、入れないと音が出ない。GPIO 1 (iMac の一部は 2) と 3 を、いつも両方入れる。本物の Mac のスピーカーで mp3

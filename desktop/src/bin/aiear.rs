@@ -18,6 +18,7 @@
 // 設定は /etc/aiear/config (既定は desktop/etc/aiear/config) で、~/.config/ai.syui.os/ear/config に書いた行が勝つ。1 行に「名前 値」、ことばは
 //   空白で区切る。聞こえるたびに読むので、書けばすぐ効く。どれが何かは doc/hw.md、いまのものは aiear config
 // しくみ: aiear run が $XDG_RUNTIME_DIR/aiear/door で待つ。だれかが使うときに起き、off でだれもいなければ、10 分で終わる。起きたときは off。
+//   パッケージが新しくなったら、話していないときに、だれも切らずに新しいものになる (../lib/renew.rs)。スイッチはそのまま。
 //   砂場 (aibox) の中のものには、ようすだけ
 use aikit_window as panel;
 #[path = "../lib/air.rs"]
@@ -28,6 +29,8 @@ mod peer;
 mod place;
 #[path = "../lib/reader.rs"]
 mod reader;
+#[path = "../lib/renew.rs"]
+mod renew;
 
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -35,7 +38,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio, exit};
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -48,6 +51,8 @@ const IDLE: Duration = Duration::from_secs(600);
 const TEXT: usize = 2000;
 /// 答えおわってから、話しかけた文のカードを消すまで (考えおわってから声が出るまでより、長く)
 const CALM: Duration = Duration::from_secs(2);
+/// 入れかわるまえに、だまっている長さ
+const QUIET: Duration = Duration::from_secs(3);
 /// 既定の設定。ここにある名前だけが、設定できるもの
 const DEFAULT: &str = include_str!("../../etc/aiear/config");
 
@@ -242,6 +247,8 @@ struct State {
     mode: Option<&'static str>,
     /// 頭が、してよいかを聞いて、答えを待っている: うなずきも答え
     asking: bool,
+    /// 耳か頭から、さいごに何か来た時刻
+    came: Option<Instant>,
 }
 
 impl State {
@@ -280,6 +287,7 @@ struct Hub {
     guests: AtomicUsize,
     /// 動いている aivoice listen (なければ 0)
     voice: AtomicI32,
+    stay: renew::Guests,
 }
 
 fn send(to: &Ends, v: &Value) {
@@ -382,6 +390,30 @@ impl Hub {
         if p > 0 {
             unsafe { libc::kill(p, libc::SIGTERM) };
         }
+    }
+
+    /// 何もしていない (入れかわっても、だれも困らない)
+    fn calm(&self) -> bool {
+        let s = lock(&self.state);
+        let quiet = |t: Instant| t.elapsed() > QUIET;
+        !s.talking() && !s.asking && s.notice.is_none() && s.card.is_none() && s.came.is_none_or(quiet) && s.said.iter().all(|x| x.to.is_some_and(quiet)) && self.guests.load(Ordering::SeqCst) == self.stay.len()
+    }
+
+    /// 新しいプログラムになる。スイッチとモードはそのまま
+    fn renew(&self, new: &Path, door: &UnixListener) {
+        self.clear();
+        let p = self.voice.load(Ordering::SeqCst);
+        self.deaf();
+        if p > 0 {
+            // 終わるのを待つ。見とどけるのは、起こしたスレッドか、新しい自分
+            let mut i: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            unsafe { libc::waitid(libc::P_PID, p as _, &mut i, libc::WEXITED | libc::WNOWAIT) };
+        }
+        let state = {
+            let s = lock(&self.state);
+            json!({ "on": s.on, "mode": s.mode, "error": s.error })
+        };
+        renew::become_new(new, door, &self.stay, state);
     }
 
     /// 出した文を消す
@@ -634,7 +666,7 @@ fn guest(hub: &Arc<Hub>, c: UnixStream) -> Result<(), String> {
         return Err("refused: a program in a sandbox (aibox) can only see the state".into());
     }
     let kind = [("listen", &hub.listeners), ("source", &hub.ears), ("mind", &hub.minds)].into_iter().find(|k| is(k.0));
-    let Some((kind, ends)) = kind else {
+    let Some((kind, _)) = kind else {
         if is("on") || is("toggle") {
             hub.switch(v["on"].as_bool());
         }
@@ -643,17 +675,32 @@ fn guest(hub: &Arc<Hub>, c: UnixStream) -> Result<(), String> {
         }
         return to.write_all(format!("{}\n", hub.status()).as_bytes()).map_err(io);
     };
+    stay(hub, kind, from, false)
+}
+
+/// つないだままの人 (kind は listen、source、mind)。いなくなるまで。again なら、入れかわる前からいた人で、向こうは何も知らない
+fn stay(hub: &Hub, kind: &str, mut from: BufReader<UnixStream>, again: bool) -> Result<(), String> {
+    let ends = match kind {
+        "listen" => &hub.listeners,
+        "source" => &hub.ears,
+        _ => &hub.minds,
+    };
+    let to = from.get_ref().try_clone().map_err(|e| e.to_string())?;
     let (tx, rx) = sync_channel(BEHIND);
     let me = hub.next.fetch_add(1, Ordering::SeqCst);
-    if kind == "source" {
+    if kind == "source" && !again {
         let _ = tx.try_send(format!("{}\n", hub.to_ear()));
         lock(&hub.state).error.clear();
     }
     lock(ends).push((me, tx));
+    let _guest = hub.stay.add(from.get_ref(), json!({ kind: true }));
     std::thread::spawn(move || pour(rx, to));
-    hub.told();
+    if !again {
+        hub.told();
+    }
     let mut l = String::new();
     while (&mut from).take(1 << 16).read_line(&mut l).is_ok_and(|n| n > 0) {
+        lock(&hub.state).came = Some(Instant::now());
         let v: Value = serde_json::from_str(&l).unwrap_or_default();
         match kind {
             "source" => hub.heard(&v),
@@ -678,13 +725,47 @@ fn run() -> ! {
     let d = run_dir().join("aiear");
     let _ = std::fs::DirBuilder::new().mode(0o700).create(&d);
     let path = d.join("door");
-    if UnixStream::connect(&path).is_ok() {
-        die("already running");
-    }
-    let _ = std::fs::remove_file(&path);
-    let listen = UnixListener::bind(&path).unwrap_or_else(|e| die(format!("{}: {}", path.display(), e)));
-    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    let given = renew::given();
     let hub = Arc::new(Hub::default());
+    let listen = match given {
+        Some(g) => {
+            {
+                let mut s = lock(&hub.state);
+                s.on = g.state["on"] == true;
+                s.mode = g.state["mode"].as_str().and_then(mode).map(|m| m.0);
+                s.error = g.state["error"].as_str().unwrap_or("").into();
+            }
+            let n = g.guests.len();
+            for (c, v) in g.guests {
+                let Some(kind) = ["listen", "source", "mind"].into_iter().find(|k| v.get(k).is_some()) else { continue };
+                let hub = hub.clone();
+                hub.guests.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let _ = stay(&hub, kind, BufReader::new(c), true);
+                    hub.guests.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+            // みなそろってから、次の人を入れる
+            for _ in 0..200 {
+                if hub.stay.len() >= n {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            hub.told();
+            g.door
+        }
+        None => {
+            if UnixStream::connect(&path).is_ok() {
+                die("already running");
+            }
+            let _ = std::fs::remove_file(&path);
+            let l = UnixListener::bind(&path).unwrap_or_else(|e| die(format!("{}: {}", path.display(), e)));
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            l
+        }
+    };
+    let door = listen.try_clone().unwrap_or_else(|e| die(e));
     let h = hub.clone();
     std::thread::spawn(move || h.watch());
     let h = hub.clone();
@@ -694,6 +775,14 @@ fn run() -> ! {
         let mut since = Instant::now();
         loop {
             std::thread::sleep(Duration::from_secs(10));
+            if let Some(new) = renew::newer() && h.calm() {
+                // 出したばかりのものが、届ききってから
+                std::thread::sleep(Duration::from_secs(1));
+                let _gate = h.stay.gate();
+                if h.calm() {
+                    h.renew(&new, &door);
+                }
+            }
             if h.guests.load(Ordering::SeqCst) > 0 || lock(&h.state).on {
                 since = Instant::now();
             } else if since.elapsed() > IDLE {
@@ -702,9 +791,9 @@ fn run() -> ! {
             }
         }
     });
-    for c in listen.incoming().flatten() {
+    loop {
+        let c = hub.stay.next(&listen, &hub.guests);
         let hub = hub.clone();
-        hub.guests.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
             let back = c.try_clone();
             if let Err(e) = guest(&hub, c) && let Ok(mut b) = back {
@@ -714,7 +803,6 @@ fn run() -> ! {
             hub.guests.fetch_sub(1, Ordering::SeqCst);
         });
     }
-    exit(0)
 }
 
 // ---- 頼む側 ----

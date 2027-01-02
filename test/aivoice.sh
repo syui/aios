@@ -4,6 +4,7 @@
 #   - 3 つの声の形が同じ音になる。できごとは queued、start、sound、end の順で、字の時刻と音の大きさが付く
 #   - 頼まれた順に 1 つずつ。stop は、鳴っているものも待っているものもとめて、すぐ次が話せる
 #   - 声の元: つないだもの (2 つの文を、順番を入れかえて返しても合う。途中でいなくなったら、待たせない)、設定のコマンド、なし (できごとだけ)
+#   - プログラムが新しくなったら、話しおわってから、だれも切らずに、同じプロセスのまま新しいものになる
 #   - 音量。鳴らすものがしくじったら、そう言う。砂場の中からは say とようすだけ。入口は自分だけ (0700 と 0600)
 V=${1:-aivoice}
 D=$(mktemp -d); export XDG_RUNTIME_DIR=$D/run XDG_CONFIG_HOME=$D/config
@@ -14,7 +15,9 @@ ok() { if [ "$2" = "$3" ]; then echo "ok $1"; else echo "FAIL $1: '$2', not '$3'
 has() { case "$2" in *"$3"*) echo "ok $1" ;; *) echo "FAIL $1: no '$3' in '$2'"; bad=$((bad + 1)) ;; esac; }
 sum() { md5sum < "$1" | cut -d' ' -f1; }
 # 待つ: コマンドが本当になるまで (5 秒)
-till() { n=0; until eval "$1"; do n=$((n + 1)); [ $n -gt 100 ] && return 1; sleep 0.05; done; }
+till() { t=0; until eval "$1"; do t=$((t + 1)); [ $t -gt ${2:-100} ] && return 1; sleep 0.05; done; }
+# 入れかえて見るので、写しを使う
+mkdir "$D/bin"; cp "$(command -v "$V")" "$D/bin/aivoice"; V=$D/bin/aivoice
 echo "player cat > $D/out" > "$C"
 
 # 0.5 秒の音 (48000 バイト) を 3 つの形で。はじめのバイトは { (生の音を JSON とまちがえないか)
@@ -104,6 +107,20 @@ has "a connected source is asked" "$j1 $j2" '"text":"ひとつ"'
 id() { echo "$1" | sed 's/.*"id":\([0-9]*\).*/\1/'; }
 printf '{"id":%s,"audio_base64":"MjIyCg=="}\n{"id":%s,"done":true}\n{"id":%s,"audio_base64":"MTE="}\n{"id":%s,"audio_base64":"MQo="}\n{"id":%s,"done":true}\n' "$(id "$j2")" "$(id "$j2")" "$(id "$j1")" "$(id "$j1")" "$(id "$j1")" >&3
 wait $one; a=$?; wait $two; ok "  and may answer in another order" "$a $? $(od -An -c "$D/two" | tr -s ' ')" "0 0 $(printf '111\n222\n' | od -An -c | tr -s ' ')"
+pid=$(for p in /proc/[0-9]*; do [ "$(readlink $p/exe)" = "$V" ] && grep -qz '^run$' $p/cmdline && echo "${p#/proc/}"; done)
+echo "player cat > /dev/null; sleep 11" > "$C"
+"$V" say -w ながい & one=$!
+read -r j1 <&4; printf '{"id":%s,"audio_base64":"MTE="}\n{"id":%s,"done":true}\n' "$(id "$j1")" "$(id "$j1")" >&3
+cp "$V" "$D/bin/new"; mv "$D/bin/new" "$V"
+wait $one; has "a newer program: not while it speaks" "$? $(readlink "/proc/$pid/exe")" "0 $V (deleted)"
+till '[ "$(readlink "/proc/$pid/exe")" = "$V" ]' 600; ok "  then it becomes the new one" $? 0
+has "  nobody was cut" "$("$V")" '"listeners":1,"source":"connected"'
+echo "player cat > $D/out" > "$C"
+"$V" say -w あたらしい & one=$!
+read -r j2 <&4; printf '{"id":%s,"audio_base64":"MTE="}\n{"id":%s,"done":true}\n' "$(id "$j2")" "$(id "$j2")" >&3
+wait $one; ok "  the same source is asked" "$? $(cat "$D/out")" "0 11"
+[ "$(id "$j2")" -gt "$(id "$j1")" ]; ok "  the numbers go on" $? 0
+till 'grep -q "\"end\".*\"id\":$(id "$j2")[,}]" "$D/ev"'; ok "  and the same listener hears it" $? 0
 "$V" say -w みっつ > /dev/null 2> "$D/says" & one=$!
 read -r j3 <&4
 exec 3>&-; kill $src 2> /dev/null

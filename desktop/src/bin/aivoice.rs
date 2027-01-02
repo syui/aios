@@ -27,6 +27,8 @@ mod peer;
 mod place;
 #[path = "../lib/reader.rs"]
 mod reader;
+#[path = "../lib/renew.rs"]
+mod renew;
 
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -307,6 +309,7 @@ struct Hub {
     next: AtomicUsize,
     volume: AtomicU32,
     guests: AtomicUsize,
+    stay: renew::Guests,
 }
 
 impl Hub {
@@ -386,6 +389,11 @@ impl Hub {
             }
         }
         n
+    }
+
+    /// 鳴らしているものも、待っているものも、途中の頼みもない (入れかわっても、だれも困らない)
+    fn calm(&self) -> bool {
+        lock(&self.queue).is_empty() && lock(&self.now).is_none() && lock(&self.asked_of).is_empty() && self.guests.load(Ordering::SeqCst) == self.stay.len()
     }
 
     fn status(&self) -> Value {
@@ -690,16 +698,42 @@ fn guest(hub: &Arc<Hub>, c: UnixStream) -> Result<(), String> {
             j.done(pieces(from, |v| if j.stopped() { Err("stopped".into()) } else { j.add(&v) }));
         });
         pour(rx, to);
-    } else if is("listen") {
-        let me = hub.id();
-        lock(&hub.listeners).push((me, v["ahead"].as_u64().unwrap_or(0).min(1000), tx));
+    } else if is("listen") || is("source") {
+        return stay(hub, &v, from);
+    } else {
+        let a = if is("stop") {
+            json!({ "stopped": hub.stop() })
+        } else if let Some(n) = v["volume"].as_u64() {
+            let n = n.min(100) as u32;
+            set_config("volume", &n.to_string()).map_err(io)?;
+            hub.volume.store(n, Ordering::SeqCst);
+            json!({ "volume": n })
+        } else if is("status") {
+            hub.status()
+        } else {
+            return Err("say, play, stop, volume, listen, source or status".into());
+        };
+        to.write_all(format!("{}\n", a).as_bytes()).map_err(io)?;
+    }
+    Ok(())
+}
+
+/// つないだままの人: できごとを聞く人 (listen) と、声の元 (source)。いなくなるまで
+fn stay(hub: &Hub, v: &Value, mut from: BufReader<UnixStream>) -> Result<(), String> {
+    let to = from.get_ref().try_clone().map_err(|e| e.to_string())?;
+    let (tx, rx) = sync_channel(BEHIND);
+    let me = hub.id();
+    let _guest;
+    if v.get("listen").is_some() {
+        let ahead = v["ahead"].as_u64().unwrap_or(0).min(1000);
+        lock(&hub.listeners).push((me, ahead, tx));
+        _guest = hub.stay.add(from.get_ref(), json!({ "listen": true, "ahead": ahead }));
         std::thread::spawn(move || pour(rx, to));
-        // いなくなるまで待つ
         let _ = std::io::copy(&mut from, &mut std::io::sink());
         lock(&hub.listeners).retain(|l| l.0 != me);
-    } else if is("source") {
-        let me = hub.id();
+    } else {
         lock(&hub.sources).push((me, tx));
+        _guest = hub.stay.add(from.get_ref(), json!({ "source": true }));
         std::thread::spawn(move || pour(rx, to));
         let mut l = String::new();
         while from.read_line(&mut l).is_ok_and(|n| n > 0) {
@@ -715,20 +749,6 @@ fn guest(hub: &Arc<Hub>, c: UnixStream) -> Result<(), String> {
             }
             *s != me
         });
-    } else {
-        let a = if is("stop") {
-            json!({ "stopped": hub.stop() })
-        } else if let Some(n) = v["volume"].as_u64() {
-            let n = n.min(100) as u32;
-            set_config("volume", &n.to_string()).map_err(io)?;
-            hub.volume.store(n, Ordering::SeqCst);
-            json!({ "volume": n })
-        } else if is("status") {
-            hub.status()
-        } else {
-            return Err("say, play, stop, volume, listen, source or status".into());
-        };
-        to.write_all(format!("{}\n", a).as_bytes()).map_err(io)?;
     }
     Ok(())
 }
@@ -755,13 +775,40 @@ fn run() -> ! {
     let d = dir();
     let _ = std::fs::DirBuilder::new().mode(0o700).create(&d);
     let path = d.join("door");
-    if UnixStream::connect(&path).is_ok() {
-        die("already running");
-    }
-    let _ = std::fs::remove_file(&path);
-    let listen = UnixListener::bind(&path).unwrap_or_else(|e| die(format!("{}: {}", path.display(), e)));
-    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    let given = renew::given();
     let hub = Arc::new(Hub::default());
+    let listen = match given {
+        Some(g) => {
+            // 声の番号は、前の続きから
+            hub.next.store(g.state["next"].as_u64().unwrap_or(0) as usize, Ordering::SeqCst);
+            for (n, (c, v)) in g.guests.into_iter().enumerate() {
+                let h = hub.clone();
+                hub.guests.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let _ = stay(&h, &v, BufReader::new(c));
+                    h.guests.fetch_sub(1, Ordering::SeqCst);
+                });
+                // 来た順に (声の元は、あとから来たものを使う)。みなそろってから、次の人を入れる
+                for _ in 0..200 {
+                    if hub.stay.len() > n {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            g.door
+        }
+        None => {
+            if UnixStream::connect(&path).is_ok() {
+                die("already running");
+            }
+            let _ = std::fs::remove_file(&path);
+            let l = UnixListener::bind(&path).unwrap_or_else(|e| die(format!("{}: {}", path.display(), e)));
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            l
+        }
+    };
+    let door = listen.try_clone().unwrap_or_else(|e| die(e));
     hub.volume.store(Config::load().volume, Ordering::SeqCst);
     let h = hub.clone();
     std::thread::spawn(move || h.speak());
@@ -770,6 +817,14 @@ fn run() -> ! {
         let mut since = Instant::now();
         loop {
             std::thread::sleep(Duration::from_secs(10));
+            if let Some(new) = renew::newer() && h.calm() {
+                // 出したばかりのものが、届ききってから
+                std::thread::sleep(Duration::from_secs(1));
+                let _gate = h.stay.gate();
+                if h.calm() {
+                    renew::become_new(&new, &door, &h.stay, json!({ "next": h.next.load(Ordering::SeqCst) }));
+                }
+            }
             if h.guests.load(Ordering::SeqCst) > 0 || lock(&h.now).is_some() || !lock(&h.queue).is_empty() {
                 since = Instant::now();
             } else if since.elapsed() > IDLE {
@@ -778,9 +833,9 @@ fn run() -> ! {
             }
         }
     });
-    for c in listen.incoming().flatten() {
+    loop {
+        let c = hub.stay.next(&listen, &hub.guests);
         let hub = hub.clone();
-        hub.guests.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
             let back = c.try_clone();
             if let Err(e) = guest(&hub, c) && let Ok(mut b) = back {
@@ -790,7 +845,6 @@ fn run() -> ! {
             hub.guests.fetch_sub(1, Ordering::SeqCst);
         });
     }
-    exit(0)
 }
 
 // ---- 頼む側 ----
