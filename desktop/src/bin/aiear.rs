@@ -26,6 +26,8 @@ mod air;
 mod peer;
 #[path = "../../../user/src/lib/place.rs"]
 mod place;
+#[path = "../lib/reader.rs"]
+mod reader;
 
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -872,11 +874,7 @@ fn menu() -> Result<(), String> {
 
 fn bar() {
     // aiwm が終わったら (標準出力の読み手がいなくなったら) 終わる
-    std::thread::spawn(|| {
-        let mut p = libc::pollfd { fd: 1, events: 0, revents: 0 };
-        unsafe { libc::poll(&mut p, 1, -1) };
-        exit(0);
-    });
+    reader::exit_when_gone();
     let mut last = String::new();
     ask(&connect(), json!({ "listen": true }), |l| {
         let v: Value = serde_json::from_str(l).unwrap_or_default();
@@ -904,7 +902,10 @@ fn main() {
                 MODES.iter().all(|m| show(&format!("{} {}  {}", if now["mode"] == m.0 { "*" } else { " " }, m.0, mode(m.0).unwrap().1)))
             }),
         },
-        "listen" => ask(&connect(), json!({ "listen": true }), show),
+        "listen" => {
+            reader::exit_when_gone();
+            ask(&connect(), json!({ "listen": true }), show)
+        }
         "source" | "mind" => both(&op),
         "bar" => bar(),
         "config" => {

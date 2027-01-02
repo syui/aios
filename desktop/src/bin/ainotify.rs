@@ -39,6 +39,8 @@
 mod air;
 #[path = "../lib/peer.rs"]
 mod peer;
+#[path = "../lib/reader.rs"]
+mod reader;
 #[path = "../../../user/src/lib/place.rs"]
 mod place;
 
@@ -279,7 +281,10 @@ struct Hub {
     show: u64,
     /// カードの大きさ (%)
     size: u32,
-    listeners: Vec<SyncSender<String>>,
+    /// 番号と、送る先
+    listeners: Vec<(u64, SyncSender<String>)>,
+    /// 聞く人の番号 (つぎは、これに 1 を足したもの)
+    ears: u64,
     /// アバターを取りに行くか、覚えている顔 (handle の小文字で)、顔が変わるたびに増える数
     avatar: bool,
     faces: HashMap<String, Face>,
@@ -297,7 +302,7 @@ struct Hub {
 impl Hub {
     fn tell(&mut self, v: Value) {
         let l = v.to_string();
-        self.listeners.retain(|tx| !matches!(tx.try_send(l.clone()), Err(TrySendError::Disconnected(_))));
+        self.listeners.retain(|(_, tx)| !matches!(tx.try_send(l.clone()), Err(TrySendError::Disconnected(_))));
     }
 
     /// 知らせを 1 つ入れる。air は録画中か配信中か
@@ -490,10 +495,17 @@ fn guest(hub: &Arc<Mutex<Hub>>, wake: RawFd, c: UnixStream) -> Result<(), String
     }
     if is("listen") {
         let (tx, rx) = sync_channel(BEHIND);
-        lock(hub).listeners.push(tx);
+        let me = {
+            let mut h = lock(hub);
+            h.ears += 1;
+            let me = h.ears;
+            h.listeners.push((me, tx));
+            me
+        };
         std::thread::spawn(move || pour(rx, to));
         // いなくなるまで待つ
         let _ = std::io::copy(&mut from, &mut std::io::sink());
+        lock(hub).listeners.retain(|l| l.0 != me);
         return Ok(());
     }
     let mut hold = None;
@@ -1684,6 +1696,7 @@ fn main() {
         }),
         "listen" => connect().and_then(|c| {
             (&c).write_all(b"{\"listen\":true}\n").map_err(|e| e.to_string())?;
+            reader::exit_when_gone();
             for l in BufReader::new(&c).lines().map_while(Result::ok) {
                 println!("{}", l);
             }

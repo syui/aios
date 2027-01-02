@@ -25,6 +25,8 @@
 mod peer;
 #[path = "../../../user/src/lib/place.rs"]
 mod place;
+#[path = "../lib/reader.rs"]
+mod reader;
 
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -915,7 +917,10 @@ fn main() {
             "on" | "off" => set_config("caption", &words).unwrap_or_else(|e| die(e)),
             _ => die("caption: on or off"),
         },
-        "listen" => ask(&connect(), json!({ "listen": true, "ahead": ahead }), show),
+        "listen" => {
+            reader::exit_when_gone();
+            ask(&connect(), json!({ "listen": true, "ahead": ahead }), show)
+        }
         "source" => {
             let c = connect();
             let mut to = &c;

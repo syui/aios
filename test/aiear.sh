@@ -34,6 +34,10 @@ mkfifo "$D/ear" "$D/mind"
 "$E" listen > "$D/ev" &
 "$E" bar > "$D/bar" &
 till 'state ear true && state mind true && [ -s "$D/bar" ]'
+mkfifo "$D/pipe"; "$E" listen > "$D/pipe" & left=$!
+{ till 'tr "\0" " " < /proc/$left/cmdline | grep -q "listen $"'; read -r first; } < "$D/pipe"
+has "a listener hears how it is" "$first" '"event":"state"'
+till '! grep -q . /proc/$left/cmdline 2> /dev/null'; ok "  and ends when its reader went away, with no event" $? 0
 hear 'アイ、やあ'; till 'grep -q "\"off\"" "$D/ev"'; ok "off: nothing is heard" "$? $(cat "$D/to-mind")" "0 "
 has "on" "$("$E" toggle)" '"on":true'
 till '[ "$(wc -l < "$D/to-ear")" = 2 ]'; ok "  the ear is told" "$(tr -d '\n' < "$D/to-ear")" '{"name":"アイ","on":false}{"name":"アイ","on":true}'

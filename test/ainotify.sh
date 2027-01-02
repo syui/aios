@@ -60,6 +60,10 @@ ok "the icon: a bell" "$(tail -1 "$D/icons")" "$BELL"
 "$N" listen > "$D/ev" &
 ears=$!
 till '"$N" | grep -q "\"listeners\":1"'
+mkfifo "$D/pipe"; "$N" listen > "$D/pipe" & left=$!
+{ till '"$N" | grep -q "\"listeners\":2"'; } < "$D/pipe"
+till '"$N" | grep -q "\"listeners\":1"'; ok "a listener whose reader went away ends, with no note" $? 0
+kill $left 2> /dev/null
 
 "$N" send --keep 一つ目
 ok "send: on the card" "$(card)" "一つ目 "

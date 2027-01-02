@@ -26,6 +26,10 @@ for i in 0 1 2 3; do
 done > "$D/a.jsonl"
 "$V" listen > "$D/ev" &
 till '"$V" | grep -q "\"listeners\":1"'
+mkfifo "$D/pipe"; "$V" listen > "$D/pipe" & left=$!
+{ till '"$V" | grep -q "\"listeners\":2"'; } < "$D/pipe"
+till '"$V" | grep -q "\"listeners\":1"'; ok "a listener whose reader went away ends, with no event" $? 0
+kill $left 2> /dev/null
 for f in a a.wav a.jsonl; do
   "$V" play --by me --text "音 $f" < "$D/$f" > "$D/says" 2>&1; ok "play $f" "$? $(sum "$D/out")" "0 $(sum "$D/a")"
 done
